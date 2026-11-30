@@ -31,7 +31,11 @@ function createPlaybackStore() {
     const records = { ...snapshot.records }
 
     for (const [key, record] of pending) {
-      records[key] = { ...record, listened: record.listened || records[key]?.listened === true }
+      records[key] = {
+        ...record,
+        listened: record.listened || records[key]?.listened === true,
+        read: record.read || records[key]?.read === true
+      }
     }
 
     const previous = $voicePlaybackRecords.get()
@@ -48,7 +52,11 @@ function createPlaybackStore() {
     for (const key of new Set([...previousKeys, ...Object.keys(records)])) {
       const record = records[key]
 
-      if (previous[key]?.listened !== record?.listened || previous[key]?.positionSeconds !== record?.positionSeconds) {
+      if (
+        previous[key]?.listened !== record?.listened ||
+        previous[key]?.positionSeconds !== record?.positionSeconds ||
+        previous[key]?.read !== record?.read
+      ) {
         $voicePlaybackRecords.setKey(key, record)
       }
     }
@@ -103,6 +111,37 @@ function createPlaybackStore() {
     return loading
   }
 
+  function persist(
+    owner: VoicePlaybackScope,
+    messageId: string,
+    bubbleIndex: number,
+    record: VoicePlaybackRecord
+  ): void {
+    const key = voicePlaybackKey(messageId, bubbleIndex)
+
+    void mediaApi()
+      .voicePlayback.update({ ...owner, messageId, bubbleIndex, ...record })
+      .then(snapshot => {
+        if (owner !== scope) {
+          return
+        }
+
+        if (pending.get(key) === record) {
+          pending.delete(key)
+        }
+
+        if (snapshot) {
+          reportedFailure = false
+          applySnapshot(snapshot.revision >= confirmed.revision ? snapshot : confirmed)
+        }
+      })
+      .catch(error => {
+        if (owner === scope) {
+          reportFailure(error)
+        }
+      })
+  }
+
   function captureVoiceProgress(messageId: string, bubbleIndex: number) {
     const owner = scope
     const key = voicePlaybackKey(messageId, bubbleIndex)
@@ -113,9 +152,12 @@ function createPlaybackStore() {
         return
       }
 
+      const previous = $voicePlaybackRecords.get()[key]
+
       const record = {
-        listened: completed || $voicePlaybackRecords.get()[key]?.listened === true,
-        positionSeconds: completed ? 0 : Math.max(0, positionSeconds)
+        listened: completed || previous?.listened === true,
+        positionSeconds: completed ? 0 : Math.max(0, positionSeconds),
+        read: previous?.read === true
       }
 
       pending.set(key, record)
@@ -126,28 +168,49 @@ function createPlaybackStore() {
       }
 
       lastSaved = Date.now()
-      void mediaApi()
-        .voicePlayback.update({ ...owner, messageId, bubbleIndex, ...record })
-        .then(snapshot => {
-          if (owner !== scope) {
-            return
-          }
-
-          if (pending.get(key) === record) {
-            pending.delete(key)
-          }
-
-          if (snapshot) {
-            reportedFailure = false
-            applySnapshot(snapshot.revision >= confirmed.revision ? snapshot : confirmed)
-          }
-        })
-        .catch(error => {
-          if (owner === scope) {
-            reportFailure(error)
-          }
-        })
+      persist(owner, messageId, bubbleIndex, record)
     }
+  }
+
+  function markVoiceRead(messageId: string, bubbleIndex: number): void {
+    const owner = scope
+
+    if (!owner) {
+      return
+    }
+
+    const key = voicePlaybackKey(messageId, bubbleIndex)
+
+    // 快照未载入时断点未知，先等载入结束再写，避免把 0 覆盖到已保存位置。
+    const apply = (): void => {
+      if (owner !== scope) {
+        return
+      }
+
+      const previous = $voicePlaybackRecords.get()[key]
+
+      if (previous?.read === true) {
+        return
+      }
+
+      const record = {
+        listened: previous?.listened === true,
+        positionSeconds: previous?.positionSeconds ?? 0,
+        read: true
+      }
+
+      pending.set(key, record)
+      $voicePlaybackRecords.setKey(key, record)
+      persist(owner, messageId, bubbleIndex, record)
+    }
+
+    if ($voicePlaybackLoaded.get()) {
+      apply()
+
+      return
+    }
+
+    void loading.then(apply)
   }
 
   function removeVoicePlayback(sessionId: string, messageIds?: string[]): void {
@@ -194,6 +257,7 @@ function createPlaybackStore() {
     loadVoicePlayback,
     voicePlaybackReady,
     captureVoiceProgress,
+    markVoiceRead,
     removeVoicePlayback,
     receive,
     dispose: () => {
@@ -230,6 +294,10 @@ export function voicePlaybackReady(sessionId: string | null): Promise<void> {
 
 export function captureVoiceProgress(messageId: string, bubbleIndex: number, sessionId: string | null) {
   return getVoicePlaybackStore(sessionId).captureVoiceProgress(messageId, bubbleIndex)
+}
+
+export function markVoiceRead(messageId: string, bubbleIndex: number, sessionId: string | null): void {
+  getVoicePlaybackStore(sessionId).markVoiceRead(messageId, bubbleIndex)
 }
 
 export function removeVoicePlayback(sessionId: string, messageIds?: string[]): void {

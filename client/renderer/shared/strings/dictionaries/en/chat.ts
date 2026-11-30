@@ -354,6 +354,7 @@ export const chat: Pick<Dictionary, 'chat' | 'conversation'> = {
       noOrdinary: 'No ordinary conversations yet — tap above to create one',
       systemSessionFallback: 'My companion',
       newSessionFallback: 'New conversation',
+      menuLabel: 'Conversation list actions',
       messageCount: (n: number) => `${n} messages`,
       sortOptions: {
         recent: 'Sort by recent activity',
@@ -361,6 +362,7 @@ export const chat: Pick<Dictionary, 'chat' | 'conversation'> = {
         messages: 'Sort by message count'
       },
       actions: {
+        markAllRead: 'Mark all as read',
         pin: 'Pin',
         unpin: 'Unpin',
         archive: 'Archive',

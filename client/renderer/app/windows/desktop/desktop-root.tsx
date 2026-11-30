@@ -66,7 +66,7 @@ export function DesktopRoot(): React.JSX.Element {
   const callActive = useStore($callScreenOpen)
   const portrait = useStore($portraitUrl)
   const companionSessionId = useStore($companionSessionId)
-  const { hasUnread: companionUnread, firstUnheard } = useConversationUnread(companionSessionId)
+  const { hasUnread: companionUnread, firstUnread } = useConversationUnread(companionSessionId)
   const diaryUnread = useStore($diaryHasUnread)
   const creationAttention = useStore($creationAttention)
   const [windowFocused, setWindowFocused] = useState(() => document.hasFocus())
@@ -236,8 +236,8 @@ export function DesktopRoot(): React.JSX.Element {
     if (companionSessionId) {
       setChatSession(companionSessionId)
 
-      if (firstUnheard) {
-        reveal(firstUnheard)
+      if (firstUnread) {
+        reveal(firstUnread)
       } else {
         clearReveal()
       }
@@ -250,7 +250,7 @@ export function DesktopRoot(): React.JSX.Element {
     // 主会话尚未加载：按聊天入口语义找回伙伴主会话，而不是不响应。
     clearReveal()
     void openCompanionMainChat().catch(error => notifyError(error, strings.chat.nav.companion))
-  }, [activatePanel, clearReveal, companionSessionId, firstUnheard, reveal, strings])
+  }, [activatePanel, clearReveal, companionSessionId, firstUnread, reveal, strings])
 
   useEffect(() => {
     $desktopChatActive.set(mainChatActive)

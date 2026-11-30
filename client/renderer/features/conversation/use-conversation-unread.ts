@@ -4,25 +4,27 @@ import { useMemo } from 'react'
 
 import { voicePlaybackKey } from '@ipc/contracts'
 
+import { $chatReadAt, isVoiceUnread } from './chat-read'
 import { getConversationRuntime } from './chat-store'
 import { pendingMessages } from './pending-messages'
 import { getVoicePlaybackStore } from './voice-playback'
 
-// 查看消息和听完语音是两个独立状态；先取得收听快照，避免重启时把已听语音短暂报成未听。
+// 查看消息、展开台词和听完语音是独立状态；先取得收听快照，避免重启时把已听语音短暂报成未听。
 export function useConversationUnread(sessionId: string | null) {
   const runtime = getConversationRuntime(sessionId)
   const playback = getVoicePlaybackStore(sessionId)
 
-  const $firstUnheard = useMemo(
+  const $firstUnread = useMemo(
     () =>
       computed(
         [
           runtime.$chatMessageList,
           runtime.$chatMessageBodies,
           playback.$voicePlaybackRecords,
-          playback.$voicePlaybackLoaded
+          playback.$voicePlaybackLoaded,
+          $chatReadAt
         ],
-        (list, bodies, records, loaded) => {
+        (list, bodies, records, loaded, readAt) => {
           if (!sessionId || !loaded) {
             return null
           }
@@ -40,7 +42,7 @@ export function useConversationUnread(sessionId: string | null) {
             ) {
               const key = voicePlaybackKey(item.backendMessageId, body.replyIndex)
 
-              if (records[key]?.listened !== true) {
+              if (isVoiceUnread(records[key], item.timestamp, readAt.at)) {
                 return key
               }
             }
@@ -57,8 +59,8 @@ export function useConversationUnread(sessionId: string | null) {
     [sessionId]
   )
 
-  const firstUnheard = useStore($firstUnheard)
+  const firstUnread = useStore($firstUnread)
   const hasPending = useStore($hasPending)
 
-  return { hasUnread: hasPending || firstUnheard !== null, firstUnheard }
+  return { hasUnread: hasPending || firstUnread !== null, firstUnread }
 }

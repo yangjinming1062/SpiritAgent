@@ -10,6 +10,7 @@ import { useStrings } from '@/shared/strings'
 import { Spinner } from '@/ui'
 import { clamp } from '@runtime'
 
+import { $chatReadAt, isVoiceUnread } from './chat-read'
 import styles from './chat-voice-bar.module.css'
 import { useConversationView } from './conversation-view'
 import { MessageContextMenu } from './message-context-menu'
@@ -29,9 +30,16 @@ interface ChatVoiceBarProps {
   messageId: string
   playbackKey?: string
   text: string
+  timestamp?: number
 }
 
-export function ChatVoiceBar({ duration, messageId, playbackKey, text }: ChatVoiceBarProps): React.JSX.Element {
+export function ChatVoiceBar({
+  duration,
+  messageId,
+  playbackKey,
+  text,
+  timestamp
+}: ChatVoiceBarProps): React.JSX.Element {
   const dict = useStrings()
   const t = dict.chat.voice
   const control = voiceBarControl()
@@ -45,6 +53,7 @@ export function ChatVoiceBar({ duration, messageId, playbackKey, text }: ChatVoi
   const { $voicePlaybackRecords } = getVoicePlaybackStore(runtime.$chatSessionId.get())
   const records = useStore($voicePlaybackRecords, { keys: playbackKey ? [playbackKey] : [] })
   const record = playbackKey ? records[playbackKey] : undefined
+  const readAt = useStore($chatReadAt)
   const unavailable = failedIds[messageId]
   const [expanded, setExpanded] = useState(false)
   const [menuPosition, setMenuPosition] = useState<{ x: number; y: number } | null>(null)
@@ -68,6 +77,7 @@ export function ChatVoiceBar({ duration, messageId, playbackKey, text }: ChatVoi
   const isLoading = loadingId === messageId
   const position = record?.positionSeconds ?? 0
   const listened = record?.listened === true
+  const unread = isVoiceUnread(record, timestamp, readAt.at)
   const isPaused = !isPlaying && !isLoading && (pausedId === messageId || position > 0)
 
   const hasRealDuration = typeof duration === 'number' && duration > 0
@@ -172,7 +182,7 @@ export function ChatVoiceBar({ duration, messageId, playbackKey, text }: ChatVoi
             </span>
           ) : null}
         </button>
-        {!listened ? (
+        {unread ? (
           <span aria-hidden="true" className="absolute right-0 top-1 size-1.5 rounded-full bg-red-500" />
         ) : null}
       </span>
@@ -189,7 +199,15 @@ export function ChatVoiceBar({ duration, messageId, playbackKey, text }: ChatVoi
               disabled: !trimmed,
               icon: FileText,
               label: expanded ? t.hideTranscript : t.showTranscript,
-              onSelect: () => setExpanded(value => !value)
+              onSelect: () => {
+                const next = !expanded
+
+                setExpanded(next)
+
+                if (next && unread) {
+                  control.markRead(messageId)
+                }
+              }
             },
             { icon: RefreshCw, label: t.restart, onSelect: () => control.restart(messageId) },
             {

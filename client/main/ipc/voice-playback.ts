@@ -68,6 +68,7 @@ export function registerVoicePlaybackIpc({
       !Number.isSafeInteger(update.bubbleIndex) ||
       update.bubbleIndex < 0 ||
       typeof update.listened !== 'boolean' ||
+      typeof update.read !== 'boolean' ||
       !Number.isFinite(update.positionSeconds) ||
       update.positionSeconds < 0
     ) {
@@ -79,7 +80,8 @@ export function registerVoicePlaybackIpc({
           update,
           await store.update(owner, update.messageId, update.bubbleIndex, {
             listened: update.listened,
-            positionSeconds: update.positionSeconds
+            positionSeconds: update.positionSeconds,
+            read: update.read
           })
         )
       : null

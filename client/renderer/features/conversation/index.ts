@@ -61,5 +61,6 @@ export {
   bindVoicePlaybackUpdates,
   captureVoiceProgress,
   getVoicePlaybackStore,
+  markVoiceRead,
   voicePlaybackReady
 } from './voice-playback'

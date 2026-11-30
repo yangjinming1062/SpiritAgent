@@ -41,12 +41,13 @@ function parseSnapshot(value: unknown): VoicePlaybackSnapshot {
       typeof record.listened !== 'boolean' ||
       typeof record.positionSeconds !== 'number' ||
       !Number.isFinite(record.positionSeconds) ||
-      record.positionSeconds < 0
+      record.positionSeconds < 0 ||
+      ('read' in record && typeof record.read !== 'boolean')
     ) {
       throw new Error('Invalid voice playback record')
     }
 
-    entries[key] = { listened: record.listened, positionSeconds: record.positionSeconds }
+    entries[key] = { listened: record.listened, positionSeconds: record.positionSeconds, read: record.read === true }
   }
 
   return { records: entries, revision }
@@ -122,7 +123,11 @@ export function createVoicePlaybackStore({ spiritagentHome }: { spiritagentHome:
         return {
           records: {
             ...snapshot.records,
-            [key]: { ...record, listened: record.listened || snapshot.records[key]?.listened === true }
+            [key]: {
+              ...record,
+              listened: record.listened || snapshot.records[key]?.listened === true,
+              read: record.read || snapshot.records[key]?.read === true
+            }
           },
           revision: snapshot.revision + 1
         }

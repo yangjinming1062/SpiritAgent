@@ -350,6 +350,7 @@ export const chat = {
       noOrdinary: '暂无普通对话，点击上方新建',
       systemSessionFallback: '我的伙伴',
       newSessionFallback: '新对话',
+      menuLabel: '会话列表操作',
       messageCount: (n: number) => `${n} 条消息`,
       sortOptions: {
         recent: '按最近活跃排序',
@@ -357,6 +358,7 @@ export const chat = {
         messages: '按消息数排序'
       },
       actions: {
+        markAllRead: '全部标为已读',
         pin: '置顶',
         unpin: '取消置顶',
         archive: '归档',

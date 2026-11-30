@@ -1,6 +1,7 @@
 export interface VoicePlaybackRecord {
   listened: boolean
   positionSeconds: number
+  read: boolean
 }
 
 export interface VoicePlaybackSnapshot {

@@ -1,12 +1,13 @@
 import { useStore } from '@nanostores/react'
 import type React from 'react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 
 import {
   Archive,
   ArchiveOff,
   ArrowRight,
   CalendarPlus,
+  Check,
   Clock,
   type IconComponent,
   Messages,
@@ -22,10 +23,12 @@ import { useStrings } from '@/shared/strings'
 import { Badge, ErrorBanner, IconAction, INPUT_CLASS, Pager, SearchField, Spinner } from '@/ui'
 import type { SessionInfo } from '@protocol'
 
+import { markAllConversationsRead } from './chat-read'
 import { $chatSessionId } from './chat-store'
 import { getConversationRuntime, retainConversationRuntime } from './chat-store'
 import { CompanionAvatar } from './companion-avatar'
 import { forgetConversationDraft } from './conversation-view'
+import { MessageContextMenu } from './message-context-menu'
 import { pendingMessages } from './pending-messages'
 import { sessionDisplayTitle } from './preset-labels'
 import { presetIcon, PresetPickerModal } from './preset-picker-modal'
@@ -54,6 +57,11 @@ import {
   type SessionSort,
   TITLE_MAX_CHARS
 } from './sessions/state'
+
+// 列表里的内联重命名输入框保留原生右键与快捷键行为，不打开会话列表菜单。
+function isEditableTarget(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement && target.closest('input, textarea, [contenteditable="true"]') !== null
+}
 
 function buildSortOptions(
   t: ReturnType<typeof useStrings>['conversation']['sessionSidebar']
@@ -127,6 +135,9 @@ export function SessionSidebar({
   const tActions = t.actions
   const sortOptions = buildSortOptions(t)
   const [pickerOpen, setPickerOpen] = useState(false)
+  const [listMenuPosition, setListMenuPosition] = useState<{ x: number; y: number } | null>(null)
+  const listMenuOrigin = useRef<HTMLElement | null>(null)
+  const listMenuId = useId()
   const strings = useStrings()
   const conversationStrings = strings.chat.nav
 
@@ -186,6 +197,50 @@ export function SessionSidebar({
     onSessionSelected?.()
   }
 
+  const chatRowOf = (target: EventTarget | null): HTMLElement | null => {
+    const row = target instanceof Element ? target.closest('[data-chat-row]') : null
+
+    return row instanceof HTMLElement ? row : null
+  }
+
+  const openListMenu = (event: React.MouseEvent<HTMLDivElement>): void => {
+    if (isEditableTarget(event.target)) {
+      return
+    }
+
+    event.preventDefault()
+    listMenuOrigin.current = chatRowOf(event.target)
+    setListMenuPosition({ x: event.clientX, y: event.clientY })
+  }
+
+  // 菜单关掉再还焦点：菜单卸载会把焦点丢给 body，键盘打开后需要回到原行。
+  const closeListMenu = (restoreFocus = false): void => {
+    setListMenuPosition(null)
+
+    if (restoreFocus) {
+      listMenuOrigin.current?.focus({ preventScroll: true })
+    }
+  }
+
+  const openListMenuFromKeyboard = (event: React.KeyboardEvent<HTMLDivElement>): void => {
+    if ((event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) || isEditableTarget(event.target)) {
+      return
+    }
+
+    const row = chatRowOf(event.target)
+
+    if (!row) {
+      return
+    }
+
+    event.preventDefault()
+    listMenuOrigin.current = row
+
+    const bounds = row.getBoundingClientRect()
+
+    setListMenuPosition({ x: bounds.left + 8, y: bounds.bottom })
+  }
+
   const systemSessions = sessions.filter(s => s.kind === 'special')
   const ordinarySessions = sessions.filter(s => s.kind !== 'special')
   const pinnedOrdinarySessions = ordinarySessions.filter(s => s.pinned)
@@ -239,7 +294,11 @@ export function SessionSidebar({
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-2.5 pb-3 scrollbar-thin">
+      <div
+        className="min-h-0 flex-1 space-y-3 overflow-y-auto px-2.5 pb-3 scrollbar-thin"
+        onContextMenu={openListMenu}
+        onKeyDown={openListMenuFromKeyboard}
+      >
         {sessionsError && (
           <ErrorBanner
             detail={sessionsError}
@@ -396,7 +455,11 @@ export function SessionSidebar({
           <ArrowRight className="size-3" />
         </button>
         {archiveOpen && (
-          <div className="mt-2 max-h-48 space-y-1 overflow-y-auto pr-0.5">
+          <div
+            className="mt-2 max-h-48 space-y-1 overflow-y-auto pr-0.5"
+            onContextMenu={openListMenu}
+            onKeyDown={openListMenuFromKeyboard}
+          >
             {archivedLoading && archivedSessions.length === 0 ? (
               <div className="py-2 text-center text-muted">{t.archive.loading}</div>
             ) : archivedSessions.length === 0 ? (
@@ -436,6 +499,22 @@ export function SessionSidebar({
           </div>
         )}
       </div>
+
+      {listMenuPosition && (
+        <MessageContextMenu
+          id={listMenuId}
+          items={[
+            {
+              icon: Check,
+              label: tActions.markAllRead,
+              onSelect: markAllConversationsRead
+            }
+          ]}
+          label={t.menuLabel}
+          onClose={closeListMenu}
+          position={listMenuPosition}
+        />
+      )}
 
       {pickerOpen && (
         <PresetPickerModal

@@ -9,6 +9,7 @@ import {
   findConversationRuntime,
   getVoicePlaybackStore,
   isConversationActive,
+  markVoiceRead,
   runtimeForMessage,
   setConversationVoiceSink,
   setVoiceBarControl,
@@ -202,6 +203,13 @@ export function bindConversationSpeech(): void {
   })
   setVoiceBarControl({
     $autoplay: $autoplayVoice,
+    markRead: id => {
+      const reference = voiceReference(id)
+
+      if (reference) {
+        markVoiceRead(reference.messageId, reference.bubbleIndex, reference.sessionId)
+      }
+    },
     restart: restartVoiceBar,
     setAutoplay: setAutoplayVoice,
     toggle: toggleVoiceBar

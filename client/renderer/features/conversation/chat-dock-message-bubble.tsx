@@ -360,6 +360,7 @@ function MessageBubbleWithBody({
                     : undefined
                 }
                 text={displayText}
+                timestamp={message.timestamp}
               />
             )
           ) : !hideTextBubble && (!toolOnly || showCompanionToolWait) ? (

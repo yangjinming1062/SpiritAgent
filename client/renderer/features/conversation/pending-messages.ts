@@ -20,6 +20,11 @@ export function consumePendingMessages(sessionId: string): void {
   pendingMessages.set(pendingMessages.get().filter(item => item.sessionId !== sessionId))
 }
 
+/** 一键已读确认全部待读通知；持久化写入，其他窗口与精灵经 storage 事件同步。 */
+export function clearPendingMessages(): void {
+  pendingMessages.set([])
+}
+
 onMount(pendingMessages.$atom, () => {
   const refresh = (event: StorageEvent): void => {
     if (event.key !== accountStorageKey('da.companion.pendingMessages')) {

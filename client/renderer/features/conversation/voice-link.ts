@@ -49,6 +49,7 @@ export const conversationVoiceSink = voiceSinkPort.get
 
 export interface VoiceBarControl {
   $autoplay: Atom<boolean>
+  markRead(messageId: string): void
   restart(messageId: string): void
   setAutoplay(value: boolean): void
   toggle(messageId: string): void
