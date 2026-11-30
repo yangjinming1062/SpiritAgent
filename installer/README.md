@@ -44,7 +44,7 @@ Tauri 安装器负责首次安装、覆盖安装和环境修复。macOS 安装�
 | 技能与 OfficeCLI | 同名覆盖，用户内容保留；`.no-bundled-skills` 同时跳过技能和 OfficeCLI，后者安装失败不阻断主体；后续技能同步由 [Client](../client/main/lifecycle/bundled-skills.ts) 管理 |
 | 安装器副本 | 尽力复制到 Home 下 `spiritagent-setup[.exe]`。修复优先使用完整安装器加 `--repair` |
 | macOS 签名 | 自拷贝清 quarantine 后检查，未签名或损坏 ad-hoc 可补签，证书签名只验不降级；桌面 `.app` 仅清扩展属性 |
-| Windows 桌面 | Tauri 安装器运行内嵌 NSIS，卸载保留 Home 数据。`install.ps1` 手动 ZIP 模式将用户提供的 ZIP 释放到 Home 下 `apps/SpiritAgent/` |
+| Windows 桌面 | Tauri 安装器运行内嵌 NSIS，卸载同时删除 Home 中的凭据、配置、缓存、日志、Runner 与技能，重装后重新激活；`SPIRITAGENT_HOME` 自定义位置不在清理范围，Explorer 映射的托盘样式 DLL 在该登录会话内仍被占用，需重启后手动删除。`install.ps1` 手动 ZIP 模式将用户提供的 ZIP 释放到 Home 下 `apps/SpiritAgent/` |
 
 ## 内置技能文档
 

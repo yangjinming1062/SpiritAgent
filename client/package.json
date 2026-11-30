@@ -181,6 +181,7 @@
       ]
     },
     "nsis": {
+      "include": "scripts/nsis-installer.nsh",
       "differentialPackage": false,
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
