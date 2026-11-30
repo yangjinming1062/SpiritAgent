@@ -18,7 +18,9 @@ const MAGIC: u32 = 0x53545259;
 const VERSION: u32 = 1;
 const PLACEMENT_MAGIC: u32 = 0x5354504c;
 const E_UNEXPECTED: u32 = 0x8000_ffff;
-const STYLE_TIMEOUT: Duration = Duration::from_secs(4);
+const STYLE_TIMEOUT: Duration = Duration::from_secs(7);
+const START_ATTEMPTS: usize = 2;
+const START_RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_COMPONENT_BYTES: u64 = 16 * 1024 * 1024;
 
 #[repr(C)]
@@ -471,6 +473,15 @@ impl TrayStyle {
             if error == E_UNEXPECTED {
                 return Err("系统托盘透明样式未能启用，请重启 Windows 资源管理器后重试（0x8000ffff）。".into());
             }
+            if error == 0x8007_00e8 {
+                return Err("系统托盘诊断连接没有返回任务栏变更，请重启 Windows 资源管理器后重试（0x800700e8）。".into());
+            }
+            if error == 0x8007_0015 {
+                return Err("系统托盘诊断连接未能登记到 Explorer，请重启 Windows 资源管理器后重试（0x80070015）。".into());
+            }
+            if error == 0x8007_0490 {
+                return Err("系统托盘样式没有找到任务栏背景元素，当前 Windows 任务栏结构可能不受支持（0x80070490）。".into());
+            }
             if matches!(error, 0x8007_0102 | 0x8007_05b4) {
                 return Err(format!("系统托盘透明样式初始化超时，请稍后重试。若持续失败，请重启 Windows 资源管理器（0x{error:08x}）。"));
             }
@@ -513,12 +524,52 @@ impl TrayStyle {
     }
 }
 
+// 诊断订阅归 Explorer，附着进程只等待有界的就绪回执；失败重建会话前先结束它。
+pub(super) fn start(
+    journal: &mut Journal,
+    path: &Path,
+    palette: Palette,
+    mut style: TrayStyle,
+) -> Result<TrayStyle> {
+    let mut attempt = 1;
+    loop {
+        match style.start() {
+            Ok(()) => return Ok(style),
+            Err(error) => {
+                let record = style.record();
+                drop(style);
+                // 重试前尽力释放上一次会话，失败不影响换通道，但要留在最终原因里。
+                let released = record.restore();
+                if attempt >= START_ATTEMPTS {
+                    let retries = attempt - 1;
+                    return Err(match released {
+                        Ok(()) => format!("{error}（已重试 {retries} 次）"),
+                        Err(release) => format!(
+                            "{error}（已重试 {retries} 次；释放上一次会话失败：{release}）"
+                        ),
+                    });
+                }
+                // 换新通道重登记：旧会话的位置约束和订阅回执都要先释放。
+                thread::sleep(START_RETRY_DELAY);
+                style = TrayStyle::prepare(journal, palette)?
+                    .ok_or("tray style requires a live Explorer taskbar")?;
+                journal.tray_style = Some(style.record());
+                journal.save(path)?;
+                attempt += 1;
+            }
+        }
+    }
+}
+
 impl Drop for TrayStyle {
     fn drop(&mut self) {
         self.placement.placement().enabled.store(0, Ordering::Release);
         let state = self.mapping.state();
         state.active.store(0, Ordering::Release);
-        // Explorer 持有诊断订阅和原值，附着进程只等待有界的就绪回执。
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -557,6 +608,22 @@ fn local_cache() -> Result<PathBuf> {
     Ok(path.join("SpiritAgent").join("native").join("tray-style"))
 }
 
+// 缓存只保留当前构建。已映射的旧目录删不掉，留到 Explorer 释放后再清。
+fn prune_cache(current: &Path) {
+    let Some(root) = current.parent() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.path() == current || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let _ = fs::remove_dir_all(entry.path());
+    }
+}
+
 fn cache_component(file: &str, bytes: &[u8]) -> Result<PathBuf> {
     let mut fingerprint = DefaultHasher::new();
     bytes.hash(&mut fingerprint);
@@ -570,6 +637,7 @@ fn cache_component(file: &str, bytes: &[u8]) -> Result<PathBuf> {
         if cached != bytes {
             return Err("native tray style cache differs from the selected component".into());
         }
+        prune_cache(&directory);
         return Ok(library);
     }
     fs::create_dir_all(&directory)
@@ -619,7 +687,9 @@ fn cache_component(file: &str, bytes: &[u8]) -> Result<PathBuf> {
             return Err(format!("remove native tray style cache temporary file: {error}"));
         }
     }
-    published
+    let library = published?;
+    prune_cache(&directory);
+    Ok(library)
 }
 
 fn component_path() -> Result<PathBuf> {

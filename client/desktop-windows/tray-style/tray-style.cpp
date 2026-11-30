@@ -46,10 +46,19 @@ constexpr wchar_t attach_message[] = L"SpiritAgent.TrayStyle.Attach.v1";
 constexpr HRESULT wait_timeout = HRESULT_FROM_WIN32(WAIT_TIMEOUT);
 constexpr HRESULT operation_timeout = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
 constexpr ULONGLONG subscription_retry_ms = 3000;
+constexpr ULONGLONG advise_probe_ms = 1200;
+constexpr ULONGLONG handoff_ms = 1200;
+constexpr ULONGLONG replay_wait_ms = 1500;
+constexpr ULONGLONG attach_budget_ms = 6000;
+constexpr ULONGLONG initialize_budget_ms = 2000;
+// 诊断阶段的终态原因，宿主据此给出可执行的处置而不是笼统超时。
+constexpr HRESULT stage_no_replay = HRESULT_FROM_WIN32(ERROR_NO_DATA);
+constexpr HRESULT stage_no_subscription = HRESULT_FROM_WIN32(ERROR_NOT_READY);
 HMODULE module_handle = nullptr;
 std::mutex session_mutex;
 std::mutex bootstrap_mutex;
 std::atomic<std::uint64_t> tree_revision{0};
+std::atomic<std::uint64_t> connection_serial{0};
 
 struct Handle {
     HANDLE value = nullptr;
@@ -554,6 +563,15 @@ struct View : std::enable_shared_from_this<View> {
         timer.Start();
     }
 
+    // 订阅被替换后本线程不再需要计时器，停掉它，退出这一代后不继续占用 Explorer。
+    void halt() noexcept {
+        if (timer && tick_token) {
+            try { timer.Tick(tick_token); } catch (...) {}
+            tick_token = {};
+        }
+        timer = nullptr;
+    }
+
     bool add(xaml::DependencyObject const& target, xaml::DependencyProperty const& dp, Inspectable const& value,
         PropertyRole role = PropertyRole::Style) {
         const auto seen = role == PropertyRole::TrayLayout ? layout_generation : generation;
@@ -887,7 +905,8 @@ struct View : std::enable_shared_from_this<View> {
     void tick() noexcept {
         try {
             if (retired.load()) {
-                // 订阅被替换后只还原原值，不再改样式。
+                // 订阅被替换后只还原原值，不再改样式；计时器不再需要。
+                halt();
                 if (claimed || !properties.empty()) restore(false);
                 return;
             }
@@ -933,15 +952,26 @@ struct View : std::enable_shared_from_this<View> {
 struct Watcher : winrt::implements<Watcher, IVisualTreeServiceCallback2, winrt::non_agile> {
     enum class Subscription { idle, observing, stopping, release_failed };
     winrt::com_ptr<IXamlDiagnostics> diagnostics;
+    std::uint64_t connection = 0;
+    std::shared_ptr<std::atomic<bool>> released = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<bool>> wait_for_release;
     std::atomic<Subscription> subscription{Subscription::idle};
     std::atomic<std::uint64_t> mutations{0};
     std::mutex views_mutex;
     bool retired = false;
     std::unordered_map<DWORD, std::shared_ptr<View>> views;
 
-    explicit Watcher(winrt::com_ptr<IXamlDiagnostics> const& site) : diagnostics(site) {}
+    Watcher(winrt::com_ptr<IXamlDiagnostics> const& site, std::uint64_t established,
+        std::shared_ptr<std::atomic<bool>> const& previous)
+        : diagnostics(site), connection(established), wait_for_release(previous) {}
 
     bool stuck() const noexcept { return subscription.load() == Subscription::release_failed; }
+
+    // 放弃这条连接：下一轮登记必须创建观察者，不能继续用它的树服务。
+    void abandon() noexcept {
+        retire();
+        subscription.store(Subscription::release_failed);
+    }
 
     void retire() noexcept {
         std::lock_guard lock(views_mutex);
@@ -950,25 +980,21 @@ struct Watcher : winrt::implements<Watcher, IVisualTreeServiceCallback2, winrt::
     }
 
     void advise(IVisualTreeService3* service, std::shared_ptr<Session> const& owner, std::uint64_t before) {
-        auto deadline = GetTickCount64() + 1000;
+        // 回放会遍历每个 XAML UI 线程，缺少任务栏的线程可能让整次调用返回 E_UNEXPECTED；
+        // 只要已有树变更送达，回调链路就已建立，后续增删由各线程的视图继续应用。
+        auto deadline = GetTickCount64() + advise_probe_ms;
         auto result = service->AdviseVisualTreeChange(this);
         while (result == E_UNEXPECTED && GetTickCount64() < deadline && owner->active()) {
             if (mutations.load() != before) {
-                // XAML installs the callback before replaying all UI threads; a later root can fail.
-                if (InterlockedCompareExchange(&owner->state->status, 0, 0) == 1 &&
-                    InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(&owner->state->fill_count), 0, 0) > 0) {
-                    OutputDebugStringW(L"SpiritAgent: XAML replay returned 0x8000ffff; selected taskbar style verified.\n");
-                    return;
-                }
-                if (InterlockedCompareExchange(&owner->state->status, 0, 0) < 0) {
-                    winrt::check_hresult(InterlockedCompareExchange(&owner->state->error, 0, 0));
-                    break;
-                }
-                Sleep(20);
-            } else {
-                Sleep(50);
-                result = service->AdviseVisualTreeChange(this);
+                OutputDebugStringW(L"SpiritAgent: XAML replay returned 0x8000ffff after delivering changes; subscription established.\n");
+                return;
             }
+            if (InterlockedCompareExchange(&owner->state->status, 0, 0) < 0) {
+                winrt::check_hresult(InterlockedCompareExchange(&owner->state->error, 0, 0));
+                break;
+            }
+            Sleep(50);
+            result = service->AdviseVisualTreeChange(this);
         }
         winrt::check_hresult(result);
     }
@@ -978,14 +1004,27 @@ struct Watcher : winrt::implements<Watcher, IVisualTreeServiceCallback2, winrt::
         winrt::com_ptr<IVisualTreeService3> service;
         auto before = mutations.load();
         HRESULT failure = S_OK;
+        // 上一代观察者未撤销写入时会覆盖新连接刚应用的原值，先等它释放。
+        if (auto previous = wait_for_release) {
+            auto deadline = GetTickCount64() + handoff_ms;
+            while (!previous->load() && GetTickCount64() < deadline) Sleep(20);
+            wait_for_release = nullptr;
+        }
         try {
             winrt::check_hresult(apartment);
             // Diagnostics marshals callbacks onto each XAML UI thread.
             service = diagnostics.as<IVisualTreeService3>();
             advise(service.get(), owner, before);
+            // 回放成功但一条变更都没有时，这条连接驱动不了样式；不能让它无声占着会话。
+            if (mutations.load() == before) {
+                auto deadline = GetTickCount64() + replay_wait_ms;
+                while (mutations.load() == before && GetTickCount64() < deadline && owner->active()) Sleep(20);
+                if (mutations.load() == before) winrt::throw_hresult(stage_no_replay);
+            }
         } catch (...) {
             failure = winrt::to_hresult();
-            subscription.store(Subscription::stopping);
+            // 没有送达任何树变更说明这条连接已被替换，下一轮必须重新登记。
+            subscription.store(mutations.load() == before ? Subscription::release_failed : Subscription::stopping);
             if (owner->active()) owner->publish(-1, failure);
         }
 
@@ -993,23 +1032,26 @@ struct Watcher : winrt::implements<Watcher, IVisualTreeServiceCallback2, winrt::
             InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(&owner->state->fill_count), 0, 0) != 0) {
             Sleep(50);
         }
+        released->store(true);
         subscription.store(Subscription::stopping);
-        // A failed Advise may already have installed the callback before replay failed.
-        HRESULT released = S_OK;
+        // 回放失败的登记可能已经装上回调，解除失败要按连接不可用处理。
+        HRESULT unadvise = S_OK;
         if (service) {
             auto deadline = GetTickCount64() + subscription_retry_ms;
             do {
-                released = service->UnadviseVisualTreeChange(this);
-                if ((released != wait_timeout && released != operation_timeout) || GetTickCount64() >= deadline) break;
+                unadvise = service->UnadviseVisualTreeChange(this);
+                if ((unadvise != wait_timeout && unadvise != operation_timeout) || GetTickCount64() >= deadline) break;
                 // Explorer can still be dispatching the last mutation when the
                 // owner has already released its lease. Give that callback a
                 // bounded chance to drain before declaring the connection stuck.
                 Sleep(50);
             } while (true);
         }
-        bool foreign_callback = released == E_UNEXPECTED && FAILED(failure) && mutations.load() == before;
-        bool release_failed = FAILED(released) && !foreign_callback;
-        if (release_failed) owner->publish(-1, released);
+        // 回放未送达任何变更的连接不可复用，与解除失败同样处理。
+        bool unusable = FAILED(failure) && mutations.load() == before;
+        bool foreign_callback = unadvise == E_UNEXPECTED && FAILED(failure) && mutations.load() == before;
+        bool release_failed = unusable || (FAILED(unadvise) && !foreign_callback);
+        if (release_failed) owner->publish(-1, unusable ? failure : unadvise);
         service = nullptr;
         if (SUCCEEDED(apartment)) CoUninitialize();
         subscription.store(release_failed ? Subscription::release_failed : Subscription::idle);
@@ -1084,6 +1126,7 @@ winrt::com_ptr<Watcher> watcher;
 
 struct Site : winrt::implements<Site, IObjectWithSite, winrt::non_agile> {
     winrt::com_ptr<IUnknown> site;
+    std::uint64_t connection = ++connection_serial;
 
     HRESULT STDMETHODCALLTYPE SetSite(IUnknown* value) noexcept override {
         try {
@@ -1098,12 +1141,15 @@ struct Site : winrt::implements<Site, IObjectWithSite, winrt::non_agile> {
             winrt::com_ptr<Watcher> active_watcher;
             {
                 std::lock_guard lock(session_mutex);
-                if (watcher && watcher->stuck()) {
-                    // 上一次订阅未能解除，不能再在同一连接上登记；新的诊断连接可以重新登记。
+                // 诊断连接在 Explorer 内是单例：新连接会重置旧连接的回调，
+                // 观察者只能绑定建立它的那条连接，解除失败同样换新。
+                std::shared_ptr<std::atomic<bool>> previous_released;
+                if (watcher && (watcher->stuck() || watcher->connection != connection)) {
                     watcher->retire();
+                    previous_released = watcher->released;
                     watcher = nullptr;
                 }
-                if (!watcher) watcher = winrt::make_self<Watcher>(diagnostics);
+                if (!watcher) watcher = winrt::make_self<Watcher>(diagnostics, connection, previous_released);
                 active_watcher = watcher;
             }
             if (!active_watcher->begin(next)) return HRESULT_FROM_WIN32(ERROR_BUSY);
@@ -1222,19 +1268,23 @@ DWORD WINAPI bootstrap(void* value) noexcept {
                 current = watcher;
             }
             bool started = false;
-            const auto deadline = GetTickCount64() + 1000;
-            while (current && !current->stuck()) {
-                if (!next->active()) winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_CANCELLED));
-                if (current->begin(next)) { started = true; break; }
-                // 旧会话释放前不能让新会话使用旧诊断树。
-                if (GetTickCount64() >= deadline) winrt::throw_hresult(wait_timeout);
-                Sleep(20);
+            if (current && !current->stuck()) {
+                // 已有诊断连接时等上一轮订阅释放后直接复用：重复登记会重置它的回调。
+                const auto deadline = GetTickCount64() + handoff_ms;
+                while (GetTickCount64() < deadline) {
+                    if (!next->active()) winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_CANCELLED));
+                    if (current->begin(next)) { started = true; break; }
+                    Sleep(20);
+                }
+                // 上一轮订阅没有释放：放弃这条连接，交给新的诊断连接重新登记。
+                if (!started) current->abandon();
             }
             if (!started) {
-                // 没有可用订阅时重新登记诊断连接，由 XAML 创建新的 TAP。
-                auto error = initialize(GetCurrentProcessId(), request->mapping, 1400);
-                if (FAILED(error) && error != wait_timeout && error != operation_timeout && next->active()) {
-                    next->publish(-1, error);
+                auto error = initialize(GetCurrentProcessId(), request->mapping, initialize_budget_ms);
+                // 登记超时同样是“没有可用的诊断连接”，与初始化失败分开报告。
+                if (FAILED(error) && next->active()) {
+                    next->publish(-1,
+                        error == wait_timeout || error == operation_timeout ? stage_no_subscription : error);
                 }
             }
         } catch (...) {
@@ -1293,7 +1343,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI SpiritAgentAttach(DWORD explorer
     try {
         if (!mapping_name) return E_POINTER;
         auto target = std::make_shared<Session>(mapping_name, explorer_pid);
-        auto deadline = GetTickCount64() + 3500;
+        auto deadline = GetTickCount64() + attach_budget_ms;
         // The taskbar thread installs placement and schedules the sole diagnostics bootstrap in Explorer.
         DWORD actual_pid = 0;
         auto thread = GetWindowThreadProcessId(target->taskbar, &actual_pid);
@@ -1318,6 +1368,11 @@ extern "C" __declspec(dllexport) HRESULT WINAPI SpiritAgentAttach(DWORD explorer
                 Sleep(25);
             }
         } catch (...) { result = winrt::to_hresult(); }
+        if (SUCCEEDED(result) && !ready && InterlockedCompareExchange(&target->state->status, 0, 0) == 0) {
+            // 会话始终没有发布状态：诊断订阅没有建立，重试也不会改变这个进程的状态。
+            target->publish(-1, stage_no_subscription);
+            return stage_no_subscription;
+        }
         if (FAILED(result)) return result;
         return ready ? S_OK : wait_timeout;
     } catch (...) { return winrt::to_hresult(); }

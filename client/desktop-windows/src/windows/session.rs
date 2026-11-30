@@ -286,8 +286,8 @@ impl Session {
                         return Err("Explorer changed before shell takeover".into());
                     }
                 }
-                if let Some(style) = &mut tray_style {
-                    style.start()?;
+                if let Some(style) = tray_style.take() {
+                    tray_style = Some(super::tray_style::start(&mut journal, path, palette, style)?);
                 }
                 tray.apply(&journal, tray_style.as_ref())?;
                 workspace.activate()?;
