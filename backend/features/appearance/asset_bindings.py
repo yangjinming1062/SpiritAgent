@@ -1,4 +1,4 @@
-"""外观变更事务维护正式资产外键，回收无需扫描制作文档。"""
+"""维护外观资产外键与任务写入期间的回收保护。"""
 
 from infrastructure.assets.references import asset_paths
 from sqlalchemy import delete, inspect, or_, select, union_all
@@ -9,10 +9,12 @@ from features.assets.service import ensure_assets_in_session, referenced_asset_p
 
 from .models import (
     AppearanceAsset,
+    AppearanceImageJob,
     AppearancePreparationJob,
     AvatarAsset,
     CompanionOutfit,
     FullbodyCandidate,
+    OutfitCreationJob,
     VisualObservationJob,
 )
 
@@ -100,4 +102,22 @@ async def appearance_asset_paths(db: AsyncSession, user_id: int) -> set[str]:
         for model, fields in _PRIMARY_ASSETS.items()
         for field in fields
     )
-    return await referenced_asset_paths(db, user_id, union_all(*queries))
+    # 重启后回收也需保护已经落盘、尚未交接为候选的文件。
+    live_states = ("queued", "running", "paused", "unknown")
+    image_path = AppearanceImageJob.checkpoint["pending_path"].astext
+    outfit_path = OutfitCreationJob.checkpoint["image_chain"]["pending_path"].astext
+    pending = union_all(
+        select(image_path)
+        .select_from(AppearanceImageJob)
+        .where(
+            AppearanceImageJob.user_id == user_id, AppearanceImageJob.state.in_(live_states), image_path.is_not(None)
+        ),
+        select(outfit_path)
+        .select_from(OutfitCreationJob)
+        .where(
+            OutfitCreationJob.user_id == user_id, OutfitCreationJob.state.in_(live_states), outfit_path.is_not(None)
+        ),
+    )
+    return await referenced_asset_paths(db, user_id, union_all(*queries)) | asset_paths(
+        list(await db.scalars(pending)), user_id
+    )

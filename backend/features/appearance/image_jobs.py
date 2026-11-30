@@ -6,7 +6,6 @@ from dataclasses import dataclass
 
 from infrastructure.ai.selection import GenerationOrigin, ProviderSelection
 from infrastructure.ai.tasks import AiTaskKey
-from infrastructure.assets.references import asset_paths
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.hashing import sha256_hex
 from runtime.paid_work import GenerationWorkPaused, require_new_generation_call
@@ -87,7 +86,7 @@ async def generate_appearance_image(
             if current is None or current.cancel_requested or current.state in {"succeeded", "cancelled"}:
                 raise GenerationWorkPaused
             current.checkpoint, current.stage = state.model_dump(mode="json"), state.phase
-            await bind_job_assets(db, user_id, job_id, asset_paths(current.checkpoint, user_id), "input")
+            await bind_job_assets(db, user_id, job_id, state.asset_paths_to_register(), "input")
             await db.commit()
 
     async def before_submit() -> None:

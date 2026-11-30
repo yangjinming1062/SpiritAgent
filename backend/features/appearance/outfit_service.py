@@ -286,7 +286,7 @@ async def _generate_outfit_fullbody(
 
         async def save_manual(value: ImageChainState) -> None:
             await save_outfit_progress(
-                user_id, manual_job_id, image_chain=value.model_dump(mode="json"), paths=value.stored_paths()
+                user_id, manual_job_id, image_chain=value.model_dump(mode="json"), paths=value.asset_paths_to_register()
             )
 
         save_progress = save_manual
@@ -494,7 +494,7 @@ async def create_outfit_draft(
     async def save_image(state: ImageChainState) -> None:
         if job_id is not None:
             await save_outfit_progress(
-                user_id, job_id, image_chain=state.model_dump(mode="json"), paths=state.stored_paths()
+                user_id, job_id, image_chain=state.model_dump(mode="json"), paths=state.asset_paths_to_register()
             )
 
     draft_url, origin, manual_job_id, review = await _generate_outfit_fullbody(

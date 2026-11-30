@@ -276,7 +276,7 @@ class ImageChainState(MediaChainState):
         } - {""}
 
     def stored_paths(self) -> set[str]:
-        """已落盘产物及冻结输入依赖，供业务所有者保护与回收。"""
+        """冻结输入、产物及预留的写入路径，供业务所有者保护与回收。"""
         fields = _REFERENCE_FIELDS.get(type(self.inputs), ()) if self.inputs is not None else ()
         frozen = [getattr(self.inputs, attr) for attr, _label in fields]
         review_paths = {
@@ -290,6 +290,10 @@ class ImageChainState(MediaChainState):
             | review_paths
             | {path for path in frozen if path and parse_companion_asset_path(path) is not None}
         )
+
+    def asset_paths_to_register(self) -> set[str]:
+        """待写入路径随检查点预留，文件落盘成为候选后再登记。"""
+        return self.stored_paths() - {self.pending_path}
 
 
 ImageProgressWriter = Callable[[ImageChainState], Awaitable[None]]
