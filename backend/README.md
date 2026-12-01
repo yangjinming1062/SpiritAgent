@@ -137,7 +137,7 @@ Compose 与后端共用数据库凭据，默认连 `postgres:5432`；显式数�
 
 全身及衣柜需要数据目录中的 `models/<matting_model>.onnx`，默认文件名和解析见 [matting.py](infrastructure/video_processing/matting.py)，镜像不自动下载。新付费阶段前检查模型，已有源素材保留供恢复；本地抠图入口为 [image.py](infrastructure/video_processing/image.py)。
 
-Backend 镜像在构建时按固定 SHA-256 安装 UltraFace RFB-640（MIT）和 Google MoveNet SinglePose Lightning 的 Xenova ONNX 转换版（Apache-2.0），随镜像保存许可证。CPU 在原视频中定位面部并测量可信的下肢运动。源码运行可将 `backend/Dockerfile` 的 `review-models` 阶段导出到数据目录的 `models/`，同名本地文件优先。缺少模型或无法可靠定位时仍检查原画面和分区运动。权重来源见 [UltraFace](https://github.com/Linzaer/Ultra-Light-Fast-Generic-Face-Detector-1MB) 与 [MoveNet](https://huggingface.co/Xenova/movenet-singlepose-lightning)。
+Backend 镜像按固定 SHA-256 安装复核模型并保存许可证。UltraFace RFB-640（MIT）定位面部，Google MoveNet SinglePose Lightning 的 Xenova ONNX 转换版（Apache-2.0）测量下肢运动。YuNet（MIT）定位五个面部关键点，SFace（Apache-2.0）在本机比较候选与冻结头像、造型参考。源码运行可将 `backend/Dockerfile` 的 `review-models` 阶段导出到数据目录的 `models/`，同名本地文件优先。定位或测量不可用时，视觉复核仍检查原件。模型来源为 [UltraFace](https://github.com/Linzaer/Ultra-Light-Fast-Generic-Face-Detector-1MB)、[MoveNet](https://huggingface.co/Xenova/movenet-singlepose-lightning)、[YuNet](https://huggingface.co/opencv/face_detection_yunet) 和 [SFace](https://huggingface.co/opencv/face_recognition_sface)。
 
 ### 免费社交资讯来源
 

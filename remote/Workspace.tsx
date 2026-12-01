@@ -195,13 +195,21 @@ export function Workspace({
         pauseMedia()
       }
     }
+    const pauseCollapsed = (event: Event) => {
+      const details = event.target
+      if (details instanceof HTMLDetailsElement && !details.open) {
+        pauseMedia(undefined, details)
+      }
+    }
 
     document.addEventListener('visibilitychange', foreground)
+    document.addEventListener('toggle', pauseCollapsed, true)
     window.addEventListener('online', foreground)
     window.addEventListener('focus', foreground)
 
     return () => {
       document.removeEventListener('visibilitychange', foreground)
+      document.removeEventListener('toggle', pauseCollapsed, true)
       window.removeEventListener('online', foreground)
       window.removeEventListener('focus', foreground)
     }

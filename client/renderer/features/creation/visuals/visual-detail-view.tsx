@@ -26,7 +26,7 @@ import type { VisualDetail, VisualJob, VisualJobCommand } from '@protocol'
 import { loadVisualDetail } from './library'
 import { VisualImportAnalysis } from './visual-import-analysis'
 import { VisualJobRow } from './visual-job-row'
-import { formatDuration, isAdvancingState, isPendingState } from './visual-labels'
+import { formatDuration, isAdvancingState, isPendingState, visualDisplayTitle } from './visual-labels'
 import { PlayBadge } from './visual-play-badge'
 import { VISUAL_BODY, VISUAL_SECTION } from './visual-text'
 
@@ -136,6 +136,7 @@ function VisualDetailContent({
   const [zoom, setZoom] = useState(false)
 
   const source = detail.snapshot.source
+  const title = visualDisplayTitle(detail, t)
   const analysisPending = isPendingState(detail.analysis?.state)
 
   const canSetDefaultWallpaper =
@@ -161,7 +162,7 @@ function VisualDetailContent({
   const targetDiffers = detail.snapshot.target_width !== detail.width || detail.snapshot.target_height !== detail.height
 
   const meta = [
-    detail.media_kind === 'video' ? t.mediaKindVideo : t.mediaKindImage,
+    detail.is_opening_image ? t.openingImage : detail.media_kind === 'video' ? t.mediaKindVideo : t.mediaKindImage,
     t.assetKindLabels[detail.asset_kind],
     size,
     duration,
@@ -172,7 +173,7 @@ function VisualDetailContent({
     .join(' · ')
 
   const actionMeta =
-    source.kind === 'actor' || source.kind === 'cinematic'
+    detail.media_kind === 'video' && (source.kind === 'actor' || source.kind === 'cinematic')
       ? `${source.action.clip_kind === 'loop' ? t.clipLoop : t.clipOnce} · ${t.seconds(source.action.duration_seconds)}`
       : null
 
@@ -190,7 +191,7 @@ function VisualDetailContent({
   return (
     <>
       <div className="flex items-start gap-2">
-        <h2 className="min-w-0 break-words text-[15px] font-semibold leading-6 text-strong">{detail.title}</h2>
+        <h2 className="min-w-0 break-words text-[15px] font-semibold leading-6 text-strong">{title}</h2>
         {current ? (
           <Badge className="mt-1 shrink-0" tone="accent">
             {t.currentMark}
@@ -235,7 +236,7 @@ function VisualDetailContent({
                 >
                   <span className="relative mx-auto block w-fit max-w-full">
                     <img
-                      alt={detail.title}
+                      alt={title}
                       className="block max-h-[min(62vh,640px)] w-auto max-w-full object-contain"
                       onError={onError}
                       src={src}
@@ -388,7 +389,7 @@ function VisualDetailContent({
       ) : null}
 
       {zoom && preview.status === 'ready' ? (
-        <PortraitLightbox name={detail.title} onClose={() => setZoom(false)} url={preview.src} />
+        <PortraitLightbox name={title} onClose={() => setZoom(false)} url={preview.src} />
       ) : null}
     </>
   )

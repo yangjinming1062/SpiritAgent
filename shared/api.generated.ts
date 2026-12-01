@@ -62,7 +62,7 @@ export interface ApiSchemas {
   "CurrentVoiceRequest": { "voice_id": string }
   "CurrentVoiceResponse": { "voice_id": string }
   "CustomVoiceSummary": { "candidate_id": string; "kind": "design" | "clone"; "voice_id": string; "prompt": string; "preview_audio_url": string; "reference_audio_url": (string | null); "provider": string; "model": string; "version": number; "available": boolean }
-  "DefaultWallpaperView": { "visual": ApiSchemas["VisualItemView"]; "composition": ApiSchemas["StageComposition"] }
+  "DefaultWallpaperView": { "visual": ApiSchemas["VisualItemView"]; "composition": ApiSchemas["StageComposition"]; "subtle_motion": boolean }
   "DescribedDetail": { "label": string; "value": string }
   "DesktopConfigPutRequest": { "config": { [key: string]: ApiSchemas["JsonValueInput"] } }
   "DesktopConfigResponse": { "config": { [key: string]: ApiSchemas["JsonValue"] } }
@@ -373,7 +373,7 @@ export interface ApiSchemas {
   "VisualClaimResponse": { "claimed": boolean }
   "VisualCreateRequest": { "request_id": string; "draft": { [key: string]: unknown } }
   "VisualCreationPlan": { "activity": string; "opening_description": string; "required_props": Array<string>; "motion_requirements": string }
-  "VisualDetailView": { "id": string; "media_kind": "image" | "video"; "asset_kind": "actor" | "scene" | "cinematic"; "clip_kind": ("once" | "loop" | null); "title": string; "status": string; "media_url": string; "poster_url": (string | null); "width": number; "height": number; "duration_ms": (number | null); "version": number; "description": string; "outfit_id": (string | null); "outfit_name": string; "scene_id": (string | null); "scene_title": string; "action_id": (string | null); "action_name": (string | null); "input_image_hash": (string | null); "created_at": string; "updated_at": string; "body": (ApiSchemas["ActorClipBody"] | null); "auto_playable": boolean; "analysis_state": ("queued" | "running" | "paused" | "succeeded" | "failed" | "cancelled" | "unknown" | "awaiting_input" | null); "original_url": (string | null); "snapshot": ApiSchemas["VisualSnapshot"]; "jobs": Array<ApiSchemas["VisualJobView"]>; "analysis": (ApiSchemas["ImportAnalysisView"] | null); "auto_play_blocks": Array<ApiSchemas["VisualAutoPlayBlock"]> }
+  "VisualDetailView": { "id": string; "media_kind": "image" | "video"; "asset_kind": "actor" | "scene" | "cinematic"; "clip_kind": ("once" | "loop" | null); "title": string; "status": string; "media_url": string; "poster_url": (string | null); "width": number; "height": number; "duration_ms": (number | null); "version": number; "description": string; "outfit_id": (string | null); "outfit_name": string; "scene_id": (string | null); "scene_title": string; "action_id": (string | null); "action_name": (string | null); "input_image_hash": (string | null); "created_at": string; "updated_at": string; "body": (ApiSchemas["ActorClipBody"] | null); "auto_playable": boolean; "analysis_state": ("queued" | "running" | "paused" | "succeeded" | "failed" | "cancelled" | "unknown" | "awaiting_input" | null); "original_url": (string | null); "snapshot": ApiSchemas["VisualSnapshot"]; "is_opening_image": boolean; "jobs": Array<ApiSchemas["VisualJobView"]>; "analysis": (ApiSchemas["ImportAnalysisView"] | null); "auto_play_blocks": Array<ApiSchemas["VisualAutoPlayBlock"]> }
   "VisualFrameRef": { "path": string; "content_hash": string }
   "VisualIdentitySnapshot": { "avatar_id": string; "revision": number }
   "VisualInterpretRequest": { "description": string; "intent": "photo" | "video" | "motion" | "scenery"; "scene_id"?: (string | null); "day_phase"?: ("dawn" | "day" | "dusk" | "night" | null) }
@@ -381,7 +381,7 @@ export interface ApiSchemas {
   "VisualItemView": { "id": string; "media_kind": "image" | "video"; "asset_kind": "actor" | "scene" | "cinematic"; "clip_kind": ("once" | "loop" | null); "title": string; "status": string; "media_url": string; "poster_url": (string | null); "width": number; "height": number; "duration_ms": (number | null); "version": number; "description": string; "outfit_id": (string | null); "outfit_name": string; "scene_id": (string | null); "scene_title": string; "action_id": (string | null); "action_name": (string | null); "input_image_hash": (string | null); "created_at": string; "updated_at": string; "body": (ApiSchemas["ActorClipBody"] | null); "auto_playable": boolean; "analysis_state": ("queued" | "running" | "paused" | "succeeded" | "failed" | "cancelled" | "unknown" | "awaiting_input" | null); "original_url": (string | null) }
   "VisualJobCommandRequest": { "command": "pause" | "resume" | "cancel" | "retry" }
   "VisualJobListResponse": { "jobs": Array<ApiSchemas["VisualJobView"]>; "has_more": boolean; "next_cursor": (string | null); "limit": number }
-  "VisualJobView": { "id": string; "target_kind": "image" | "video"; "asset_kind": "actor" | "scene" | "cinematic"; "action_name": string; "request_source": ("user_requested" | "autonomous" | "base_preparation" | "stage_preparation" | null); "target_visual_id": (string | null); "state": "queued" | "running" | "paused" | "succeeded" | "failed" | "cancelled" | "unknown"; "stage": string; "error": (string | null); "failure_reason": (string | null); "video_queue": (ApiSchemas["VideoQueueInfo"] | null); "result_visual_id": (string | null); "updated_at": string }
+  "VisualJobView": { "id": string; "target_kind": "image" | "video"; "asset_kind": "actor" | "scene" | "cinematic"; "action_name": string; "request_source": ("user_requested" | "autonomous" | "base_preparation" | "stage_preparation" | null); "target_visual_id": (string | null); "state": "queued" | "running" | "paused" | "succeeded" | "failed" | "cancelled" | "unknown"; "stage": string; "error": (string | null); "failure_reason": (string | null); "video_queue": (ApiSchemas["VideoQueueInfo"] | null); "result_visual_id": (string | null); "result_version_id": (string | null); "result_image_id": (string | null); "result_image_version_id": (string | null); "updated_at": string; "retry_mode": ("recheck" | "continue_video" | "regenerate_video" | null) }
   "VisualListResponse": { "visuals": Array<ApiSchemas["VisualItemView"]>; "total": (number | null); "has_more": boolean; "next_cursor": (string | null); "limit": number }
   "VisualMaterialView": { "role": "outfit" | "scene" | "action"; "id": string; "name": string; "preview_url": (string | null) }
   "VisualPlayCommand": { "play_id": string; "target_surface": "desktop" | "life" | "sprite"; "status": "queued"; "asset_kind": "actor" | "scene" | "cinematic"; "visual_id": string; "visual_version": number; "media_kind": "image" | "video"; "media_path": string; "poster_path": (string | null); "input_image_hash": (string | null); "clip_kind": ("once" | "loop" | null); "loop": boolean; "transition": "natural" | "fade"; "presentation_epoch": number; "state_revision": number; "source": "manual" | "autonomous" | "life" | "restore"; "origin": "user" | "life" | "restore"; "expires_at": string; "composition": (ApiSchemas["StageComposition"] | null); "outfit": (ApiSchemas["ComboMaterialRef"] | null); "scene": (ApiSchemas["SceneMediaRef"] | null); "body": (ApiSchemas["ActorClipBody"] | null); "day_phase": ("dawn" | "day" | "dusk" | "night" | null) }
@@ -468,6 +468,7 @@ export interface ApiOperations {
   "companion_visuals.list_visuals": { path: Record<string, never>; query: { "query"?: (string | null); "media_kind"?: ("image" | "video" | null); "source"?: (string | null); "section"?: ("complete" | "sprite" | null); "cursor"?: (string | null); "include_total"?: boolean; "limit"?: number }; body: undefined; input: { path?: never; query?: { "query"?: (string | null); "media_kind"?: ("image" | "video" | null); "source"?: (string | null); "section"?: ("complete" | "sprite" | null); "cursor"?: (string | null); "include_total"?: boolean; "limit"?: number }; body?: never }; response: ApiSchemas["VisualListResponse"] }
   "companion_visuals.create_visual": { path: Record<string, never>; query: Record<string, never>; body: ApiSchemas["VisualCreateRequest"]; input: { path?: never; query?: never; body: ApiSchemas["VisualCreateRequest"] }; response: ApiSchemas["VisualJobView"] }
   "companion_visuals.list_visual_jobs": { path: Record<string, never>; query: { "section"?: ("complete" | "sprite" | null); "cursor"?: (string | null); "limit"?: number }; body: undefined; input: { path?: never; query?: { "section"?: ("complete" | "sprite" | null); "cursor"?: (string | null); "limit"?: number }; body?: never }; response: ApiSchemas["VisualJobListResponse"] }
+  "companion_visuals.get_visual_job": { path: { "job_id": string }; query: Record<string, never>; body: undefined; input: { path: { "job_id": string }; query?: never; body?: never }; response: ApiSchemas["VisualJobView"] }
   "companion_visuals.list_action_media": { path: { "action_id": string }; query: { "cursor"?: (string | null); "limit"?: number }; body: undefined; input: { path: { "action_id": string }; query?: { "cursor"?: (string | null); "limit"?: number }; body?: never }; response: ApiSchemas["ActionMediaListResponse"] }
   "companion_visuals.get_presentation": { path: Record<string, never>; query: Record<string, never>; body: undefined; input: { path?: never; query?: never; body?: never }; response: ApiSchemas["VisualPresentationResponse"] }
   "companion_visuals.put_presentation": { path: Record<string, never>; query: Record<string, never>; body: ApiSchemas["VisualPreferencesRequest"]; input: { path?: never; query?: never; body: ApiSchemas["VisualPreferencesRequest"] }; response: ApiSchemas["VisualPresentationResponse"] }
@@ -1276,6 +1277,18 @@ export const API_OPERATIONS = {
   },
   "companion_visuals.list_visual_jobs": {
     "path": "/api/companion/visuals/jobs",
+    "method": "GET",
+    "encoding": "json",
+    "response": "json",
+    "identities": [
+      "desktop",
+      "remote"
+    ],
+    "wait_for_model": false,
+    "ipc": true
+  },
+  "companion_visuals.get_visual_job": {
+    "path": "/api/companion/visuals/jobs/{job_id}",
     "method": "GET",
     "encoding": "json",
     "response": "json",

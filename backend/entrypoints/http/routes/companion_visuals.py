@@ -81,6 +81,13 @@ async def list_visual_jobs(
     return await _visual_queries.list_jobs(user_id=user.id, section=section, cursor=cursor, limit=limit)
 
 
+@router.get("/jobs/{job_id}", response_model=VisualJobView)
+async def get_visual_job(
+    job_id: Annotated[ResourceId, Path(gt=0, le=POSTGRES_INT8_MAX)], user: CurrentUser
+) -> VisualJobView:
+    return await _visual_queries.visual_job_detail(user_id=user.id, job_id=job_id)
+
+
 @router.get("/by-action/{action_id}", response_model=ActionMediaListResponse)
 async def list_action_media(
     action_id: Annotated[ResourceId, Path(gt=0, le=POSTGRES_INT8_MAX)],
@@ -223,7 +230,7 @@ async def get_visual_version(
 ) -> VisualItemView:
     version = await _visual_queries.visual_version(user.id, visual_id, version_id)
     if version is None:
-        raise RequestError(status_code=404, message="找不到这次经历中的影像版本")
+        raise RequestError(status_code=404, message="找不到这个影像版本")
     return version
 
 

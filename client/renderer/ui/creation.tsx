@@ -1,7 +1,7 @@
 import type { ReactNode, Ref } from 'react'
 import { useEffect, useState } from 'react'
 
-import { AlertCircle, Clock, Info, X } from '@/shared/lib/icons'
+import { AlertCircle, Check, Clock, Info, X } from '@/shared/lib/icons'
 import { cn } from '@/shared/lib/utils'
 import { useStrings } from '@/shared/strings'
 
@@ -33,7 +33,15 @@ export function CreationWorkspace({
   )
 }
 
-export type CreationFeedbackState = 'working' | 'waiting' | 'review' | 'error' | 'unknown' | 'paused' | 'cancelled'
+export type CreationFeedbackState =
+  | 'working'
+  | 'waiting'
+  | 'review'
+  | 'error'
+  | 'unknown'
+  | 'paused'
+  | 'cancelled'
+  | 'success'
 
 interface CreationFeedbackProps {
   state: CreationFeedbackState
@@ -79,11 +87,13 @@ export function CreationFeedback({
   const Icon =
     state === 'error' || state === 'unknown'
       ? AlertCircle
-      : state === 'cancelled'
-        ? X
-        : state === 'paused' || state === 'waiting'
-          ? Clock
-          : Info
+      : state === 'success'
+        ? Check
+        : state === 'cancelled'
+          ? X
+          : state === 'paused' || state === 'waiting'
+            ? Clock
+            : Info
 
   return (
     <div className={cn(styles.feedback, className)} data-creation-feedback={state}>

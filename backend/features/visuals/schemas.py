@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from infrastructure.api_ids import ResourceId
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
 from runtime.presentation import PlayableSurface
 
 from features.action_library.schemas import ActionAssetDesign
@@ -18,7 +18,7 @@ from features.companion.rhythm import RhythmView
 from features.life.schemas import FactType
 from features.media.described import DescribedDetail
 from features.media.identity_contracts import CharacterReferenceRole, VisualIdentitySnapshot
-from features.media.review_contracts import HumanReviewApproval, ReviewEvidence, ReviewVerdict, VisualReview
+from features.media.review_contracts import ReviewEvidence, VisualReview
 from features.media.video_queue.contracts import VideoQueueInfo
 from features.media.visual_semantics import (
     ActionMotionIntensity,
@@ -48,6 +48,10 @@ VisualCatalogDescription = Annotated[
 VisualCreationSource = Literal["user_requested", "autonomous", "base_preparation", "stage_preparation"]
 ActionClipKind = Literal["once", "loop"]
 VisualJobState = Literal["queued", "running", "paused", "succeeded", "failed", "cancelled", "unknown"]
+VisualRetryMode = Literal["recheck", "continue_video", "regenerate_video"]
+VIDEO_REGENERATION_REASONS = frozenset(
+    {"identity_unconfirmed", "quality_failed", "material_rejected", "queue_stopped", "video_exhausted"}
+)
 ImportAnalysisState = VisualJobState | Literal["awaiting_input"]
 PlaybackStatus = Literal["queued", "claimed", "started", "finished", "failed", "expired"]
 PlaybackReceiptKind = Literal["image", "video", "window_static"]
@@ -551,17 +555,14 @@ class OpeningReview(BaseModel):
 
     image_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     media_semantics: MediaSemantics | None = None
-    requirements_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-    reference_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-    status: Literal["complete", "unavailable", "invalid", "blocked"] = "complete"
-    identity_verdict: ReviewVerdict | None = None
-    identity_reason: str = ""
-    quality_reason: str = ""
-    evidence: ReviewEvidence | None = None
-    human_approval: HumanReviewApproval | None = None
-    verdict: Literal["pass", "review", "fail"] | None = None
-    quality_verdict: Literal["pass", "review", "fail"] | None = None
-    reason: str = ""
+    requirements_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    report: VisualReview
+
+    @model_validator(mode="after")
+    def require_character_review(self) -> "OpeningReview":
+        if not {"identity", "goal", "quality"}.issubset(self.report.required):
+            raise ValueError("角色画面必须检查身份、画面要求和画质")
+        return self
 
 
 class ActorClipBody(BaseModel):
@@ -638,9 +639,11 @@ class VisualJobProgress(BaseModel):
     action_description: str = ""
     creation_plan: VisualCreationPlan | None = None
     reuse_outfit_pose: bool = Field(default=False, strict=True)
+    small_face_detail: bool = False
     outfit_crop: OutfitCrop | None = None
     opening_review: OpeningReview | None = None
     repair_reason: str = ""
+    repair_portrait: bool = False
     repair_description: str = ""
     motion_replan_count: int = Field(default=0, ge=0, le=1, strict=True)
     motion_prompt: str = ""
@@ -667,12 +670,6 @@ def visual_snapshot_hash(snapshot: VisualSnapshot) -> str:
     """冻结输入的内容哈希，用于校验快照未被改写。"""
 
     return hashlib.sha256(snapshot.model_dump_json().encode("utf-8")).hexdigest()
-
-
-def parse_job_progress(value: dict | None) -> VisualJobProgress | None:
-    if not value:
-        return None
-    return VisualJobProgress.model_validate(value)
 
 
 class VisualItemView(BaseModel):
@@ -742,6 +739,19 @@ class StageCompositionMedia(BaseModel):
     cinematic: StageLayerMedia | None = None
 
 
+def visual_retry_mode(state: str, target_kind: str, failure_reason: str | None) -> VisualRetryMode | None:
+    if state != "failed":
+        return None
+    if failure_reason in {"review_unavailable", "review_invalid"}:
+        return "recheck"
+    if target_kind == "video":
+        if failure_reason in VIDEO_REGENERATION_REASONS:
+            return "regenerate_video"
+        if failure_reason == "temporary":
+            return "continue_video"
+    return None
+
+
 class VisualJobView(BaseModel):
     """制作工作项对外视图。"""
 
@@ -760,13 +770,22 @@ class VisualJobView(BaseModel):
     failure_reason: str | None = None
     video_queue: VideoQueueInfo | None = None
     result_visual_id: ResourceId | None = None
+    result_version_id: ResourceId | None = None
+    result_image_id: ResourceId | None = None
+    result_image_version_id: ResourceId | None = None
     updated_at: datetime
+
+    @computed_field
+    @property
+    def retry_mode(self) -> VisualRetryMode | None:
+        return visual_retry_mode(self.state, self.target_kind, self.failure_reason)
 
 
 class VisualDetailView(VisualItemView):
     """成品详情：完整预览、冻结来源与实际媒体信息。"""
 
     snapshot: VisualSnapshot
+    is_opening_image: bool = False
     jobs: list[VisualJobView] = Field(default_factory=list)
     analysis: ImportAnalysisView | None = None
     auto_play_blocks: list[VisualAutoPlayBlock] = Field(default_factory=list)
@@ -897,6 +916,7 @@ class DefaultWallpaperView(BaseModel):
 
     visual: VisualItemView
     composition: StageComposition
+    subtle_motion: bool = Field(default=False, description="完整场景的冻结动作与实际成片是否都属于轻量动态")
 
 
 class StageReceipt(BaseModel):

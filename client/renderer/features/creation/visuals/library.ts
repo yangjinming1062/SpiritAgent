@@ -173,7 +173,12 @@ export async function refreshVisualPresentation(): Promise<void> {
 }
 
 export async function setVisualPreferences(body: VisualPresentationUpdate): Promise<void> {
-  publishPresentation(await visualsApi.updatePresentation(body))
+  const scope = captureAuthScope()
+  const response = await visualsApi.updatePresentation(body)
+
+  if (scope?.()) {
+    publishPresentation(response)
+  }
 }
 
 function publishPresentation(response: VisualsPresentation): void {

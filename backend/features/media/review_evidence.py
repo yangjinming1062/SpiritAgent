@@ -17,8 +17,11 @@ from infrastructure.assets.asset_store import (
     save_image_chain_input_asset_async,
     sniff_media_ext,
 )
+from infrastructure.video_processing.face_detail import portrait_comparison
+from infrastructure.video_processing.portrait_likeness import PortraitAlignment, portrait_alignment
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from .prompts import PORTRAIT_DETAIL_POLICY
 from .review_contracts import ReviewEvidence, ReviewImage, review_context
 
 FACE_SEQUENCE_LABEL = "面部同屏对照，每行 R 是原始身份依据，编号为成片相应时刻"
@@ -61,6 +64,44 @@ def review_image_labels(
         *(f"候选画面 {index + 1}" for index in range(candidate_count) if not times),
         *(f"{FACE_DETAIL_PREFIX}取自 {time:g} 秒全帧（同一时刻，不是新镜头）" for time in detail_times),
     )
+
+
+async def _image_pixels(uris: tuple[str, ...]) -> tuple[bytes, ...]:
+    return tuple(data for data, _mime in await asyncio.gather(*(resolve_reference_bytes(uri) for uri in uris)))
+
+
+async def video_portrait_alignment(references: tuple[str, ...], frames: tuple[str, ...]) -> PortraitAlignment | None:
+    portrait, *body = await _image_pixels(references)
+    return await asyncio.to_thread(portrait_alignment, portrait, tuple(body), await _image_pixels(frames))
+
+
+async def freeze_character_image_evidence(
+    user_id: int,
+    references: tuple[str, ...],
+    candidate: str,
+    *,
+    compare_portrait: bool,
+    body_reference_count: int,
+    prompt: str,
+    context: dict,
+) -> ReviewEvidence:
+    labels = review_image_labels(len(references), 1)
+    images = references
+    if compare_portrait:
+        context = {**context, "portrait_detail_policy": PORTRAIT_DETAIL_POLICY}
+        portrait, *body, picture = await _image_pixels((*references[: 1 + body_reference_count], candidate))
+        comparison, alignment = await asyncio.gather(
+            asyncio.to_thread(portrait_comparison, portrait, picture),
+            asyncio.to_thread(portrait_alignment, portrait, tuple(body), (picture,)),
+        )
+        if alignment is not None:
+            context["portrait_alignment"] = alignment
+        if comparison:
+            context["portrait_comparison_index"] = len(images)
+            images = (*images, build_data_uri(comparison, "image/webp"))
+            labels = (*labels[:-1], "面部原图局部对照：左 R 是图 1 头像，右 C 取自最后的候选全图", labels[-1])
+    # 最后一张是交付原图，证据摘要和局部检查均以它为准。
+    return await freeze_review_evidence(user_id, (*images, candidate), prompt=prompt, context=context, labels=labels)
 
 
 async def freeze_review_evidence(

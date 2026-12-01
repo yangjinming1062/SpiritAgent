@@ -118,6 +118,10 @@ export function ambientCandidates(
   const usable = (entry: CatalogEntry): boolean => !failed?.has(mediaKey(entry)) && motionAllowed(entry, subtle)
 
   if (surface !== 'sprite') {
+    if (surface === 'desktop' && idleWallpaper(presentation, subtle, failed)) {
+      return []
+    }
+
     return plan.cinematic_variants.filter(
       entry =>
         entry.asset_kind === 'cinematic' && entry.media_kind === 'video' && entry.clip_kind === 'loop' && usable(entry)
@@ -133,12 +137,54 @@ function phaseAllowed(media: LayerMedia, phase: DayPhase): boolean {
   return media.day_phase === null || media.day_phase === phase
 }
 
+function wallpaperMotionAllowed(wallpaper: VisualsPresentation['default_wallpaper'] | undefined, subtle: boolean) {
+  return !subtle || wallpaper?.subtle_motion === true
+}
+
+function idleWallpaper(
+  presentation: VisualsPresentation | null,
+  subtle: boolean,
+  failed?: ReadonlySet<string>,
+  motionEnabled = true
+) {
+  const wallpaper = presentation?.default_wallpaper
+  const composition = wallpaper?.composition
+  const media = composition?.mode === 'cinematic' ? composition.media?.cinematic : composition?.media?.scene
+
+  if (
+    !media ||
+    failed?.has(mediaKey(media)) ||
+    (composition?.mode === 'cinematic' &&
+      media.media_kind === 'video' &&
+      !media.poster_url &&
+      (!motionEnabled || !wallpaperMotionAllowed(wallpaper, subtle)))
+  ) {
+    return null
+  }
+
+  const plan = presentation?.stage_plan
+
+  const playingActivity =
+    presentation?.autonomous_enabled &&
+    plan &&
+    plan.activity_type !== 'idle' &&
+    plan.cinematic_variants.some(
+      entry =>
+        entry.media_semantics?.activity_type === plan.activity_type &&
+        !failed?.has(mediaKey(entry)) &&
+        (entry.media_kind === 'image' || entry.poster_url || (motionEnabled && motionAllowed(entry, subtle)))
+    )
+
+  return playingActivity ? null : composition
+}
+
 export function sceneForStage(
   media: LayerMedia | null | undefined,
   material: SceneReference | null | undefined,
-  phase: DayPhase
+  phase: DayPhase,
+  matchPhase = true
 ): StageScenePlan | null {
-  if (media?.asset_kind === 'scene' && phaseAllowed(media, phase)) {
+  if (media?.asset_kind === 'scene' && (!matchPhase || phaseAllowed(media, phase))) {
     return {
       visualId: media.visual_id,
       version: media.version,
@@ -147,7 +193,7 @@ export function sceneForStage(
       fallbackScene: media.poster_url ? null : (material ?? null),
       sceneContentHash: media.scene_content_hash,
       isVideo: media.media_kind === 'video',
-      phaseMatched: media.day_phase === phase
+      phaseMatched: !matchPhase || media.day_phase === phase
     }
   }
 
@@ -202,7 +248,7 @@ export function deriveStagePlan(
   const staticTarget = presentation?.static_presentation
   const fallbackMaterial = staticTarget?.scene ?? composition?.scene_material
   const full = surface !== 'sprite'
-  const wallpaper = surface === 'desktop' ? presentation?.default_wallpaper?.composition : null
+  const wallpaper = surface === 'desktop' ? idleWallpaper(presentation, subtle, failedMedia, motionEnabled) : null
   const favorite = wallpaper?.media
   const enabled = presentation?.autonomous_enabled === true
   const candidates = presentation && !full ? ambientCandidates(presentation, subtle, failedMedia) : []
@@ -223,14 +269,12 @@ export function deriveStagePlan(
     dayPhase
   )
 
-  const sceneFallback = sceneForStage(
-    isUsable(favorite?.scene) ? favorite.scene : null,
-    wallpaper?.scene_material,
-    dayPhase
-  )
+  const favoriteScene = favorite?.scene
+    ? sceneForStage(favorite.scene, wallpaper?.scene_material, dayPhase, false)
+    : null
 
   const committedScene = sceneForStage(isUsable(media?.scene) ? media.scene : null, fallbackMaterial, dayPhase)
-  const regularScene = enabled ? (sceneFallback ?? scene) : (committedScene ?? sceneFallback ?? scene)
+  const regularScene = favoriteScene ?? (enabled ? scene : (committedScene ?? scene))
   const fullCandidates = full && enabled ? (target?.cinematic_variants.filter(isUsable) ?? []) : []
   const fullStill = fullCandidates.find(entry => entry.media_kind === 'image')
 
@@ -247,14 +291,23 @@ export function deriveStagePlan(
       fullCandidates.find(entry => entry.poster_url))
     : (fullStill ?? fullCandidates.find(entry => entry.poster_url))
 
-  const favoriteCinematic =
-    isUsable(favorite?.cinematic) && (!enabled || phaseAllowed(favorite.cinematic, dayPhase))
-      ? favorite.cinematic
-      : null
+  const committedCinematic = !enabled && isUsable(media?.cinematic) ? media.cinematic : null
+  const selectedCinematic = wallpaper ? favorite?.cinematic : full ? (preferredFull ?? committedCinematic) : null
+  const configured = surface === 'desktop' ? presentation?.default_wallpaper : null
 
-  const cinematic = full
-    ? (preferredFull ?? (!enabled && isUsable(media?.cinematic) ? media.cinematic : favoriteCinematic) ?? null)
-    : null
+  const usesDefault =
+    configured &&
+    selectedCinematic?.visual_id === configured.visual.id &&
+    selectedCinematic.version === configured.visual.version
+
+  const cinematicMotion =
+    motionEnabled &&
+    (usesDefault ? wallpaperMotionAllowed(configured, subtle) : !preferredFull || motionAllowed(preferredFull, subtle))
+
+  const cinematic =
+    selectedCinematic && (selectedCinematic.media_kind === 'image' || cinematicMotion || selectedCinematic.poster_url)
+      ? selectedCinematic
+      : null
 
   const layout = cinematic
     ? ((cinematic === favorite?.cinematic
@@ -271,8 +324,7 @@ export function deriveStagePlan(
     actorStillUrl,
     scene: regularScene,
     cinematic,
-    cinematicMotion:
-      motionEnabled && (cinematic !== preferredFull || !preferredFull || motionAllowed(preferredFull, subtle)),
+    cinematicMotion,
     layout,
     dayPhase,
     localPlay: null

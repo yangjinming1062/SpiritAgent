@@ -22,7 +22,7 @@ from features.jobs.service import bind_job_assets, bind_job_request, requested_j
 from features.life.schemas import LifeStepRequest
 from features.life.use_cases import presentation_revision_matches, require_step_submission
 
-from .creation import begin_opening_repair, can_edit_opening, opening_visual_review
+from .creation import begin_opening_repair, can_edit_opening
 from .eligibility import automatic_media_ready, existing_asset
 from .generation import (
     cancel_visual_job,
@@ -33,7 +33,6 @@ from .generation import (
     visual_image_chain_exhausted,
     visual_progress_has_unknown_submission,
     visual_progress_has_video_work,
-    visual_video_chain_exhausted,
 )
 from .geometry import visual_aspect_ratio
 from .life import RECOVERY_WAITING, RESUME_WAITING, bind_creation_step, restart_visual_steps, settle_visual_steps
@@ -71,6 +70,7 @@ from .repository import (
     visual_snapshot,
 )
 from .schemas import (
+    VIDEO_REGENERATION_REASONS,
     ActorClipRef,
     LocalVisualReceipt,
     PlaybackReceiptKind,
@@ -93,6 +93,7 @@ from .schemas import (
     VisualSnapshot,
     carries_character,
     carries_scene,
+    visual_retry_mode,
     visual_snapshot_hash,
 )
 from .static_presentation import cancel_pending_command, restore_static_presentation
@@ -1049,12 +1050,8 @@ async def resume_job(user_id: int, job_id: int, *, user_requested: bool = False)
             raise VisualStateError("图片检查未通过服务审核，请调整制作要求或参考形象后重新制作")
         if visual_progress_has_unknown_submission(progress):
             raise VisualStateError("供应商提交结果尚未确认，请先核对结果或放弃本次制作")
-        if progress.failure_reason == "quality_failed":
-            raise VisualStateError("成品未通过检查，请按需重新生成")
-        if progress.failure_reason == "material_rejected":
-            raise VisualStateError("生成的成品无法使用，请重新制作")
-        if progress.failure_reason == "queue_stopped":
-            raise VisualStateError("本次视频制作已结束，请重新制作视频")
+        if progress.failure_reason in VIDEO_REGENERATION_REASONS:
+            raise VisualStateError("本轮制作已结束，请按需重新制作")
         allow_model_steps = True
         try:
             require_new_generation_call(user_id)
@@ -1204,15 +1201,7 @@ async def retry_job(user_id: int, job_id: int, *, user_requested: bool = False) 
             progress.failure_reason in {"image_unsuitable", "reference_unsuitable"}
             or bool(progress.image_only and visual_image_chain_exhausted(progress))
         )
-        new_video = (
-            job.state == "failed"
-            and job.target_kind == "video"
-            and (
-                progress.failure_reason in {"quality_failed", "material_rejected", "queue_stopped"}
-                or visual_video_chain_exhausted(progress)
-            )
-        )
-        if new_video:
+        if visual_retry_mode(job.state, job.target_kind, progress.failure_reason) == "regenerate_video":
             require_new_generation_call(user_id)
             snapshot = visual_snapshot(job)
             clip_kind = "loop" if snapshot.source.kind == "scene" else snapshot.source.action.clip_kind
@@ -1226,7 +1215,7 @@ async def retry_job(user_id: int, job_id: int, *, user_requested: bool = False) 
                 progress.aligned_outfit_path = None
                 progress.aligned_outfit_hash = None
             review = progress.opening_review
-            reference = progress.pose_path if review and can_edit_opening(opening_visual_review(review)) else None
+            reference = progress.pose_path if review and can_edit_opening(review.report) else None
             begin_opening_repair(
                 job,
                 progress,

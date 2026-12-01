@@ -24,8 +24,8 @@ export function focusAfterRender(selector: string): void {
   })
 }
 
-export function pauseMedia(except?: HTMLMediaElement): void {
-  document.querySelectorAll<HTMLMediaElement>('audio,video').forEach(media => {
+export function pauseMedia(except?: HTMLMediaElement, root: ParentNode = document): void {
+  root.querySelectorAll<HTMLMediaElement>('audio,video').forEach(media => {
     if (media !== except) {
       media.pause()
     }

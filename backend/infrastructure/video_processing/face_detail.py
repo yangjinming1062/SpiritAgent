@@ -7,12 +7,13 @@ from pathlib import Path
 
 import numpy as np
 import onnxruntime as ort
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from infrastructure.config import SETTINGS
 from infrastructure.logger import get_logger
 from infrastructure.video_processing.face_timeline import FaceBox, FaceTransition, face_timeline_evidence
 from infrastructure.video_processing.ffmpeg import VideoProcessError, ffmpeg_stdout
+from infrastructure.video_processing.image import visible_rgb
 
 logger = get_logger(__name__)
 _MODEL = "face-detector-rfb-640.onnx"
@@ -34,8 +35,8 @@ def _session(path: Path, _modified_ns: int) -> ort.InferenceSession:
 def _face_box(
     image: Image.Image, session: ort.InferenceSession, *, strict_single: bool = False
 ) -> tuple[int, int, int, int] | None:
-    resized = image.convert("RGB").resize((640, 480), Image.Resampling.BILINEAR)
-    rgb = (np.asarray(resized, dtype=np.float32) - 127) / 128
+    with visible_rgb(image) as visible, visible.resize((640, 480), Image.Resampling.BILINEAR) as resized:
+        rgb = (np.asarray(resized, dtype=np.float32) - 127) / 128
 
     def detect(pixels: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         scores, bounds = session.run(["scores", "boxes"], {"input": pixels.transpose(2, 0, 1)[None]})
@@ -255,6 +256,65 @@ def _face_rows(rows: list[list[tuple[str, bytes]]], *, tile_size: tuple[int, int
         with BytesIO() as output:
             sheet.save(output, format="WEBP", lossless=True)
             return output.getvalue()
+
+
+def _single_face(data: bytes, session: ort.InferenceSession) -> bytes | None:
+    with Image.open(BytesIO(data)) as image, BytesIO() as encoded:
+        ImageOps.exif_transpose(image, in_place=True)
+        box = _face_box(image, session, strict_single=True)
+        if box is None:
+            return None
+        with image.crop(box) as face:
+            face.save(encoded, format="WEBP", lossless=True)
+        return encoded.getvalue()
+
+
+def styling_reference_without_face_detail(data: bytes) -> bytes | None:
+    """只柔化全身参考的五官，保留头部轮廓、头发、穿戴及原透明度。"""
+    model = review_model_path(_MODEL)
+    if not model.is_file():
+        return None
+    try:
+        with Image.open(BytesIO(data)) as source:
+            ImageOps.exif_transpose(source, in_place=True)
+            box = _face_box(source, _session(model, model.stat().st_mtime_ns), strict_single=True)
+            if box is None:
+                return None
+            with source.convert("RGBA") as result, result.crop(box) as patch:
+                width, height = patch.size
+                with Image.new("L", patch.size) as mask:
+                    ImageDraw.Draw(mask).ellipse((width * 0.19, height * 0.2, width * 0.81, height * 0.84), fill=255)
+                    with (
+                        mask.filter(ImageFilter.GaussianBlur(max(1, width * 0.035))) as feather,
+                        patch.convert("RGBa") as premultiplied,
+                        premultiplied.filter(ImageFilter.GaussianBlur(width * 0.12)) as blurred,
+                        blurred.convert("RGBA") as softened,
+                        patch.getchannel("A") as alpha,
+                    ):
+                        softened.putalpha(alpha)
+                        result.paste(softened, box, feather)
+                with BytesIO() as output:
+                    result.save(output, format="PNG")
+                    return output.getvalue()
+    except Exception:
+        logger.warning("Using original styling reference for face conditioning", exc_info=True)
+        return None
+
+
+def portrait_comparison(portrait: bytes, candidate: bytes) -> bytes | None:
+    """从两份原件裁出唯一可定位的脸，同尺度对照；多主体或无法定位时交回整图判断。"""
+    model = review_model_path(_MODEL)
+    if not model.is_file():
+        return None
+    try:
+        session = _session(model, model.stat().st_mtime_ns)
+        reference = _single_face(portrait, session)
+        face = _single_face(candidate, session)
+        if reference and face:
+            return _face_rows([[("R", reference), ("C", face)]], tile_size=(320, 360))
+    except Exception:
+        logger.warning("Still face comparison unavailable", exc_info=True)
+    return None
 
 
 def face_sequence_sheet(

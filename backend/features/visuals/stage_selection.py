@@ -205,6 +205,7 @@ def cinematic_options(
     *,
     asleep: bool,
     match_title: bool = True,
+    match_phase: bool = True,
 ) -> list[StageMediaCandidate]:
     title = intent.scene_title.strip().casefold() if intent and not asleep else ""
     intended_tags = set(intent.scene_tags) if intent and not asleep else set()
@@ -219,7 +220,7 @@ def cinematic_options(
             or actual is None
             or actual.activity_type != activity
             or not compatible_activity(entry, activity, intended_tags | set(actual.scene_tags), required=False)
-            or not phase_compatible(actual.day_phase, phase, asleep=asleep)
+            or ((match_phase or asleep) and not phase_compatible(actual.day_phase, phase, asleep=asleep))
             or (match_title and title and not scene_matches(candidate.scene, title))
             or ("sleeping" in actual.semantic_tags) != asleep
             or "waking" in actual.semantic_tags
@@ -227,7 +228,13 @@ def cinematic_options(
         ):
             continue
         matched.append(candidate)
-    matched.sort(key=lambda candidate: (candidate.entry.day_phase != phase, candidate.entry.media_kind != "video"))
+    matched.sort(
+        key=lambda candidate: (
+            candidate.entry.day_phase not in (phase, None),
+            candidate.entry.day_phase != phase,
+            candidate.entry.media_kind != "video",
+        )
+    )
     return matched
 
 

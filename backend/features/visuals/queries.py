@@ -22,7 +22,6 @@ from features.companion.rhythm import RhythmView, read_rhythm
 from features.jobs.service import requested_job_id
 from features.life.queries import active_pursuit_title, get_life_state_view
 from features.media.chain import MediaChainState
-from features.media.review_contracts import VisualReview
 from features.media.video_queue.contracts import VideoQueueInfo
 from features.media.video_queue.service import video_attempt_queue_info
 from features.media.visual_semantics import DayPhase
@@ -35,7 +34,6 @@ from .import_operations import import_analysis_state
 from .models import VisualImportJob, VisualItem, VisualJob, VisualPresentation, VisualVersion, stage_version_conditions
 from .policy import full_stage_rest_in_progress
 from .ports import existing_scene_references, read_stage_scene, request_stage_recovery, scene_reference_exists
-from .quality import quality_failure_message
 from .repository import (
     VisualNotFoundError,
     active_pending_command,
@@ -90,7 +88,6 @@ from .schemas import (
     VisualSource,
     carries_character,
     carries_scene,
-    parse_job_progress,
 )
 from .stage_selection import (
     StageMediaCandidate,
@@ -523,23 +520,23 @@ def _job_action_name(snapshot: dict) -> str:
 
 
 def _job_view(job: VisualJob, queue_info: VideoQueueInfo | None = None) -> VisualJobView:
-    progress = parse_job_progress(job.checkpoint)
-    error = job.error
-    if job.state == "failed" and progress is not None and progress.failure_reason == "quality_failed":
-        error = quality_failure_message(progress.review_result) or error
+    checkpoint = job.checkpoint or {}
     return VisualJobView(
         id=job.id,
         target_kind=job.target_kind,
         asset_kind=job.asset_kind,
         action_name=_job_action_name(job.snapshot_json),
-        request_source=progress.source if progress else None,
+        request_source=checkpoint.get("source"),
         target_visual_id=job.target_visual_id,
         state=job.state,  # type: ignore[arg-type]
         stage=job.stage,
-        error=error,
-        failure_reason=progress.failure_reason if progress is not None and progress.failure_reason else None,
+        error=job.error,
+        failure_reason=checkpoint.get("failure_reason") or None,
         video_queue=queue_info,
         result_visual_id=job.result_visual_id,
+        result_version_id=job.result_version_id,
+        result_image_id=job.result_image_id,
+        result_image_version_id=job.result_image_version_id,
         updated_at=job.updated_at,
     )
 
@@ -733,9 +730,26 @@ async def visual_version(user_id: int, visual_id: int, version_id: int) -> Visua
 
 async def visual_detail(user_id: int, visual_id: int) -> VisualDetailView:
     async with SESSION_LOCAL() as db:
-        item = await db.scalar(select(VisualItem).where(VisualItem.id == visual_id, VisualItem.user_id == user_id))
-        if item is None:
+        opening_job = select(VisualJob.id).where(
+            VisualJob.owner_id == user_id,
+            VisualJob.result_image_id == VisualItem.id,
+            VisualJob.result_image_version_id == VisualItem.current_version_id,
+        )
+        input_to_video = select(VisualVersion.id).where(
+            VisualVersion.user_id == user_id,
+            VisualVersion.input_image_id == VisualItem.id,
+            VisualVersion.input_image_version_id == VisualItem.current_version_id,
+        )
+        row = (
+            await db.execute(
+                select(VisualItem, or_(opening_job.exists(), input_to_video.exists())).where(
+                    VisualItem.id == visual_id, VisualItem.user_id == user_id
+                )
+            )
+        ).one_or_none()
+        if row is None:
             raise VisualNotFoundError("找不到对应的成品")
+        item, is_opening_image = row
         jobs = list(
             await db.scalars(
                 select(VisualJob)
@@ -784,6 +798,7 @@ async def visual_detail(user_id: int, visual_id: int) -> VisualDetailView:
         return VisualDetailView(
             **view.model_dump(),
             snapshot=snapshot,
+            is_opening_image=is_opening_image,
             jobs=await job_views(db, jobs),
             analysis=analysis,
             auto_play_blocks=auto_play_blocks,
@@ -819,10 +834,17 @@ async def list_jobs(
             VisualJob.state,
             VisualJob.stage,
             VisualJob.error,
-            VisualJob.checkpoint["failure_reason"].as_string().label("failure_reason"),
-            VisualJob.checkpoint["review_result"].label("review_result"),
-            VisualJob.checkpoint["video_chain_json"].as_string().label("video_chain_json"),
+            func.nullif(VisualJob.checkpoint["failure_reason"].as_string(), "").label("failure_reason"),
+            case(
+                (
+                    VisualJob.state.in_({"queued", "running", "unknown"}),
+                    VisualJob.checkpoint["video_chain_json"].as_string(),
+                )
+            ).label("video_chain_json"),
             VisualJob.result_visual_id,
+            VisualJob.result_version_id,
+            VisualJob.result_image_id,
+            VisualJob.result_image_version_id,
             VisualJob.updated_at,
         )
         rows = list(
@@ -837,9 +859,9 @@ async def list_jobs(
             ).mappings()
         )
         requests = {
-            row["id"]: MediaChainState.model_validate_json(row["video_chain_json"] or "{}").active_queue_request
+            row["id"]: MediaChainState.model_validate_json(row["video_chain_json"]).active_queue_request
             for row in rows[:limit]
-            if row["state"] in {"queued", "running", "unknown"}
+            if row["video_chain_json"]
         }
         queue_info = await video_attempt_queue_info(db, {request for request in requests.values() if request})
         jobs = []
@@ -847,10 +869,6 @@ async def list_jobs(
             values = dict(row)
             values.pop("video_chain_json")
             values["video_queue"] = queue_info.get(requests.get(row["id"]))
-            raw_review = values.pop("review_result")
-            review = VisualReview.model_validate(raw_review) if raw_review is not None else None
-            if values["state"] == "failed" and values["failure_reason"] == "quality_failed":
-                values["error"] = quality_failure_message(review) or values["error"]
             jobs.append(VisualJobView.model_validate(values))
         return VisualJobListResponse(
             jobs=jobs,
@@ -980,7 +998,15 @@ async def _default_wallpaper(
     media = projected.media.cinematic if projected.mode == "cinematic" else projected.media.scene
     if media is None:
         return None
-    return DefaultWallpaperView(visual=item_view(item, snapshot), composition=projected)
+    action = getattr(source, "action", None)
+    semantics = getattr(source, "media_semantics", None)
+    return DefaultWallpaperView(
+        visual=item_view(item, snapshot),
+        composition=projected,
+        subtle_motion=_subtle_motion(
+            action.motion_intensity if action else None, semantics.motion_intensity if semantics else None
+        ),
+    )
 
 
 @dataclass(frozen=True)
@@ -1572,13 +1598,13 @@ def _candidate_scene_usable(scene: SceneMediaRef, scene_ids: set[int], paths: di
 
 
 async def _usable_cinematics(
-    db: AsyncSession, user_id: int, candidates: list[StageMediaCandidate]
+    db: AsyncSession, user_id: int, candidates: list[StageMediaCandidate], *, scene: SceneMediaRef | None = None
 ) -> list[StageMediaCandidate]:
     approved: list[tuple[int, StageMediaCandidate]] = []
     modes: dict[str, tuple[int, StageMediaCandidate]] = {}
     scene_ids = await _candidate_scene_ids(db, user_id, candidates)
     paths: dict[str, bool] = {}
-    scene_hash: str | None = None
+    scene_hash = scene.content_hash if scene is not None else None
     for index, candidate in enumerate(candidates):
         scene = candidate.scene
         if scene is None or (scene_hash is not None and scene.content_hash != scene_hash):
@@ -1681,20 +1707,16 @@ async def _stage_playback_plan(
         )
         scene = named or base
         compatible = cinematic_options(catalog, activity, phase, matching_intent, asleep=False)
-        if scene is not None:
-            compatible = [
-                candidate
-                for candidate in compatible
-                if candidate.scene is not None and candidate.scene.content_hash == scene.content_hash
-            ]
-        cinematics = await _usable_cinematics(db, user_id, compatible)
+        cinematics = await _usable_cinematics(db, user_id, compatible, scene=scene)
+        if not cinematics and activity == "idle":
+            # 待机沿用同一环境的合格整景，直到有符合当前时段的作品。
+            idle = cinematic_options(catalog, activity, phase, matching_intent, asleep=False, match_phase=False)
+            cinematics = await _usable_cinematics(db, user_id, idle, scene=scene)
         if scene is None and cinematics:
             scene = cinematics[0].scene
     if not cinematics and not asleep and not scene_title and scene is not None and activity != "idle":
         idle = cinematic_options(catalog, "idle", phase, None, asleep=False)
-        cinematics = await _usable_cinematics(
-            db, user_id, [item for item in idle if item.scene and item.scene.content_hash == scene.content_hash]
-        )
+        cinematics = await _usable_cinematics(db, user_id, idle, scene=scene)
     tags = set(intent.scene_tags) if intent is not None and scene_matches(scene, scene_title) else set()
     if asleep and resting_cinematics and resting_cinematics[0].entry.media_semantics is not None:
         tags = set(resting_cinematics[0].entry.media_semantics.scene_tags)
@@ -1790,7 +1812,13 @@ async def _prefer_stage_plan(
     activity, phase = plan.activity_type, plan.day_phase
     title = intent.scene_title.strip() if intent is not None else ""
     if rhythm.state != "asleep" and title and not scene_matches(plan.scene, title.casefold()):
-        alternatives = cinematic_options(catalog, activity, phase, intent, asleep=False, match_title=False)
+        alternatives = cinematic_options(
+            catalog, activity, phase, intent, asleep=False, match_title=False, match_phase=activity != "idle"
+        )
+        if activity == "idle" and plan.scene is not None:
+            # 别名候选有名额上限，保留当前环境中可跨时段接续的影像。
+            scene_hash = plan.scene.content_hash
+            alternatives.sort(key=lambda candidate: not candidate.scene or candidate.scene.content_hash != scene_hash)
         async with SESSION_LOCAL() as db:
             aliases = await _cinematic_scene_options(db, user_id, alternatives)
         if alias := await stage_scene_alias(user_id, title, aliases):

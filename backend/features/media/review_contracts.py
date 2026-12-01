@@ -13,9 +13,10 @@ ReviewServiceStatus = Literal["complete", "unavailable", "invalid", "blocked"]
 
 
 def review_failure_status(exc: BaseException, response_seen: bool = False) -> ReviewServiceStatus:
-    if isinstance(exc, LlmCallBlockedError) or classify_api_error(exc).reason == FailoverReason.content_policy_blocked:
+    reason = classify_api_error(exc).reason
+    if isinstance(exc, LlmCallBlockedError) or reason == FailoverReason.content_policy_blocked:
         return "blocked"
-    return "invalid" if response_seen else "unavailable"
+    return "invalid" if response_seen or reason == FailoverReason.format_error else "unavailable"
 
 
 class ReviewDecision(BaseModel):
@@ -148,6 +149,16 @@ class VisualReview(BaseModel):
             return "review"
         return "pass" if all(item is not None and item.verdict == "pass" for item in decisions) else "review"
 
+    @property
+    def needs_new_portrait_candidate(self) -> bool:
+        """同一成品的弱对齐不会因重审而改变，须换画面才能取得新的身份依据。"""
+        if self.status != "complete" or self.identity is None or self.identity.verdict != "review" or not self.evidence:
+            return False
+        context = json.loads(self.evidence.context_json)
+        # 视频完成多项检查后把各自的冻结上下文合并在对应维度下。
+        identity = context.get("identity", context)
+        return isinstance(identity, dict) and identity.get("portrait_alignment") == "weak"
+
     def correction_notes(self) -> str:
         if self.status != "complete" or not self.evidence or self.human_approval or not self.required:
             return ""
@@ -275,6 +286,7 @@ def needs_review(review: VisualReview | None) -> bool:
         or review.status in {"unavailable", "invalid"}
         or review.status == "complete"
         and review.verdict == "review"
+        and not review.needs_new_portrait_candidate
     )
 
 

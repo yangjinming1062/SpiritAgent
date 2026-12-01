@@ -1,6 +1,7 @@
 import { computed } from 'nanostores'
 
 import type { CreationSection } from '@ipc/contracts'
+import type { VisualJob } from '@protocol'
 
 import { showVisualJobActivity } from '../../../../shared/visuals'
 
@@ -17,7 +18,7 @@ export interface CreationActivityItem {
   /** 内部状态码原样保留，展示文案由消费方映射。 */
   state: string
   section: CreationSection
-  /** 任务来源定位：动作或环境素材；影像工作项在影像页顶部集中展示。 */
+  visualJob?: VisualJob
   actionId?: string
   sceneId?: string
 }
@@ -40,7 +41,8 @@ export const $creationActivity = computed(
         id: `visual:${job.id}`,
         group: job.state === 'failed' || job.state === 'unknown' ? 'attention' : 'working',
         state: job.state,
-        section: 'visuals'
+        section: 'visuals',
+        visualJob: job
       })
     }
 

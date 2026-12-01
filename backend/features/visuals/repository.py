@@ -7,6 +7,7 @@ from infrastructure.assets.asset_store import resolve_asset_reference
 from infrastructure.assets.references import asset_paths
 from infrastructure.database import get_or_create_user_row
 from infrastructure.text import ensure_utc, utc_now
+from pydantic import ValidationError
 from runtime.events.emit import emit_ws_event
 from runtime.presentation import visual_surface_accepts
 from sqlalchemy import literal, select, update
@@ -34,7 +35,6 @@ from .schemas import (
     VisualMediaKind,
     VisualPlayCommand,
     VisualSnapshot,
-    parse_job_progress,
 )
 
 
@@ -55,7 +55,12 @@ class VisualStateError(VisualError):
 
 
 def visual_progress(job: VisualJob) -> VisualJobProgress | None:
-    return parse_job_progress(job.checkpoint)
+    if not job.checkpoint:
+        return None
+    try:
+        return VisualJobProgress.model_validate(job.checkpoint)
+    except ValidationError as exc:
+        raise VisualStateError("制作进度无法读取，请取消该工作项后重新制作") from exc
 
 
 def visual_snapshot(row: VisualItem | VisualJob | PresentedVisual) -> VisualSnapshot:

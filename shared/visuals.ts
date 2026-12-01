@@ -47,6 +47,18 @@ export function showVisualJobActivity(job: Pick<ApiSchemas['VisualJobView'], 'st
   )
 }
 
+type RetryableJob = Pick<ApiSchemas['VisualJobView'], 'state' | 'failure_reason' | 'retry_mode'>
+
+export function visualJobStatusKey(job: RetryableJob): VisualJobState | 'review_incomplete' | 'identity_unconfirmed' {
+  if (job.retry_mode === 'recheck') {
+    return 'review_incomplete'
+  }
+  if (job.state === 'failed' && job.failure_reason === 'identity_unconfirmed') {
+    return 'identity_unconfirmed'
+  }
+  return job.state
+}
+
 /** 两端共用工作项的状态操作；具体失败原因仍由服务端校验。 */
 export function visualJobCommands(state: VisualJobState, failureReason?: string | null): VisualJobCommand[] {
   switch (state) {

@@ -17,18 +17,20 @@ from infrastructure.assets.asset_store import (
 )
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from features.media.identity_review import ImageGoalReviewFailure, review_character_image_goal
-from features.media.review_contracts import ReviewDecision, ReviewEvidence, VisualReview
+from features.media.identity_review import review_character_image_goal
+from features.media.prompts import portrait_source_roles
+from features.media.review_contracts import ReviewEvidence, VisualReview, visual_reference_basis
 
 from .models import VisualJob
 from .ports import read_planning_context
 from .prompts import (
     ACTOR_FRAMING_REQUIREMENT,
     ACTOR_OPENING_REQUIREMENTS,
+    ACTOR_PLAN_OUTPUT,
     ACTOR_SCREEN_REQUIREMENT,
+    CINEMATIC_PLAN_OUTPUT,
     VISUAL_CREATION_PLAN,
     VISUAL_OPENING_REPAIR,
-    visual_source_reference_prompt,
 )
 from .repository import VisualStateError, visual_snapshot
 from .schemas import ActorClipSource, CinematicSource, OpeningReview, OutfitCrop, VisualCreationPlan, VisualJobProgress
@@ -47,13 +49,6 @@ class _CreationDecision(BaseModel):
     supported: bool = Field(strict=True)
     reason: str = Field(max_length=200)
     plan: VisualCreationPlan | None
-    opening_source: Literal["generate", "outfit"] = Field(description="为活动画新开场，或直接沿用造型原图已有的姿势")
-    reuse_pose_requirement: str = Field(
-        max_length=240, description="原要求中明确沿用参考姿势或只改其取景的原文片段，其余为空。"
-    )
-    outfit_crop: OutfitCrop | None = Field(
-        description="复用造型姿势且需局部取景时，给出图 2 的取景框（左上为 0,0，右下为 1,1），包含动作所需部位及余量。",
-    )
 
     @model_validator(mode="after")
     def valid_plan(self) -> "_CreationDecision":
@@ -62,10 +57,46 @@ class _CreationDecision(BaseModel):
         return self
 
 
+class _CinematicCreationDecision(_CreationDecision):
+    small_face_detail: bool = Field(
+        strict=True, description="原生采样提示。宽景同时须看清主体面容或细微神态时选 true。"
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def apply_sampling_default(cls, value: object) -> object:
+        if isinstance(value, dict) and value.keys() == _CreationDecision.model_fields.keys():
+            # 只有采样提示缺席时，已获支持的计划用细节画布；结构与活动可行性仍须完整通过校验。
+            return {**value, "small_face_detail": value["supported"] is True}
+        return value
+
+
+class _ActorCreationDecision(_CreationDecision):
+    opening_source: Literal["generate", "outfit"] = Field(description="为活动画新开场，或直接沿用造型原图已有的姿势")
+    reuse_pose_requirement: str = Field(
+        max_length=240, description="原要求中明确沿用参考姿势或只改其取景的原文片段，其余为空。"
+    )
+    outfit_crop: OutfitCrop | None = Field(description="复用造型姿势且需局部取景时，给出图 2 的归一化取景框。")
+
+
 class _OpeningRepair(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     opening_description: str = Field(min_length=1, max_length=1800)
+
+
+async def read_character_references(
+    snapshot: ActorClipSource | CinematicSource, *, include_scene: bool = False
+) -> tuple[str, ...]:
+    references = [(snapshot.portrait_path, snapshot.portrait_hash)]
+    if snapshot.identity_reference_role == "fullbody":
+        references.append((snapshot.identity_path, snapshot.identity_hash))
+    references.append((snapshot.outfit.path, snapshot.outfit.content_hash))
+    if include_scene and snapshot.kind == "cinematic":
+        references.append((snapshot.scene.path, snapshot.scene.content_hash))
+    return tuple(
+        await asyncio.gather(*(asyncio.to_thread(read_visual_reference, path, digest) for path, digest in references))
+    )
 
 
 async def _planning_references(
@@ -78,17 +109,10 @@ async def _planning_references(
             image = await asyncio.to_thread(read_valid_image_data_uri, opening)
         if not image:
             raise VisualStateError("活动参考画面无法读取，请重新准备素材")
-        return (image,), "图 1 提供实际人物、造型和环境"
-    references = (
-        (snapshot.primary_reference_path, snapshot.primary_reference_hash),
-        (snapshot.outfit.path, snapshot.outfit.content_hash),
-        *(((snapshot.scene.path, snapshot.scene.content_hash),) if snapshot.kind == "cinematic" else ()),
-    )
-    images = tuple(
-        await asyncio.gather(*(asyncio.to_thread(read_visual_reference, path, digest) for path, digest in references))
-    )
-    return images, visual_source_reference_prompt(
-        snapshot.identity_reference_role, include_scene=snapshot.kind == "cinematic"
+        portrait = await asyncio.to_thread(read_visual_reference, snapshot.portrait_path, snapshot.portrait_hash)
+        return (image, portrait), "图 1 提供实际画面、造型和空间，图 2 提供主体原有的面容或固有辨识特征。"
+    return await read_character_references(snapshot, include_scene=True), portrait_source_roles(
+        separate_body=snapshot.identity_reference_role == "fullbody", include_scene=snapshot.kind == "cinematic"
     )
 
 
@@ -105,51 +129,69 @@ async def ensure_creation_plan(
     paired = snapshot.opening_frame
     opening = paired.path if paired else progress.pose_path or progress.previous_pose_path
     images, reference_roles = await _planning_references(snapshot, opening)
-    decision = await vision_chat_json(
-        user_id,
-        VISUAL_CREATION_PLAN + ("\n" + ACTOR_OPENING_REQUIREMENTS if snapshot.kind == "actor" else ""),
-        {
-            "reference_mode": "opening" if opening else "sources",
-            "fixed_opening": paired is not None,
-            "reference_roles": reference_roles,
-            "asset_kind": snapshot.kind,
-            "target_dimensions": [progress.target_width, progress.target_height],
-            "personality": snapshot.persona.get("personality", ""),
-            "current_mood": snapshot.persona.get("current_mood", ""),
-            "character_context": {}
-            if progress.source in {"base_preparation", "stage_preparation"}
-            else (await read_planning_context(user_id, snapshot)).model_dump(),
-            "action": progress.action_description,
-            "requirements": snapshot.requirements,
-            "feedback": job.feedback,
-            "video_feedback": job.video_feedback,
-            "customization_priority": progress.customization_priority,
-            "kind": snapshot.action.clip_kind,
-            "duration_seconds": progress.duration_seconds,
-        },
-        response_model=_CreationDecision,
-        schema_name="visual_creation_plan",
-        preserve_choices=("supported", "opening_source"),
-        reference_images=images,
-        before_submit=before_submit,
-        task=AiTaskKey.visuals,
-    )
+    payload = {
+        "reference_mode": "opening" if opening else "sources",
+        "fixed_opening": paired is not None,
+        "reference_roles": reference_roles,
+        "asset_kind": snapshot.kind,
+        "media_kind": job.target_kind,
+        "target_dimensions": [progress.target_width, progress.target_height],
+        "personality": snapshot.persona.get("personality", ""),
+        "current_mood": snapshot.persona.get("current_mood", ""),
+        "character_context": {}
+        if progress.source in {"base_preparation", "stage_preparation"}
+        else (await read_planning_context(user_id, snapshot)).model_dump(),
+        "action": progress.action_description,
+        "requirements": snapshot.requirements,
+        "feedback": job.feedback,
+        "video_feedback": job.video_feedback,
+        "customization_priority": progress.customization_priority,
+        "kind": snapshot.action.clip_kind,
+        "duration_seconds": progress.duration_seconds,
+    }
+    if snapshot.kind == "actor":
+        decision = await vision_chat_json(
+            user_id,
+            VISUAL_CREATION_PLAN + "\n" + ACTOR_OPENING_REQUIREMENTS + "\n" + ACTOR_PLAN_OUTPUT,
+            payload,
+            response_model=_ActorCreationDecision,
+            schema_name="visual_creation_plan",
+            preserve_choices=("supported", "opening_source"),
+            reference_images=images,
+            before_submit=before_submit,
+            task=AiTaskKey.visuals,
+        )
+    else:
+        decision = await vision_chat_json(
+            user_id,
+            VISUAL_CREATION_PLAN + "\n" + CINEMATIC_PLAN_OUTPUT,
+            payload,
+            response_model=_CinematicCreationDecision,
+            schema_name="visual_creation_plan",
+            preserve_choices=("supported", "small_face_detail"),
+            reference_images=images,
+            before_submit=before_submit,
+            task=AiTaskKey.visuals,
+        )
     if not decision.supported:
         raise VisualCreationError(decision.reason or "当前角色或环境不适合这个活动，请更换动作", "activity_unsupported")
     progress.creation_plan = decision.plan
+    progress.small_face_detail = isinstance(decision, _CinematicCreationDecision) and decision.small_face_detail
     progress.reuse_outfit_pose = (
-        decision.opening_source == "outfit"
+        isinstance(decision, _ActorCreationDecision)
+        and decision.opening_source == "outfit"
         and bool(decision.reuse_pose_requirement)
         and any(
             decision.reuse_pose_requirement in text
             for text in (snapshot.requirements, job.feedback, job.video_feedback, progress.action_description)
             if text
         )
-        and snapshot.kind == "actor"
         and snapshot.identity_reference_role == "portrait"
         and not opening
     )
-    progress.outfit_crop = decision.outfit_crop if progress.reuse_outfit_pose else None
+    progress.outfit_crop = (
+        decision.outfit_crop if isinstance(decision, _ActorCreationDecision) and progress.reuse_outfit_pose else None
+    )
     progress.motion_prompt = ""
 
 
@@ -168,6 +210,7 @@ async def ensure_opening_repair(
         user_id,
         VISUAL_OPENING_REPAIR + ("\n" + ACTOR_OPENING_REQUIREMENTS if snapshot.kind == "actor" else ""),
         {
+            "media_kind": job.target_kind,
             "creation_plan": progress.creation_plan.model_dump() if progress.creation_plan else None,
             "personality": snapshot.persona.get("personality", ""),
             "current_mood": snapshot.persona.get("current_mood", ""),
@@ -195,9 +238,11 @@ def opening_requirements(job: VisualJob, progress: VisualJobProgress, *, for_rev
     source = visual_snapshot(job).source
     if source.kind not in {"actor", "cinematic"}:
         raise VisualStateError("只有角色影像需要活动起始画面")
+    still = job.target_kind == "image"
+    description = progress.repair_description or plan.opening_description
     if not for_review:
         # 生图直接消费静态场记；原始要求和两类反馈仍按冻结优先级覆盖计划。
-        notes = [progress.repair_description or plan.opening_description]
+        notes = [description]
         if plan.required_props:
             notes.append("必要用品：" + "、".join(plan.required_props))
         updates = (job.feedback, job.video_feedback)
@@ -205,12 +250,22 @@ def opening_requirements(job: VisualJob, progress: VisualJobProgress, *, for_rev
             updates = updates[::-1]
         requirements = [s for s in (progress.action_description, source.requirements, *updates) if s]
         if requirements:
-            notes.append("活动与制作要求（依次只更新明确涉及的部分，画出开场的瞬间）：" + "\n".join(requirements))
+            moment = "画出活动中有代表性的一个瞬间" if still else "画出开场的瞬间"
+            notes.append(f"活动与制作要求（依次只更新明确涉及的部分，{moment}）：" + "\n".join(requirements))
         return "\n".join(notes)
-    return json.dumps(
-        {
+    if still:
+        goal = {
             "activity": progress.action_description,
-            "proposed_opening": progress.repair_description or plan.opening_description,
+            "proposed_moment": description,
+            "pose_scope": "核对这一瞬间可见的姿态、受力和接触。未被明确指定且非活动必需的姿态细节可自然调整。",
+            "required_props": plan.required_props,
+            "moment_scope": "单张成品描绘活动中有代表性的一个瞬间，准备、动作进行中或完成时均可。用户指定时刻时，核对此刻应当可见的结果。",
+        }
+        customization_scope = "按所选时刻核对画面可见要求"
+    else:
+        goal = {
+            "activity": progress.action_description,
+            "proposed_opening": description,
             **(
                 {
                     "screen_scope": ACTOR_SCREEN_REQUIREMENT
@@ -224,15 +279,19 @@ def opening_requirements(job: VisualJob, progress: VisualJobProgress, *, for_rev
             "pose_scope": "上述姿态是实现活动的设计方案；未被用户明确指定、也非动作必需的脚距、视线角度和重心细节可自然调整，以身体有可靠支撑且能开始目标动作的单一状态为准",
             "required_props": plan.required_props,
             "motion_scope": "静态图只需具备后续运动的起始条件，不要求同时呈现运动过程、结束状态或多个阶段",
-            "requirements": source.requirements,
-            "user_requirements": job.feedback,
-            "video_feedback": job.video_feedback,
-            "customization_priority": progress.customization_priority,
-            "customization_scope": "只核对静态可见要求和后续运动的起始条件；requirements 是最初的制作要求，两类调整只修正明确涉及的维度；两类调整冲突时按 customization_priority 采用较新一方，其余有效要求继续生效",
-            "opening_state": "单个可执行的活动开始状态，必要物品可见且可操作，姿态有合理支撑和接触关系",
-        },
-        ensure_ascii=False,
+        }
+        customization_scope = "只核对静态可见要求和后续运动的起始条件"
+    goal.update(
+        requirements=source.requirements,
+        user_requirements=job.feedback,
+        video_feedback=job.video_feedback,
+        customization_priority=progress.customization_priority,
+        customization_scope=customization_scope
+        + "；requirements 是最初的制作要求，两类调整只修正明确涉及的维度；两类调整冲突时按 customization_priority 采用较新一方，其余有效要求继续生效",
     )
+    if not still:
+        goal["opening_state"] = "单个可执行的活动开始状态，必要物品可见且可操作，姿态有合理支撑和接触关系"
+    return json.dumps(goal, ensure_ascii=False)
 
 
 def opening_image_hash(path: str) -> str:
@@ -242,20 +301,10 @@ def opening_image_hash(path: str) -> str:
     return compute_file_sha256(resolved[0])
 
 
-def opening_requirements_hash(job: VisualJob, progress: VisualJobProgress) -> str:
-    return hashlib.sha256(opening_requirements(job, progress).encode()).hexdigest()
-
-
-def opening_reference_hash(snapshot: ActorClipSource | CinematicSource) -> str:
-    references = {
-        "identity": snapshot.primary_reference_hash,
-        "role": snapshot.identity_reference_role,
-        "outfit": snapshot.outfit.content_hash,
-        "scene": snapshot.scene.content_hash if snapshot.kind == "cinematic" else None,
-    }
-    if snapshot.opening_frame is not None:
-        references["opening_frame"] = snapshot.opening_frame.content_hash
-    return hashlib.sha256(json.dumps(references, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+def opening_requirements_hash(requirements: str, evidence: ReviewEvidence) -> str:
+    if json.loads(evidence.context_json).get("generation_prompt") != requirements:
+        raise VisualCreationError("原检查的制作要求已变化，请重新检查", "evidence_invalid")
+    return hashlib.sha256(requirements.encode()).hexdigest()
 
 
 def read_visual_reference_bytes(path: str | None, expected_hash: str | None) -> tuple[bytes, str]:
@@ -285,122 +334,65 @@ async def review_existing_opening(
     save_progress: Callable[[], Awaitable[None]],
 ) -> OpeningReview:
     image_hash = await asyncio.to_thread(opening_image_hash, progress.pose_path)
-    requirements_hash = opening_requirements_hash(job, progress)
-    reference_hash = opening_reference_hash(snapshot)
-    saved = progress.opening_review
-    if saved is not None and (
-        saved.image_hash != image_hash
-        or saved.requirements_hash != requirements_hash
-        or saved.reference_hash != reference_hash
-    ):
-        raise VisualCreationError("原检查的图片、参考或要求已变化，请另建制作或评估请求", "evidence_invalid")
-    if saved is not None and saved.human_approval is not None and opening_passed(saved):
-        return saved
-    if (
-        saved is not None
-        and saved.status == "complete"
-        and saved.quality_verdict in {"pass", "fail"}
-        and saved.verdict in {"pass", "fail"}
-        and saved.identity_verdict in {"pass", "fail"}
-    ):
-        return saved
-    image, reference, secondary, environment = "", "", None, None
-    if saved is None or saved.evidence is None:
+    requirements = opening_requirements(job, progress)
+    requirements_hash = hashlib.sha256(requirements.encode()).hexdigest()
+    basis = visual_reference_basis(snapshot.model_dump(mode="json"))
+    opening = progress.opening_review
+    if opening:
+        previous = opening.report
+        if (
+            opening.image_hash != image_hash
+            or opening.requirements_hash != requirements_hash
+            or previous.reference_basis != basis
+        ):
+            raise VisualCreationError("原检查的图片、参考或要求已变化，请重新检查", "evidence_invalid")
+        if previous.status == "complete" and (
+            previous.verdict == "pass"
+            or previous.needs_new_portrait_candidate
+            or all(d and d.verdict != "review" for d in (previous.identity, previous.goal, previous.quality))
+        ):
+            return opening
+    else:
+        previous = None
+        opening = OpeningReview(
+            image_hash=image_hash,
+            requirements_hash=requirements_hash,
+            report=VisualReview(required=("identity", "goal", "quality"), status="unavailable", reference_basis=basis),
+        )
+        progress.opening_review = opening
+    image, reference, secondary, environment, portrait = "", "", None, None, None
+    if not opening.report.evidence:
         image = await asyncio.to_thread(read_valid_image_data_uri, progress.pose_path)
         if not image:
             raise VisualStateError("起始画面无法读取")
-        reference = await asyncio.to_thread(
-            read_visual_reference, snapshot.primary_reference_path, snapshot.primary_reference_hash
-        )
-        secondary = await asyncio.to_thread(read_visual_reference, snapshot.outfit.path, snapshot.outfit.content_hash)
+        character = await read_character_references(snapshot)
+        portrait, reference, secondary = character[0], character[-2], character[-1]
         if snapshot.kind == "cinematic":
             environment = await asyncio.to_thread(
                 read_visual_reference, snapshot.scene.path, snapshot.scene.content_hash
             )
-    reference_mode = snapshot.identity_reference_mode
 
     async def save_evidence(evidence: ReviewEvidence) -> None:
-        progress.opening_review = (
-            saved.model_copy(update={"evidence": evidence})
-            if saved
-            else OpeningReview(
-                image_hash=image_hash,
-                requirements_hash=requirements_hash,
-                reference_hash=reference_hash,
-                evidence=evidence,
-                status="unavailable",
-            )
-        )
+        opening.report.evidence = evidence
         await save_progress()
 
-    result = await review_character_image_goal(
+    opening.report = await review_character_image_goal(
         user_id,
         reference,
         image,
         secondary_uri=secondary,
-        generation_prompt=opening_requirements(job, progress),
-        identity_reference_mode=reference_mode,
-        previous_failure=ImageGoalReviewFailure(
-            status="invalid" if saved.status == "complete" else saved.status,
-            identity_verdict=saved.identity_verdict,
-            identity_reason=saved.identity_reason,
-            goal_reason=saved.reason,
-            quality_reason=saved.quality_reason,
-            verdict=saved.verdict,
-            quality_verdict=saved.quality_verdict,
-        )
-        if saved is not None
-        else None,
+        portrait_uri=portrait,
+        generation_prompt=requirements,
+        identity_reference_mode=snapshot.identity_reference_mode,
+        previous=previous,
         environment_uri=environment,
         task=AiTaskKey.visuals,
         before_submit=before_submit,
-        evidence=saved.evidence if saved else None,
+        evidence=opening.report.evidence,
         save_evidence=save_evidence,
     )
-    # goal 与 failure 互斥且同名字段语义一致；失败时沿用已保存判定，续审只补缺失项。
-    decided = result.goal or result.failure
-    progress.opening_review = OpeningReview(
-        image_hash=image_hash,
-        requirements_hash=requirements_hash,
-        reference_hash=reference_hash,
-        status=result.failure.status if result.failure else "complete",
-        identity_verdict=result.identity_verdict,
-        identity_reason=result.identity_reason,
-        quality_reason=result.goal.quality_reason
-        if result.goal
-        else result.failure.quality_reason
-        if result.failure
-        else "",
-        evidence=result.evidence,
-        verdict=decided.verdict if decided else None,
-        quality_verdict=decided.quality_verdict if decided else None,
-        reason=result.goal.reason
-        if result.goal
-        else result.failure.goal_reason
-        if result.failure and result.failure.goal_reason
-        else "画面检查暂未完成",
-    )
-    return progress.opening_review
-
-
-def opening_visual_review(review: OpeningReview) -> VisualReview:
-    return VisualReview(
-        required=("identity", "goal", "quality"),
-        identity=ReviewDecision(verdict=review.identity_verdict, reason=review.identity_reason)
-        if review.identity_verdict and review.identity_reason
-        else None,
-        goal=ReviewDecision(verdict=review.verdict, reason=review.reason) if review.verdict and review.reason else None,
-        quality=ReviewDecision(verdict=review.quality_verdict, reason=review.quality_reason)
-        if review.quality_verdict and review.quality_reason
-        else None,
-        evidence=review.evidence,
-        status=review.status,
-        human_approval=review.human_approval,
-    )
-
-
-def opening_passed(review: OpeningReview) -> bool:
-    return opening_visual_review(review).verdict == "pass"
+    opening.report.reference_basis = basis
+    return opening
 
 
 def can_edit_opening(review: VisualReview | None) -> bool:
@@ -416,8 +408,23 @@ def can_edit_opening(review: VisualReview | None) -> bool:
     )
 
 
+def can_repair_portrait(review: VisualReview | None) -> bool:
+    return bool(
+        review
+        and review.status == "complete"
+        and review.evidence
+        and json.loads(review.evidence.context_json).get("portrait_edit_suitable")
+    )
+
+
 def begin_opening_repair(
-    job: VisualJob, progress: VisualJobProgress, *, reason: str, reference_path: str | None, new_budget: bool = False
+    job: VisualJob,
+    progress: VisualJobProgress,
+    *,
+    reason: str,
+    reference_path: str | None,
+    repair_portrait: bool = False,
+    new_budget: bool = False,
 ) -> None:
     if job.repair_count >= job.repair_limit and not new_budget:
         raise VisualCreationError(
@@ -431,6 +438,7 @@ def begin_opening_repair(
     progress.repair_reason = reason
     progress.repair_description = ""
     progress.previous_pose_path = reference_path
+    progress.repair_portrait = repair_portrait
     progress.regenerate_image = not bool(reference_path)
     progress.pose_path = ""
     progress.image_chain_json = None

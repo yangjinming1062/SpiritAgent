@@ -59,6 +59,8 @@ export const visualsApi = {
     requestResource('companion_visuals.regenerate_visual', { path: { visual_id: visualId }, body }),
   jobs: (query?: VisualJobsListQuery): Promise<VisualJobListResponse> =>
     requestResource('companion_visuals.list_visual_jobs', { query }),
+  job: (jobId: string): Promise<VisualJob> =>
+    requestResource('companion_visuals.get_visual_job', { path: { job_id: jobId } }),
   jobCommand: (jobId: string, body: VisualJobCommandRequest): Promise<VisualJob> =>
     requestResource('companion_visuals.command_visual_job', { path: { job_id: jobId }, body }),
   presentation: (): Promise<VisualsPresentation> => requestResource('companion_visuals.get_presentation'),

@@ -1,5 +1,7 @@
 import type { Dictionary } from '@/shared/strings'
-import type { VisualJob } from '@protocol'
+import type { VisualItem, VisualJob } from '@protocol'
+
+import { visualJobStatusKey } from '../../../../../shared/visuals'
 
 export type VisualsCopy = Dictionary['visuals']
 
@@ -33,4 +35,14 @@ export function visualJobLabel(job: VisualJob, t: VisualsCopy): string {
   const mediaKind = job.target_kind === 'video' ? t.mediaKindVideo : t.mediaKindImage
 
   return `${job.action_name} · ${mediaKind}`
+}
+
+export function visualJobStatus(job: VisualJob, t: VisualsCopy): string {
+  return t.jobState[visualJobStatusKey(job)] ?? job.state
+}
+
+export function visualDisplayTitle(item: VisualItem, t: VisualsCopy): string {
+  const mediaKind = item.media_kind === 'video' ? t.mediaKindVideo : t.mediaKindImage
+
+  return item.title.trim() || (item.action_name ? `${item.action_name} · ${mediaKind}` : t.untitledVisual)
 }

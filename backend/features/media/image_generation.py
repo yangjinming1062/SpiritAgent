@@ -243,10 +243,8 @@ async def generate_images(
         if not storage_directory:
             raise ValueError("persisted image requires a storage directory")
         persist_directory = storage_directory
-    if image_edit and (secondary_reference_image or environment_reference_image):
-        raise ImageGenerationError(
-            "图像编辑不支持附加参考图，请改用重新生成", internal="image_edit with secondary reference"
-        )
+    if image_edit and environment_reference_image:
+        raise ImageGenerationError("图像编辑的环境须来自底图", internal="image_edit with environment reference")
     try:
         if (secondary_reference_image or environment_reference_image) and not reference_image:
             raise ImageGenerationError("第二参考图需要同时提供身份参考图")

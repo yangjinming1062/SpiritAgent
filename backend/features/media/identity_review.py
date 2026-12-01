@@ -2,7 +2,6 @@
 
 import json
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
 from typing import Literal
 
 from infrastructure.ai.error_classifier import FailoverReason, classify_api_error
@@ -26,12 +25,13 @@ from .image_activity_review import (
 )
 from .prompts import (
     ACTIVITY_POSE_REVIEW,
-    CHARACTER_IMAGE_GOAL_REVIEW,
     CHARACTER_IMAGE_GOAL_REVIEW_REPAIR,
     FULLBODY_CANDIDATE_IDENTITY_REVIEW,
     QUALITY_CORRECTION_INSTRUCTION,
     VIDEO_FACE_DETAIL_REVIEW,
+    character_image_goal_prompt,
     character_reference_roles,
+    portrait_source_roles,
 )
 from .review_contracts import (
     FramedOpeningReview,
@@ -41,6 +41,7 @@ from .review_contracts import (
     ReviewServiceStatus,
     ReviewVerdict,
     VisualReview,
+    review_context,
     review_failure_status,
 )
 from .review_evidence import (
@@ -48,24 +49,17 @@ from .review_evidence import (
     FACE_SEQUENCE_LABEL,
     FACE_TRANSITION_LABEL,
     SCENE_TRANSITION_LABEL,
+    freeze_character_image_evidence,
     freeze_review_evidence,
     freeze_video_overview,
     read_review_evidence,
     review_image_labels,
     video_overview,
+    video_portrait_alignment,
 )
 
 logger = get_logger(__name__)
 type EvidenceWriter = Callable[[ReviewEvidence], Awaitable[None]]
-
-
-class ImageGoalReview(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    verdict: ReviewVerdict
-    reason: str = Field(min_length=1, max_length=400)
-    quality_verdict: ReviewVerdict | None = None
-    quality_reason: str = ""
-    correction_instruction: str = ""
 
 
 class _CharacterImageReview(BaseModel):
@@ -91,29 +85,96 @@ class _CharacterActivityReview(_CharacterImageReview):
         return value
 
 
-class ImageGoalReviewFailure(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    status: Literal["unavailable", "invalid", "blocked"]
-    identity_verdict: ReviewVerdict | None = None
-    identity_reason: str = ""
-    verdict: ReviewVerdict | None = None
-    goal_reason: str = ""
-    quality_verdict: ReviewVerdict | None = None
-    quality_reason: str = ""
-
-
-@dataclass(frozen=True)
-class CharacterImageReviewResult:
-    identity_verdict: ReviewVerdict | None
-    goal: ImageGoalReview | None
-    failure: ImageGoalReviewFailure | None = None
-    identity_reason: str = ""
-    evidence: ReviewEvidence | None = None
-
-
 class IdentityReview(ReviewDecision):
     evidence: ReviewEvidence | None = None
     status: ReviewServiceStatus = "complete"
+
+
+class _PortraitDetail(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    identity: ReviewDecision
+    quality: ReviewDecision
+
+
+class _PortraitDetailOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    identity_verdict: ReviewVerdict
+    identity_reason: str = Field(min_length=1, max_length=350)
+    quality_verdict: ReviewVerdict
+    quality_reason: str = Field(min_length=1, max_length=350)
+
+
+def _portrait_decision(decision: ReviewDecision, evidence: ReviewEvidence) -> ReviewDecision:
+    alignment = json.loads(evidence.context_json).get("portrait_alignment")
+    if decision.verdict != "fail" and alignment == "secondary":
+        return ReviewDecision(
+            verdict="fail", reason="对齐眼鼻口后，候选在原向和镜像中均更接近身体或造型图的脸，未能还原所选头像的五官。"
+        )
+    if decision.verdict == "pass" and alignment == "weak":
+        return ReviewDecision(
+            verdict="review", reason="这个候选的可见面部缺少稳定的头像匹配依据，需要新的画面确认面容。"
+        )
+    return decision
+
+
+async def _review_portrait_detail(
+    config: UserLlmConfig,
+    evidence: ReviewEvidence,
+    before_submit: Callable[[], Awaitable[None]] | None,
+    save_evidence: EvidenceWriter,
+) -> _PortraitDetail | None:
+    context = json.loads(evidence.context_json)
+    if "portrait_detail_policy" not in context:
+        return None
+    recorded = context.get("portrait_detail", {})
+    decisions = {name: ReviewDecision.model_validate(item) for name, item in recorded.items()}
+    confirmed = {name: item for name, item in decisions.items() if item.verdict != "review"}
+    if len(confirmed) == 2:
+        return _PortraitDetail.model_validate(confirmed)
+    index = context.get("portrait_comparison_index")
+    views = (evidence.images[index],) if index is not None else (evidence.images[0], evidence.images[-1])
+
+    def parse(value: object) -> _PortraitDetailOutput:
+        # 另一项缺字段或续审中断时，保留已经有结论和依据的维度。
+        if isinstance(value, dict):
+            for name in ("identity", "quality"):
+                verdict, reason = value.get(f"{name}_verdict"), value.get(f"{name}_reason")
+                if (
+                    name not in confirmed
+                    and verdict in ("pass", "fail")
+                    and isinstance(reason, str)
+                    and 0 < len(reason.strip()) <= 350
+                ):
+                    confirmed[name] = decisions[name] = ReviewDecision(verdict=verdict, reason=reason)
+        return _PortraitDetailOutput.model_validate(value)
+
+    try:
+        result = await call_llm_json(
+            config,
+            context["portrait_detail_policy"],
+            {"confirmed": {name: item.model_dump(mode="json") for name, item in confirmed.items()}},
+            schema=_PortraitDetailOutput.model_json_schema(),
+            schema_name="portrait_detail_review",
+            parse_output=parse,
+            stop_on_content_policy=True,
+            repair_prompt=CHARACTER_IMAGE_GOAL_REVIEW_REPAIR,
+            reference_images=await read_review_evidence(evidence.model_copy(update={"images": views})),
+            preserve_choices=("identity_verdict", "quality_verdict"),
+            before_call=before_submit,
+        )
+        for name in ("identity", "quality"):
+            if name not in confirmed:
+                decisions[name] = ReviewDecision(
+                    verdict=getattr(result, f"{name}_verdict"), reason=getattr(result, f"{name}_reason")
+                )
+        return _PortraitDetail.model_validate(decisions)
+    finally:
+        stored = {name: item.model_dump(mode="json") for name, item in decisions.items()}
+        if stored != recorded:
+            context["portrait_detail"] = stored
+            await save_evidence(evidence.model_copy(update={"context_json": review_context(context)}))
 
 
 async def require_image_goal_review_config(user_id: int, task: AiTaskKey) -> UserLlmConfig:
@@ -134,19 +195,23 @@ async def review_character_image_goal(
     identity_reference_mode: Literal["primary", "portrait_and_outfit"],
     secondary_uri: str | None = None,
     environment_uri: str | None = None,
-    previous_failure: ImageGoalReviewFailure | None = None,
+    portrait_uri: str | None = None,
+    previous: VisualReview | None = None,
     inspect_activity: bool = False,
     task: AiTaskKey,
     before_submit: Callable[[], Awaitable[None]] | None = None,
     evidence: ReviewEvidence | None = None,
     save_evidence: EvidenceWriter | None = None,
-) -> CharacterImageReviewResult:
-    roles = character_reference_roles(
-        "fullbody" if identity_reference_mode == "primary" else "portrait", bool(secondary_uri)
+) -> VisualReview:
+    separate_body = identity_reference_mode == "primary"
+    roles = (
+        portrait_source_roles(separate_body=separate_body, include_scene=bool(environment_uri))
+        if portrait_uri
+        else character_reference_roles("fullbody" if separate_body else "portrait", bool(secondary_uri))
     )
-    if environment_uri:
+    if environment_uri and not portrait_uri:
         roles += "候选之前的最后一张参考只提供环境和光线。"
-    prompt = CHARACTER_IMAGE_GOAL_REVIEW.format(reference_roles=roles)
+    prompt = character_image_goal_prompt(roles, separate_face=bool(portrait_uri))
     context: dict[str, str | bool] = {"generation_prompt": generation_prompt, "reference_roles": roles}
     if inspect_activity:
         prompt += ACTIVITY_INSPECTION_REQUEST
@@ -159,15 +224,24 @@ async def review_character_image_goal(
     )
     saved: dict[str, str] = {}
     reasons: dict[str, str] = {}
-    if previous_failure:
-        for name, value, reason in (
-            ("identity_verdict", previous_failure.identity_verdict, previous_failure.identity_reason),
-            ("goal_verdict", previous_failure.verdict, previous_failure.goal_reason),
-            ("quality_verdict", previous_failure.quality_verdict, previous_failure.quality_reason),
-        ):
-            if value in ("pass", "fail") and reason:
-                saved[name], reasons[name.replace("verdict", "reason")] = value, reason
+    previous_overview = frozen_context.get("portrait_overview")
+    if previous_overview:
+        for dimension in ("identity", "goal", "quality"):
+            name, reason = f"{dimension}_verdict", f"{dimension}_reason"
+            if previous_overview[name] in {"pass", "fail"}:
+                saved[name], reasons[reason] = previous_overview[name], previous_overview[reason]
+    elif previous:
+        for dimension in ("identity", "goal", "quality"):
+            decision = getattr(previous, dimension)
+            if decision and decision.verdict in ("pass", "fail"):
+                saved[f"{dimension}_verdict"], reasons[f"{dimension}_reason"] = decision.verdict, decision.reason
     response_seen = False
+
+    async def remember(prepared: ReviewEvidence) -> None:
+        nonlocal evidence
+        evidence = prepared
+        if save_evidence:
+            await save_evidence(evidence)
 
     def parse(value: object) -> _CharacterImageReview:
         nonlocal response_seen
@@ -197,36 +271,44 @@ async def review_character_image_goal(
 
     try:
         if evidence is None:
-            evidence = await freeze_review_evidence(
+            evidence = await freeze_character_image_evidence(
                 user_id,
                 (
-                    reference_uri,
+                    portrait_uri or reference_uri,
+                    *((reference_uri,) if portrait_uri and separate_body else ()),
                     *((secondary_uri,) if secondary_uri else ()),
                     *((environment_uri,) if environment_uri else ()),
-                    candidate_uri,
                 ),
+                candidate_uri,
+                compare_portrait=bool(portrait_uri),
+                body_reference_count=int(bool(secondary_uri)) + int(bool(portrait_uri and separate_body)),
                 prompt=prompt,
                 context=context,
-                labels=review_image_labels(1 + bool(secondary_uri) + bool(environment_uri), 1),
             )
             if save_evidence:
                 await save_evidence(evidence)
         config = await require_image_goal_review_config(user_id, task)
+        portrait_detail = await _review_portrait_detail(config, evidence, before_submit, remember)
+        frozen_context = json.loads(evidence.context_json)
         assessment = frozen_context.get("activity_assessment")
         recheck_overview = (
             assessment
-            and previous_failure
+            and previous
             and any(
                 assessment[name] == "review" and name not in saved for name in ("identity_verdict", "quality_verdict")
             )
         )
-        if assessment and not recheck_overview:
+        if previous_overview and len(saved) == 3:
+            result = parse(previous_overview)
+        elif assessment and not recheck_overview:
             result = parse({**assessment, **saved, **reasons})
         else:
-            overview = evidence
+            excluded = {frozen_context.get("portrait_comparison_index")}
             if assessment:
-                # 独立裁片只归局部检查，整体续审仍读取原来的参考和候选。
-                overview = evidence.model_copy(update={"images": (*evidence.images[:-2], evidence.images[-1])})
+                excluded.add(len(evidence.images) - 2)
+            overview = evidence.model_copy(
+                update={"images": tuple(view for i, view in enumerate(evidence.images) if i not in excluded)}
+            )
             images = await read_review_evidence(overview)
             result = await call_llm_json(
                 config,
@@ -253,8 +335,8 @@ async def review_character_image_goal(
                 before_call=before_submit,
             )
         inspection = None
-        if assessment and previous_failure and previous_failure.verdict in {"pass", "fail"}:
-            result = result.model_copy(update={"goal_reason": previous_failure.goal_reason})
+        if assessment and previous and previous.goal and previous.goal.verdict in {"pass", "fail"}:
+            result = result.model_copy(update={"goal_reason": previous.goal.reason})
         elif isinstance(result, _CharacterActivityReview) and result.goal_verdict == "pass":
             inspection = (
                 ActivityInspection.model_validate(assessment["inspection"]) if assessment else result.inspection
@@ -283,34 +365,52 @@ async def review_character_image_goal(
                 )
             else:
                 result = result.model_copy(update={"goal_reason": (observed.reason + " " + result.goal_reason)[:400]})
-        return CharacterImageReviewResult(
-            result.identity_verdict,
-            ImageGoalReview(
-                verdict=result.goal_verdict,
-                reason=result.goal_reason,
-                quality_verdict=result.quality_verdict,
-                quality_reason=result.quality_reason,
-                correction_instruction=result.correction_instruction,
-            ),
-            identity_reason=result.identity_reason,
+        if portrait_detail:
+            meta = json.loads(evidence.context_json)
+            meta["portrait_overview"] = result.model_dump(mode="json")
+            portrait_detail.identity = _portrait_decision(portrait_detail.identity, evidence)
+            detail_failed = "fail" in (portrait_detail.identity.verdict, portrait_detail.quality.verdict)
+            if detail_failed and not result.correction_instruction:
+                result.correction_instruction = (
+                    "按原画还原该视角可见的固有结构、相对位置与细部明暗，保留当前状态和现场光向。"
+                )
+            if detail_failed and result.identity_verdict == result.goal_verdict == result.quality_verdict == "pass":
+                meta["portrait_edit_suitable"] = True
+            evidence = evidence.model_copy(update={"context_json": review_context(meta)})
+            for name, detail in (("identity", portrait_detail.identity), ("quality", portrait_detail.quality)):
+                if (
+                    detail.verdict == "fail"
+                    or detail.verdict == "review"
+                    and getattr(result, f"{name}_verdict") != "fail"
+                ):
+                    setattr(result, f"{name}_verdict", detail.verdict)
+                    setattr(result, f"{name}_reason", detail.reason[:400])
+            if result.identity_verdict == portrait_detail.identity.verdict == "pass":
+                result.identity_reason = portrait_detail.identity.reason[:400]
+        return VisualReview(
+            required=("identity", "goal", "quality"),
+            identity=ReviewDecision(verdict=result.identity_verdict, reason=result.identity_reason),
+            goal=ReviewDecision(verdict=result.goal_verdict, reason=result.goal_reason),
+            quality=ReviewDecision(verdict=result.quality_verdict, reason=result.quality_reason),
+            correction_instruction=result.correction_instruction,
             evidence=evidence,
         )
     except GenerationWorkPaused:
         raise
     except Exception as exc:
         logger.warning("character image review interrupted", extra={"user_id": user_id}, exc_info=True)
-        failure = ImageGoalReviewFailure(
+        return VisualReview(
+            required=("identity", "goal", "quality"),
             status=review_failure_status(
                 exc, response_seen or isinstance(exc, (LlmJsonValidationError, ValidationError))
             ),
-            identity_verdict=saved.get("identity_verdict"),
-            identity_reason=reasons.get("identity_reason", ""),
-            verdict=saved.get("goal_verdict"),
-            goal_reason=reasons.get("goal_reason", ""),
-            quality_verdict=saved.get("quality_verdict"),
-            quality_reason=reasons.get("quality_reason", ""),
+            evidence=evidence,
+            **{
+                name: ReviewDecision(verdict=saved[f"{name}_verdict"], reason=reasons[f"{name}_reason"])
+                for name in ("identity", "goal", "quality")
+                if f"{name}_verdict" in saved
+            },
         )
-        return CharacterImageReviewResult(failure.identity_verdict, None, failure, failure.identity_reason, evidence)
 
 
 async def _review_media(
@@ -413,15 +513,18 @@ async def review_character_frames_with_references(
     media_path: str | None = None,
     frame_times_seconds: tuple[float, ...] = (),
     face_details: tuple[tuple[float, str], ...] = (),
+    compare_portrait: bool = False,
 ) -> IdentityReview:
     context: dict[str, object] = {"reference_count": len(identity_uris), "frame_times_seconds": frame_times_seconds}
+    if compare_portrait and evidence is None:
+        context["portrait_alignment"] = await video_portrait_alignment(identity_uris, frame_uris)
     if face_details:
         prompt += (
             " 全帧样张之后追加 face_detail_times_seconds 对应时刻的面部局部。"
             "这些图片截自同一视频，可与全帧互证眼鼻口、脸型和固定标记，遮挡与侧脸按实际可见特征判断。"
         )
         context["face_detail_times_seconds"] = tuple(time for time, _uri in face_details)
-    return await _review_media(
+    result = await _review_media(
         user_id,
         prompt,
         (*identity_uris, *frame_uris, *(uri for _time, uri in face_details)),
@@ -437,6 +540,10 @@ async def review_character_frames_with_references(
         if not evidence
         else (),
     )
+    if compare_portrait and result.evidence and result.status == "complete":
+        decision = _portrait_decision(result, result.evidence)
+        return result.model_copy(update={"verdict": decision.verdict, "reason": decision.reason})
+    return result
 
 
 class _MediaQuality(BaseModel):

@@ -24,9 +24,9 @@ from infrastructure.logger import get_logger
 from infrastructure.media_geometry import MAX_DESKTOP_CROP_FRACTION, can_crop_to_aspect, resolution_fit_key
 from infrastructure.network import download_capped
 from infrastructure.video_processing.ffmpeg import VideoProcessError
-from infrastructure.video_processing.image import prepare_transparent_image
+from infrastructure.video_processing.image import prepare_rgb_frame, prepare_transparent_image
 from PIL import Image, ImageOps
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 from runtime.paid_work import GenerationWorkPaused, require_new_generation_call
 
 from features.accounts.queries import user_is_active
@@ -38,7 +38,6 @@ from features.media.chain import (
     resolve_frozen_media_provider,
 )
 from features.media.identity_review import (
-    ImageGoalReviewFailure,
     require_image_goal_review_config,
     review_character_image_goal,
     review_media_quality,
@@ -52,9 +51,7 @@ from features.media.image_generation import (
 )
 from features.media.review_contracts import (
     MediaSelection,
-    ReviewDecision,
     ReviewEvidence,
-    VisualReview,
     needs_review,
     review_passes,
 )
@@ -62,13 +59,6 @@ from features.media.scene_review import review_scene_image, scene_identity_refer
 from features.media.selection import CandidateReviewBlocked, select_delivery
 
 logger = get_logger(__name__)
-
-# 评审失败状态到链停机原因的映射；键须与 ImageGoalReviewFailure.status 一致。
-_GOAL_FAILURE_STOP_REASONS = {
-    "unavailable": "goal_review_unavailable",
-    "invalid": "goal_review_invalid",
-    "blocked": "goal_review_blocked",
-}
 
 # 2% 容差覆盖 local 1792x1024 与 16:9 的差异，并拒绝 5:3。
 _SIZE_ASPECT_TOLERANCE = 0.02
@@ -91,6 +81,8 @@ class ReviewedImageInput(BaseModel):
     image_edit: bool = False
     identity_reference: str
     identity_secondary_reference: str | None = None
+    portrait_reference: str | None = None
+    delivery_canvas: tuple[PositiveInt, PositiveInt] | None = None
     review_environment_reference_image: str | None = None
     identity_reference_mode: Literal["primary", "portrait_and_outfit"] = "portrait_and_outfit"
     goal_review: Literal["none", "required"] = "required"
@@ -123,6 +115,7 @@ _REFERENCE_FIELDS: dict[type, tuple[tuple[str, str], ...]] = {
         ("environment_reference_image", "environment"),
         ("identity_reference", "identity"),
         ("identity_secondary_reference", "identity2"),
+        ("portrait_reference", "portrait"),
         ("review_environment_reference_image", "review_environment"),
     ),
 }
@@ -546,6 +539,8 @@ async def generate_reviewed_images(
     environment_reference_image: str | None = None,
     image_edit: bool = False,
     identity_secondary_reference: str | None = None,
+    portrait_reference: str | None = None,
+    delivery_canvas: tuple[int, int] | None = None,
     review_environment_reference_image: str | None = None,
     identity_reference_mode: Literal["primary", "portrait_and_outfit"] = "portrait_and_outfit",
     identity_required: bool = True,
@@ -573,7 +568,10 @@ async def generate_reviewed_images(
             raise ValueError("图片目标尺寸必须为正整数")
         if nearest_resolution and (target_width is None or target_height is None):
             raise ValueError("最接近分辨率的图片规划需要目标宽高")
-        if image_edit and (secondary_reference_image or environment_reference_image):
+        if image_edit and (
+            environment_reference_image
+            or (secondary_reference_image and secondary_reference_image != portrait_reference)
+        ):
             raise ImageGenerationError("图像编辑不支持附加参考图，请改用重新生成")
         if goal_review == "required":
             if identity_required and (not reference_image or not identity_reference):
@@ -597,6 +595,8 @@ async def generate_reviewed_images(
             image_edit=image_edit,
             identity_reference=identity_reference,
             identity_secondary_reference=identity_secondary_reference,
+            portrait_reference=portrait_reference,
+            delivery_canvas=delivery_canvas,
             review_environment_reference_image=review_environment_reference_image,
             identity_reference_mode=identity_reference_mode,
             goal_review=goal_review,
@@ -851,6 +851,7 @@ async def _run_image_chain(
         await _materialize(inputs.secondary_reference_image) if isinstance(inputs, ReviewedImageInput) else None
     )
     identity_uri = await _materialize(inputs.identity_reference) if isinstance(inputs, ReviewedImageInput) else None
+    portrait_uri = await _materialize(inputs.portrait_reference) if isinstance(inputs, ReviewedImageInput) else None
     identity_secondary_uri = (
         await _materialize(inputs.identity_secondary_reference or inputs.secondary_reference_image)
         if isinstance(inputs, ReviewedImageInput)
@@ -907,6 +908,21 @@ async def _run_image_chain(
                                 data = await asyncio.to_thread(
                                     prepare_transparent_image, data, require_clean_edges=state.requires_review()
                                 )
+                                ext = "png"
+                            elif (
+                                isinstance(inputs, ReviewedImageInput) and inputs.delivery_canvas and not stored_pending
+                            ):
+                                try:
+                                    data, _, _ = await asyncio.to_thread(
+                                        prepare_rgb_frame,
+                                        data,
+                                        inputs.aspect_ratio,
+                                        delivery_size=inputs.delivery_canvas,
+                                    )
+                                except ValueError as exc:
+                                    raise ImageGenerationError(
+                                        "候选图片无法适配交付画幅", can_fallback=True, size_mismatch=True
+                                    ) from exc
                                 ext = "png"
                             state.pending_path = asset_store.image_chain_asset_path(
                                 user_id,
@@ -1048,61 +1064,23 @@ async def _run_image_chain(
                             candidate.evidence = evidence
                             await _save_progress(state, save_progress)
 
-                        previous = candidate.review
-                        identity = previous.identity if previous else None
-                        goal = previous.goal if previous else None
-                        quality = previous.quality if previous else None
-                        previous_failure = (
-                            ImageGoalReviewFailure(
-                                status="invalid",
-                                identity_verdict=identity.verdict if identity else None,
-                                identity_reason=identity.reason if identity else "",
-                                verdict=goal.verdict if goal else None,
-                                goal_reason=goal.reason if goal else "",
-                                quality_verdict=quality.verdict if quality else None,
-                                quality_reason=quality.reason if quality else "",
-                            )
-                            if previous
-                            else None
-                        )
-                        review = await review_character_image_goal(
+                        candidate.review = await review_character_image_goal(
                             user_id,
                             identity_uri or "",
                             uri,
                             secondary_uri=identity_secondary_uri,
+                            portrait_uri=portrait_uri,
                             environment_uri=review_environment_uri,
                             generation_prompt=inputs.review_goal or state.daily_goal or inputs.prompt,
                             identity_reference_mode=inputs.identity_reference_mode,
                             inspect_activity=bool(inputs.delivery_goal),
-                            previous_failure=previous_failure,
+                            previous=candidate.review,
                             task=task,
                             before_submit=before_submit,
                             evidence=candidate.evidence or (candidate.review.evidence if candidate.review else None),
                             save_evidence=save_evidence,
                         )
                         candidate.evidence = None
-                        failure = review.failure
-                        candidate.review = VisualReview(
-                            required=("identity", "goal", "quality"),
-                            correction_instruction=review.goal.correction_instruction if review.goal else "",
-                            evidence=review.evidence,
-                            identity=ReviewDecision(verdict=review.identity_verdict, reason=review.identity_reason)
-                            if review.identity_verdict and review.identity_reason
-                            else None,
-                            goal=ReviewDecision(verdict=review.goal.verdict, reason=review.goal.reason)
-                            if review.goal
-                            else ReviewDecision(verdict=failure.verdict, reason=failure.goal_reason)
-                            if failure and failure.verdict and failure.goal_reason
-                            else None,
-                            quality=ReviewDecision(
-                                verdict=review.goal.quality_verdict, reason=review.goal.quality_reason
-                            )
-                            if review.goal and review.goal.quality_verdict and review.goal.quality_reason
-                            else ReviewDecision(verdict=failure.quality_verdict, reason=failure.quality_reason)
-                            if failure and failure.quality_verdict and failure.quality_reason
-                            else None,
-                            status=review.failure.status if review.failure else "complete",
-                        )
                         candidate.evaluated = True
                     if state.daily_goal:
                         if candidate.review.status == "blocked":
@@ -1138,7 +1116,7 @@ async def _run_image_chain(
                         configs.clear()
                     elif (
                         candidate.review.status != "complete"
-                        or candidate.review.verdict == "review"
+                        or needs_review(candidate.review)
                         or (not candidate.accepted and state.correction_left_uncertain())
                     ):
                         state.stop_reason = (

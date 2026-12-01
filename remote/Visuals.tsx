@@ -1,13 +1,14 @@
 import type { ReactElement } from 'react'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
-import type { VisualDetail, VisualItem, VisualJob, VisualJobCommand, VisualJobState, VisualMediaKind } from '@protocol'
+import type { VisualDetail, VisualItem, VisualJob, VisualJobCommand, VisualMediaKind } from '@protocol'
 
 import { visualAnalysisControls, visualMaterialCopy } from '../shared/visual-materials'
 import {
   showVisualJobActivity,
   VISUAL_LIBRARY_SECTIONS,
   visualJobCommands,
+  visualJobStatusKey,
   type VisualLibrarySection
 } from '../shared/visuals'
 
@@ -17,6 +18,7 @@ import { AssetResultRecovery, useAssetSubmission } from './asset-submission'
 import { useLibraryPages } from './library-pages'
 import { MediaReviewButton } from './MediaReviewButton'
 import { usePageScroll, usePageState } from './page-state'
+import { VisualVersionPreview } from './ResultPreview'
 import { requireCurrentRead, useAlive, useTask, useVisiblePolling } from './tasks'
 import {
   Empty,
@@ -32,7 +34,9 @@ import {
 import { VisualAnalysis } from './VisualAnalysis'
 import { VisualCreate } from './VisualCreate'
 
-const JOB_STATE_TEXT: Record<VisualJobState, string> = {
+const JOB_STATE_TEXT: Record<ReturnType<typeof visualJobStatusKey>, string> = {
+  review_incomplete: '检查待重试',
+  identity_unconfirmed: '画面身份无法确认',
   queued: '排队中',
   running: '进行中',
   paused: '已暂停',
@@ -104,18 +108,41 @@ function VisualJobRow({
   visualTitle?: string
 }): ReactElement {
   const { run, busy, error } = useTask()
+  const retryLabels = { recheck: '重新检查', continue_video: '继续制作视频', regenerate_video: '重新制作视频' }
+  const status = JOB_STATE_TEXT[visualJobStatusKey(job)]
+  const commandLabels = {
+    ...JOB_COMMAND_TEXT,
+    resume: job.failure_reason === 'result_download_failed' ? '继续接收原成品' : JOB_COMMAND_TEXT.resume,
+    retry: job.retry_mode ? retryLabels[job.retry_mode] : JOB_COMMAND_TEXT.retry
+  }
 
   return (
     <li className="recovery-item">
       <div>
         <strong>{visualJobLabel(job, visualTitle)}</strong>
         <span aria-live="polite" className="pill">
-          {job.video_queue ? videoQueueText(job.video_queue) : JOB_STATE_TEXT[job.state]}
+          {job.video_queue ? videoQueueText(job.video_queue) : status}
         </span>
         <span className="muted">
           {job.stage} · {timestamp(job.updated_at)}
         </span>
         {job.error ? <small>{job.error}</small> : null}
+        {job.result_visual_id && job.result_version_id ? (
+          <VisualVersionPreview
+            api={api}
+            id={job.result_visual_id}
+            label="查看成品"
+            versionId={job.result_version_id}
+          />
+        ) : null}
+        {job.result_image_id && job.result_image_version_id ? (
+          <VisualVersionPreview
+            api={api}
+            id={job.result_image_id}
+            label="查看已入库的起始图"
+            versionId={job.result_image_version_id}
+          />
+        ) : null}
         {error ? <Notice error={error} /> : null}
       </div>
       {job.stage === 'review_pending' ? <MediaReviewButton api={api} jobId={job.id} onChanged={onChanged} /> : null}
@@ -136,9 +163,7 @@ function VisualJobRow({
             }
             type="button"
           >
-            {command === 'resume' && job.failure_reason === 'result_download_failed'
-              ? '继续接收原成品'
-              : JOB_COMMAND_TEXT[command]}
+            {commandLabels[command]}
           </button>
         ))}
     </li>
@@ -174,7 +199,13 @@ function VisualDetailPanel({
   const shownHeight = original?.original_height ?? visual.height
   const shownDurationMs = original?.original_duration_ms ?? visual.duration_ms
   const mediaLabel =
-    visual.asset_kind === 'actor' ? SECTION_LABELS.sprite : visual.media_kind === 'video' ? '视频' : '图片'
+    visual.asset_kind === 'actor'
+      ? SECTION_LABELS.sprite
+      : visual.media_kind === 'video'
+        ? '视频'
+        : visual.is_opening_image
+          ? '起始图'
+          : '图片'
 
   return (
     <section className="asset-detail">
@@ -278,8 +309,8 @@ function VisualDetailPanel({
                     <dt>动作</dt>
                     <dd>
                       {source.action.name}
-                      {source.action.clip_kind === 'loop' ? '（持续动作）' : '（短动作）'}
-                      {` · ${source.action.duration_seconds} 秒`}
+                      {visual.media_kind === 'video' &&
+                        `（${source.action.clip_kind === 'loop' ? '持续动作' : '短动作'}） · ${source.action.duration_seconds} 秒`}
                     </dd>
                   </div>
                 </dl>

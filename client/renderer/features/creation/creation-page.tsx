@@ -12,7 +12,9 @@ import type { CreationSection } from '@ipc/contracts'
 import { ActionsPage } from './actions/actions-page'
 import { $creationActivity, type CreationActivityItem } from './creation-activity'
 import { ScenePage } from './environment/scene-page'
+import { visualJobLabel, visualJobStatus } from './visuals/visual-labels'
 import { VisualsPage } from './visuals/visuals-page'
+import { selectVisualsSection } from './visuals/visuals-state'
 import { AppearancePage } from './wardrobe/appearance-page'
 
 const ENTRIES = [
@@ -35,9 +37,14 @@ export function CreationPage({ containerRef, mediaViewId }: AppPageProps): React
   const attention = activity.filter(item => item.group === 'attention')
 
   const openTarget = (item: CreationActivityItem): void => {
+    if (item.visualJob) {
+      selectVisualsSection(item.visualJob.asset_kind === 'actor' ? 'sprite' : 'complete')
+    }
+
     void openCreation(item.section, {
       ...(item.actionId ? { actionId: item.actionId } : {}),
-      ...(item.sceneId ? { sceneId: item.sceneId } : {})
+      ...(item.sceneId ? { sceneId: item.sceneId } : {}),
+      ...(item.visualJob ? { visualJobId: item.visualJob.id } : {})
     })
   }
 
@@ -46,9 +53,11 @@ export function CreationPage({ containerRef, mediaViewId }: AppPageProps): React
       className="rounded-full border border-warning/60 px-2 py-0.5 text-[11px] text-warning hover:bg-fill-hover"
       key={item.id}
       onClick={() => openTarget(item)}
+      title={item.visualJob?.error ?? undefined}
       type="button"
     >
-      {labels[item.section]} · {activityStateText(item, strings)}
+      {item.visualJob ? visualJobLabel(item.visualJob, strings.visuals) : labels[item.section]} ·{' '}
+      {activityStateText(item, strings)}
     </button>
   )
 
@@ -95,6 +104,10 @@ export function CreationPage({ containerRef, mediaViewId }: AppPageProps): React
 
 /** 活动条状态文案：内部状态码按所属分区映射为用户可读词，未识别码原样显示。 */
 function activityStateText(item: CreationActivityItem, strings: ReturnType<typeof useStrings>): string {
+  if (item.visualJob) {
+    return visualJobStatus(item.visualJob, strings.visuals)
+  }
+
   if (item.section === 'actions') {
     return strings.actions.statusLabels[item.state as keyof typeof strings.actions.statusLabels] ?? item.state
   }

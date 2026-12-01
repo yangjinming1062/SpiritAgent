@@ -31,7 +31,7 @@ from features.media.review_views import (
     single_slot_review_view,
 )
 
-from .creation import opening_image_hash, opening_reference_hash, opening_requirements_hash
+from .creation import VisualCreationError, opening_image_hash, opening_requirements, opening_requirements_hash
 from .generation import (
     VisualCandidateResult,
     current_visual_candidate,
@@ -123,6 +123,17 @@ async def manually_review_visual(
         )
         if selected is None:
             raise RequestError(status_code=409, message="所选候选已变化，请刷新")
+        opening_goal_hash = None
+        if media_type == "image" and progress.candidate is None and source.kind != "scene":
+            # 人工采纳另存用户所见画面；原模型候选的要求在交接前核对。
+            if not selected.review or not selected.review.evidence:
+                raise RequestError(status_code=409, message="所选候选缺少检查依据")
+            try:
+                opening_goal_hash = opening_requirements_hash(
+                    opening_requirements(row, progress), selected.review.evidence
+                )
+            except VisualCreationError as exc:
+                raise RequestError(status_code=409, message=str(exc)) from exc
         await approve_candidate(
             user_id,
             selected,
@@ -162,13 +173,11 @@ async def manually_review_visual(
                 progress.frame_width, progress.frame_height = ImageOps.exif_transpose(image).size
             progress.pose_path = selected.path
             progress.image_confirmed = True
-            if source.kind != "scene":
+            if opening_goal_hash is not None:
                 progress.opening_review = OpeningReview(
                     image_hash=await asyncio.to_thread(opening_image_hash, selected.path),
-                    requirements_hash=opening_requirements_hash(row, progress),
-                    reference_hash=opening_reference_hash(source),
-                    evidence=selected.review.evidence,
-                    human_approval=selected.review.human_approval,
+                    requirements_hash=opening_goal_hash,
+                    report=selected.review,
                 )
             progress.review_result = selected.review
             if row.target_kind == "image":

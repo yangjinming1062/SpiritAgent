@@ -2,6 +2,7 @@ import { useStore } from '@nanostores/react'
 import type React from 'react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
+import { getAppNavigation, openCreation } from '@/app/navigation/app-navigation'
 import { useDetailFlow } from '@/app/navigation/use-detail-flow'
 import { useResolvedMediaSrc } from '@/features/media'
 import { usePanelAction } from '@/shared/hooks/use-panel-action'
@@ -53,13 +54,14 @@ import {
 } from './state'
 import { VisualCreatePanel } from './visual-create-panel'
 import { VisualDetailView } from './visual-detail-view'
-import { VisualJobRow } from './visual-job-row'
+import { VisualJobDetail, VisualJobRow } from './visual-job-row'
 import type { VisualsCopy } from './visual-labels'
-import { isPendingState, visualJobLabel } from './visual-labels'
+import { isPendingState, visualDisplayTitle, visualJobLabel } from './visual-labels'
 import { PlayBadge } from './visual-play-badge'
 import { $visualsUi, selectVisualsSection, updateStudio, updateVisualsFilters } from './visuals-state'
 
 const PAGE_SIZE = 12
+type DetailTarget = { kind: 'visual' | 'job'; id: string } | null
 
 /**
  * 影像页：库视图是页面主体（命令栏 → 状态条 → 网格 → 分页），制作与上传是专注视图，
@@ -90,25 +92,31 @@ export function VisualsPage(): React.JSX.Element {
   const [queueOpen, setQueueOpen] = useState(false)
   const { run, busy } = usePanelAction()
 
-  // 详情随组件生命周期；导航指向影像分区时才消费 visualId 直达，离开的导航不回退详情。
+  // 详情随组件生命周期；提醒定位到工作项，成品链接定位到预览。
   const {
-    detail: selectedId,
+    detail: target,
     openDetail,
     closeDetail: closeFlow,
     scrollRef
-  } = useDetailFlow<string | null>({
-    select: target =>
-      target.location.page === 'creation' && target.location.section === 'visuals'
-        ? target.focus.page === 'creation'
-          ? (target.focus.visualId ?? null)
-          : null
-        : undefined,
+  } = useDetailFlow<DetailTarget>({
+    select: ({ location, focus }) => {
+      if (location.page !== 'creation' || location.section !== 'visuals' || focus.page !== 'creation') {
+        return undefined
+      }
+
+      if (focus.visualJobId) {
+        return { kind: 'job', id: focus.visualJobId }
+      }
+
+      return focus.visualId ? { kind: 'visual', id: focus.visualId } : null
+    },
     fallback: null,
     isDetailOpen: value => value !== null
   })
 
   const authenticated = auth.kind === 'authenticated'
-  const detailVisible = selectedId !== null
+  const selectedId = target?.kind === 'visual' ? target.id : null
+  const detailVisible = target !== null
   const composerOpen = ui.studio.mode !== 'idle'
 
   useEffect(() => {
@@ -192,6 +200,12 @@ export function VisualsPage(): React.JSX.Element {
   const closeDetail = (): void => {
     clearVisualDetail()
     closeFlow()
+
+    const focus = getAppNavigation().focus
+
+    if (focus.page === 'creation' && (focus.visualJobId || focus.visualId)) {
+      void openCreation('visuals')
+    }
   }
 
   const reloadDetail = async (): Promise<void> => {
@@ -200,12 +214,13 @@ export function VisualsPage(): React.JSX.Element {
     }
   }
 
-  const jobCommand = (job: VisualJob, command: VisualJobCommand): void => {
+  const jobCommand = (job: VisualJob, command: VisualJobCommand, onChanged?: () => void): void => {
     const apply = (): Promise<void> =>
       run(
         async () => {
           await commandVisualJob(job.id, command)
-          await Promise.all([reloadDetail(), refreshVisuals()])
+          onChanged?.()
+          await reloadDetail()
         },
         { failure: t.jobCommandFailed }
       )
@@ -305,7 +320,15 @@ export function VisualsPage(): React.JSX.Element {
     updateStudio(section, { mode: mode === 'upload' ? 'upload' : 'describe' })
   }
 
-  if (detailVisible) {
+  if (target?.kind === 'job') {
+    return (
+      <SettingsContent scrollRef={scrollRef}>
+        <VisualJobDetail busy={busy} jobId={target.id} key={target.id} onBack={closeDetail} onCommand={jobCommand} />
+      </SettingsContent>
+    )
+  }
+
+  if (selectedId !== null) {
     return (
       <SettingsContent scrollRef={scrollRef}>
         <VisualDetailView
@@ -333,7 +356,7 @@ export function VisualsPage(): React.JSX.Element {
           key={`${section}:${ui.studio.mode}`}
           onDone={async visualId => {
             if (visualId) {
-              openDetail(visualId)
+              openDetail({ kind: 'visual', id: visualId })
             }
 
             await Promise.all([refreshVisuals(), refreshVisualJobs()])
@@ -496,7 +519,7 @@ export function VisualsPage(): React.JSX.Element {
                   defaultWallpaper={defaultVisualId === item.id}
                   item={item}
                   key={item.id}
-                  onSelect={() => openDetail(item.id)}
+                  onSelect={() => openDetail({ kind: 'visual', id: item.id })}
                   t={t}
                 />
               ))}
@@ -577,6 +600,7 @@ function VisualCard({
   })
 
   const analysisPending = isPendingState(item.analysis_state)
+  const title = visualDisplayTitle(item, t)
   const marks: React.JSX.Element[] = []
 
   if (current) {
@@ -597,7 +621,7 @@ function VisualCard({
 
   return (
     <button
-      aria-label={item.title}
+      aria-label={title}
       className={cn(
         'group flex flex-col gap-2 rounded-2xl border p-2.5 text-left transition',
         'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
@@ -616,14 +640,14 @@ function VisualCard({
       >
         {cover.status === 'ready' ? (
           <img
-            alt={t.coverAlt(item.title)}
+            alt={t.coverAlt(title)}
             className="h-full w-full object-contain transition duration-200 group-hover:scale-[1.02]"
             src={cover.src}
           />
         ) : null}
       </div>
       <div className="flex flex-wrap items-center gap-1">
-        <span className="min-w-0 flex-1 truncate text-xs font-semibold text-strong">{item.title}</span>
+        <span className="min-w-0 flex-1 truncate text-xs font-semibold text-strong">{title}</span>
         {marks.slice(0, 2)}
       </div>
     </button>

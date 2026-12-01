@@ -3,6 +3,17 @@
 from features.media.review_contracts import VisualReview
 
 
+def unconfirmed_video_identity(review: VisualReview | None) -> bool:
+    return bool(
+        review
+        and "identity" in review.required
+        and review.status == "complete"
+        and review.evidence
+        and review.identity
+        and review.identity.verdict == "review"
+    )
+
+
 def quality_failure_message(review: VisualReview | None) -> str | None:
     if review is None:
         return None

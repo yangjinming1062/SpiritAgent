@@ -1,6 +1,7 @@
 """媒体质量链的无凭据快照、尝试游标和候选选择。"""
 
 import hashlib
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Literal
 from uuid import UUID, uuid4
@@ -250,13 +251,16 @@ class MediaChainState(BaseModel):
             f"请在这一版中修正对应部位或让关键动作清楚可见：{correction.reason}"
         )
 
-    def correction_left_uncertain(self) -> bool:
+    def correction_left_uncertain(self, *, review_finished: Callable[[VisualReview], bool] | None = None) -> bool:
         index = self.active_index
         return (
             index is not None
             and self.is_correction_attempt(index)
             and any(
-                candidate.review and candidate.review.verdict == "review"
+                candidate.review
+                and candidate.review.verdict == "review"
+                and not candidate.review.needs_new_portrait_candidate
+                and not (review_finished and review_finished(candidate.review))
                 for candidate in self.candidates
                 if candidate.attempt < index
             )
