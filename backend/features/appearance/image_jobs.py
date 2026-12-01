@@ -4,7 +4,7 @@ import asyncio
 import json
 from dataclasses import dataclass
 
-from infrastructure.ai.selection import GenerationOrigin, ProviderSelection
+from infrastructure.ai.selection import GenerationOrigin
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.hashing import sha256_hex
@@ -22,6 +22,7 @@ from features.media.image_generation import (
 )
 
 from .models import AppearanceImageJob
+from .schemas import ImageReviseMode
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,19 @@ class AppearanceImageResult:
     path: str
     origin: GenerationOrigin
     job_id: int
+
+
+@dataclass(frozen=True)
+class AppearanceImageRevision:
+    mode: ImageReviseMode
+    origin: GenerationOrigin | None
+
+    def request_identity(self) -> dict:
+        # 沿用已登记任务的请求键，避免恢复未完成任务时重复提交。
+        return {
+            "origin": self.origin.model_dump(mode="json") if self.origin else None,
+            "mode": "current" if self.mode == "edit" else "next",
+        }
 
 
 async def generate_appearance_image(
@@ -41,7 +55,7 @@ async def generate_appearance_image(
     secondary_reference_image: str | None,
     image_edit: bool,
     prefer_transparent_background: bool,
-    selection: ProviderSelection | None,
+    revision: AppearanceImageRevision | None,
     task: AiTaskKey,
 ) -> AppearanceImageResult:
     """相同未完成输入复用原结果；调用方持账户外观锁，成功后显式交接到业务资产。"""
@@ -54,7 +68,7 @@ async def generate_appearance_image(
                 secondary_reference_image,
                 image_edit,
                 prefer_transparent_background,
-                selection.model_dump(mode="json") if selection else None,
+                revision.request_identity() if revision else None,
                 task,
             ],
             ensure_ascii=False,
@@ -119,7 +133,6 @@ async def generate_appearance_image(
             save_progress=save_progress,
             before_submit=before_submit,
             prefer_transparent_background=prefer_transparent_background,
-            selection=selection,
         )
 
     try:

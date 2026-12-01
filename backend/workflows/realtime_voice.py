@@ -17,6 +17,7 @@ from features.media.speech import stream_synthesize_speech, synthesize_speech
 from features.realtime_voice.contracts import MAX_INPUT_BYTES, SAMPLE_RATE, TurnVersion
 from features.realtime_voice.session import CallSession
 from infrastructure.ai.providers.base import ProviderCapabilityError
+from infrastructure.ai.speech_contracts import join_transcript_sentences
 from infrastructure.ai.stt_service import SpeechAudioSource, stream_transcribe_audio
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.async_io import cancel_and_wait, run_blocking, wait_for_task
@@ -218,22 +219,6 @@ class RealtimeVoicePipeline:
         current_sentence_id: int | None = None
         next_sentence_id = 0
 
-        def join_sentences(parts: list[str]) -> str:
-            result = ""
-            punctuation = "，。！？；：,.!?;:)]}»、"
-            for part in parts:
-                if not part:
-                    continue
-                if not result:
-                    result = part
-                elif result.endswith((" ", "\n")) or part[0] in punctuation:
-                    result += part
-                elif result[-1].isascii() and part[0].isascii() and (result[-1].isalnum() or part[0].isalnum()):
-                    result += " " + part
-                else:
-                    result += part
-            return result
-
         events = stream_transcribe_audio(self.actor.user_id, source)
         try:
             async for event in events:
@@ -253,7 +238,7 @@ class RealtimeVoicePipeline:
                     current_sentence_id = None
                 else:
                     current_sentence = event.text.strip()
-                latest = join_sentences(
+                latest = join_transcript_sentences(
                     [*(final_sentences[index] for index in sorted(final_sentences)), current_sentence]
                 )
                 await self.session.emit("transcript.partial", {"text": latest, "final": event.final}, version=version)
@@ -261,7 +246,7 @@ class RealtimeVoicePipeline:
             await events.aclose()
         # Interim recognition is UI feedback only. A sentence without a final
         # event must not become a user message when the stream closes.
-        return join_sentences([final_sentences[index] for index in sorted(final_sentences)])
+        return join_transcript_sentences(final_sentences[index] for index in sorted(final_sentences))
 
     async def _recognize(self, version: TurnVersion, source: SpeechAudioSource) -> None:
         try:

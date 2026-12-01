@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.appearance.identity import visual_identity_is_current
 from features.media.chain import MediaChainState
-from features.media.character_images import ImageChainState
+from features.media.character_images import ImageChainState, ReviewedImageInput
 from features.media.manual_reviews import (
     ManualAction,
     approve_candidate,
@@ -102,15 +102,19 @@ async def manually_review_visual(
             )
         else:
             if progress.image_chain_json:
-                fresh = regenerate_image_chain(ImageChainState.model_validate_json(progress.image_chain_json))
+                original = ImageChainState.model_validate_json(progress.image_chain_json)
+                target_size = None
+                if isinstance(original.inputs, ReviewedImageInput):
+                    width, height = map(int, original.inputs.size.split("x"))
+                    target_size = (width, height)
+                fresh = await regenerate_image_chain(
+                    user_id, original, target_size=target_size, nearest_resolution=source.kind == "cinematic"
+                )
                 progress.image_chain_json, progress.generation_id = fresh.model_dump_json(), fresh.generation_id
             else:
                 progress.generation_id = uuid4().hex
-            if progress.video_chain_json:
-                chain = MediaChainState.model_validate_json(progress.video_chain_json)
-                progress.video_chain_json = MediaChainState(
-                    providers=chain.configured_providers(), generation_id=progress.generation_id
-                ).model_dump_json()
+            progress.video_chain_json = None
+            progress.motion_prompt, progress.motion_replan_count = "", 0
             progress.pose_path, progress.opening_review, progress.candidate = "", None, None
             progress.image_confirmed = False
             progress.review_result, progress.identity_evidence, progress.video_evidence = None, None, None

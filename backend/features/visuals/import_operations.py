@@ -103,7 +103,7 @@ def extraction_command(
             return "retry"
         if chain.inputs is not None and chain.best() is not None:
             return "retry"
-        if chain.stop_reason or (not chain.remaining_slots and chain.next_index >= len(chain.providers)):
+        if chain.stop_reason or (not chain.remaining_slots and chain.next_index >= chain.attempt_count):
             return "regenerate"
         return "retry"
     if component.status == "failed":

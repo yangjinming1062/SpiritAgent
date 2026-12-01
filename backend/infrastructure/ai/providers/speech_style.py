@@ -43,6 +43,11 @@ _MINIMAX_EMOTIONS = {
     "surprised": "惊讶",
     "calm": "中性",
 }
+_SPEECH_PERFORMANCE_MODELS = {"mimo": MiMoSpeechStyle, "minimax": MiniMaxSpeechStyle}
+
+
+def supports_speech_performance(provider: str) -> bool:
+    return provider in _SPEECH_PERFORMANCE_MODELS
 
 
 def _choices(mapping: dict[str, str]) -> str:
@@ -152,7 +157,7 @@ def speech_style_guidance(provider: str, model: str, *, language: str) -> str:
 
 def speech_performance_schema(provider: str, model: str) -> dict:
     """从演绎校验模型生成本轮输入结构，供应商绑定由服务端完成。"""
-    style_model = {"mimo": MiMoSpeechStyle, "minimax": MiniMaxSpeechStyle}[provider]
+    style_model = _SPEECH_PERFORMANCE_MODELS[provider]
     schema = style_model.model_json_schema()
     for field in ("provider", "model"):
         schema["properties"].pop(field)

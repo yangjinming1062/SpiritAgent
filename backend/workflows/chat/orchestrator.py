@@ -29,7 +29,6 @@ from features.scenes.turn_state import SceneTurnState
 from infrastructure.ai.decision import decision_enabled
 from infrastructure.ai.error_classifier import LLMRuntimeError
 from infrastructure.ai.llm_client import MissingLlmConfigError
-from infrastructure.ai.selection import ProviderSelection
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.ai.usage import LlmUsageAccumulator
 from infrastructure.assets.asset_store import dated_asset_directory
@@ -333,7 +332,6 @@ async def _prepare_turn(
                 recalled_memories=recalled_memories,
                 life_context_query=setup.related_context_query,
                 companion_proactive_turn=ephemeral,
-                prefer_streaming_voice=reply_delivery is not None,
                 excluded_tool_names=excluded_tool_names,
                 history=setup.history,
             )
@@ -765,9 +763,6 @@ async def run_chat_turn(
                 allow_silence=allow_silence,
                 allow_deferral=allow_deferral,
                 pace_bubbles=visible_turn and setup.replacement is None,
-                selection=ProviderSelection(origin=setup.replacement.generation_origin, mode="next")
-                if setup.replacement
-                else None,
                 transcripts=audio_transcripts,
                 usage=turn_usage,
             )
@@ -825,6 +820,7 @@ async def run_chat_turn(
                     cache_usage=turn_usage.summary(),
                     persist=not ephemeral,
                     track_task=track_task,
+                    audio_transcripts=audio_transcripts,
                     replace_reply_message_id=replace_reply_message_id,
                     submission_request_id=submission_request_id,
                     submitted_message_id=setup.user_message_id,

@@ -322,7 +322,7 @@ async def video_output_options(
     reference_count: int,
     preferred_resolutions: tuple[str, ...],
 ) -> dict[int, str]:
-    """按可交付原生规格，为每个时长选择第一档可用分辨率。"""
+    """为每个时长保留首个可用模型支持的请求档位，由各模型映射到原生档。"""
     chain = await resolve_provider_chain(db, user_id, "video_gen", task=task)
     providers = [build_provider(config, VideoGenProvider) for config in chain]
     return {
@@ -331,11 +331,10 @@ async def video_output_options(
         if (
             resolution := next(
                 (
-                    native
-                    for preferred in preferred_resolutions
+                    preferred
                     for provider in providers
+                    for preferred in preferred_resolutions
                     if _supports_video_output(provider, duration, preferred, reference_count)
-                    and (native := provider.native_resolution(preferred))
                 ),
                 None,
             )
@@ -906,7 +905,7 @@ async def _evaluate_stored_video(job_id: int) -> str:
         elif (
             entry.review.status == "complete"
             and entry.review.model_verdict != "pass"
-            and (repair_planned or state.next_index < len(state.providers))
+            and (repair_planned or state.next_index < state.attempt_count)
             and not state.receive_only
         ):
             current.state, current.stage = "queued", "retry_pending"
@@ -1022,11 +1021,11 @@ async def _submit_next_video(job_id: int, user_id: int) -> bool:
             params = _VideoJobParams.model_validate(row.params_json)
             owner = _queue_owner(row, state)
             prompt = row.prompt
-        if state.stop_reason or state.next_index >= len(state.providers):
+        if state.stop_reason or state.next_index >= state.attempt_count:
             await _fail_or_keep_best(job_id, state.stop_reason or "provider_unavailable")
             return False
         index = state.next_index
-        frozen = state.providers[index]
+        frozen = state.provider_for_attempt(index)
         request_id = await find_video_attempt(owner, index, frozen)
         config = await resolve_frozen_media_provider(user_id, "video_gen", frozen) if request_id is None else None
         planned_detail = config is not None and await freeze_face_refinement(state, index, config)
@@ -1284,8 +1283,8 @@ async def _poll_and_finalize_locked(job_id: int, *, reattach: int = 0) -> None:
                 latest = await db.get(VideoGenJob, job_id)
             if latest is not None and latest.state == "queued" and not _abandoned(latest):
                 latest_state = MediaChainState.model_validate(latest.checkpoint or {})
-                if (index := latest_state.next_index) < len(latest_state.providers) and await find_video_attempt(
-                    _queue_owner(latest, latest_state), index, latest_state.providers[index]
+                if (index := latest_state.next_index) < latest_state.attempt_count and await find_video_attempt(
+                    _queue_owner(latest, latest_state), index, latest_state.provider_for_attempt(index)
                 ):
                     logger.warning("registered video attempt awaits reattachment", extra={"job_id": job_id})
                     if reattach < 3:

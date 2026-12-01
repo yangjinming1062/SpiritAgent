@@ -3,7 +3,12 @@ from collections.abc import Awaitable, Callable, Sequence
 from functools import partial
 
 from infrastructure.ai.call_context import ai_call_context
-from infrastructure.ai.error_classifier import FailoverReason, LlmCallBlockedError, classify_api_error
+from infrastructure.ai.error_classifier import (
+    FailoverReason,
+    LlmCallBlockedError,
+    ProviderInputUnavailableError,
+    classify_api_error,
+)
 from infrastructure.ai.llm_client import MissingLlmConfigError, build_provider
 from infrastructure.ai.llm_debug import log_event, new_call_id
 from infrastructure.ai.models import ModelModality
@@ -23,44 +28,31 @@ async def execute_media_with_fallback[T](
     user_id: int | None,
     stream_started: Callable[[], bool] | None = None,
 ) -> T:
-    """原生音频优先；回调获知是否还有后续尝试，正文交付后不再切换。"""
+    """依配置顺序尝试，按模型能力装配原生音频或转写。"""
+    has_audio = ModelModality.audio in required_modalities
     text_requirements = required_modalities - {ModelModality.audio}
-    native = [config for config in chain if required_modalities <= effective_input_modalities(config)]
-    text = [config for config in chain if text_requirements <= effective_input_modalities(config)]
-    if ModelModality.audio not in required_modalities:
-        return await _execute_with_fallback(
-            native,
-            ChatProvider,
-            lambda provider, has_next: call_fn(provider, False, has_next),
-            user_id=user_id,
-            stream_started=stream_started,
-            prefer_content_policy_error=False,
-        )
-    if not chain:
-        raise MissingLlmConfigError("未配置可用模型")
-    if native:
+    compatible = [config for config in chain if text_requirements <= effective_input_modalities(config)]
+    transcript_unavailable = False
+
+    def uses_native_audio(config: ProviderConfig) -> bool:
+        return has_audio and ModelModality.audio in effective_input_modalities(config)
+
+    async def call(provider: ChatProvider, has_next: bool) -> T:
+        nonlocal transcript_unavailable
         try:
-            return await _execute_with_fallback(
-                native,
-                ChatProvider,
-                lambda provider, has_next: call_fn(provider, True, has_next),
-                user_id=user_id,
-                stream_started=stream_started,
-                has_later_attempts=bool(text),
-                prefer_content_policy_error=False,
-            )
-        except LlmCallBlockedError:
+            return await call_fn(provider, uses_native_audio(provider.config), has_next)
+        except ProviderInputUnavailableError:
+            transcript_unavailable = True
             raise
-        except Exception as exc:
-            if not classify_api_error(exc).should_fallback or (stream_started is not None and stream_started()):
-                raise
+
     return await _execute_with_fallback(
-        text,
+        compatible,
         ChatProvider,
-        lambda provider, has_next: call_fn(provider, False, has_next),
+        call,
         user_id=user_id,
         stream_started=stream_started,
         prefer_content_policy_error=False,
+        can_attempt=lambda config: not transcript_unavailable or uses_native_audio(config),
     )
 
 
@@ -90,9 +82,9 @@ async def _execute_with_fallback[P: BaseProvider, T](
     *,
     user_id: int | None,
     stream_started: Callable[[], bool] | None,
-    has_later_attempts: bool = False,
     prefer_content_policy_error: bool = True,
     stop_on_content_policy: bool = False,
+    can_attempt: Callable[[ProviderConfig], bool] | None = None,
 ) -> T:
     """按链调用；结果未知、成品下载失败或流已开始后停止。独立生成默认优先保留内容策略拦截供提示词清洗，聊天按末项实际错误收尾。"""
     if not chain:
@@ -102,7 +94,15 @@ async def _execute_with_fallback[P: BaseProvider, T](
     chain_call_id = new_call_id()
     chain_started = time.monotonic()
     chain_size = len(chain)
-    for idx, config in enumerate(chain):
+
+    def next_attempt(start: int) -> int:
+        if can_attempt is None:
+            return start
+        return next((index for index in range(start, chain_size) if can_attempt(chain[index])), chain_size)
+
+    idx = next_attempt(0)
+    while idx < chain_size:
+        config = chain[idx]
         service = config.service_type.value
         log = partial(
             log_event,
@@ -122,12 +122,13 @@ async def _execute_with_fallback[P: BaseProvider, T](
         started = time.monotonic()
         try:
             with ai_call_context(config.task):
-                result = await call_fn(provider, idx + 1 < chain_size or has_later_attempts)
+                result = await call_fn(provider, next_attempt(idx + 1) < chain_size)
         except LlmCallBlockedError:
             raise
         except Exception as exc:
+            input_unavailable = isinstance(exc, ProviderInputUnavailableError)
             classified = classify_api_error(exc)
-            if classified.reason == FailoverReason.result_download_failed:
+            if not input_unavailable and classified.reason == FailoverReason.result_download_failed:
                 log_paid_call(
                     config.provider_name,
                     service,
@@ -143,17 +144,21 @@ async def _execute_with_fallback[P: BaseProvider, T](
                 reason=classified.reason.value,
                 status_code=classified.status_code,
                 error_message=classified.message,
+                failure_stage="input" if input_unavailable else "provider",
             )
-            next_config = chain[idx + 1] if idx + 1 < chain_size else None
+            next_index = next_attempt(idx + 1)
             started_streaming = stream_started is not None and stream_started()
             can_fallback = (
-                classified.should_fallback
+                (input_unavailable or classified.should_fallback)
                 and not started_streaming
                 and not (stop_on_content_policy and classified.reason == FailoverReason.content_policy_blocked)
             )
-            if next_config is not None and can_fallback:
+            if next_index < chain_size and can_fallback:
+                next_config = chain[next_index]
                 logger.warning(
-                    "provider failed; falling back",
+                    "provider input unavailable; falling back"
+                    if input_unavailable
+                    else "provider failed; falling back",
                     extra={
                         "service": service,
                         "failed_provider": config.provider_name,
@@ -166,6 +171,7 @@ async def _execute_with_fallback[P: BaseProvider, T](
                     },
                 )
                 log_failure(phase="chain_fallback", next_provider=next_config.provider_name)
+                idx = next_index
                 continue
             log_failure(phase="chain_result", total_chain_latency_ms=int((time.monotonic() - chain_started) * 1000))
             if content_policy_error is not None and can_fallback:

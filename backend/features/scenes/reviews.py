@@ -70,7 +70,7 @@ async def manually_review_scene(
     else:
         if not chain.optional_candidates():
             raise RequestError(status_code=409, message="这次环境制作没有可选候选")
-        chain = regenerate_image_chain(chain)
+        chain = await regenerate_image_chain(user_id, chain)
     frozen = scene_generation_state(job)
     frozen.image_chain = chain
     if request.action == "regenerate":

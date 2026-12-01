@@ -6,7 +6,6 @@ from uuid import uuid4
 
 from infrastructure.ai.decision import DecisionOption, choose_decision, decision_enabled
 from infrastructure.ai.prompt_engineer import vision_chat
-from infrastructure.ai.selection import GenerationOrigin, ProviderSelection
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.assets import asset_store
 from infrastructure.assets.asset_store import build_data_uri, validate_image_bytes
@@ -288,12 +287,6 @@ async def regenerate_scene(user_id: int, scene_id: int) -> CompanionScene:
                 regeneration = SceneGenerationState(
                     prompt=build_scene_prompt(notes=row.description),
                     target_size=SCENE_IMAGE_SIZE,
-                    selection=ProviderSelection(
-                        origin=GenerationOrigin.model_validate(row.generation_origin_json)
-                        if row.generation_origin_json
-                        else None,
-                        mode="next",
-                    ),
                 )
                 row.replacement_job = SceneJob(
                     user_id=user_id, scene=row, purpose="replace", token=regeneration_task_id
@@ -578,7 +571,6 @@ async def _generate_wallpaper(
     *,
     reference_image: str | None = None,
     scene_id: int,
-    selection: ProviderSelection | None = None,
 ) -> WallpaperAsset:
     paths = await generate_scene_images(
         prompt,
@@ -592,7 +584,6 @@ async def _generate_wallpaper(
         store_attempts=SETTINGS.scene_store_max_attempts,
         max_image_bytes=SCENE_DOWNLOAD_MAX_BYTES,
         before_submit=lambda: _scene_paid_boundary(user_id),
-        selection=selection,
     )
     best = state.best()
     if best is None:
@@ -714,7 +705,6 @@ async def _run_scene_regeneration(user_id: int, scene_id: int, task_id: str) -> 
                 frozen.image_chain,
                 save_progress,
                 scene_id=scene_id,
-                selection=frozen.selection,
             )
             frozen.wallpaper_path, frozen.source_size = wallpaper.path, wallpaper.source_size
             await save_progress(frozen.image_chain)

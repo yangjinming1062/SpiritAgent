@@ -165,6 +165,7 @@ async def _persist_assistant_no_tool_turn(
     cache_usage: CacheUsageSummary,
     persist: bool,
     track_task: TrackTask | None,
+    audio_transcripts: dict[str, str | Exception] | None = None,
     replace_reply_message_id: int | None = None,
     submission_request_id: str | None = None,
     submitted_message_id: int | None = None,
@@ -175,6 +176,8 @@ async def _persist_assistant_no_tool_turn(
     call_record_id: int | None = None,
 ) -> None:
     """保存终端答复与媒体，交付气泡，并调度回合后任务。陪伴用户会话使用结构化回复，与文本回复的媒体附件互斥。"""
+    if audio_transcripts is None:
+        audio_transcripts = {}
     if result.decision is not None:
         if persist and submission_request_id is not None and submitted_message_id is not None:
             async with SESSION_LOCAL() as db:
@@ -190,7 +193,7 @@ async def _persist_assistant_no_tool_turn(
                     ),
                     track_task,
                     session_id=str(conv.id),
-                    transcripts={},
+                    transcripts=audio_transcripts,
                 )
         await emitter.send_json(
             {
@@ -250,6 +253,7 @@ async def _persist_assistant_no_tool_turn(
                     cache_usage=cache_usage,
                     persist=persist,
                     track_task=track_task,
+                    audio_transcripts=audio_transcripts,
                     submission_request_id=submission_request_id,
                     media_turn=media_turn,
                     on_reply_persisted=lambda: reply_delivery.mark_persisted(indices),
@@ -348,7 +352,6 @@ async def _persist_assistant_no_tool_turn(
         if reply is not None
         else None
     )
-    audio_transcripts: dict[str, str | Exception] = {}
     # 首条用户消息只有附件时文字为空串，转写按需准备后仍可生成标题。
     if (
         persist

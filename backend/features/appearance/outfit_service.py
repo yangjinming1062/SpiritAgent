@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from infrastructure.ai.prompt_engineer import chat
-from infrastructure.ai.selection import GenerationOrigin, ProviderSelection
+from infrastructure.ai.selection import GenerationOrigin
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.assets.asset_store import (
     build_data_uri,
@@ -241,7 +241,6 @@ async def _generate_outfit_fullbody(
     identity: VisualIdentitySnapshot,
     outfit_id: int,
     image_edit: bool = False,
-    selection: ProviderSelection | None = None,
     image_state: ImageChainState | None = None,
     design_description: str | None = None,
     expected_url: str | None = None,
@@ -305,7 +304,6 @@ async def _generate_outfit_fullbody(
             prefer_transparent_background=True,
             task=AiTaskKey.outfit,
             state=state,
-            selection=selection,
             save_progress=save_progress,
         )
         return paths, state.selected_origin()
@@ -605,7 +603,6 @@ async def regenerate_outfit_draft(
         image_edit=mode == "edit",
         design_description=source.description,
         expected_url=original_url,
-        selection=ProviderSelection(origin=source.generation_origin, mode="current" if mode == "edit" else "next"),
     )
 
     async with _draft_swap(db, user_id, new_url=draft_url), get_avatar_job_lock(user_id):

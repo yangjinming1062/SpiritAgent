@@ -228,7 +228,7 @@ async def manually_review_outfit(
     if request.action == "regenerate":
         if not chain.optional_candidates():
             raise RequestError(status_code=409, message="这次造型制作没有可选候选")
-        fresh = regenerate_image_chain(chain)
+        fresh = await regenerate_image_chain(user_id, chain)
         row.checkpoint = {key: value for key, value in row.checkpoint.items() if key != "failure_code"}
         row.checkpoint = {**row.checkpoint, "image_chain": fresh.model_dump(mode="json"), "permission_wait": False}
         row.not_before = None

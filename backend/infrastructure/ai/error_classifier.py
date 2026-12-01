@@ -60,6 +60,10 @@ class LLMRuntimeError(Exception):
         super().__init__(classified.message or classified.reason.value)
 
 
+class ProviderInputUnavailableError(LLMRuntimeError):
+    """输入准备失败，依赖该输入的模型请求尚未发送。"""
+
+
 class LlmCallBlockedError(RuntimeError):
     """业务守卫阻止新模型调用；不按供应商故障回退或降级。"""
 
@@ -440,6 +444,57 @@ def classify_api_error(
         # 消息会进入对外错误与日志，供应商响应体同样可能回显密钥
         message=redact_sensitive_text(_body_message(body) or str(error) or "")[:2000],
     )
+
+
+_AUDIO_INPUT = re.compile(r"\b(?:input_audio|audio_url|audio|wav|pcm)\b|音频|录音", re.IGNORECASE)
+_AUDIO_REJECTION = re.compile(
+    r"\b(?:invalid|unsupported|not supported|not support|not accept|too long|too large|exceed\w*)\b"
+    r"|不支持|不接受|超过|超出|过长|过大|无效",
+    re.IGNORECASE,
+)
+_AUDIO_REJECTION_CODES = {
+    "audio_too_long",
+    "audio_too_large",
+    "audio_duration_exceeded",
+    "invalid_audio",
+    "invalid_audio_format",
+    "unsupported_audio",
+    "unsupported_audio_format",
+}
+
+
+def is_native_audio_rejection(error: Exception) -> bool:
+    """只识别明确指向原生音频输入的请求拒绝，供同一模型改用转写。"""
+    classified = classify_api_error(error)
+    if classified.status_code not in {None, 400, 413, 415, 422} or classified.reason not in {
+        FailoverReason.format_error,
+        FailoverReason.payload_too_large,
+        FailoverReason.context_overflow,
+        FailoverReason.model_not_found,
+        FailoverReason.unknown,
+    }:
+        return False
+
+    current: BaseException = error
+    for _ in range(_CAUSE_CHAIN_MAX_DEPTH):
+        body = _extract_error_body(current)
+        detail = body.get("error")
+        fields = detail if isinstance(detail, dict) else body
+        parameter = getattr(current, "param", None) or fields.get("param")
+        message = _body_message(body) or str(current)
+        if _extract_error_code(current, body).lower() in _AUDIO_REJECTION_CODES:
+            return True
+        if (
+            classified.status_code is not None
+            and _AUDIO_REJECTION.search(message)
+            and (_AUDIO_INPUT.search(message) or (isinstance(parameter, str) and _AUDIO_INPUT.search(parameter)))
+        ):
+            return True
+        cause = current.__cause__ or current.__context__
+        if cause is None or cause is current:
+            break
+        current = cause
+    return False
 
 
 def _classify(error: BaseException, s: _Signals, body: dict) -> FailoverReason:

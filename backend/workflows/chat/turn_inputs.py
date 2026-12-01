@@ -280,7 +280,6 @@ async def build_turn_inputs(
     recalled_memories: list[MemoryRecallResult] | None = None,
     life_context_query: str | None = None,
     companion_proactive_turn: bool = False,
-    prefer_streaming_voice: bool = False,
     excluded_tool_names: frozenset[str] = frozenset(),
     history: list[MessageSnapshot] | None = None,
 ) -> TurnInputs:
@@ -416,7 +415,6 @@ async def build_turn_inputs(
             user_id,
             selected_voice if isinstance(selected_voice, str) else "",
             session_lang,
-            prefer_streaming=prefer_streaming_voice,
         )
 
     return TurnInputs(

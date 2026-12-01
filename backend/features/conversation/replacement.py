@@ -3,7 +3,6 @@
 from dataclasses import dataclass
 from typing import Literal, overload
 
-from infrastructure.ai.selection import GenerationOrigin
 from sqlalchemy import func, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.selectable import ScalarSelect
@@ -24,14 +23,6 @@ class ReplyReplacement:
     source_message_id: int
     text: str
     previous: MessageSnapshot
-
-    @property
-    def generation_origin(self) -> GenerationOrigin | None:
-        return (
-            GenerationOrigin.model_validate(self.previous.generation_origin_json)
-            if self.previous.generation_origin_json
-            else None
-        )
 
 
 @overload

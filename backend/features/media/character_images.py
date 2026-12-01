@@ -12,7 +12,7 @@ from infrastructure.ai.providers._reference import resolve_reference_bytes
 from infrastructure.ai.providers._size_aspect import ASPECT_RATIOS, SIZE_TO_ASPECT
 from infrastructure.ai.providers.base import ProviderConfig, ServiceType
 from infrastructure.ai.providers.registry import resolve
-from infrastructure.ai.selection import GenerationOrigin, ProviderSelection
+from infrastructure.ai.selection import GenerationOrigin
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.assets import asset_store
 from infrastructure.assets.asset_store import build_data_uri
@@ -21,7 +21,7 @@ from infrastructure.assets.paths import parse_companion_asset_path
 from infrastructure.constants import REMOTE_ASSET_DOWNLOAD_MAX_BYTES
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.logger import get_logger
-from infrastructure.media_geometry import MAX_DESKTOP_CROP_FRACTION, can_crop_to_aspect, resolution_fit_key
+from infrastructure.media_geometry import MAX_DESKTOP_CROP_FRACTION, can_crop_to_aspect
 from infrastructure.network import download_capped
 from infrastructure.video_processing.ffmpeg import VideoProcessError
 from infrastructure.video_processing.image import prepare_rgb_frame, prepare_transparent_image
@@ -147,14 +147,14 @@ class ImageChainState(MediaChainState):
             or not inputs.secondary_reference_image
             or inputs.image_edit
             or not self.needs_pose_correction(index, slot)
-            or self.providers[index].provider != "local"
+            or self.provider_for_attempt(index).provider != "local"
         ):
             return False, None
         if (
             (inputs.pose_goal or self.local_correction.instructions.get(slot))
             and inputs.identity_reference_mode == "portrait_and_outfit"
             and not inputs.prefer_transparent_background
-            and self.providers[index].background != "transparent"
+            and self.provider_for_attempt(index).background != "transparent"
         ):
             return True, self.generation_prompt(index, inputs.pose_goal or inputs.delivery_goal, slot=slot)
         return True, None
@@ -203,9 +203,9 @@ class ImageChainState(MediaChainState):
 
     def selected_origin(self, slot: int = 0) -> GenerationOrigin | None:
         candidate = self.best(slot)
-        if candidate is None or not 0 <= candidate.attempt < len(self.providers):
+        if candidate is None or not 0 <= candidate.attempt < self.attempt_count:
             return None
-        return self.providers[candidate.attempt].generation_origin(ServiceType.image_gen)
+        return self.provider_for_attempt(candidate.attempt).generation_origin(ServiceType.image_gen)
 
     def best(self, slot: int = 0) -> MediaCandidate | None:
         if slot in self.selections and self.daily_goal:
@@ -234,11 +234,11 @@ class ImageChainState(MediaChainState):
         ):
             return False
         if isinstance(self.inputs, SceneImageInput) or not self.requires_review():
-            return not self.stop_reason and self.next_index < len(self.providers) and self.best(slot) is None
+            return not self.stop_reason and self.next_index < self.attempt_count and self.best(slot) is None
         if self._goal_enabled():
             return (
                 not self.stop_reason
-                and self.next_index < len(self.providers)
+                and self.next_index < self.attempt_count
                 and not self._passes_review(self.best(slot))
             )
         return super().needs_next(slot)
@@ -522,6 +522,84 @@ def _image_state_for_directory(state: ImageChainState | None, storage_directory:
     return state
 
 
+async def plan_image_providers(
+    user_id: int,
+    inputs: ReviewedImageInput | SceneImageInput,
+    *,
+    task: AiTaskKey,
+    target_size: tuple[int, int] | None = None,
+    nearest_resolution: bool = False,
+) -> list[tuple[ProviderConfig, FrozenMediaProvider]]:
+    """按配置顺序为可用模型各自选画布。"""
+    reviewed = inputs if isinstance(inputs, ReviewedImageInput) else None
+    if isinstance(inputs, SceneImageInput):
+        target_size = (inputs.target_width, inputs.target_height)
+    if nearest_resolution and target_size is None:
+        raise ValueError("最接近分辨率的图片规划需要目标宽高")
+    async with SESSION_LOCAL() as db:
+        plan = await resolve_image_gen_chain(
+            db,
+            user_id,
+            task=task,
+            has_reference=bool(inputs.reference_image),
+            image_edit=bool(reviewed and reviewed.image_edit),
+            multiple_references=bool(
+                reviewed and (reviewed.secondary_reference_image or reviewed.environment_reference_image)
+            ),
+            environment_reference=reviewed is None or bool(reviewed.environment_reference_image),
+            prompt_chars=len(inputs.prompt),
+        )
+    if plan.error or not plan.providers:
+        raise ImageGenerationError(plan.error or "图片生成服务未配置")
+
+    local_edit_canvas: ImageCanvas | None = None
+    providers: list[tuple[ProviderConfig, FrozenMediaProvider]] = []
+    for config in plan.providers:
+        provider = FrozenMediaProvider.from_config(config)
+        provider_cls = resolve(ServiceType.image_gen, provider.provider)
+        provider.max_images_per_request = provider_cls.max_images_per_request
+        if reviewed and reviewed.prefer_transparent_background and provider_cls.supports_transparent_background:
+            provider.background = "transparent"
+        if target_size is not None:
+            width, height = target_size
+            try:
+                if nearest_resolution and reviewed and reviewed.image_edit and config.provider_name == "local":
+                    if local_edit_canvas is None:
+                        data, _mime = await image_asset_bytes(
+                            reviewed.reference_image, max_bytes=inputs.max_image_bytes
+                        )
+                        local_edit_canvas = await asyncio.to_thread(_reference_image_canvas, data)
+                    canvas = local_edit_canvas
+                else:
+                    canvas = select_image_canvas(config, width, height, nearest=nearest_resolution)
+            except ValueError:
+                if nearest_resolution:
+                    continue
+                raise
+            if reviewed is not None:
+                if "x" in canvas.size.lower():
+                    native_width, native_height = (int(value) for value in canvas.size.lower().split("x"))
+                    can_fit = can_crop_to_aspect(native_width, native_height, width, height)
+                else:
+                    native_aspect = _expected_aspect_ratio(canvas.aspect_ratio or canvas.size)
+                    target_aspect = width / height
+                    can_fit = (
+                        native_aspect is not None
+                        and 1 - min(native_aspect / target_aspect, target_aspect / native_aspect)
+                        <= MAX_DESKTOP_CROP_FRACTION + 1e-9
+                    )
+                if not can_fit:
+                    continue
+            provider.image_size = canvas.size
+            provider.image_aspect_ratio = canvas.aspect_ratio
+            provider.image_resolution = canvas.resolution
+            provider.image_exact_size = canvas.exact_size
+        providers.append((config, provider))
+    if not providers:
+        raise ImageGenerationError("当前图片生成供应商没有可在少量裁边后适配目标的原生画幅")
+    return providers
+
+
 async def generate_reviewed_images(
     prompt: str,
     *,
@@ -555,7 +633,6 @@ async def generate_reviewed_images(
     max_image_bytes: int = REMOTE_ASSET_DOWNLOAD_MAX_BYTES,
     size_enforced: bool = False,
     prefer_transparent_background: bool = False,
-    selection: ProviderSelection | None = None,
     nearest_resolution: bool = False,
 ) -> list[str]:
     """返回已保存的用户资产；恢复只消费冻结输入、已知结果和未提交的链尾。"""
@@ -564,10 +641,11 @@ async def generate_reviewed_images(
     if state.inputs is None:
         if (target_width is None) != (target_height is None):
             raise ValueError("图片画布须同时提供目标宽高")
-        if target_width is not None and target_height is not None and min(target_width, target_height) <= 0:
-            raise ValueError("图片目标尺寸必须为正整数")
-        if nearest_resolution and (target_width is None or target_height is None):
-            raise ValueError("最接近分辨率的图片规划需要目标宽高")
+        target_size = None
+        if target_width is not None and target_height is not None:
+            if min(target_width, target_height) <= 0:
+                raise ValueError("图片目标尺寸必须为正整数")
+            target_size = (target_width, target_height)
         if image_edit and (
             environment_reference_image
             or (secondary_reference_image and secondary_reference_image != portrait_reference)
@@ -604,74 +682,16 @@ async def generate_reviewed_images(
             size_enforced=size_enforced,
             prefer_transparent_background=prefer_transparent_background,
         )
-        async with SESSION_LOCAL() as db:
-            plan = await resolve_image_gen_chain(
-                db,
-                user_id,
-                task=task,
-                has_reference=bool(reference_image),
-                image_edit=image_edit,
-                multiple_references=bool(secondary_reference_image or environment_reference_image),
-                environment_reference=bool(environment_reference_image),
-                prompt_chars=len(prompt),
-                selection=selection,
-            )
-        chain, error = plan.providers, plan.error
-        if error or not chain:
-            raise ImageGenerationError(error or "图片生成服务未配置")
-        rank_by_resolution = nearest_resolution and not plan.preserve_order
-        local_edit_canvas: ImageCanvas | None = None
-        planned: list[tuple[ProviderConfig, FrozenMediaProvider, tuple[float, int, float]]] = []
-        for config in chain:
-            provider = FrozenMediaProvider.from_config(config)
-            provider_cls = resolve(ServiceType.image_gen, provider.provider)
-            provider.max_images_per_request = provider_cls.max_images_per_request
-            if prefer_transparent_background and provider_cls.supports_transparent_background:
-                provider.background = "transparent"
-            fit_key = (0.0, 0, 0.0)
-            if target_width is not None and target_height is not None:
-                try:
-                    if nearest_resolution and image_edit and config.provider_name == "local":
-                        if local_edit_canvas is None:
-                            reference_data, _mime = await image_asset_bytes(reference_image, max_bytes=max_image_bytes)
-                            local_edit_canvas = await asyncio.to_thread(_reference_image_canvas, reference_data)
-                        canvas = local_edit_canvas
-                    else:
-                        canvas = select_image_canvas(config, target_width, target_height, nearest=nearest_resolution)
-                except ValueError:
-                    if nearest_resolution:
-                        continue
-                    raise
-                if "x" in canvas.size.lower():
-                    native_width, native_height = (int(value) for value in canvas.size.lower().split("x"))
-                    can_fit = can_crop_to_aspect(native_width, native_height, target_width, target_height)
-                else:
-                    native_aspect = _expected_aspect_ratio(canvas.aspect_ratio or canvas.size)
-                    target_aspect = target_width / target_height
-                    can_fit = (
-                        native_aspect is not None
-                        and 1 - min(native_aspect / target_aspect, target_aspect / native_aspect)
-                        <= MAX_DESKTOP_CROP_FRACTION + 1e-9
-                    )
-                if not can_fit:
-                    continue
-                if nearest_resolution:
-                    if canvas.native_width is None or canvas.native_height is None:
-                        raise ValueError("图片档位缺少原生尺寸规格")
-                    fit_key = resolution_fit_key(canvas.native_width, canvas.native_height, target_width, target_height)
-                provider.image_size = canvas.size
-                provider.image_aspect_ratio = canvas.aspect_ratio
-                provider.image_resolution = canvas.resolution
-                provider.image_exact_size = canvas.exact_size
-            planned.append((config, provider, fit_key))
-        if not planned:
-            raise ImageGenerationError("当前图片生成供应商没有可在少量裁边后适配目标的原生画幅")
-        if rank_by_resolution:
-            planned.sort(key=lambda item: item[2])
-        chain = [config for config, _provider, _key in planned]
+        planned = await plan_image_providers(
+            user_id,
+            inputs,
+            task=task,
+            target_size=target_size,
+            nearest_resolution=nearest_resolution,
+        )
         state.inputs = inputs
-        state.providers = [provider for _config, provider, _key in planned]
-        configs = dict(enumerate(chain))
+        state.providers = [provider for _config, provider in planned]
+        configs = {index: config for index, (config, _provider) in enumerate(planned)}
         await _freeze_input_references(
             state.inputs, user_id=user_id, generation_id=state.generation_id, storage_directory=storage_directory
         )
@@ -704,7 +724,6 @@ async def generate_scene_images(
     store_attempts: int = 3,
     before_submit: Callable[[], Awaitable[None]] | None = None,
     max_image_bytes: int = REMOTE_ASSET_DOWNLOAD_MAX_BYTES,
-    selection: ProviderSelection | None = None,
     task: AiTaskKey = AiTaskKey.scene,
 ) -> list[str]:
     """返回通过伙伴重复出镜检查的原始用户资产；画布和每家尝试随任务冻结。"""
@@ -720,33 +739,10 @@ async def generate_scene_images(
             reference_image=reference_image,
             max_image_bytes=max_image_bytes,
         )
-        async with SESSION_LOCAL() as db:
-            resolved = await resolve_image_gen_chain(
-                db,
-                user_id,
-                task=task,
-                has_reference=bool(reference_image),
-                prompt_chars=len(prompt),
-                environment_reference=True,
-                selection=selection,
-            )
-        chain, error = resolved.providers, resolved.error
-        if error or not chain:
-            raise ImageGenerationError(error or "图片生成服务未配置")
-        providers = []
-        for config in chain:
-            provider = FrozenMediaProvider.from_config(config)
-            provider.max_images_per_request = resolve(
-                ServiceType.image_gen, config.provider_name
-            ).max_images_per_request
-            canvas = select_image_canvas(config, target_width, target_height)
-            provider.image_size = canvas.size
-            provider.image_aspect_ratio = canvas.aspect_ratio
-            provider.image_resolution = canvas.resolution
-            provider.image_exact_size = canvas.exact_size
-            providers.append(provider)
-        state.inputs, state.providers = inputs, providers
-        configs = dict(enumerate(chain))
+        planned = await plan_image_providers(user_id, inputs, task=task)
+        state.inputs = inputs
+        state.providers = [provider for _config, provider in planned]
+        configs = {index: config for index, (config, _provider) in enumerate(planned)}
         await _freeze_input_references(
             state.inputs, user_id=user_id, generation_id=state.generation_id, storage_directory=storage_directory
         )
@@ -871,9 +867,9 @@ async def _run_image_chain(
                 # 供应商地址先落库；转存失败后可续下载，不再生成。
                 while state.pending_urls:
                     index = state.active_index
-                    if index is None or not 0 <= index < len(state.providers):
+                    if index is None or not 0 <= index < state.attempt_count:
                         raise ImageGenerationError("图片结果缺少原尝试的冻结供应商")
-                    provider = state.providers[index]
+                    provider = state.provider_for_attempt(index)
                     path = None
                     for attempt in range(max(1, store_attempts)):
                         try:
@@ -1174,9 +1170,8 @@ async def _run_image_chain(
                 return await _complete_images(
                     state, save_progress, user_id=user_id, task=task, before_submit=before_submit
                 )
-            config = configs.get(index) or await resolve_frozen_media_provider(
-                user_id, "image_gen", state.providers[index]
-            )
+            provider = state.provider_for_attempt(index)
+            config = configs.get(index) or await resolve_frozen_media_provider(user_id, "image_gen", provider)
             if config is None:
                 state.next_index = index + 1
                 state.remaining_slots = []
@@ -1184,14 +1179,13 @@ async def _run_image_chain(
                 continue
             if before_submit is not None:
                 await before_submit()
-            batch_size = state.providers[index].max_images_per_request or len(state.remaining_slots)
+            batch_size = provider.max_images_per_request or len(state.remaining_slots)
             slots = state.remaining_slots[:batch_size]
             state.active_index = index
             state.remaining_slots = state.remaining_slots[batch_size:]
             state.begin(index)
             await _save_progress(state, save_progress)
             try:
-                provider = state.providers[index]
                 background = provider.background
                 recompose_pose, composition_goal = state.pose_correction(index, slots[0])
                 result = await generate_images(
@@ -1229,7 +1223,7 @@ async def _run_image_chain(
                 if not can_continue:
                     state.stop_reason = reason
                 await _save_progress(state, save_progress)
-                if not can_continue or state.next_index == len(state.providers):
+                if not can_continue or state.next_index == state.attempt_count:
                     if state.candidates:
                         return await _complete_images(
                             state, save_progress, user_id=user_id, task=task, before_submit=before_submit

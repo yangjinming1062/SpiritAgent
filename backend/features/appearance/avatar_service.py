@@ -5,7 +5,7 @@ import json
 
 from infrastructure.ai.error_classifier import LLMRuntimeError
 from infrastructure.ai.providers._size_aspect import SIZE_TO_ASPECT
-from infrastructure.ai.selection import GenerationOrigin, ProviderSelection
+from infrastructure.ai.selection import GenerationOrigin
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.assets.asset_store import (
     build_data_uri,
@@ -42,7 +42,7 @@ from features.appearance.identity import (
     require_visual_identity,
     visual_identity_is_current,
 )
-from features.appearance.image_jobs import complete_appearance_image, generate_appearance_image
+from features.appearance.image_jobs import AppearanceImageRevision, complete_appearance_image, generate_appearance_image
 from features.appearance.models import AvatarAsset, CompanionOutfit, FullbodyCandidate, FullbodyReviewJob, OutfitSource
 from features.appearance.prompt_assembly import (
     build_avatar_reference_prompt,
@@ -487,7 +487,7 @@ async def _generate_portrait(
     size: str = _AVATAR_SIZE,
     image_edit: bool = False,
     prefer_transparent_background: bool = False,
-    selection: ProviderSelection | None = None,
+    revision: AppearanceImageRevision | None = None,
 ) -> tuple[str, GenerationOrigin, int]:
     try:
         result = await generate_appearance_image(
@@ -499,7 +499,7 @@ async def _generate_portrait(
             secondary_reference_image=secondary_reference_image,
             image_edit=image_edit,
             prefer_transparent_background=prefer_transparent_background,
-            selection=selection,
+            revision=revision,
             task=task,
         )
         path = result.path
@@ -579,7 +579,7 @@ async def _generate_avatar_step(
     reference_image: str | None = None,
     secondary_reference_image: str | None = None,
     image_edit: bool = False,
-    selection: ProviderSelection | None = None,
+    revision: AppearanceImageRevision | None = None,
 ) -> AvatarAsset:
     """先在会话外完成立绘生成，再用一次短写会话提交新的 active AvatarAsset 行。"""
     asset_url, origin, generation_job_id = await _generate_portrait(
@@ -591,7 +591,7 @@ async def _generate_avatar_step(
         secondary_reference_image=secondary_reference_image,
         image_edit=image_edit,
         task=AiTaskKey.appearance,
-        selection=selection,
+        revision=revision,
     )
     return await _write_avatar_step(
         user_id,
@@ -680,11 +680,15 @@ async def generate_avatar(user_id: int, *, feedback: str | None = None) -> Avata
 
 
 async def _generate_avatar(
-    user_id: int, *, persona: PersonaSnapshot, feedback: str | None = None, selection: ProviderSelection | None = None
+    user_id: int,
+    *,
+    persona: PersonaSnapshot,
+    feedback: str | None = None,
+    revision: AppearanceImageRevision | None = None,
 ) -> AvatarAsset:
     return await _generate_avatar_step(
         user_id,
-        selection=selection,
+        revision=revision,
         avatar_prompt=await _avatar_description(user_id, persona, feedback),
         request_context=json.dumps(
             [persona.definition_json, persona.personality_tags_json, feedback], ensure_ascii=False, sort_keys=True
@@ -749,9 +753,9 @@ async def regenerate_avatar(mode: ImageReviseMode, user_id: int, feedback: str |
     """根据反馈微调当前头像，或按角色资料重新生成。"""
     async with get_avatar_job_lock(user_id):
         persona, current = await _verified_persona(user_id)
-        selection = ProviderSelection(origin=_generation_origin(current), mode="current" if mode == "edit" else "next")
+        revision = AppearanceImageRevision(mode, _generation_origin(current))
         if mode == "regenerate":
-            return await _generate_avatar(user_id, feedback=feedback, selection=selection, persona=persona)
+            return await _generate_avatar(user_id, feedback=feedback, revision=revision, persona=persona)
         effective_feedback = (feedback or "").strip()
         if not effective_feedback:
             raise AvatarGenerationError("请先描述要微调的内容")
@@ -768,7 +772,7 @@ async def regenerate_avatar(mode: ImageReviseMode, user_id: int, feedback: str |
             feedback=effective_feedback,
             reference_image=edit_uri,
             image_edit=True,
-            selection=selection,
+            revision=revision,
         )
 
 
@@ -784,7 +788,6 @@ async def regenerate_avatar_from_image(
     """以用户图锚定身份重绘头像，第二张图仅参考光线、色调与构图。"""
     async with get_avatar_job_lock(user_id):
         persona, current = await _verified_persona(user_id)
-        origin = _generation_origin(current)
         base_description = await _avatar_description(user_id, persona, description, has_reference=True)
         avatar_prompt = build_avatar_reference_prompt(
             personality="",
@@ -805,7 +808,7 @@ async def regenerate_avatar_from_image(
                 ensure_ascii=False,
                 sort_keys=True,
             ),
-            selection=ProviderSelection(origin=origin, mode="next"),
+            revision=AppearanceImageRevision("regenerate", _generation_origin(current)),
             persist=persona.is_portrait_confirmed,
             feedback=description,
             reference_image=await asyncio.to_thread(build_data_uri, data, content_type),
@@ -1003,10 +1006,7 @@ async def generate_fullbody_reference(
                 raise AvatarGenerationError("全身候选图已变化，请刷新后重试")
             edit_path = candidate.image_url
             origin_json = candidate.generation_origin_json
-        selection = ProviderSelection(
-            origin=GenerationOrigin.model_validate(origin_json) if origin_json else None,
-            mode="current" if mode == "edit" else "next",
-        )
+        revision = AppearanceImageRevision(mode, GenerationOrigin.model_validate(origin_json) if origin_json else None)
         if mode == "edit":
             if reference_image:
                 raise AvatarGenerationError("参考图只用于重新生成，微调请先移除参考图")
@@ -1038,7 +1038,7 @@ async def generate_fullbody_reference(
                 image_edit=mode == "edit",
                 prefer_transparent_background=True,
                 task=AiTaskKey.appearance,
-                selection=selection,
+                revision=revision,
             )
         except AvatarGenerationError as exc:
             raise FullbodyGenerationError(str(exc), internal=exc.internal) from exc

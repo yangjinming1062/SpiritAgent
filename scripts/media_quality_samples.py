@@ -66,7 +66,7 @@ async def report(user_id: int, job_id: int | None) -> None:
                     reviewed_evidence = review.evidence if review else None
                     evidence = reviewed_evidence or item.evidence
                     evidence_context = json.loads(evidence.context_json) if evidence else {}
-                    provider = chain.providers[item.attempt] if item.attempt < len(chain.providers) else None
+                    provider = chain.provider_for_attempt(item.attempt) if item.attempt < chain.attempt_count else None
                     seed = chain.local_seed(item.attempt, slot) if provider and provider.provider == "local" else None
                     composition = (
                         seed is not None

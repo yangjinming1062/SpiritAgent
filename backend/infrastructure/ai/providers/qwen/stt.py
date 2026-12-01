@@ -1,8 +1,10 @@
 import asyncio
 import contextlib
+import io
 import json
 import re
 import struct
+import wave
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
 from typing import ClassVar
 from urllib.parse import urlsplit
@@ -19,12 +21,14 @@ from infrastructure.ai.providers.base import (
     STTResult,
     STTStreamEvent,
 )
+from infrastructure.ai.providers.http import ProviderResultUnknownError
 from infrastructure.ai.providers.openai_compat import transcribe_input_audio
+from infrastructure.ai.speech_contracts import join_transcript_sentences
 from infrastructure.network import connect_service_websocket
 
 
 class QwenSTTProvider(STTProvider):
-    """通过千问 Qwen-ASR 的 chat.completions + input_audio 提供 STT（仅识别，不进入陪伴对话）。"""
+    """按模型协议经 chat.completions 或任务式 WebSocket 进行音频转写。"""
 
     provider_name = "qwen"
     DEFAULT_BASE_URL: ClassVar[str] = "https://maas.qianwenaiapi.com/compatible-mode/v1"
@@ -41,12 +45,29 @@ class QwenSTTProvider(STTProvider):
     STREAMING_SAMPLE_RATE: ClassVar[int] = 16_000
 
     async def transcribe(self, audio: bytes, *, mime_type: str = "audio/wav", language: str = "auto") -> STTResult:
+        if self.config.model.strip().lower() in self.STREAMING_MODELS:
+            return await self._transcribe_recording(audio, language)
         return await transcribe_input_audio(
             self.config,
             audio,
             mime_type=mime_type,
             asr_options={"language": language} if language and language != "auto" else None,
         )
+
+    async def _transcribe_recording(self, audio: bytes, language: str) -> STTResult:
+        with wave.open(io.BytesIO(audio), "rb") as wav:
+            if wav.getnchannels() != 1 or wav.getsampwidth() != 2:
+                raise ProviderCapabilityError("Qwen streaming STT requires mono PCM16 WAV input")
+            sample_rate = wav.getframerate()
+
+            async def chunks() -> AsyncIterator[bytes]:
+                while chunk := wav.readframes(max(1, sample_rate // 10)):
+                    yield chunk
+
+            events = self.transcribe_stream(chunks(), mime_type=f"audio/pcm;rate={sample_rate}", language=language)
+            async with contextlib.aclosing(events) as stream:
+                sentences = [event.text.strip() async for event in stream if event.final]
+        return STTResult(join_transcript_sentences(sentences))
 
     @classmethod
     def supports_streaming_config(cls, config: ProviderConfig) -> bool:
@@ -118,10 +139,13 @@ class QwenSTTProvider(STTProvider):
         if samples:
             yield struct.pack("<h", samples[-1])
 
-    async def _send_audio(self, websocket: ClientConnection, audio: AsyncIterable[bytes], task_id: str) -> None:
+    async def _send_audio(
+        self, websocket: ClientConnection, audio: AsyncIterable[bytes], task_id: str, audio_sent: asyncio.Event
+    ) -> None:
         async for chunk in audio:
             if chunk:
                 await websocket.send(chunk)
+        audio_sent.set()
         await websocket.send(
             json.dumps(
                 {
@@ -142,10 +166,7 @@ class QwenSTTProvider(STTProvider):
             raise ProviderCapabilityError("Qwen realtime STT requires PCM input")
         task_id = str(uuid4())
         model = self.config.model.strip()
-        if not self.supports_streaming_config(self.config):
-            raise ProviderCapabilityError(
-                "Qwen realtime STT requires a supported streaming model and workspace-specific DashScope endpoint"
-            )
+        stream_url = self._stream_url()
         source_rate = self._source_rate(mime_type)
         sample_rate = self.STREAMING_SAMPLE_RATE
         parameters = {"format": "pcm", "sample_rate": sample_rate, "heartbeat": True}
@@ -154,12 +175,15 @@ class QwenSTTProvider(STTProvider):
             parameters["language_hints"] = [language]
         websocket: ClientConnection | None = None
         sender: asyncio.Task[None] | None = None
+        audio_sent = asyncio.Event()
+        request_pending = False
         try:
             websocket = await connect_service_websocket(
-                self._stream_url(),
+                stream_url,
                 headers={"Authorization": f"Bearer {self.config.api_key}"},
                 open_timeout=30,
             )
+            request_pending = True
             await websocket.send(
                 json.dumps(
                     {
@@ -175,24 +199,26 @@ class QwenSTTProvider(STTProvider):
                     }
                 )
             )
-            async with asyncio.timeout(30):
-                started = parse_stream_event(await websocket.recv(), channel="Qwen streaming STT")
-            if started.get("header", {}).get("event") != "task-started":
-                raise ProviderError("Qwen realtime STT task did not start", status_code=502, body=started)
-            sender = asyncio.create_task(
-                self._send_audio(websocket, self._resample_pcm(audio, source_rate, sample_rate), task_id),
-                name="qwen.stt.audio",
-            )
             while True:
-                async with asyncio.timeout(120):
+                async with asyncio.timeout(30 if sender is None else 120):
                     event = parse_stream_event(await websocket.recv(), channel="Qwen streaming STT")
                 header = event.get("header") or {}
                 event_type = header.get("event")
                 if event_type == "task-failed":
+                    request_pending = False
                     raise ProviderError(
                         str(header.get("error_message") or "Qwen realtime STT failed"), status_code=502, body=event
                     )
-                if event_type == "result-generated":
+                if sender is None:
+                    if event_type != "task-started":
+                        raise ProviderError("Qwen realtime STT task did not start", status_code=502, body=event)
+                    sender = asyncio.create_task(
+                        self._send_audio(
+                            websocket, self._resample_pcm(audio, source_rate, sample_rate), task_id, audio_sent
+                        ),
+                        name="qwen.stt.audio",
+                    )
+                elif event_type == "result-generated":
                     payload = event.get("payload") or {}
                     output = payload.get("output") or {}
                     sentence = output.get("sentence") if isinstance(output, dict) else None
@@ -210,7 +236,15 @@ class QwenSTTProvider(STTProvider):
                         else None,
                     )
                 elif event_type == "task-finished":
+                    if not audio_sent.is_set():
+                        raise ProviderError(
+                            "Qwen realtime STT finished before receiving the full input", status_code=502
+                        )
                     break
+        except Exception as exc:
+            if request_pending:
+                raise ProviderResultUnknownError("WebSocket", stream_url) from exc
+            raise
         finally:
             if sender is not None:
                 sender.cancel()

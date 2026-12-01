@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
@@ -41,3 +42,21 @@ SpeechStyle = Annotated[MiMoSpeechStyle | MiniMaxSpeechStyle, Field(discriminato
 
 
 SPEECH_STYLE_ADAPTER = TypeAdapter(SpeechStyle)
+
+
+def join_transcript_sentences(parts: Iterable[str]) -> str:
+    """拼接识别段落，按语种与标点决定词间空格。"""
+    result = ""
+    punctuation = "，。！？；：,.!?;:)]}»、"
+    for part in parts:
+        if not part:
+            continue
+        if not result:
+            result = part
+        elif result.endswith((" ", "\n")) or part[0] in punctuation:
+            result += part
+        elif result[-1].isascii() and part[0].isascii() and (result[-1].isalnum() or part[0].isalnum()):
+            result += " " + part
+        else:
+            result += part
+    return result

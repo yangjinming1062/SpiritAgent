@@ -57,7 +57,7 @@ async def _voice_input(user_id: int, snapshot: CustomVoiceSnapshot | None) -> Cu
 
 
 async def resolve_reply_voice(
-    db: AsyncSession, user_id: int, voice: str, language: str, *, prefer_streaming: bool = False
+    db: AsyncSession, user_id: int, voice: str, language: str
 ) -> tuple[ProviderConfig | None, str]:
     try:
         snapshot = await resolve_custom_voice(db, user_id, voice)
@@ -66,7 +66,6 @@ async def resolve_reply_voice(
             user_id,
             voice,
             language,
-            prefer_streaming=prefer_streaming,
             custom=await _voice_input(user_id, snapshot),
         )
     except ValueError:

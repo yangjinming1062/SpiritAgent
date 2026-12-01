@@ -18,7 +18,7 @@ from infrastructure.ai.selection import GenerationOrigin
 from infrastructure.ai.tasks import AI_TASK_BY_ID, AiTaskKey
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.logger import get_logger
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from features.media.review_contracts import (
     MediaSelection,
@@ -163,7 +163,7 @@ class LocalQualityCorrection(BaseModel):
 class MediaChainState(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal[1] = 1
+    schema_version: Literal[2] = 2
 
     generation_id: str = Field(default_factory=lambda: uuid4().hex)
     providers: list[FrozenMediaProvider] = Field(default_factory=list)
@@ -183,6 +183,35 @@ class MediaChainState(BaseModel):
     local_correction: LocalQualityCorrection | None = None
     selections: dict[int, MediaSelection] = Field(default_factory=dict)
     review_retried: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _read_legacy_chain(cls, data: object) -> object:
+        if not isinstance(data, dict) or data.get("schema_version", 1) != 1:
+            return data
+        upgraded = {**data, "schema_version": 2}
+        if isinstance(correction := data.get("local_correction"), dict):
+            index = correction.get("attempt")
+            providers = data.get("providers")
+            # 旧记录在纠偏位置复制了一次当前供应商。保留尝试编号以便继续接收原作业。
+            if (
+                type(index) is not int
+                or not isinstance(providers, list)
+                or not 0 < index < len(providers)
+                or providers[index] != providers[index - 1]
+            ):
+                raise ValueError("媒体任务的旧版纠偏来源无效")
+            upgraded["providers"] = providers[:index] + providers[index + 1 :]
+        return upgraded
+
+    @property
+    def attempt_count(self) -> int:
+        return len(self.providers) + int(self.local_correction is not None)
+
+    def provider_for_attempt(self, index: int) -> FrozenMediaProvider:
+        # 纠偏继续使用当前供应商，后续配置项沿用原尝试编号的递增顺序。
+        correction = self.local_correction
+        return self.providers[index - 1 if correction is not None and index >= correction.attempt else index]
 
     @property
     def active_queue_request(self) -> str | None:
@@ -221,15 +250,12 @@ class MediaChainState(BaseModel):
     def resume_download(self) -> None:
         """封住主候选预算，保留原尝试的已登记阶段与冻结的局部制作计划。"""
         self.receive_only = True
-        self.next_index = len(self.providers)
+        self.next_index = self.attempt_count
 
     def current_attempt_index(self) -> int:
         return (
             self.active_index if self.active_index is not None else max((c.attempt for c in self.candidates), default=0)
         )
-
-    def configured_providers(self) -> list[FrozenMediaProvider]:
-        return [p for i, p in enumerate(self.providers) if not self.is_correction_attempt(i)]
 
     def is_correction_attempt(self, index: int | None) -> bool:
         return self.local_correction is not None and self.local_correction.attempt == index
@@ -272,11 +298,11 @@ class MediaChainState(BaseModel):
             not self.receive_only
             and not self.stop_reason
             and not self.unknown_submission()
+            and self.local_correction is None
             and index is not None
             and 0 <= index < len(self.providers)
             and self.next_index == index + 1
             and self.providers[index].provider == "local"
-            and self.local_correction is None
         )
 
     def plan_local_correction(
@@ -288,7 +314,6 @@ class MediaChainState(BaseModel):
         fixed_ambient_scene: bool = False,
         observed_hold: ObservedVideoHold | None = None,
     ) -> bool:
-        index = self.active_index
         if not reason or not self.can_plan_local_correction():
             return False
         self.local_correction = LocalQualityCorrection(
@@ -299,7 +324,6 @@ class MediaChainState(BaseModel):
             fixed_ambient_scene=fixed_ambient_scene,
             observed_hold=observed_hold,
         )
-        self.providers.insert(self.next_index, self.providers[index].model_copy())
         return True
 
     def unknown_submission(self) -> bool:
@@ -335,7 +359,7 @@ class MediaChainState(BaseModel):
         return (
             not self.receive_only
             and not self.stop_reason
-            and self.next_index < len(self.providers)
+            and self.next_index < self.attempt_count
             and self.best_qualified(slot) is None
         )
 

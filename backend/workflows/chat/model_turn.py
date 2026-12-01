@@ -4,11 +4,12 @@ from typing import Any, Literal
 
 from features.conversation.audio_input import prepare_audio_input
 from features.media.turn_state import MediaTurnState
+from infrastructure.ai.error_classifier import is_native_audio_rejection
 from infrastructure.ai.llm_client import resolve_provider_chain
 from infrastructure.ai.llm_fallback import execute_media_with_fallback
 from infrastructure.ai.providers.base import ChatProvider
 from infrastructure.ai.responses import request_input_modalities
-from infrastructure.ai.selection import GenerationOrigin, ProviderSelection, order_provider_chain
+from infrastructure.ai.selection import GenerationOrigin
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.ai.usage import LlmUsageAccumulator, collect_llm_usage
 from infrastructure.database import SESSION_LOCAL
@@ -43,7 +44,6 @@ async def generate_turn_response(
     pace_bubbles: bool,
     visible_reply: bool,
     final_reply_only: bool,
-    selection: ProviderSelection | None,
     transcripts: dict[str, str | Exception],
     usage: LlmUsageAccumulator,
 ) -> LLMTurnResult:
@@ -58,12 +58,13 @@ async def generate_turn_response(
     async def call(provider: ChatProvider, native_audio: bool, has_next_attempt: bool) -> LLMTurnResult:
         nonlocal reply_only
         input_length = len(context["input"])
-        call_context = {
-            **context,
-            "input": await prepare_audio_input(
-                user_id, session_id, context["input"], native=native_audio, transcripts=transcripts
-            ),
-        }
+
+        async def prepare_input(native: bool) -> list[dict[str, Any]]:
+            return await prepare_audio_input(
+                user_id, session_id, context["input"], native=native, transcripts=transcripts
+            )
+
+        call_context = {**context, "input": await prepare_input(native_audio)}
         recovery_used = False
         reasoning_effort = inference.reasoning_effort
         reply_format_error: CompanionReplyFormatError | None = None
@@ -123,9 +124,19 @@ async def generate_turn_response(
             except FinalReplyStreamError:
                 reply_only = True
                 raise
+            except Exception as exc:
+                if (
+                    not native_audio
+                    or text_delivered
+                    or reply_format_error is not None
+                    or not is_native_audio_rejection(exc)
+                ):
+                    raise
+                call_context["input"] = await prepare_input(False)
+                native_audio = False
 
     async with SESSION_LOCAL() as db:
-        chain = order_provider_chain(await resolve_provider_chain(db, user_id, "llm", task=task), selection)
+        chain = await resolve_provider_chain(db, user_id, "llm", task=task)
     return await execute_media_with_fallback(
         chain,
         request_input_modalities(reply_repair_history(context["input"]) if reply_only else context["input"]),

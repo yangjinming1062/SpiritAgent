@@ -1,6 +1,5 @@
 """环境生成的冻结输入与图片链；新建与重制共用同一结构与恢复读取。"""
 
-from infrastructure.ai.selection import ProviderSelection
 from pydantic import BaseModel, Field
 
 from features.media.character_images import ImageChainState
@@ -14,7 +13,6 @@ class SceneGenerationState(BaseModel):
     image_chain: ImageChainState = Field(default_factory=ImageChainState)
     wallpaper_path: str = ""
     source_size: SceneImageDimensions | None = None
-    selection: ProviderSelection | None = None
 
 
 def scene_generation_state(job: SceneJob | None) -> SceneGenerationState:

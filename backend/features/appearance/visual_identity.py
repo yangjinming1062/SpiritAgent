@@ -5,7 +5,6 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal
 
-from infrastructure.ai.selection import ProviderSelection
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.assets.image_references import require_owned_image_path
 from infrastructure.database import SESSION_LOCAL
@@ -184,7 +183,6 @@ async def align_character_reference(
     state: ImageChainState | None = None,
     save_progress: ImageProgressWriter | None = None,
     before_submit: Callable[[], Awaitable[None]] | None = None,
-    selection: ProviderSelection | None = None,
 ) -> str:
     """返回本次生成独有的持久参考；调用者承担保存或回收，不改变原图。"""
     references, alignment = (
@@ -211,7 +209,6 @@ async def align_character_reference(
         state=state,
         save_progress=save_progress,
         before_submit=before_submit,
-        selection=selection,
     )
     return paths[0]
 

@@ -3,6 +3,7 @@ import base64
 import json
 from typing import Any
 
+from infrastructure.ai.error_classifier import LlmCallBlockedError, ProviderInputUnavailableError, classify_api_error
 from infrastructure.ai.stt_service import transcribe_audio
 from infrastructure.async_io import KeyedLocks
 from infrastructure.database import SESSION_LOCAL
@@ -105,9 +106,14 @@ async def _transcript(
                 if path is None:
                     raise ValueError("音频附件已失效")
                 audio, duration = await asyncio.to_thread(audio_wav_bytes, path)
-                text = (await transcribe_audio(user_id, audio, "audio/wav")).strip()
-                if not text:
-                    raise ValueError("未识别到音频中的文字")
+                try:
+                    text = (await transcribe_audio(user_id, audio, "audio/wav")).strip()
+                    if not text:
+                        raise ValueError("未识别到音频中的文字")
+                except LlmCallBlockedError:
+                    raise
+                except Exception as exc:
+                    raise ProviderInputUnavailableError(classify_api_error(exc)) from exc
                 await _save_audio_details(user_id, session_id, url, duration=duration, transcript=text)
         except Exception as exc:
             if transcripts is not None:

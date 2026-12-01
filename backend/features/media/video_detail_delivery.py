@@ -88,7 +88,7 @@ async def store_performance_video(
     on_queue: Callable[[str, VideoQueueInfo | None], Awaitable[None]] | None = None,
 ) -> str:
     index = chain.current_attempt_index()
-    frozen = chain.providers[index]
+    frozen = chain.provider_for_attempt(index)
     keys = {"user_id": owner.user_id, "job_id": owner.job_id, "attempt": index, "directory": directory}
     store_video = partial(
         download_and_store_video,

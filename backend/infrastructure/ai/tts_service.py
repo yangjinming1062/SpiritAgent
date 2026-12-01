@@ -19,12 +19,11 @@ from infrastructure.ai.providers.base import (
     VoiceReferenceAudio,
 )
 from infrastructure.ai.providers.registry import provider_supports_streaming, try_resolve
+from infrastructure.ai.providers.speech_style import supports_speech_performance
 from infrastructure.ai.speech_contracts import SpeechStyle
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.ai.voice_catalog import pick_voice_id, voices_for_provider
 from infrastructure.database import SESSION_LOCAL
-
-PREFERRED_VOICE_PROVIDERS: tuple[str, ...] = ("mimo", "minimax")
 
 
 @dataclass(frozen=True)
@@ -40,7 +39,7 @@ class CustomVoiceInput:
 def _route_selected_voice(
     voice: str, chain: list[ProviderConfig], language: str, custom: CustomVoiceInput | None
 ) -> tuple[str, list[ProviderConfig], str]:
-    """固定自定义音色的模型卡；内置音色按语言、已选供应商和可用模型排序。"""
+    """按音色绑定与语言筛选模型卡，保留配置顺序。"""
     if custom is not None:
         selected = next(
             (
@@ -71,30 +70,20 @@ def _route_selected_voice(
     provider_name, separator, voice_id = voice.partition(":")
     if voice_id.startswith("custom:"):
         raise ValueError("Custom voice must be resolved before synthesis")
-    language_chain = chain
+    language_chain = _builtin_voice_chain(chain)
     if language in {"zh", "en"}:
         language_chain = [
             config
-            for config in chain
+            for config in language_chain
             if any(entry.language in {language, "multi"} for entry in voices_for_provider(config.provider_name))
         ]
     if separator:
-        selected = next((config for config in chain if config.provider_name == provider_name), None)
         catalog_voice = next((entry for entry in voices_for_provider(provider_name) if entry.id == voice_id), None)
-        if (
-            selected
-            and catalog_voice
-            and (language not in {"zh", "en"} or catalog_voice.language in {language, "multi"})
-        ):
-            configs = [selected, *(config for config in language_chain if config is not selected)]
-            return voice_id, _builtin_voice_chain(configs), provider_name
-
-    rank = {name: index for index, name in enumerate(PREFERRED_VOICE_PROVIDERS)}
-    return (
-        "",
-        sorted(_builtin_voice_chain(language_chain), key=lambda config: rank.get(config.provider_name, len(rank))),
-        "",
-    )
+        if catalog_voice and (language not in {"zh", "en"} or catalog_voice.language in {language, "multi"}):
+            selected = [config for config in language_chain if config.provider_name == provider_name]
+            if selected:
+                return voice_id, selected, provider_name
+    return "", language_chain, ""
 
 
 def _builtin_voice_chain(chain: list[ProviderConfig]) -> list[ProviderConfig]:
@@ -113,22 +102,13 @@ async def resolve_reply_voice(
     voice: str,
     language: str,
     *,
-    prefer_streaming: bool = False,
     custom: CustomVoiceInput | None = None,
 ) -> tuple[ProviderConfig | None, str]:
     chain = await resolve_provider_chain(db, user_id, ServiceType.tts, task=AiTaskKey.companion_voice)
     voice_id, chain, selected_provider = _route_selected_voice(voice, chain, language, custom)
-    if prefer_streaming and not selected_provider:
-        streaming = [
-            config
-            for config in chain
-            if config.provider_name in PREFERRED_VOICE_PROVIDERS
-            and provider_supports_streaming(ServiceType.tts, config.provider_name, config)
-        ]
-        chain = streaming or chain
-    if not chain or chain[0].provider_name not in PREFERRED_VOICE_PROVIDERS:
+    config = next((item for item in chain if supports_speech_performance(item.provider_name)), None)
+    if config is None:
         return None, ""
-    config = chain[0]
     if custom is not None:
         return config, voice
     selected_voice = pick_voice_id(

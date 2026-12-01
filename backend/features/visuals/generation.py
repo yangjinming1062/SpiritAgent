@@ -14,8 +14,7 @@ from infrastructure.ai.decision import DecisionOption, choose_decision, decision
 from infrastructure.ai.error_classifier import LlmCallBlockedError
 from infrastructure.ai.llm_client import build_provider, resolve_provider_chain, resolve_vision_chain
 from infrastructure.ai.prompt_engineer import VisualReasoningError, vision_chat_json
-from infrastructure.ai.providers.base import ServiceType, VideoGenProvider, VideoGenRequest
-from infrastructure.ai.selection import ProviderSelection, has_provider_selection, order_provider_chain
+from infrastructure.ai.providers.base import VideoGenProvider, VideoGenRequest
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.assets.asset_store import (
     build_data_uri,
@@ -201,7 +200,6 @@ from .schemas import (
 )
 from .video_planning import (
     VisualVideoPlan,
-    VisualVideoResolution,
     freeze_visual_video_plans,
     nearest_visual_video_resolution,
 )
@@ -317,10 +315,10 @@ async def reattach_visual_video_attempt(user_id: int, job_id: int, progress: Vis
     if chain.queue_request_id or chain.result_url or chain.phase == "complete":
         return False
     index = chain.active_index if chain.active_index is not None else chain.next_index
-    if index >= len(chain.providers):
+    if index >= chain.attempt_count:
         return False
     owner = VideoQueueOwner(kind="visuals", user_id=user_id, job_id=job_id, generation_id=chain.generation_id)
-    request_id = await find_video_attempt(owner, index, chain.providers[index])
+    request_id = await find_video_attempt(owner, index, chain.provider_for_attempt(index))
     if request_id is None:
         return False
     chain.begin(index)
@@ -354,7 +352,7 @@ def visual_image_chain_exhausted(progress: VisualJobProgress) -> bool:
     return bool(
         image.providers
         and image.phase in {"ready", "storing", "evaluating", "complete"}
-        and (image.stop_reason or image.next_index >= len(image.providers))
+        and (image.stop_reason or image.next_index >= image.attempt_count)
         and not (image.candidates or image.pending_urls or image.pending_path)
     )
 
@@ -377,30 +375,24 @@ def _interrupted_failure_reason(progress: VisualJobProgress) -> str:
         chain = MediaChainState.model_validate_json(progress.video_chain_json)
         if chain.stop_reason == "queue_stopped":
             return "queue_stopped"
-        if chain.providers and chain.phase in {"ready", "complete"} and chain.next_index >= len(chain.providers):
+        if chain.providers and chain.phase in {"ready", "complete"} and chain.next_index >= chain.attempt_count:
             return "video_exhausted"
     return "failed"
 
 
+def _freeze_video_chain(
+    progress: VisualJobProgress, seconds: int, providers: list[FrozenMediaProvider]
+) -> MediaChainState:
+    if seconds != progress.duration_seconds:
+        progress.motion_prompt = ""
+    progress.duration_seconds = seconds
+    chain = MediaChainState(providers=providers, generation_id=progress.generation_id, refine_character_faces=True)
+    progress.video_chain_json = chain.model_dump_json()
+    return chain
+
+
 async def restart_video_generation(user_id: int, clip_kind: str, progress: VisualJobProgress) -> None:
     """显式重做已终止的视频，保留起始图和制作目标，重新选择一轮供应商。"""
-    chain = MediaChainState.model_validate_json(progress.video_chain_json or "{}")
-    previous = next(
-        (
-            candidate
-            for candidate in chain.candidates
-            if progress.candidate and candidate.path == progress.candidate.media_path
-        ),
-        None,
-    )
-    index = previous.attempt if previous else chain.active_index
-    if index is None and chain.next_index:
-        index = chain.next_index - 1
-    selection = (
-        ProviderSelection(mode="next", origin=chain.providers[index].generation_origin(ServiceType.video_gen))
-        if index is not None and 0 <= index < len(chain.providers)
-        else None
-    )
     seconds, providers = await resolve_visual_video_plan(
         user_id,
         clip_kind=clip_kind,
@@ -408,13 +400,11 @@ async def restart_video_generation(user_id: int, clip_kind: str, progress: Visua
         aspect_ratio=progress.aspect_ratio,
         target_width=progress.target_width,
         target_height=progress.target_height,
-        selection=selection,
     )
     progress.generation_id = uuid4().hex
-    progress.video_chain_json = MediaChainState(
-        providers=providers, generation_id=progress.generation_id, refine_character_faces=True
-    ).model_dump_json()
-    progress.duration_seconds = seconds
+    if seconds != progress.duration_seconds:
+        progress.motion_replan_count = 0
+    _freeze_video_chain(progress, seconds, providers)
     progress.source_path = None
     progress.rejected_video_sources = []
     progress.candidate = None
@@ -461,7 +451,7 @@ def visual_progress_can_resume(progress: VisualJobProgress) -> bool:
             or image.inputs is not None
             and image.phase == "ready"
             and not image.stop_reason
-            and image.next_index < len(image.providers)
+            and image.next_index < image.attempt_count
         )
     if progress.aligned_outfit_path:
         return True
@@ -476,7 +466,7 @@ def visual_progress_can_resume(progress: VisualJobProgress) -> bool:
             or alignment.inputs is not None
             and alignment.phase == "ready"
             and not alignment.stop_reason
-            and alignment.next_index < len(alignment.providers)
+            and alignment.next_index < alignment.attempt_count
         )
     return progress.creation_plan is not None or bool(progress.previous_pose_path)
 
@@ -672,7 +662,6 @@ async def resolve_visual_video_plan(
     aspect_ratio: str,
     target_width: int,
     target_height: int,
-    selection: ProviderSelection | None = None,
 ) -> tuple[int, list[FrozenMediaProvider]]:
     needs_last_frame = clip_kind == "loop"
     async with SESSION_LOCAL() as db:
@@ -680,43 +669,35 @@ async def resolve_visual_video_plan(
         if not await resolve_vision_chain(db, user_id, task=AiTaskKey.visuals):
             raise VisualStateError("请先配置视觉模型")
 
-    def resolution_for(provider: VideoGenProvider, seconds: int, ratio: str) -> VisualVideoResolution | None:
-        return nearest_visual_video_resolution(
-            provider,
-            duration=seconds,
-            native_ratio=ratio,
-            delivery_ratio=aspect_ratio,
-            target_width=target_width,
-            target_height=target_height,
-            first_frame=True,
-            last_frame=needs_last_frame,
-        )
-
     plans: list[VisualVideoPlan] = []
-    for config in order_provider_chain(chain, selection):
+    for config in chain:
         provider = build_provider(config, VideoGenProvider)
         if not provider.supports_first_frame or (needs_last_frame and not provider.supports_loop_frames):
             continue
         ratio = _provider_ratio(provider, aspect_ratio)
         if ratio is None:
             continue
-        seconds = next(
-            (
-                value
-                for value in sorted(provider.durations or (duration_seconds,))
-                if duration_seconds <= value <= 15
-                and provider.available_resolutions(duration=value, first_frame=True, last_frame=needs_last_frame)
-            ),
-            None,
-        )
-        if seconds is None:
-            continue
-        choice = resolution_for(provider, seconds, ratio)
-        if choice is not None:
-            plans.append(VisualVideoPlan(provider, ratio, seconds, choice))
-    result = freeze_visual_video_plans(
-        plans, preserve_order=has_provider_selection(chain, selection), resolution_for=resolution_for
-    )
+        durations = provider.durations if provider.durations is not None else range(duration_seconds, 16)
+        resolutions = {
+            seconds: resolution
+            for seconds in durations
+            if duration_seconds <= seconds <= 15
+            and (
+                resolution := nearest_visual_video_resolution(
+                    provider,
+                    duration=seconds,
+                    native_ratio=ratio,
+                    delivery_ratio=aspect_ratio,
+                    target_width=target_width,
+                    target_height=target_height,
+                    first_frame=True,
+                    last_frame=needs_last_frame,
+                )
+            )
+        }
+        if resolutions:
+            plans.append(VisualVideoPlan(provider, ratio, resolutions))
+    result = freeze_visual_video_plans(plans)
     if result is not None:
         return result
     raise VisualStateError(
@@ -873,19 +854,22 @@ async def _prepare_pose(
         image_width, image_height = round(image_width * scale), round(image_height * scale)
     if snapshot.kind == "actor" and progress.video_chain_json and state.inputs is None:
         video_chain = MediaChainState.model_validate_json(progress.video_chain_json)
-        if video_chain.providers:
-            frozen = video_chain.providers[0]
-            if frozen.video_resolution is None or frozen.video_aspect_ratio is None:
-                raise VisualStateError("视频制作任务缺少冻结尺寸，请重新制作")
+        for frozen in video_chain.providers:
             config = await resolve_frozen_media_provider(user_id, "video_gen", frozen)
             if config is None:
-                raise VisualStateError(video_failure_message("provider_unavailable"))
+                continue
+            if frozen.video_resolution is None or frozen.video_aspect_ratio is None:
+                raise VisualStateError("视频制作任务缺少冻结尺寸，请重新制作")
             video_provider = build_provider(config, VideoGenProvider)
             native_width, native_height = video_provider.resolution_size(
                 frozen.video_resolution, frozen.video_aspect_ratio
             )
             scale = max(1.0, native_width / image_width, native_height / image_height)
             image_width, image_height = round(image_width * scale), round(image_height * scale)
+            break
+        else:
+            if video_chain.providers:
+                raise VisualStateError(video_failure_message("provider_unavailable"))
     try:
         paths = await generate_reviewed_images(
             prompt,
@@ -1962,9 +1946,7 @@ async def _ensure_video_chain(
             target_width=progress.target_width,
             target_height=progress.target_height,
         )
-        progress.duration_seconds = seconds
-        chain = MediaChainState(providers=providers, generation_id=progress.generation_id, refine_character_faces=True)
-        progress.video_chain_json = chain.model_dump_json()
+        chain = _freeze_video_chain(progress, seconds, providers)
         await _save_progress(user_id, job_id, progress, stage="video")
     return chain
 
@@ -2231,6 +2213,18 @@ async def _download_video_result(
     await _save_progress(user_id, job_id, progress, stage="process")
 
 
+async def _skip_video_attempt(
+    user_id: int, job_id: int, progress: VisualJobProgress, chain: MediaChainState, index: int, error: str
+) -> None:
+    chain.next_index = index + 1
+    chain.active_index = None
+    chain.phase = "ready"
+    progress.video_chain_json = chain.model_dump_json()
+    await _save_progress(user_id, job_id, progress, stage="video")
+    if chain.next_index >= chain.attempt_count:
+        raise VisualStateError(error)
+
+
 async def _build_video_request(
     user_id: int,
     job: VisualJob,
@@ -2241,28 +2235,25 @@ async def _build_video_request(
     clip_kind: str,
     directory: str,
 ) -> VideoGenRequest | None:
-    """按冻结供应商能力准备本次提交输入；画幅不再可用时返回 None 并推进游标。"""
-    config = await resolve_frozen_media_provider(user_id, "video_gen", chain.providers[index])
+    """按冻结供应商能力准备本次提交输入，跳过已无法提交的配置。"""
+    frozen = chain.provider_for_attempt(index)
+    config = await resolve_frozen_media_provider(user_id, "video_gen", frozen)
     if config is None:
-        raise VisualStateError(video_failure_message("provider_unavailable"))
-    provider = build_provider(config, VideoGenProvider)
-    desired_ratio = _provider_ratio(provider, progress.aspect_ratio)
-    if desired_ratio is None:
-        # 配置恢复后能力声明可能改变；仍不为回退改写确认过的画面。
-        chain.next_index = index + 1
-        chain.active_index = None
-        chain.phase = "ready"
-        progress.video_chain_json = chain.model_dump_json()
-        await _save_progress(user_id, job.id, progress, stage="video")
-        if chain.next_index >= len(chain.providers):
-            raise VisualStateError(f"当前视频模型均不支持已确认的 {progress.aspect_ratio} 画幅")
+        await _skip_video_attempt(
+            user_id, job.id, progress, chain, index, video_failure_message("provider_unavailable")
+        )
         return None
-    frozen_ratio = chain.providers[index].video_aspect_ratio
+    provider = build_provider(config, VideoGenProvider)
+    frozen_ratio = frozen.video_aspect_ratio
     if frozen_ratio is None:
         raise VisualStateError("视频制作任务缺少冻结画幅，请重新制作")
-    if not provider.supports_adaptive_aspect_ratio and frozen_ratio not in provider.aspect_ratios:
-        raise VisualStateError("视频模型的冻结画幅已不再可用，请重新选择模型")
-    desired_ratio = frozen_ratio
+    if _provider_ratio(provider, progress.aspect_ratio) is None or (
+        not provider.supports_adaptive_aspect_ratio and frozen_ratio not in provider.aspect_ratios
+    ):
+        await _skip_video_attempt(
+            user_id, job.id, progress, chain, index, f"当前视频模型均不支持已确认的 {progress.aspect_ratio} 画幅"
+        )
+        return None
     resolved = resolve_asset_reference(progress.pose_path)
     if resolved is None:
         raise VisualStateError("已确认的起始画面无法读取")
@@ -2282,7 +2273,7 @@ async def _build_video_request(
             directory=directory,
         )
     )
-    resolution = chain.providers[index].video_resolution
+    resolution = frozen.video_resolution
     if snapshot.kind in {"actor", "cinematic"}:
         await freeze_face_refinement(chain, index, config)
     return VideoGenRequest(
@@ -2291,7 +2282,7 @@ async def _build_video_request(
             video_generation_prompt(
                 snapshot.source,
                 progress,
-                aspect_ratio=desired_ratio,
+                aspect_ratio=frozen_ratio,
                 feedback=job.feedback,
                 video_feedback=job.video_feedback,
             ),
@@ -2300,7 +2291,7 @@ async def _build_video_request(
         resolution=resolution,
         first_frame_image=pose,
         last_frame_image=pose if clip_kind == "loop" else None,
-        aspect_ratio=None if provider.supports_adaptive_aspect_ratio else desired_ratio,
+        aspect_ratio=None if provider.supports_adaptive_aspect_ratio else frozen_ratio,
     )
 
 
@@ -2329,13 +2320,13 @@ async def _advance_video_chain(
     directory: str,
     allow_model_steps: bool,
 ) -> None:
-    """提交下一家供应商并等待远端结果；成功时把下载地址写入链，失败可回退。"""
+    """提交下一次生成并等待远端结果；成功时把下载地址写入链，失败可回退。"""
     index = chain.active_index if chain.active_index is not None else chain.next_index
-    if index >= len(chain.providers):
+    if index >= chain.attempt_count:
         raise VisualStateError(video_failure_message("provider_failed"))
     owner = VideoQueueOwner(kind="visuals", user_id=user_id, job_id=job.id, generation_id=chain.generation_id)
     if not chain.queue_request_id:
-        existing = await find_video_attempt(owner, index, chain.providers[index])
+        existing = await find_video_attempt(owner, index, chain.provider_for_attempt(index))
         if existing:
             chain.begin(index)
             chain.queue_request_id, chain.phase = existing, "processing"
@@ -2360,7 +2351,7 @@ async def _advance_video_chain(
         chain.phase = "ready"
         progress.video_chain_json = chain.model_dump_json()
         await _save_progress(user_id, job.id, progress, stage="video")
-        chain.queue_request_id = await enqueue_video_attempt(owner, chain.providers[index], index, request)
+        chain.queue_request_id = await enqueue_video_attempt(owner, chain.provider_for_attempt(index), index, request)
         chain.phase = "processing"
         progress.video_chain_json = chain.model_dump_json()
         await _save_progress(user_id, job.id, progress, stage="video")
@@ -2468,10 +2459,8 @@ async def _prepare_video_motion(
         except VisualMotionError as exc:
             if exc.script.failure_kind == "duration":
                 minimum = exc.script.minimum_duration_seconds
-                if progress.motion_replan_count or minimum is None or minimum > 15:
+                if progress.motion_replan_count or minimum is None or not progress.duration_seconds < minimum <= 15:
                     raise VisualCreationError(str(exc), "activity_unsupported") from exc
-                progress.motion_replan_count = 1
-                await _save_progress(user_id, job_id, progress, stage="motion")
                 try:
                     seconds, providers = await resolve_visual_video_plan(
                         user_id,
@@ -2483,15 +2472,8 @@ async def _prepare_video_motion(
                     )
                 except VisualStateError as planning_error:
                     raise VisualCreationError(str(planning_error), "activity_unsupported") from planning_error
-                if seconds < minimum or seconds == progress.duration_seconds:
-                    raise VisualCreationError(
-                        "当前视频时长不足以完成这个活动，请选择其他动作", "activity_unsupported"
-                    ) from exc
-                progress.duration_seconds = seconds
-                chain = MediaChainState(
-                    providers=providers, generation_id=progress.generation_id, refine_character_faces=True
-                )
-                progress.video_chain_json = chain.model_dump_json()
+                progress.motion_replan_count = 1
+                chain = _freeze_video_chain(progress, seconds, providers)
                 await _save_progress(user_id, job_id, progress, stage="video")
                 continue
             if (

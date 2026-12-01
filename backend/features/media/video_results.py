@@ -49,7 +49,7 @@ async def receive_video_attempt(
     chain.queue_request_id = None
     if reason:
         chain.phase, chain.active_index = "ready", None
-        if not can_fallback or chain.next_index >= len(chain.providers):
+        if not can_fallback or chain.next_index >= chain.attempt_count:
             chain.stop_reason = reason
     else:
         chain.phase = "storing"

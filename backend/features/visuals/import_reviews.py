@@ -211,7 +211,9 @@ async def manually_review_import(
         context.manual_reviews[key] = selected.review
         component.reason = "用户人工放行"
     else:
-        context.image_chains[key] = regenerate_image_chain(chain) if chain and chain.inputs else ImageChainState()
+        context.image_chains[key] = (
+            await regenerate_image_chain(user_id, chain) if chain and chain.inputs else ImageChainState()
+        )
         context.manual_reviews.pop(key, None)
         component.preview_path, component.candidate_verdict, component.creation_method = None, None, "generated"
     operations = import_operations(job.selections_json)

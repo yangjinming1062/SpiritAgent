@@ -39,10 +39,11 @@ def validate_response_output(output: Iterable[ResponseOutputItem]) -> None:
 def validate_response(response: Response) -> None:
     """先处理明确错误与拒绝，再确认完成状态；正文和工具的业务校验由调用方负责。"""
     if response.error is not None:
-        classified = classify_api_error(
-            ProviderError("LLM response failed", body={"error": response.error.model_dump()})
-        )
-        raise LLMRuntimeError(ClassifiedError(classified.reason, classified.status_code, _failure_detail(response)))
+        error = ProviderError("LLM response failed", body={"error": response.error.model_dump()})
+        classified = classify_api_error(error)
+        raise LLMRuntimeError(
+            ClassifiedError(classified.reason, classified.status_code, _failure_detail(response))
+        ) from error
     details = response.incomplete_details
     if is_content_policy_response(response.model_extra or {}) or (details and details.reason == "content_filter"):
         raise LLMRuntimeError(ClassifiedError(FailoverReason.content_policy_blocked, None, "LLM response refused"))

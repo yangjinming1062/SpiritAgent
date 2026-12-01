@@ -29,7 +29,8 @@ from features.assets.service import ensure_asset_references_in_session
 from features.jobs.service import bind_job_assets, owned_job_control
 
 from .chain import MediaCandidate
-from .character_images import ImageChainState, ReviewedImageInput
+from .character_images import ImageChainState, ReviewedImageInput, plan_image_providers
+from .image_generation import ImageGenerationError
 from .models import MediaManualOperation
 from .review_contracts import HumanReviewApproval, VisualReview, optional_quality_choice, review_context
 from .review_evidence import asset_file_hash, freeze_review_evidence, review_media_intact
@@ -194,12 +195,29 @@ async def approve_image_chain(
     return selected
 
 
-def regenerate_image_chain(original: ImageChainState) -> ImageChainState:
+async def regenerate_image_chain(
+    user_id: int,
+    original: ImageChainState,
+    *,
+    target_size: tuple[int, int] | None = None,
+    nearest_resolution: bool = False,
+) -> ImageChainState:
     if original.inputs is None or not original.providers:
         raise RequestError(status_code=409, message="原任务缺少制作输入，无法重新生成")
+    inputs = original.inputs.model_copy(deep=True)
+    try:
+        planned = await plan_image_providers(
+            user_id,
+            inputs,
+            task=original.providers[0].task,
+            target_size=target_size,
+            nearest_resolution=nearest_resolution,
+        )
+    except ImageGenerationError as exc:
+        raise RequestError(status_code=409, message=str(exc)) from exc
     return ImageChainState(
-        inputs=original.inputs.model_copy(deep=True),
-        providers=original.configured_providers(),
+        inputs=inputs,
+        providers=[provider for _config, provider in planned],
         storage_directory=original.storage_directory,
         generation_id=uuid4().hex,
     )
