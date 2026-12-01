@@ -1,5 +1,5 @@
-# 推送 v<semver> tag 即发版：双平台构建 + LLM 总结提交生成 release notes，汇总为 draft release。
-# 人工在 Releases 页检查产物与 notes 后 Publish。版本号以 tag 为唯一来源，构建时注入各清单文件。
+# 推送 vX.Y.Z tag 后构建双平台安装器，生成发布说明并发布 GitHub Release。
+# 版本号以 tag 为唯一来源，构建时注入各清单文件。
 # notes 生成走供应商无关的 OpenAI 兼容接口：repo secrets LLM_API_KEY / LLM_BASE_URL / LLM_MODEL_NAME，缺失或请求失败直接终止工作流。
 name: Release
 
@@ -91,7 +91,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    name: Draft release
+    name: Publish release
     needs: [notes, build]
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -110,7 +110,7 @@ jobs:
         with:
           name: release-notes
           path: .
-      - name: Create or update draft release
+      - name: Create or update release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }} # job 无 checkout，gh 无法从 git remote 定位仓库
@@ -122,7 +122,6 @@ jobs:
             gh release upload "${GITHUB_REF_NAME}" --clobber dist/SpiritAgent-*
           else
             gh release create "${GITHUB_REF_NAME}" \
-              --draft \
               --title "SpiritAgent ${GITHUB_REF_NAME}" \
               --notes-file release-notes.md \
               dist/SpiritAgent-*

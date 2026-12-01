@@ -166,7 +166,7 @@ uv run --no-project --python 3.13 python scripts/check_runner_package.py
 
 ## 发布
 
-推送三段数字 `vX.Y.Z` tag 触发 [release.yml](../.github/workflows/release.yml)，双平台产物与说明汇总为草稿，核对后发布；其他 `v*` tag 会触发后失败。已有 release 仅补产物和说明，不改变发布状态。
+推送三段数字 `vX.Y.Z` tag 后，[发布工作流](../.github/workflows/release.yml)生成发布说明并构建双平台安装器。安装器上传完成后自动发布新建的 GitHub Release。其他 `v*` tag 会因版本格式无效而失败。已有 Release 会更新产物和说明，保留原发布状态。
 
 工作流不执行平台证书签名与 macOS 公证。
 
@@ -181,7 +181,7 @@ uv run --project backend python scripts/gen_release_notes.py v1.3.0
 uv run --project backend python scripts/gen_release_notes.py v1.3.0 --from-tag v1.2.0 --output notes.md
 ```
 
-环境需提供 `LLM_API_KEY`、`LLM_BASE_URL`（含 `/v1`）和 `LLM_MODEL_NAME`，调用 OpenAI 兼容 `chat/completions`；缺失或失败即报错，CI 使用同名 repo secrets。说明由提交资料生成，发布前核对产品影响、兼容要求与验证结论。
+脚本根据提交资料生成发布说明。环境需提供 `LLM_API_KEY`、`LLM_BASE_URL`（含 `/v1`）和 `LLM_MODEL_NAME`，调用 OpenAI 兼容 `chat/completions`。配置缺失或调用失败时脚本报错，CI 使用同名 repo secrets。
 
 ## 共享图标资源
 
