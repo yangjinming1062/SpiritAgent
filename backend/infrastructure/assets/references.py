@@ -2,9 +2,9 @@
 
 import json
 import re
+from contextlib import suppress
 
 from infrastructure.assets.asset_store import normalize_asset_reference
-from infrastructure.assets.paths import parse_companion_asset_path
 
 # 资产 token 尾随标点剥离集合；引用识别与回收共用同一取值。
 ASSET_TOKEN_TRAILING_PUNCTUATION = ".!?，。；！"
@@ -15,28 +15,28 @@ _ASSET_TOKEN = re.compile(
 
 
 def asset_paths(value: object, user_id: int | None) -> set[str]:
-    if isinstance(value, dict):
-        return set().union(*(asset_paths(item, user_id) for item in value.values()))
-    if isinstance(value, (list, tuple)):
-        return set().union(*(asset_paths(item, user_id) for item in value))
-    if not isinstance(value, str):
-        return set()
+    prefix = "companion-assets/" if user_id is None else f"companion-assets/{user_id}/"
     result: set[str] = set()
-    candidates = [
-        value,
-        *(match.group(0).rstrip(ASSET_TOKEN_TRAILING_PUNCTUATION) for match in _ASSET_TOKEN.finditer(value)),
-    ]
-    for candidate in candidates:
-        path = normalize_asset_reference(candidate)
-        parsed = parse_companion_asset_path(path)
-        if parsed is not None and (user_id is None or parsed[0] == user_id):
+
+    def collect(reference: str) -> None:
+        path = normalize_asset_reference(reference)
+        if path.startswith(prefix):
             result.add(path)
-    if value.lstrip().startswith(("{", "[", '"')):
-        try:
-            decoded = json.loads(value)
-        except (ValueError, RecursionError):
-            pass
-        else:
-            if decoded != value:
-                result |= asset_paths(decoded, user_id)
+
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+        elif isinstance(item, str) and ("/" in item or "%" in item or "\\" in item):
+            collect(item)
+            for match in _ASSET_TOKEN.finditer(item):
+                token = match.group(0).rstrip(ASSET_TOKEN_TRAILING_PUNCTUATION)
+                if token != item:
+                    collect(token)
+            if item.lstrip().startswith(("{", "[", '"')):
+                with suppress(ValueError, RecursionError):
+                    pending.append(json.loads(item))
     return result

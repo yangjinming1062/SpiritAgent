@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::events::{BootstrapEvent, LogStream, Manifest, StageState};
 use crate::install_script::{self, ScriptKind};
-use crate::powershell::{self, BundleContext, StreamSink};
+use crate::powershell::{self, StreamSink};
 use crate::AppState;
 
 /// bootstrap 运行句柄；供取消与防重入。
@@ -220,16 +220,16 @@ async fn run_bootstrap(
     let kind = ScriptKind::for_current_os();
     tracing::info!(?kind, "bootstrap starting");
 
-    // 1) 解析 install 脚本：dev → bundle.resources → 嵌入 zip
-    let script = install_script::resolve(&app, kind).await.map_err(|e| {
-        fail_bootstrap(&on_event, format!("resolve install script failed: {e:#}"))
-    })?;
-
-    let bundle_ctx = build_bundle_context(&app);
+    let resources = app.path().resource_dir().ok();
+    let (script, payload) = tokio::task::spawn_blocking(move || install_script::resolve(resources.as_deref(), kind))
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|source| source)
+        .map_err(|e| fail_bootstrap(&on_event, format!("resolve installation source failed: {e:#}")))?;
 
     // 2) 拉取 manifest，解析后广播阶段列表
     let manifest_result =
-        run_install_script(&on_event, &script, &["-Manifest"], &bundle_ctx, &mut cancel_rx).await;
+        run_install_script(&on_event, &script, &["-Manifest"], payload.path(), &mut cancel_rx).await;
     let manifest: Manifest = match manifest_result {
         Ok(result) if result.exit_code == Some(0) && !result.killed => {
             powershell::parse_manifest(&result.stdout).ok_or_else(|| {
@@ -269,7 +269,7 @@ async fn run_bootstrap(
             &on_event,
             &script,
             &["-Stage", &stage.name],
-            &bundle_ctx,
+            payload.path(),
             &mut cancel_rx,
         )
         .await
@@ -315,7 +315,7 @@ async fn run_install_script(
     on_event: &Channel<BootstrapEvent>,
     script_path: &std::path::Path,
     args: &[&str],
-    bundle: &BundleContext,
+    payload: &Path,
     cancel_rx: &mut Option<powershell::CancelRx>,
 ) -> Result<powershell::ScriptResult> {
     let on_event_stdout = on_event.clone();
@@ -338,7 +338,7 @@ async fn run_install_script(
         }),
     };
 
-    powershell::run_script(script_path, args, sink, bundle, cancel_rx)
+    powershell::run_script(script_path, args, sink, payload, cancel_rx)
         .await
         .map_err(|e| anyhow!("install script invocation failed: {e:#}"))
 }
@@ -347,24 +347,6 @@ async fn run_install_script(
 fn fail_bootstrap(on_event: &Channel<BootstrapEvent>, err: String) -> anyhow::Error {
     emit_event(&on_event, BootstrapEvent::Failed { error: err.clone() });
     anyhow!(err)
-}
-
-/// 以 `<bundle.resources>/payload/` 为锚点构建 BundleContext；单 exe 时回退 embedded 解压目录。
-fn build_bundle_context(app: &AppHandle) -> BundleContext {
-    let payload = app
-        .path()
-        .resource_dir()
-        .ok()
-        .map(|d| d.join("payload"))
-        .filter(|p| p.is_dir())
-        .or_else(|| crate::embedded_payload::payload_dir().ok());
-
-    BundleContext {
-        bundled_runner_dir: payload.as_ref().map(|d| d.join("runner")),
-        bundled_desktop_dir: payload.as_ref().map(|d| d.join("client")),
-        bundled_skills_dir: payload.as_ref().map(|d| d.join("skills")),
-        installer_format: if cfg!(target_os = "macos") { "dmg" } else { "nsis" }.to_string(),
-    }
 }
 
 fn emit_event(on_event: &Channel<BootstrapEvent>, event: BootstrapEvent) {

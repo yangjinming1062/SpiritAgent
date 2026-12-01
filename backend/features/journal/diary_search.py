@@ -6,7 +6,6 @@ from infrastructure.database import SESSION_LOCAL
 from infrastructure.search import SearchStatus, embed_search_query
 from infrastructure.search_index import SearchDocument, search_documents, upsert_search_documents
 from runtime.search_indexing import SearchIndexWorker
-from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import DiaryEntry, DiarySearchIndex
@@ -19,22 +18,10 @@ def schedule_diary_embeddings(user_id: int) -> None:
     DIARY_SEARCH_WORKER.schedule(user_id)
 
 
-def _diary_document(entry: DiaryEntry) -> SearchDocument:
-    return SearchDocument(entry.id, f"{entry.title}\n\n{entry.body}")
-
-
 async def index_diary(db: AsyncSession, entry: DiaryEntry) -> None:
-    await upsert_search_documents(db, DiarySearchIndex, entry.user_id, [_diary_document(entry)])
-
-
-async def rebuild_diary_search(db: AsyncSession, user_id: int) -> None:
-    indexed = exists().where(DiarySearchIndex.user_id == user_id, DiarySearchIndex.record_id == DiaryEntry.id)
-    while entries := (
-        await db.scalars(
-            select(DiaryEntry).where(DiaryEntry.user_id == user_id, ~indexed).order_by(DiaryEntry.id).limit(100)
-        )
-    ).all():
-        await upsert_search_documents(db, DiarySearchIndex, user_id, [_diary_document(entry) for entry in entries])
+    await upsert_search_documents(
+        db, DiarySearchIndex, entry.user_id, [SearchDocument(entry.id, f"{entry.title}\n\n{entry.body}")]
+    )
 
 
 async def search_diary_entries(

@@ -13,7 +13,7 @@ from features.assets.references import scanned_asset_paths
 from features.assets.service import referenced_asset_paths
 from features.life.queries import referenced_visual_versions
 
-from .eligibility import automatic_media_ready
+from .eligibility import automatic_media_blocks
 from .models import (
     VisualItem,
     VisualJob,
@@ -92,7 +92,7 @@ async def _automatic_version_ids(db: AsyncSession, user_id: int) -> set[int]:
                 ],
                 sort_keys=True,
             )
-            if key in selected or not automatic_media_ready(
+            if key in selected or automatic_media_blocks(
                 media_kind=media_kind,
                 asset_kind=snapshot.kind,
                 media_path=version.media_path,

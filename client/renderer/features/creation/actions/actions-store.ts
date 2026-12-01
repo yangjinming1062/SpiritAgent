@@ -6,6 +6,7 @@ import { registerStorageClearHandler } from '@/shared/lib/storage'
 import type { ActionDefinition, ActionLibraryGroup } from '@protocol'
 
 import type { ApiSchemas } from '../../../../../shared/api.generated'
+import { mergePagedRows } from '../../../../../shared/paged-rows'
 import { creationSubmitter } from '../creation-request'
 
 import { refreshActionActivity } from './activity-store'
@@ -84,10 +85,7 @@ export async function refreshActions(
       return
     }
 
-    const previous = state.rows.get()
-    state.rows.set(
-      append ? [...previous, ...list.actions.filter(row => !previous.some(old => old.id === row.id))] : list.actions
-    )
+    state.rows.set(append ? mergePagedRows(state.rows.get(), list.actions) : list.actions)
     state.nextCursor.set(list.next_cursor)
     state.error.set(null)
   } catch (error) {

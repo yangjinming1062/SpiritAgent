@@ -197,10 +197,8 @@ class ActorOpeningFrame(BaseModel):
     content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
-class ActorClipSource(VisualSourceMetadata):
-    """透明主体动画的冻结输入：身份、造型与动作；不固定背景。"""
-
-    kind: Literal["actor"] = "actor"
+class _CharacterMediaSource(VisualSourceMetadata):
+    kind: Literal["actor", "cinematic"]
     identity: VisualIdentitySnapshot
     identity_path: str = Field(min_length=1)
     identity_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -208,14 +206,6 @@ class ActorClipSource(VisualSourceMetadata):
     portrait_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     identity_reference_role: CharacterReferenceRole = "portrait"
     outfit: ComboMaterialRef
-    action: ActionMaterialRef
-    opening_frame: ActorOpeningFrame | None = None
-    media_semantics: MediaSemantics | None = None
-    plan: VisualCreationPlan | None = None
-    requirements: str = ""
-    feedback: str = ""
-    video_feedback: str = ""
-    persona: dict[str, str] = Field(default_factory=dict)
 
     @property
     def primary_reference_path(self) -> str:
@@ -228,6 +218,20 @@ class ActorClipSource(VisualSourceMetadata):
     @property
     def identity_reference_mode(self) -> Literal["primary", "portrait_and_outfit"]:
         return "primary" if self.identity_reference_role == "fullbody" else "portrait_and_outfit"
+
+
+class ActorClipSource(_CharacterMediaSource):
+    """透明主体动画的冻结输入：身份、造型与动作；不固定背景。"""
+
+    kind: Literal["actor"] = "actor"
+    action: ActionMaterialRef
+    opening_frame: ActorOpeningFrame | None = None
+    media_semantics: MediaSemantics | None = None
+    plan: VisualCreationPlan | None = None
+    requirements: str = ""
+    feedback: str = ""
+    video_feedback: str = ""
+    persona: dict[str, str] = Field(default_factory=dict)
 
 
 class SceneMediaSource(VisualSourceMetadata):
@@ -243,17 +247,10 @@ class SceneMediaSource(VisualSourceMetadata):
     persona: dict[str, str] = Field(default_factory=dict)
 
 
-class CinematicSource(VisualSourceMetadata):
+class CinematicSource(_CharacterMediaSource):
     """完整场景影像的冻结输入：身份、造型、环境与动作的整体组合。"""
 
     kind: Literal["cinematic"] = "cinematic"
-    identity: VisualIdentitySnapshot
-    identity_path: str = Field(min_length=1)
-    identity_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
-    portrait_path: str = Field(min_length=1)
-    portrait_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
-    identity_reference_role: CharacterReferenceRole = "portrait"
-    outfit: ComboMaterialRef
     scene: SceneMediaRef
     action: ActionMaterialRef
     opening_frame: ActorOpeningFrame | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -264,18 +261,6 @@ class CinematicSource(VisualSourceMetadata):
     feedback: str = ""
     video_feedback: str = ""
     persona: dict[str, str] = Field(default_factory=dict)
-
-    @property
-    def primary_reference_path(self) -> str:
-        return self.identity_path if self.identity_reference_role == "fullbody" else self.portrait_path
-
-    @property
-    def primary_reference_hash(self) -> str:
-        return self.identity_hash if self.identity_reference_role == "fullbody" else self.portrait_hash
-
-    @property
-    def identity_reference_mode(self) -> Literal["primary", "portrait_and_outfit"]:
-        return "primary" if self.identity_reference_role == "fullbody" else "portrait_and_outfit"
 
 
 class ImportObservation(BaseModel):

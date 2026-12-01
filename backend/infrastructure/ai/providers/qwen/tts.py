@@ -5,8 +5,7 @@ from typing import ClassVar
 from mutagen import File, MutagenError
 
 from infrastructure.ai.error_classifier import ClassifiedError, FailoverReason, LLMRuntimeError, classify_api_error
-from infrastructure.ai.providers.base import ProviderConfig, ProviderError, TTSProvider, TTSResult, pick_catalog_voice
-from infrastructure.ai.providers.http import get_http
+from infrastructure.ai.providers.base import ProviderError, TTSProvider, TTSResult, pick_catalog_voice
 from infrastructure.ai.providers.qwen._errors import raise_for_qwen_response
 from infrastructure.ai.speech_contracts import SpeechStyle
 from infrastructure.assets.media_download import download_media_result
@@ -101,14 +100,10 @@ class QwenTTSProvider(TTSProvider):
         },
     ]
 
-    def __init__(self, config: ProviderConfig) -> None:
-        super().__init__(config)
-        self._client = get_http(config.base_url, config.api_key)
-
     async def synthesize(self, text: str, *, voice: str, speech_style: SpeechStyle | None) -> TTSResult:
         chosen_voice = pick_catalog_voice(voice, self.VOICE_CATALOG, provider=self.provider_name)
         payload = {"model": self.config.model, "input": {"text": text, "voice": chosen_voice}}
-        resp = await self._client.post("/services/aigc/multimodal-generation/generation", json=payload)
+        resp = await self.http_client.post("/services/aigc/multimodal-generation/generation", json=payload)
         body = raise_for_qwen_response(resp)
 
         audio = (body.get("output") or {}).get("audio") or {}

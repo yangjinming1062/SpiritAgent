@@ -1,8 +1,7 @@
 from typing import ClassVar
 
 from infrastructure.ai.providers._audio_mime import audio_extension_for_mime
-from infrastructure.ai.providers.base import ProviderConfig, STTProvider, STTResult
-from infrastructure.ai.providers.http import get_http
+from infrastructure.ai.providers.base import STTProvider, STTResult
 from infrastructure.ai.providers.minimax._errors import raise_for_minimax_response
 
 
@@ -12,16 +11,12 @@ class MiniMaxSTTProvider(STTProvider):
     provider_name = "minimax"
     DEFAULT_BASE_URL: ClassVar[str] = "https://api.minimaxi.com"
 
-    def __init__(self, config: ProviderConfig) -> None:
-        super().__init__(config)
-        self._client = get_http(config.base_url, config.api_key)
-
     async def transcribe(self, audio: bytes, *, mime_type: str = "audio/wav", language: str = "auto") -> STTResult:
         ext = audio_extension_for_mime(mime_type)
         files = {"file": (f"audio.{ext}", audio, mime_type)}
         data = {"model": self.config.model}
         headers = {"language": language} if language and language != "auto" else None
 
-        resp = await self._client.post("/v1/speech_to_text", files=files, data=data, headers=headers)
+        resp = await self.http_client.post("/v1/speech_to_text", files=files, data=data, headers=headers)
         body = raise_for_minimax_response(resp)
         return STTResult(text=body.get("text", "").strip())

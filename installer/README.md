@@ -15,7 +15,7 @@ Tauri 安装器负责首次安装、覆盖安装和环境修复。macOS 安装�
 
 载荷包含安装脚本、桌面包、单个 Runner wheel 和技能；构建期校验这些项齐全，缺项直接失败，避免产出装不上的安装器。uv、Python、Runner 第三方依赖及可选 OfficeCLI 仍可能联网下载，不能将载荷完整等同离线可安装。
 
-脚本依次从开发仓库覆盖、Tauri resources 和内嵌 ZIP 查找。Tauri 配置把暂存文件显式映射到资源目录的 `payload/`，与脚本和载荷的运行时查找路径一致。`SPIRITAGENT_SETUP_DEV_REPO_ROOT` 只替换脚本，载荷从 resources 或内嵌 ZIP 读取。Windows 单 EXE 解压到 Home 下 `bootstrap-payload/payload/`。`skills/` 经构建暂存并打入桌面 `extraResources`。PowerShell 5.1 所需的 `install.ps1` UTF-8 BOM 必须按字节保留，`install.cmd` 仅用于开发。
+脚本依次从开发仓库覆盖、Tauri resources 和内嵌 ZIP 查找。Tauri 配置把暂存文件显式映射到资源目录的 `payload/`，与脚本和载荷的运行时查找路径一致。`SPIRITAGENT_SETUP_DEV_REPO_ROOT` 只替换脚本，载荷从 resources 或内嵌 ZIP 读取。单 EXE 在本次安装专用的临时目录解压，所有阶段共用这份载荷，安装结束、失败或取消后释放。`skills/` 经构建暂存并打入桌面 `extraResources`。PowerShell 5.1 所需的 `install.ps1` UTF-8 BOM 必须按字节保留，`install.cmd` 仅用于开发。
 
 | 内容 | 位置 |
 |---|---|
@@ -30,7 +30,7 @@ Tauri 安装器负责首次安装、覆盖安装和环境修复。macOS 安装�
 
 仅 macOS 在未指定 `--repair`／`--reinstall` 时尝试快路径：完成标记、桌面二进制和 Runner 包内 `python -I -m spirit_agent_runner --check` 均有效才启动并退出。探针超时或启动失败回安装 UI；Windows 从桌面快捷方式启动。
 
-两端脚本 manifest 定义准备、Python、Runner、桌面包、技能和完成阶段。每阶段使用独立进程。Runner 使用 uv 管理 Python 和独立 venv，优先已有 3.13、再 3.14，否则安装 3.13。准备阶段清除完成标记，收尾阶段写入。
+两端脚本 manifest 定义准备、Python、Runner、桌面包、技能和完成阶段。每阶段使用独立进程。Runner 使用 uv 管理 Python 和独立 venv，优先已有 3.13、再 3.14，否则安装 3.13。准备阶段清除完成标记，收尾阶段写入。macOS 在目标卷复制应用，核对包标识、主执行文件、Electron 框架、应用资源包和桌面原生模块后，原子替换启动路径。复制或检查失败时保留原应用。桌面阶段结束或取消后清理暂存目录；若旧应用的权限阻止清理，日志给出待处理路径，已成功的替换继续收尾。
 
 编排经 `-Manifest`／`-Stage` 调用脚本，环境变量 `SPIRITAGENT_BUNDLED_*` 与 `SPIRITAGENT_INSTALLER_FORMAT` 传递载荷。manifest 只解析带哨兵的单行 JSON，普通日志不能充当结果；阶段成败与原因经退出码及 stderr 回传。[失败页](src/routes/failure.tsx) 提供日志和重试入口。
 

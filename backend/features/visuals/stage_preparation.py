@@ -13,7 +13,7 @@ from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
-from .eligibility import automatic_media_ready, existing_asset
+from .eligibility import automatic_media_blocks, existing_asset
 from .geometry import visual_aspect_matches
 from .models import VisualItem, VisualJob, VisualPresentation, VisualVersion
 from .schemas import ActorOpeningFrame, CinematicSource, VisualMediaKind, VisualSnapshot
@@ -278,7 +278,7 @@ async def preparation_stock(
         if not isinstance(frozen, CinematicSource):
             continue
         clip = frozen.action.clip_kind if media_kind == "video" else "loop"
-        if not automatic_media_ready(
+        if automatic_media_blocks(
             media_kind=media_kind,
             asset_kind="cinematic",
             media_path=version.media_path,

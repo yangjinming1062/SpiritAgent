@@ -27,25 +27,12 @@ pub struct ScriptResult {
 /// 取消信号：`cancel_tx.send(()).await` 中止脚本。
 pub type CancelRx = mpsc::Receiver<()>;
 
-/// bundle.resources 布局派生的上下文，经 `SPIRITAGENT_BUNDLED_*` 下发给子脚本。
-#[derive(Debug, Clone)]
-pub struct BundleContext {
-    /// Runner wheel。
-    pub bundled_runner_dir: Option<std::path::PathBuf>,
-    /// 桌面安装器（dmg / nsis）。
-    pub bundled_desktop_dir: Option<std::path::PathBuf>,
-    /// Stage-InstallSkills 数据来源。
-    pub bundled_skills_dir: Option<std::path::PathBuf>,
-    /// `dmg` | `nsis`，unpack-desktop 据此选择安装方式。
-    pub installer_format: String,
-}
-
 /// 启动 install 脚本并流式返回输出；各阶段共用取消通道，触发后终止整棵进程树。
 pub async fn run_script(
     script_path: &Path,
     args: &[&str],
     sink: StreamSink,
-    bundle: &BundleContext,
+    payload: &Path,
     cancel_rx: &mut Option<CancelRx>,
 ) -> Result<ScriptResult> {
     let mut cmd = build_command(script_path, args);
@@ -55,17 +42,25 @@ pub async fn run_script(
         cmd.current_dir(cwd);
     }
 
-    // SPIRITAGENT_BUNDLED_* 独立下发（None 即省略），不与 CLI 覆盖冲突
-    if let Some(p) = &bundle.bundled_runner_dir {
-        cmd.env("SPIRITAGENT_BUNDLED_RUNNER_DIR", p);
-    }
-    if let Some(p) = &bundle.bundled_desktop_dir {
-        cmd.env("SPIRITAGENT_BUNDLED_DESKTOP_DIR", p);
-    }
-    if let Some(p) = &bundle.bundled_skills_dir {
-        cmd.env("SPIRITAGENT_BUNDLED_SKILLS_DIR", p);
-    }
-    cmd.env("SPIRITAGENT_INSTALLER_FORMAT", &bundle.installer_format);
+    cmd.env("SPIRITAGENT_BUNDLED_RUNNER_DIR", payload.join("runner"));
+    cmd.env("SPIRITAGENT_BUNDLED_DESKTOP_DIR", payload.join("client"));
+    cmd.env("SPIRITAGENT_BUNDLED_SKILLS_DIR", payload.join("skills"));
+    cmd.env(
+        "SPIRITAGENT_INSTALLER_FORMAT",
+        if cfg!(target_os = "macos") { "dmg" } else { "nsis" },
+    );
+
+    // 取消会杀掉整个脚本进程组，目标卷上的暂存目录由仍存活的父进程回收。
+    #[cfg(target_os = "macos")]
+    let desktop_stage = if args == ["-Stage", "unpack-desktop"] {
+        let target = crate::bootstrap::desktop_install_root();
+        let parent = target.parent().context("desktop app has no parent directory")?;
+        let stage = tempfile::Builder::new().prefix(".SpiritAgent-").tempdir_in(parent)?;
+        cmd.env("SPIRITAGENT_DESKTOP_STAGE_DIR", stage.path());
+        Some(stage)
+    } else {
+        None
+    };
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -113,6 +108,18 @@ pub async fn run_script(
     };
     if tokio::time::timeout(PIPE_DRAIN_TIMEOUT, drain).await.is_err() {
         tracing::warn!("install script exited but its output pipes are still held open; stopped reading");
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Some(stage) = desktop_stage {
+        let path = stage.path().to_owned();
+        let cleanup = tokio::task::spawn_blocking(move || stage.close()).await;
+        if let Err(error) = cleanup.map_err(std::io::Error::other).and_then(|result| result) {
+            // 其它所有者的旧包可能阻止递归删除；阶段结果仍取自已完成的复制和交换。
+            (sink.on_stderr_line)(&format!(
+                "安装暂存目录未能清理，请在 Finder 中检查并移到废纸篓：{} ({error})", path.display()
+            ));
+        }
     }
 
     Ok(ScriptResult {

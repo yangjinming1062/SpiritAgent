@@ -13,7 +13,7 @@ from infrastructure.async_io import run_blocking
 from infrastructure.updater_contracts import ServiceUpdateTaskView
 from pydantic import ValidationError
 from updater.config import UpdaterSettings
-from updater.redact import sanitize_line
+from updater.redact import LogRedactor, OmittedLogLine
 
 STATE_FILENAME = "updater-state.json"
 _LIMIT_NOTE = "…[日志达到上限，后续输出不再记录]\n".encode()
@@ -30,6 +30,7 @@ class TaskLog:
         self._path = path
         self._max_bytes = max_bytes
         self._truncated = truncated
+        self._redactor = LogRedactor()
         try:
             with path.open("rb") as handle:
                 self._written = handle.seek(0, os.SEEK_END)
@@ -48,11 +49,14 @@ class TaskLog:
     def size(self) -> int:
         return self._written
 
-    async def append(self, line: str) -> None:
+    async def append(self, line: str | OmittedLogLine) -> None:
         async with self._lock:
             if self._truncated:
                 return
-            encoded = (sanitize_line(line) + "\n").encode("utf-8", "replace")
+            safe_line = self._redactor.line(line)
+            if safe_line is None:
+                return
+            encoded = (safe_line + "\n").encode("utf-8", "replace")
             if self._written + len(encoded) > self._max_bytes - len(_LIMIT_NOTE):
                 self._truncated = True
                 encoded = _LIMIT_NOTE if self._written + len(_LIMIT_NOTE) <= self._max_bytes else b""

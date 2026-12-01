@@ -7,7 +7,6 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 
 from infrastructure.ai.providers.base import ChatProvider, ProviderConfig
-from infrastructure.ai.providers.http import get_http
 
 # 本地服务类型按 props 地址带 TTL 缓存，未识别结果短期缓存，服务变化后重探。
 _PROBE_CACHE_MAX = 64
@@ -53,7 +52,7 @@ class LocalChatProvider(ChatProvider):
             return cached[0]
         api: _LocalApi = "unknown"
         try:
-            response = await asyncio.wait_for(get_http(self.config.base_url, self.config.api_key).get(props_url), 2)
+            response = await asyncio.wait_for(self.http_client.get(props_url), 2)
             response.raise_for_status()
             props = response.json()
             if (

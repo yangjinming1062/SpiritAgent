@@ -18,7 +18,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2.7.3", features = [] }
-# build.rs 把 ../payload/ 打包成单 zip 嵌入 SpiritAgent-Setup.exe；运行时由 embedded_payload 解压到 SPIRITAGENT_HOME。
+# build.rs 把 ../payload/ 打包成单 zip 嵌入 SpiritAgent-Setup.exe。
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
 
 [dependencies]
@@ -36,6 +36,7 @@ tracing-appender = "0.2"
 
 dirs = "5"
 anyhow = "1"
+tempfile = "3"
 # 解压 build.rs 嵌入的 payload zip。
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
 

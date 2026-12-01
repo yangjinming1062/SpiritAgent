@@ -20,30 +20,39 @@ from infrastructure.database import SESSION_LOCAL  # noqa: E402
 from infrastructure.job_models import JobRecord  # noqa: E402
 from infrastructure.text import utc_now  # noqa: E402
 from sqlalchemy import func, or_, select, text  # noqa: E402
+from sqlalchemy.orm import with_polymorphic  # noqa: E402
 
 
 async def report(user_id: int, job_id: int | None) -> None:
     async with SESSION_LOCAL() as db:
         await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
         since = utc_now() - timedelta(days=7)
+        jobs = with_polymorphic(JobRecord, [ImageGenJob, VideoGenJob])
         query = (
             select(
-                JobRecord.id, JobRecord.kind, JobRecord.state, JobRecord.stage, JobRecord.error, JobRecord.checkpoint
+                jobs.id,
+                jobs.kind,
+                jobs.state,
+                jobs.stage,
+                jobs.error,
+                jobs.checkpoint,
+                func.coalesce(jobs.VideoGenJob.params_json, jobs.ImageGenJob.params_json),
             )
             .where(
-                JobRecord.user_id == user_id,
-                JobRecord.kind.in_(("media.image", "media.video")),
-                or_(JobRecord.finished_at >= since, (JobRecord.state == "unknown") & (JobRecord.updated_at >= since)),
-                JobRecord.checkpoint.is_not(None),
+                jobs.user_id == user_id,
+                jobs.kind.in_(("media.image", "media.video")),
+                or_(jobs.finished_at >= since, (jobs.state == "unknown") & (jobs.updated_at >= since)),
+                jobs.checkpoint.is_not(None),
             )
-            .order_by(func.coalesce(JobRecord.finished_at, JobRecord.updated_at).desc(), JobRecord.id.desc())
+            .order_by(func.coalesce(jobs.finished_at, jobs.updated_at).desc(), jobs.id.desc())
         )
         if job_id:
-            query = query.where(JobRecord.id == job_id)
-        async for job, kind, state, stage, error, checkpoint in await db.stream(query.execution_options(yield_per=16)):
+            query = query.where(jobs.id == job_id)
+        async for job, kind, state, stage, error, checkpoint, params in await db.stream(
+            query.execution_options(yield_per=16)
+        ):
             if kind == "media.video":
                 chain = MediaChainState.model_validate(checkpoint)
-                params = await db.scalar(select(VideoGenJob.params_json).where(VideoGenJob.id == job))
                 goal = params["goal"]
                 settings = {key: params[key] for key in ("resolution", "aspect_ratio", "duration")}
                 slots = 1
@@ -53,7 +62,6 @@ async def report(user_id: int, job_id: int | None) -> None:
                     goal, slots = chain.daily_goal, chain.inputs.n
                     settings = chain.inputs.model_dump(include={"size", "aspect_ratio"})
                 else:
-                    params = await db.scalar(select(ImageGenJob.params_json).where(ImageGenJob.id == job))
                     goal, slots, settings = params["goal"], len(params["media_ids"]), {"size": params["size"]}
             for slot in range(slots):
                 items = [c for c in chain.candidates if c.slot == slot]

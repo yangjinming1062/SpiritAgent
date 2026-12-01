@@ -20,37 +20,6 @@ def actor_body_ready(body: dict | None, clip_kind: str | None) -> bool:
     )
 
 
-def automatic_media_ready(
-    *,
-    media_kind: str,
-    asset_kind: str,
-    media_path: str,
-    auto_selectable: bool | None,
-    clip_kind: str | None,
-    body: dict | None,
-    presentation_approved: bool | None = False,
-    review_result: VisualReview | dict | None = None,
-    reference_source: dict | None = None,
-    media_content_hash: str | None = None,
-    scene_reference: bool = True,
-    action_clip_kind: str | None = None,
-) -> bool:
-    return not automatic_media_blocks(
-        media_kind=media_kind,
-        asset_kind=asset_kind,
-        media_path=media_path,
-        auto_selectable=auto_selectable,
-        clip_kind=clip_kind,
-        body=body,
-        presentation_approved=presentation_approved,
-        review_result=review_result,
-        reference_source=reference_source,
-        media_content_hash=media_content_hash,
-        scene_reference=scene_reference,
-        action_clip_kind=action_clip_kind,
-    )
-
-
 def automatic_media_blocks(
     *,
     media_kind: str,

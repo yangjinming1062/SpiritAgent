@@ -4,8 +4,9 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
+from spirit_agent_runner.contracts.context import bind_context
 from spirit_agent_runner.contracts.tooling import ToolContext, ToolDefinition
-from spirit_agent_runner.features.browser.ownership import browser_scope
+from spirit_agent_runner.features.browser.ownership import BROWSER_MANAGER
 from spirit_agent_runner.features.browser.session import BrowserManager
 from spirit_agent_runner.features.browser.tools import (
     batch,
@@ -27,7 +28,7 @@ def _bind_handler(
     manager: BrowserManager, handler: Callable[[ToolContext, dict[str, Any]], Any]
 ) -> Callable[[ToolContext, dict[str, Any]], Any]:
     def invoke(context: ToolContext, args: dict[str, Any]) -> Any:
-        with browser_scope(manager):
+        with bind_context(BROWSER_MANAGER, manager):
             return handler(context, args)
 
     return invoke

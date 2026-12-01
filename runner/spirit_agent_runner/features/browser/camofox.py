@@ -13,7 +13,7 @@ from spirit_agent_runner.contracts.context import current_context
 from spirit_agent_runner.contracts.tooling import tool_error
 from spirit_agent_runner.features.browser.camofox_state import get_camofox_identity
 from spirit_agent_runner.features.browser.helpers import _truncate_snapshot, screenshot_multimodal_result
-from spirit_agent_runner.features.browser.ownership import current_manager
+from spirit_agent_runner.features.browser.ownership import BROWSER_MANAGER
 from spirit_agent_runner.infrastructure.constants import get_spiritagent_dir
 
 logger = logging.getLogger(__name__)
@@ -37,7 +37,7 @@ def get_vnc_url() -> str | None:
     """若 Camofox 健康探测报告了 VNC 端口则返回其 URL（供用户围观浏览器），否则 None。"""
     if not (base := get_camofox_url()):
         return None
-    vnc_urls = current_manager().camofox.vnc_urls
+    vnc_urls = BROWSER_MANAGER.get().camofox.vnc_urls
     if base not in vnc_urls:
         try:
             resp = httpx.get(f"{base}/health", timeout=5)
@@ -123,7 +123,7 @@ def _adopt_existing_tab(session: dict[str, Any]) -> dict[str, Any]:
 
 
 def _get_session() -> dict[str, Any]:
-    state = current_manager().camofox
+    state = BROWSER_MANAGER.get().camofox
     cfg = _get_camofox_config()
     identity = _camofox_identity_override(cfg)
     if identity is None and is_truthy_value(cfg.get("managed_persistence")):

@@ -16,7 +16,7 @@ from spirit_agent_runner.infrastructure.file_safety import has_traversal_compone
 from spirit_agent_runner.infrastructure.redact import redact_sensitive_text
 from spirit_agent_runner.infrastructure.text_edits import format_no_match_hint, fuzzy_find_and_replace
 
-from .manager import current_manager
+from .manager import SKILL_MANAGER
 
 MAX_NAME_LENGTH = 64
 MAX_DESCRIPTION_LENGTH = 1024
@@ -489,7 +489,7 @@ def _skill_manage_handler(args: dict[str, Any]) -> dict[str, Any]:
     # interrupt 提前返回：create 会写盘，避免过期调用覆盖刚编辑的文件。
     if is_interrupted():
         return {"error": "Interrupted", "interrupted": True}
-    with current_manager().mutation_lock:
+    with SKILL_MANAGER.get().mutation_lock:
         if is_interrupted():
             return {"error": "Interrupted", "interrupted": True}
         return skill_manage(

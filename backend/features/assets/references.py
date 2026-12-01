@@ -44,5 +44,12 @@ async def collect_live_asset_paths(db: AsyncSession, user_id: int) -> set[str]:
 
 
 async def scanned_asset_paths(db: AsyncSession, user_id: int, statement: Select) -> set[str]:
-    """扫描语句返回的 JSON 与文本列；账户归属和 token 解析仍由资产引用层决定。"""
-    return set().union(*(asset_paths(list(row), user_id) for row in (await db.execute(statement)).all()))
+    """分批读取可能很大的检查点，仅在内存中保留已发现的正式路径。"""
+    found: set[str] = set()
+    rows = await db.stream(statement.execution_options(yield_per=64))
+    try:
+        async for row in rows:
+            found.update(asset_paths(tuple(row), user_id))
+    finally:
+        await rows.close()
+    return found

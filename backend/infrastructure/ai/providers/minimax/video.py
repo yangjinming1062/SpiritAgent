@@ -13,7 +13,7 @@ from infrastructure.ai.providers.base import (
     VideoJobStatus,
     VideoReferenceMetadata,
 )
-from infrastructure.ai.providers.http import ProviderResultUnknownError, get_http
+from infrastructure.ai.providers.http import ProviderResultUnknownError
 from infrastructure.ai.providers.minimax._errors import raise_for_minimax_response
 from infrastructure.logger import get_logger
 
@@ -114,7 +114,6 @@ class MiniMaxVideoGenProvider(VideoGenProvider):
         super().__init__(config)
         self.durations, self.resolutions = _MODEL_CAPABILITIES.get(config.model, ((), ()))
         self.supports_reference_videos = self.supports_reference_videos and config.model in _MODEL_CAPABILITIES
-        self._client = get_http(config.base_url, config.api_key)
 
     def available_resolutions(
         self,
@@ -184,7 +183,7 @@ class MiniMaxVideoGenProvider(VideoGenProvider):
 
     async def submit(self, req: VideoGenRequest) -> VideoJobStatus:
         payload = self._request_body(req)
-        resp = await self._client.post(
+        resp = await self.http_client.post(
             "/v2/video_generation", content=payload, headers={"Content-Type": "application/json"}
         )
         body = raise_for_minimax_response(resp)
@@ -228,7 +227,7 @@ class MiniMaxVideoGenProvider(VideoGenProvider):
         return payload
 
     async def poll(self, task_id: str) -> VideoJobStatus:
-        resp = await self._client.get(f"/v2/query/video_generation/{task_id}")
+        resp = await self.http_client.get(f"/v2/query/video_generation/{task_id}")
         body = raise_for_minimax_response(resp)
         # 文档 GetVideoGenerationV2Resp = {task: VideoTask}（严格包装）；其他形态视为契约破坏，抛错由轮询方在时限内退避重试
         if not isinstance(body, dict) or not isinstance(body.get("task"), dict):
@@ -255,7 +254,7 @@ class MiniMaxVideoGenProvider(VideoGenProvider):
         return VideoJobStatus(task_id=task_id, status=norm, download_url=download_url, error=error_message)
 
     async def cancel(self, task_id: str) -> Literal["cancelled", "finished", "not_cancellable", "unsupported"]:
-        resp = await self._client.delete(f"/v2/video_generation/{task_id}")
+        resp = await self.http_client.delete(f"/v2/video_generation/{task_id}")
         if resp.status_code == 404:
             return "finished"
         if resp.status_code == 400:

@@ -1,5 +1,5 @@
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 
 from .tooling import ToolContext
@@ -13,9 +13,13 @@ def current_context() -> ToolContext:
 
 
 @contextmanager
-def invocation_scope(context: ToolContext) -> Iterator[None]:
-    token = _CURRENT.set(context)
+def bind_context[T](variable: ContextVar[T], value: T) -> Iterator[None]:
+    token = variable.set(value)
     try:
         yield
     finally:
-        _CURRENT.reset(token)
+        variable.reset(token)
+
+
+def invocation_scope(context: ToolContext) -> AbstractContextManager[None]:
+    return bind_context(_CURRENT, context)

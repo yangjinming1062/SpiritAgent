@@ -7,7 +7,8 @@ from infrastructure.database import SESSION_LOCAL
 from infrastructure.logger import get_logger
 from infrastructure.search import QueryEmbedding, valid_vectors
 from infrastructure.search_index import SearchIndexRow
-from sqlalchemy import or_, select, update
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import BigInteger, String, column, or_, select, update, values
 from sqlalchemy.sql.elements import ColumnElement
 
 from .background import TaskScope
@@ -81,14 +82,24 @@ class SearchIndexWorker:
                 ):
                     return
                 async with SESSION_LOCAL() as db:
-                    for row, vector in zip(rows, vectors, strict=True):
-                        await db.execute(
-                            update(model)
-                            .where(model.user_id == user_id, model.id == row.id, model.content_hash == row.content_hash)
-                            .values(
-                                embedding=vector, model_key=key, dimensions=len(vector), embedded_hash=row.content_hash
-                            )
+                    batch = (
+                        values(column("id", BigInteger), column("content_hash", String), column("embedding", Vector()))
+                        .data([(row.id, row.content_hash, vector) for row, vector in zip(rows, vectors, strict=True)])
+                        .alias("batch")
+                    )
+                    await db.execute(
+                        update(model)
+                        .where(
+                            model.user_id == user_id, model.id == batch.c.id, model.content_hash == batch.c.content_hash
                         )
+                        .values(
+                            embedding=batch.c.embedding.cast(Vector()),
+                            model_key=key,
+                            dimensions=len(vectors[0]),
+                            embedded_hash=batch.c.content_hash,
+                        )
+                        .execution_options(synchronize_session=False)
+                    )
                     await db.commit()
         except asyncio.CancelledError:
             raise

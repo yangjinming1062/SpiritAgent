@@ -95,5 +95,5 @@ class TopicFeedback(ModelBase, TimestampMixin):
 
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     system_preset_id: Mapped[str] = mapped_column(String(32))
-    topic_id: Mapped[int] = mapped_column(ForeignKey("companion_topics.id", ondelete="CASCADE"), index=True)
+    topic_id: Mapped[int] = mapped_column(ForeignKey("companion_topics.id", ondelete="CASCADE"))
     value: Mapped[str | None] = mapped_column(String(8), nullable=True)

@@ -34,7 +34,7 @@ _PRIMARY_ASSETS = {
 
 async def sync_appearance_assets(db: AsyncSession, user_id: int) -> None:
     changed = []
-    for row in set(db.new) | set(db.dirty):
+    for row in db.new | db.dirty:
         descriptor = _REFERENCES.get(type(row))
         if descriptor is None or row.user_id != user_id:
             continue
@@ -42,7 +42,7 @@ async def sync_appearance_assets(db: AsyncSession, user_id: int) -> None:
         state = inspect(row)
         missing_outfit_asset = isinstance(row, CompanionOutfit) and bool(row.fullbody_url) and row.asset_id is None
         if (
-            row not in db.new
+            not state.pending
             and not missing_outfit_asset
             and not any(state.attrs[field].history.has_changes() for field in fields)
         ):

@@ -3,6 +3,7 @@
 from collections import defaultdict
 from collections.abc import Collection
 
+from infrastructure.models import id_in
 from sqlalchemy import BigInteger, column, delete, inspect, select, values
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,18 +30,19 @@ def message_voice_references(reply: object) -> set[str]:
 async def sync_message_assets(db: AsyncSession) -> None:
     owners: dict[int, list[tuple[Message, set[str], bool]]] = defaultdict(list)
     voice_changes: dict[int, list[tuple[Message, set[str], bool]]] = defaultdict(list)
-    for row in set(db.new) | set(db.dirty):
+    for row in db.new | db.dirty:
         if not isinstance(row, Message):
             continue
         state = inspect(row)
-        if row not in db.new and not any(state.attrs[field].history.has_changes() for field in _FIELDS):
+        if not state.pending and not any(state.attrs[field].history.has_changes() for field in _FIELDS):
             continue
-        owners[row.user_id].append((row, message_asset_paths(row, row.user_id), row in db.new))
+        owners[row.user_id].append((row, message_asset_paths(row, row.user_id), state.pending))
         history = state.attrs.reply_json.history
-        current = message_voice_references(row.reply_json)
-        previous = message_voice_references(history.deleted[0]) if history.deleted else None
-        if row in db.new or (history.has_changes() and current != previous):
-            voice_changes[row.user_id].append((row, current, row in db.new))
+        if state.pending or history.has_changes():
+            current = message_voice_references(row.reply_json)
+            previous = message_voice_references(history.deleted[0]) if history.deleted else None
+            if state.pending or current != previous:
+                voice_changes[row.user_id].append((row, current, state.pending))
     for user_id, records in owners.items():
         voice_records = voice_changes.get(user_id, [])
         voices = await resolve_custom_voice_references(
@@ -52,7 +54,7 @@ async def sync_message_assets(db: AsyncSession) -> None:
         existing = [row.id for row, _, created in records if not created]
         if existing:
             await db.execute(
-                delete(MessageAsset).where(MessageAsset.user_id == user_id, MessageAsset.message_id.in_(existing))
+                delete(MessageAsset).where(MessageAsset.user_id == user_id, id_in(MessageAsset.message_id, existing))
             )
         bindings = [
             {"user_id": user_id, "message_id": row.id, "asset_id": assets[path]}
@@ -65,7 +67,7 @@ async def sync_message_assets(db: AsyncSession) -> None:
         if changed:
             await db.execute(
                 delete(MessageVoiceRef).where(
-                    MessageVoiceRef.user_id == user_id, MessageVoiceRef.message_id.in_(changed)
+                    MessageVoiceRef.user_id == user_id, id_in(MessageVoiceRef.message_id, changed)
                 )
             )
         voice_bindings = [

@@ -2,10 +2,13 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Context, Result};
-use tauri::{AppHandle, Manager};
+use anyhow::{anyhow, Result};
+use tempfile::TempDir;
 
 use crate::embedded_payload;
+
+#[path = "../payload_layout.rs"]
+mod payload_layout;
 
 #[derive(Debug, Clone, Copy)]
 pub enum ScriptKind {
@@ -30,45 +33,64 @@ impl ScriptKind {
     }
 }
 
-/// 解析安装脚本：dev 入口 → bundle.resources → 嵌入 zip。
-pub async fn resolve(app: &AppHandle, kind: ScriptKind) -> Result<PathBuf> {
-    // 1) 开发入口：环境变量指向 checkout，免重打包
-    if let Ok(repo_root) = std::env::var("SPIRITAGENT_SETUP_DEV_REPO_ROOT") {
-        let candidate = PathBuf::from(repo_root).join("installer").join(kind.filename());
-        if candidate.exists() {
-            tracing::info!(?candidate, "dev mode — using local install script");
-            return Ok(candidate);
-        }
-    }
-
-    // 2) 生产路径：Tauri bundle.resources
-    if let Ok(bundled) = app
-        .path()
-        .resource_dir()
-        .map_err(anyhow::Error::from)
-        .and_then(|dir| resolve_bundled(&dir, kind))
-    {
-        tracing::info!(?bundled, "using bundled install script");
-        return Ok(bundled);
-    }
-
-    // 3) 单 exe：解压嵌入 zip 到 bootstrap-payload/payload/
-    let script_path = embedded_payload::payload_dir()
-        .with_context(|| "extracting embedded payload zip".to_string())?
-        .join(kind.filename());
-    if !script_path.is_file() {
-        return Err(anyhow!(
-            "embedded payload is missing {} (build.rs likely failed to package ../payload/)",
-            script_path.display()
-        ));
-    }
-    tracing::info!(?script_path, "using embedded install script");
-    Ok(script_path)
+pub enum Payload {
+    Bundled(PathBuf),
+    Extracted(TempDir),
 }
 
-/// 从 bundle.resources 读取安装脚本；纯函数便于临时目录单测。
-fn resolve_bundled(resource_dir: &Path, kind: ScriptKind) -> Result<PathBuf> {
-    let script_path = resource_dir.join("payload").join(kind.filename());
+impl Payload {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Bundled(path) => path,
+            Self::Extracted(dir) => dir.path(),
+        }
+    }
+}
+
+fn remove_previous_payload(home: &Path) -> std::io::Result<()> {
+    let cache = home.join("bootstrap-payload");
+    let payload = cache.join("payload");
+    for path in [&cache, &payload] {
+        match path.symlink_metadata() {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+    // 仅此子目录由单 EXE 自行解压；Home 和缓存根中的其它内容归原所有者。
+    std::fs::remove_dir_all(payload)
+}
+
+/// 每次安装只选择一次载荷根目录。开发脚本可覆盖该目录内的脚本。
+pub fn resolve(resource_dir: Option<&Path>, kind: ScriptKind) -> Result<(PathBuf, Payload)> {
+    if matches!(kind, ScriptKind::Ps1) {
+        if let Err(error) = remove_previous_payload(&crate::paths::spiritagent_home()) {
+            tracing::warn!(%error, "could not reclaim previous installer payload");
+        }
+    }
+    let dev_script = std::env::var_os("SPIRITAGENT_SETUP_DEV_REPO_ROOT")
+        .map(|root| PathBuf::from(root).join("installer").join(kind.filename()))
+        .filter(|path| path.is_file());
+    let desktop_ext = if cfg!(target_os = "windows") { "exe" } else { "dmg" };
+    let bundled = resource_dir
+        .map(|dir| dir.join("payload"))
+        .filter(|dir| payload_layout::files(dir, desktop_ext).is_ok());
+    let payload = match bundled {
+        Some(path) => Payload::Bundled(path),
+        None => Payload::Extracted(embedded_payload::extract()?),
+    };
+    let script = match dev_script {
+        Some(path) => path,
+        None => resolve_bundled(payload.path(), kind)?,
+    };
+    tracing::info!(?script, payload = ?payload.path(), "resolved installation source");
+    Ok((script, payload))
+}
+
+/// 从本次选定的载荷读取安装脚本。
+fn resolve_bundled(payload: &Path, kind: ScriptKind) -> Result<PathBuf> {
+    let script_path = payload.join(kind.filename());
     if script_path.is_file() {
         return Ok(script_path);
     }
@@ -103,7 +125,7 @@ mod tests {
         fs::create_dir_all(&payload).unwrap();
         fs::write(payload.join("install.sh"), b"#!/bin/sh\necho fake\n").unwrap();
 
-        let resolved = resolve_bundled(&tmp, ScriptKind::Sh).unwrap();
+        let resolved = resolve_bundled(&payload, ScriptKind::Sh).unwrap();
         assert!(resolved.ends_with("install.sh"));
 
         let _ = fs::remove_dir_all(&tmp);

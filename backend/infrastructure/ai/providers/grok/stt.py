@@ -2,8 +2,7 @@ from typing import ClassVar
 
 from infrastructure.ai.providers._audio_mime import audio_extension_for_mime
 from infrastructure.ai.providers._provider_errors import raise_for_provider_response
-from infrastructure.ai.providers.base import ProviderConfig, STTProvider, STTResult
-from infrastructure.ai.providers.http import get_http
+from infrastructure.ai.providers.base import STTProvider, STTResult
 
 
 class GrokSTTProvider(STTProvider):
@@ -13,16 +12,12 @@ class GrokSTTProvider(STTProvider):
     DEFAULT_BASE_URL: ClassVar[str] = "https://api.x.ai/v1"
     # grok-transcribe 是底层模型（见流式 STT 文档）；单次端点不接受选择器，此默认值只作展示，不随请求发出。
 
-    def __init__(self, config: ProviderConfig) -> None:
-        super().__init__(config)
-        self._client = get_http(config.base_url, config.api_key)
-
     async def transcribe(self, audio: bytes, *, mime_type: str = "audio/wav", language: str = "auto") -> STTResult:
         # xAI 通过文件头自动识别容器格式，multipart 文件名只需看起来合理。
         ext = audio_extension_for_mime(mime_type)
         files = {"file": (f"audio.{ext}", audio, mime_type)}
 
-        resp = await self._client.post("/stt", files=files)
+        resp = await self.http_client.post("/stt", files=files)
         body = raise_for_provider_response(resp, family=self.provider_name)
         text = body.get("text", "")
         return STTResult(text=text.strip())

@@ -5,6 +5,8 @@ import type { VisualDetail, VisualItem, VisualJob, VisualJobCommand, VisualMedia
 
 import { visualAnalysisControls, visualMaterialCopy } from '../shared/visual-materials'
 import {
+  isAdvancingVisualState,
+  isPendingVisualState,
   showVisualJobActivity,
   VISUAL_LIBRARY_SECTIONS,
   visualJobCommands,
@@ -67,10 +69,6 @@ interface VisualFilters {
 
 const EMPTY_FILTERS: VisualFilters = { query: '', source: '', mediaKind: 'all' }
 
-function analysisPending(state: VisualItem['analysis_state'] | null | undefined): boolean {
-  return state === 'queued' || state === 'running' || state === 'paused' || state === 'awaiting_input'
-}
-
 /** 卡片状态标记：只标需要用户知道的身份与待办，至多两个；媒体与来源事实进详情。 */
 function cardMarks(row: VisualItem, currentVisualId: string | null): string[] {
   const marks: string[] = []
@@ -79,7 +77,7 @@ function cardMarks(row: VisualItem, currentVisualId: string | null): string[] {
     marks.push('当前呈现')
   }
 
-  if (analysisPending(row.analysis_state)) {
+  if (isPendingVisualState(row.analysis_state)) {
     marks.push('等待分析')
   } else if (!row.auto_playable) {
     marks.push('不参与自动演出')
@@ -191,7 +189,7 @@ function VisualDetailPanel({
   const [showOriginal, setShowOriginal] = useState(Boolean(visual.analysis))
   const { check, clearSubmission, reconciled, submit, submitted } = useAssetSubmission(`visual.${visual.id}`, onChanged)
   const jobs = visual.jobs
-  const pendingAnalysis = analysisPending(visual.analysis?.state)
+  const pendingAnalysis = isPendingVisualState(visual.analysis?.state)
   const source = visual.snapshot.source
   // 原始文件与可呈现版本的尺寸、时长不同，跟随当前查看的那一份。
   const original = showOriginal && visual.original_url ? source : null
@@ -519,10 +517,9 @@ export function Visuals({
   }, [load, refresh, refreshCurrent])
 
   const producing =
-    jobs.some(job => job.state === 'queued' || job.state === 'running') ||
-    rows.some(row => row.analysis_state === 'queued' || row.analysis_state === 'running') ||
-    selected?.analysis?.state === 'queued' ||
-    selected?.analysis?.state === 'running'
+    jobs.some(job => isAdvancingVisualState(job.state)) ||
+    rows.some(row => isAdvancingVisualState(row.analysis_state)) ||
+    isAdvancingVisualState(selected?.analysis?.state)
   useVisiblePolling(producing, readCurrent, runLatest)
 
   return (

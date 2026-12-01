@@ -37,6 +37,16 @@ export function sameMotionInputs(a: MotionPlanInputs, b: MotionPlanInputs): bool
   return a.description === b.description && a.sceneId === b.sceneId && a.phase === b.phase
 }
 
+/** 任务尚未收尾：列表与详情据此标注等待中的状态。 */
+export function isPendingVisualState(state: string | null | undefined): boolean {
+  return isAdvancingVisualState(state) || state === 'paused' || state === 'awaiting_input'
+}
+
+/** 会自动推进的状态；暂停与终态不会自行变化，不据此轮询。 */
+export function isAdvancingVisualState(state: string | null | undefined): boolean {
+  return state === 'queued' || state === 'running'
+}
+
 export function showVisualJobActivity(job: Pick<ApiSchemas['VisualJobView'], 'state' | 'request_source'>): boolean {
   const recoverableSource = job.request_source === 'user_requested' || job.request_source === 'stage_preparation'
 

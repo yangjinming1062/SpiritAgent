@@ -3,6 +3,7 @@ import { captureAuthScope } from '@/shared/lib/authed-api'
 import { log } from '@/shared/lib/log'
 import { requestResource } from '@/shared/lib/resource-request'
 import { persistString, registerStorageClearHandler } from '@/shared/lib/storage'
+import type { SessionInfo } from '@protocol'
 import { errorMessage } from '@runtime'
 
 import { $chatSessionId, setCompanionSessionId } from '../chat-store'
@@ -27,12 +28,23 @@ import {
 
 let searchCursorQuery = ''
 
+function sessionPage(previous: SessionInfo[], incoming: SessionInfo[], append: boolean): SessionInfo[] {
+  if (!append) {
+    return incoming
+  }
+
+  const incomingIds = new Set(incoming.map(session => session.id))
+
+  return [...previous.filter(session => !incomingIds.has(session.id)), ...incoming]
+}
+
 export function setSessionSort(sort: SessionSort): void {
   if (sort === $sessionSort.get()) {
     return
   }
 
   $sessionSort.set(sort)
+  $sessionsNextCursor.set(null)
   persistString(SESSION_SORT_KEY, sort)
   void fetchSessions()
 }
@@ -59,11 +71,7 @@ export async function fetchSessions(append = false): Promise<void> {
     const res = await requestResource('sessions.list_sessions', { query: { order: $sessionSort.get(), cursor } })
 
     if (isCurrent()) {
-      const incomingIds = new Set(res.sessions.map(session => session.id))
-
-      const sessions = append
-        ? [...$sessions.get().filter(session => !incomingIds.has(session.id)), ...res.sessions]
-        : res.sessions
+      const sessions = sessionPage($sessions.get(), res.sessions, append)
 
       $sessionsNextCursor.set(res.next_cursor)
       // 列表只返回一页；当前会话不在其中时沿用本地条目，避免专业对话因找不到当前会话而切走。
@@ -111,12 +119,7 @@ export async function fetchArchived(append = false): Promise<void> {
     })
 
     if (isCurrent()) {
-      const incomingIds = new Set(res.sessions.map(session => session.id))
-      $archivedSessions.set(
-        append
-          ? [...$archivedSessions.get().filter(session => !incomingIds.has(session.id)), ...res.sessions]
-          : res.sessions
-      )
+      $archivedSessions.set(sessionPage($archivedSessions.get(), res.sessions, append))
       $archivedNextCursor.set(res.next_cursor)
     }
   } catch (err) {
@@ -162,12 +165,7 @@ export async function runSessionSearch(query: string, append = false): Promise<v
     const res = await requestResource('sessions.list_sessions', { query: { q, archived: 'include', cursor } })
 
     if (isCurrent()) {
-      const incomingIds = new Set(res.sessions.map(session => session.id))
-      $searchResults.set(
-        append
-          ? [...$searchResults.get().filter(session => !incomingIds.has(session.id)), ...res.sessions]
-          : res.sessions
-      )
+      $searchResults.set(sessionPage($searchResults.get(), res.sessions, append))
       $searchNextCursor.set(res.next_cursor)
       searchCursorQuery = q
     }

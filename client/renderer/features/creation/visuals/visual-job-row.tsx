@@ -10,12 +10,12 @@ import { useStrings } from '@/shared/strings'
 import { BTN_SUBTLE, CreationFeedback, type CreationFeedbackState, ErrorBanner, LoadingBlock } from '@/ui'
 import type { VisualJob, VisualJobCommand } from '@protocol'
 
-import { visualJobCommands } from '../../../../../shared/visuals'
+import { isAdvancingVisualState, visualJobCommands } from '../../../../../shared/visuals'
 
 import { visualsApi } from './api'
 import { $visualsJobs } from './state'
 import type { VisualsCopy } from './visual-labels'
-import { isAdvancingState, visualJobLabel, visualJobStatus } from './visual-labels'
+import { visualJobLabel, visualJobStatus } from './visual-labels'
 
 const JOB_FEEDBACK: Record<VisualJob['state'], CreationFeedbackState> = {
   queued: 'working',
@@ -106,7 +106,7 @@ export function VisualJobDetail({
   const { data, error, isLoading, reload } = useAsyncLoader(() => visualsApi.job(jobId))
   const recent = useStore($visualsJobs).find(job => job.id === jobId)
   const job = recent && (!data || Date.parse(recent.updated_at) > Date.parse(data.updated_at)) ? recent : data
-  const advancing = isAdvancingState(job?.state)
+  const advancing = isAdvancingVisualState(job?.state)
 
   useEffect(() => {
     if (!advancing || isLoading) {

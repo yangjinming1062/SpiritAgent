@@ -147,6 +147,60 @@ stage_unpack_runner() {
 
 }
 
+install_desktop_bundle() {
+  "$SPIRITAGENT_HOME/runner/.venv/bin/python" -I - "$1" "$2" <<'PY'
+import ctypes
+import errno
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+source, target = map(Path, sys.argv[1:])
+parent_stage = os.environ.get("SPIRITAGENT_DESKTOP_STAGE_DIR")
+directory = Path(parent_stage) if parent_stage else Path(tempfile.mkdtemp(prefix=".SpiritAgent-", dir=target.parent))
+try:
+    staged = directory / target.name
+    if os.path.lexists(staged):
+        raise FileExistsError(staged)
+    subprocess.run(["/usr/bin/ditto", source, staged], check=True)
+    contents = staged / "Contents"
+    with (contents / "Info.plist").open("rb") as info:
+        bundle = plistlib.load(info)
+    if bundle.get("CFBundleIdentifier") != "io.spiritagent.agent" or bundle.get("CFBundleExecutable") != "SpiritAgent":
+        raise RuntimeError("Unexpected SpiritAgent application identity")
+    executable = contents / "MacOS/SpiritAgent"
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        raise RuntimeError("The staged SpiritAgent app is missing its executable")
+    for relative in (
+        "Resources/app.asar",
+        "Resources/desktop_macos.node",
+        "Frameworks/Electron Framework.framework/Electron Framework",
+    ):
+        path = contents / relative
+        if not path.is_file() or not path.stat().st_size:
+            raise RuntimeError(f"The staged SpiritAgent app is missing {relative}")
+    subprocess.run(["/usr/bin/xattr", "-cr", staged], stderr=subprocess.DEVNULL, check=False)
+    # 同卷交换后旧包位于暂存目录，其删除权限不影响已就位的新包。
+    swap = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True).renamex_np
+    swap.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    if swap(os.fsencode(staged), os.fsencode(target), 0x00000002) != 0:  # RENAME_SWAP
+        error = ctypes.get_errno()
+        if error != errno.ENOENT:
+            raise OSError(error, os.strerror(error), target)
+        os.rename(staged, target)
+finally:
+    if not parent_stage:
+        try:
+            shutil.rmtree(directory)
+        except OSError as error:
+            print(f"安装暂存目录未能清理，请在 Finder 中检查并移到废纸篓：{directory} ({error})", file=sys.stderr)
+PY
+}
+
 # 阶段 4：解包桌面端
 stage_unpack_desktop() (
   if [[ -z "$BUNDLED_DESKTOP_DIR" ]]; then
@@ -189,12 +243,7 @@ stage_unpack_desktop() (
     echo "SpiritAgent.app not found in DMG $artifact" >&2
     return 1
   fi
-  rm -rf /Applications/SpiritAgent.app
-  if ! cp -R "$mount_point/SpiritAgent.app" /Applications/SpiritAgent.app; then
-    echo "failed to copy SpiritAgent.app from $artifact" >&2
-    return 1
-  fi
-  xattr -cr /Applications/SpiritAgent.app 2>/dev/null || true
+  install_desktop_bundle "$mount_point/SpiritAgent.app" /Applications/SpiritAgent.app
 )
 
 # 阶段 5：安装技能

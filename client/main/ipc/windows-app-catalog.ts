@@ -9,16 +9,13 @@ import log from 'electron-log/main'
 
 import type { DockCatalogSource, DockCatalogSourceKey } from '@ipc/contracts'
 
-import { createSerialQueue } from '../shared/utils'
-
-import type { CatalogApplication, CatalogScan } from './desktop-app-catalog'
+import type { CatalogApplication, CatalogScan, CatalogSource } from './desktop-app-catalog'
 import { readWindowsApplicationIcon } from './windows-application-icon'
 import { type InstalledApplication, readRegisteredApplications, readShellApplications } from './windows-installed-apps'
 
 const MAX_DEPTH = 4
 const MAX_SHORTCUTS = 1000
 const CACHE_TTL_MS = 60_000
-const MAX_ICON_BATCH = 64
 
 function userAppData(): string {
   return process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming')
@@ -174,20 +171,7 @@ async function scanSource(
   return { report: { key, items: items.length, ok: true }, items }
 }
 
-export function createWindowsAppCatalog(): {
-  get(): Promise<CatalogScan>
-  current(revision: number): CatalogScan | null
-  refresh(): Promise<CatalogScan>
-  resolve(id: string): CatalogApplication | null
-  findPackagedApplication(target: string): Promise<InstalledApplication | null>
-  icons(ids: string[]): Promise<Record<string, string | null>>
-} {
-  const serial = createSerialQueue()
-  const iconCache = new Map<string, string | null>()
-  let handles = new Map<string, CatalogApplication>()
-  let cached: CatalogScan | null = null
-  let scannedAt = 0
-  let revision = 0
+export function windowsCatalogSource(): CatalogSource {
   let shellApplications: InstalledApplication[] | null = null
   let shellApplicationsScannedAt = 0
   let shellApplicationsQuery: Promise<InstalledApplication[]> | null = null
@@ -221,7 +205,7 @@ export function createWindowsAppCatalog(): {
     return shellApplicationsQuery
   }
 
-  async function scan(): Promise<CatalogScan> {
+  async function scan(): Promise<Omit<CatalogScan, 'revision'>> {
     const sources: DockCatalogSource[] = []
     const collected: CatalogApplication[] = []
     const budget = { left: MAX_SHORTCUTS }
@@ -281,56 +265,17 @@ export function createWindowsAppCatalog(): {
       }
     }
 
-    handles = new Map(items.map(item => [item.id, item]))
-    revision += 1
-    scannedAt = Date.now()
-    cached = { revision, sources, items }
-
-    iconCache.clear()
-
-    return cached
+    return { items, sources }
   }
 
   return {
-    get: () => serial(() => (cached && Date.now() - scannedAt < CACHE_TTL_MS ? cached : scan())),
-    current: requestedRevision => (cached?.revision === requestedRevision ? cached : null),
-    refresh: () => serial(scan),
-    resolve: id => handles.get(id) ?? null,
+    scan,
+    iconBatchSize: 64,
+    readIcon: item => readWindowsApplicationIcon(item.launchTarget, item.iconPath),
     findPackagedApplication: async target => {
       const identity = target.toLowerCase()
 
       return (await getShellApplications()).find(application => application.target.toLowerCase() === identity) ?? null
-    },
-    icons: async ids => {
-      if (ids.length > MAX_ICON_BATCH) {
-        throw new Error('一次最多读取 64 个图标。')
-      }
-
-      const queue = [...new Set(ids)].filter(id => !iconCache.has(id))
-
-      await Promise.all(
-        queue.map(async id => {
-          const item = handles.get(id)
-
-          if (!item) {
-            return
-          }
-
-          const icon = await readWindowsApplicationIcon(item.launchTarget, item.iconPath)
-
-          if (handles.has(id)) {
-            iconCache.set(id, icon)
-          }
-        })
-      )
-
-      const result: Record<string, string | null> = {}
-
-      for (const id of ids) {
-        result[id] = handles.has(id) ? (iconCache.get(id) ?? null) : null
-      }
-
-      return result
     }
   }
 }

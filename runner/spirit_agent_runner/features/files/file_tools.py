@@ -26,7 +26,7 @@ from spirit_agent_runner.infrastructure.file_safety import (
 )
 from spirit_agent_runner.infrastructure.redact import masked_lines, redact_sensitive_text
 
-from .manager import current_manager
+from .manager import FILE_MANAGER
 
 logger = logging.getLogger(__name__)
 
@@ -138,7 +138,7 @@ def _sensitive_write_error(target: str, local: bool) -> str | None:
 def _file_ops() -> Iterator[FileOperations]:
     """在 with 块内返回当前终端环境对应的文件操作实例并持有该环境：local 环境用原生 I/O，其他环境经 shell 执行。"""
     with use_environment() as env:
-        manager = current_manager()
+        manager = FILE_MANAGER.get()
         with manager.lock:
             # 缓存仅绑定同一环境对象时复用。
             file_ops = manager.operations
@@ -219,7 +219,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT) 
                     "section you need with offset and limit to keep context usage efficient."
                 )
             if local and not result.error:
-                current_manager().state.record_read(target, partial=offset > 1 or result.truncated)
+                FILE_MANAGER.get().state.record_read(target, partial=offset > 1 or result.truncated)
             return result_dict
     except Exception as e:
         return {"error": str(e)}
@@ -244,7 +244,7 @@ def write_file_tool(path: str, content: str) -> dict[str, Any]:
     try:
         with _file_ops() as file_ops:
             local = isinstance(file_ops, NativeFileOperations)
-            state = current_manager().state
+            state = FILE_MANAGER.get().state
             target = _target(file_ops, path)
             if sensitive_err := _sensitive_write_error(target, local):
                 return {"error": str(sensitive_err)}
@@ -326,7 +326,7 @@ def patch_tool(
                     return {"error": str(sensitive_err)}
 
             unique_targets = sorted(set(targets))
-            state = current_manager().state
+            state = FILE_MANAGER.get().state
             # 固定加锁顺序防死锁。
             with ExitStack() as locks:
                 for target in unique_targets:

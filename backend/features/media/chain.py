@@ -18,7 +18,7 @@ from infrastructure.ai.selection import GenerationOrigin
 from infrastructure.ai.tasks import AI_TASK_BY_ID, AiTaskKey
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.logger import get_logger
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 from features.media.review_contracts import (
     MediaSelection,
@@ -183,26 +183,6 @@ class MediaChainState(BaseModel):
     local_correction: LocalQualityCorrection | None = None
     selections: dict[int, MediaSelection] = Field(default_factory=dict)
     review_retried: bool = False
-
-    @model_validator(mode="before")
-    @classmethod
-    def _read_legacy_chain(cls, data: object) -> object:
-        if not isinstance(data, dict) or data.get("schema_version", 1) != 1:
-            return data
-        upgraded = {**data, "schema_version": 2}
-        if isinstance(correction := data.get("local_correction"), dict):
-            index = correction.get("attempt")
-            providers = data.get("providers")
-            # 旧记录在纠偏位置复制了一次当前供应商。保留尝试编号以便继续接收原作业。
-            if (
-                type(index) is not int
-                or not isinstance(providers, list)
-                or not 0 < index < len(providers)
-                or providers[index] != providers[index - 1]
-            ):
-                raise ValueError("媒体任务的旧版纠偏来源无效")
-            upgraded["providers"] = providers[:index] + providers[index + 1 :]
-        return upgraded
 
     @property
     def attempt_count(self) -> int:

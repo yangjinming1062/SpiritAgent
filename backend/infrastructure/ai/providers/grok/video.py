@@ -10,7 +10,7 @@ from infrastructure.ai.providers.base import (
     VideoJobStatus,
 )
 from infrastructure.ai.providers.grok._errors import raise_for_grok_response
-from infrastructure.ai.providers.http import ProviderResultUnknownError, get_http
+from infrastructure.ai.providers.http import ProviderResultUnknownError
 from infrastructure.ai.providers.video_protocol import VIDEO_REFERENCE_IMAGE_LABELS
 from infrastructure.logger import get_logger
 
@@ -52,7 +52,6 @@ class GrokVideoGenProvider(VideoGenProvider):
 
     def __init__(self, config: ProviderConfig) -> None:
         super().__init__(config)
-        self._client = get_http(config.base_url, config.api_key)
         self.supports_loop_frames = (
             ModelModality.image in config.input_modalities and config.model == "grok-imagine-video-1.5"
         )
@@ -134,7 +133,7 @@ class GrokVideoGenProvider(VideoGenProvider):
                 if len(payload["prompt"]) > _MAX_PROMPT_CHARS:
                     raise ProviderError(f"prompt exceeds xAI limit ({_MAX_PROMPT_CHARS} chars)", status_code=400)
 
-        resp = await self._client.post("/videos/generations", json=payload)
+        resp = await self.http_client.post("/videos/generations", json=payload)
         body = raise_for_grok_response(resp)
 
         request_id = body.get("request_id", "")
@@ -143,7 +142,7 @@ class GrokVideoGenProvider(VideoGenProvider):
         return VideoJobStatus(task_id=request_id, status="queued")
 
     async def poll(self, task_id: str) -> VideoJobStatus:
-        resp = await self._client.get(f"/videos/{task_id}")
+        resp = await self.http_client.get(f"/videos/{task_id}")
         body = raise_for_grok_response(resp)
 
         raw_status = str(body.get("status", "")).lower()

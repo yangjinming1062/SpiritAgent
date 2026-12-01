@@ -6,9 +6,7 @@ from infrastructure.ai.providers.base import (
     ImageGenProvider,
     ImageGenRequest,
     ImageGenResult,
-    ProviderConfig,
 )
-from infrastructure.ai.providers.http import get_http
 
 
 class GrokImageGenProvider(ImageGenProvider):
@@ -26,10 +24,6 @@ class GrokImageGenProvider(ImageGenProvider):
     supports_environment_reference_image: ClassVar[bool] = True
     # /images/edits 是真图像编辑端点：增量重绘、保留未提及区域，官方支持多轮编辑（上一轮输出作下一轮输入）。
     supports_image_edit: ClassVar[bool] = True
-
-    def __init__(self, config: ProviderConfig) -> None:
-        super().__init__(config)
-        self._client = get_http(config.base_url, config.api_key)
 
     async def generate(self, req: ImageGenRequest) -> ImageGenResult:
         if req.secondary_reference_image and not req.reference_image:
@@ -61,7 +55,9 @@ class GrokImageGenProvider(ImageGenProvider):
         if req.aspect_ratio:
             payload["aspect_ratio"] = req.aspect_ratio
 
-        resp = await self._client.post("/images/edits" if req.reference_image else "/images/generations", json=payload)
+        resp = await self.http_client.post(
+            "/images/edits" if req.reference_image else "/images/generations", json=payload
+        )
         body = raise_for_provider_response(resp, family=self.provider_name)
 
         urls = [item.get("url") for item in body.get("data") or [] if item.get("url")]

@@ -1,11 +1,6 @@
 import { useCallback, useRef, useState } from 'react'
 
-/** 重叠条目以首个列表的当前记录为准。 */
-export function mergePagedRows<Row extends { id: string }>(leading: Row[], trailing: Row[]): Row[] {
-  const ids = new Set(leading.map(row => row.id))
-
-  return [...leading, ...trailing.filter(row => !ids.has(row.id))]
-}
+import { mergePagedRows, pageCursorTracker } from '../shared/paged-rows'
 
 interface Page<Row> {
   rows: Row[]
@@ -16,7 +11,7 @@ type Library<Row> = Page<Row> & { query: string }
 const EMPTY_ROWS: never[] = []
 
 /** 刷新重新读取已展开的页数，整段成功后再一起替换条目和游标。 */
-export function useLibraryPages<Row>(query: string, pageSize: number, group = '') {
+export function useLibraryPages<Row extends { id: string }>(query: string, pageSize: number, group = '') {
   const [groups, setGroups] = useState<Record<string, Library<Row>>>({})
   const latest = useRef(groups)
   const visible = groups[group]?.query === query ? groups[group] : undefined
@@ -29,18 +24,20 @@ export function useLibraryPages<Row>(query: string, pageSize: number, group = ''
         return previous
       }
 
-      const rows = append && previous ? [...previous.rows] : []
+      const rows: Row[] = []
       let cursor = append ? (previous?.next_cursor ?? null) : null
+      const checkCursor = pageCursorTracker(cursor)
       const pages = append ? 1 : Math.max(1, Math.ceil((previous?.rows.length ?? 0) / pageSize))
       let remaining = pages * pageSize
       do {
         const limit = Math.min(remaining, 100)
         const page = await fetchPage(cursor ?? undefined, limit)
         rows.push(...page.rows)
+        checkCursor(page.next_cursor, page.rows.length)
         cursor = page.next_cursor
-        remaining -= limit
+        remaining -= page.rows.length
       } while (cursor && remaining > 0)
-      return { query, rows, next_cursor: cursor }
+      return { query, rows: mergePagedRows(append && previous ? previous.rows : [], rows), next_cursor: cursor }
     },
     [group, pageSize, query]
   )

@@ -23,7 +23,7 @@ from features.life.schemas import LifeStepRequest
 from features.life.use_cases import presentation_revision_matches, require_step_submission
 
 from .creation import begin_opening_repair, can_edit_opening
-from .eligibility import automatic_media_ready, existing_asset
+from .eligibility import automatic_media_blocks, existing_asset
 from .generation import (
     cancel_visual_job,
     pause_visual_job,
@@ -278,7 +278,8 @@ async def create_visual_job(
         raise VisualStateError("生活步骤与制作请求的身份必须一致")
     if source == "stage_preparation" and verify_admission is None:
         raise VisualStateError("整景准备工作项需要核对当前决定")
-    combo_hash = visual_snapshot_hash(_with_feedback(snapshot, feedback, video_feedback))
+    snapshot = _with_feedback(snapshot, feedback, video_feedback)
+    combo_hash = visual_snapshot_hash(snapshot)
     async with _lock(user_id), SESSION_LOCAL() as db:
         state = await require_presentation_row(db, user_id, lock=True)
         if source in ("autonomous", "stage_preparation") and not state.autonomous_enabled:
@@ -288,7 +289,6 @@ async def create_visual_job(
             if existing is not None:
                 if existing.purpose != "create" or existing.target_kind != target_kind:
                     raise VisualRequestConflictError("这个创建请求已经用于另一次制作")
-                await bind_job_request(db, user_id, existing.id, request_id, combo_hash)
                 await bind_creation_step(db, user_id, existing, life_step)
                 return await _commit_visual_admission(db, existing, verify_admission)
         await require_step_submission(db, user_id, life_step)
@@ -299,10 +299,14 @@ async def create_visual_job(
                 VisualJob.purpose == "create",
                 VisualJob.state.in_(("queued", "running", "paused", "unknown")),
                 VisualJob.target_kind == target_kind,
+                VisualJob.asset_kind == snapshot.kind,
+                VisualJob.snapshot_json.contains(
+                    {"target_width": snapshot.target_width, "target_height": snapshot.target_height}
+                ),
             )
         )
         for existing in pending:
-            if visual_snapshot_hash(visual_snapshot(existing)) == combo_hash:
+            if visual_snapshot(existing) == snapshot:
                 if request_id:
                     await bind_job_request(db, user_id, existing.id, request_id, combo_hash)
                 await bind_creation_step(db, user_id, existing, life_step)
@@ -324,7 +328,7 @@ async def create_visual_job(
             purpose="create",
             target_kind=target_kind,
             asset_kind=snapshot.kind,
-            snapshot_json=_with_feedback(snapshot, feedback, video_feedback).model_dump(mode="json"),
+            snapshot_json=snapshot.model_dump(mode="json"),
             **_source_ids(snapshot),
             feedback=feedback,
             video_feedback=video_feedback,
@@ -539,7 +543,7 @@ async def play_visual(
             if item.asset_kind == "cinematic" and semantics is not None and "waking" in semantics.semantic_tags:
                 raise VisualStateError("起身视频需要接续本次实际显示的安睡画面")
             action = getattr(media_source, "action", None)
-            if not automatic_media_ready(
+            if automatic_media_blocks(
                 media_kind=item.media_kind,
                 asset_kind=item.asset_kind,
                 media_path=item.media_path,

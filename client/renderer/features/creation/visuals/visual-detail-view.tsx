@@ -23,10 +23,12 @@ import {
 } from '@/ui'
 import type { VisualDetail, VisualJob, VisualJobCommand } from '@protocol'
 
+import { isAdvancingVisualState, isPendingVisualState } from '../../../../../shared/visuals'
+
 import { loadVisualDetail } from './library'
 import { VisualImportAnalysis } from './visual-import-analysis'
 import { VisualJobRow } from './visual-job-row'
-import { formatDuration, isAdvancingState, isPendingState, visualDisplayTitle } from './visual-labels'
+import { formatDuration, visualDisplayTitle } from './visual-labels'
 import { PlayBadge } from './visual-play-badge'
 import { VISUAL_BODY, VISUAL_SECTION } from './visual-text'
 
@@ -60,7 +62,8 @@ export function VisualDetailView({
   const visualId = detail?.id ?? null
 
   const shouldPoll = Boolean(
-    detail && (detail.jobs.some(job => isAdvancingState(job.state)) || isAdvancingState(detail.analysis?.state))
+    detail &&
+    (detail.jobs.some(job => isAdvancingVisualState(job.state)) || isAdvancingVisualState(detail.analysis?.state))
   )
 
   // 制作或分析在推进时按可见性轮询详情；同一 ID 的在途读取由 store 合并，失败只保留上一份详情。
@@ -137,7 +140,7 @@ function VisualDetailContent({
 
   const source = detail.snapshot.source
   const title = visualDisplayTitle(detail, t)
-  const analysisPending = isPendingState(detail.analysis?.state)
+  const analysisPending = isPendingVisualState(detail.analysis?.state)
 
   const canSetDefaultWallpaper =
     !analysisPending &&

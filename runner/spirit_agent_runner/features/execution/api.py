@@ -18,21 +18,12 @@ class EnvironmentBusyError(RuntimeError):
     """执行目标变化时，旧目标上仍有调用或后台进程。"""
 
 
-_current_manager: ContextVar["ExecutionManager"] = ContextVar("execution_manager")
-
-
-@contextmanager
-def execution_scope(manager: "ExecutionManager") -> Iterator[None]:
-    token = _current_manager.set(manager)
-    try:
-        yield
-    finally:
-        _current_manager.reset(token)
+EXECUTION_MANAGER: ContextVar["ExecutionManager"] = ContextVar("execution_manager")
 
 
 def current_manager() -> "ExecutionManager":
     try:
-        return _current_manager.get()
+        return EXECUTION_MANAGER.get()
     except LookupError as exc:
         raise RuntimeError("Execution services have not been assembled for this call") from exc
 

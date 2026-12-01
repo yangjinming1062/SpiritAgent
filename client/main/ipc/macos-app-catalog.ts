@@ -10,15 +10,12 @@ import type { DockCatalogSource, DockCatalogSourceKey } from '@ipc/contracts'
 
 import { desktopMacos } from '../shared/desktop-macos'
 import type { MacosApplicationInfo } from '../shared/desktop-macos'
-import { createSerialQueue } from '../shared/utils'
 
-import type { CatalogApplication, CatalogScan, DesktopAppCatalog } from './desktop-app-catalog'
+import type { CatalogApplication, CatalogScan, CatalogSource } from './desktop-app-catalog'
 import { isCompleteMacosBundle, isMacosApplicationTarget, readMacosApplicationIcon } from './macos-application-target'
 
-const CACHE_TTL_MS = 60_000
 const MAX_APPLICATIONS = 1000
 const MAX_DEPTH = 2
-const MAX_ICON_BATCH = 64
 const SCAN_BUDGET_MS = 15_000
 
 function sourceRoots(): { key: DockCatalogSourceKey; dir: string }[] {
@@ -29,15 +26,8 @@ function sourceRoots(): { key: DockCatalogSourceKey; dir: string }[] {
   ]
 }
 
-export function createMacosAppCatalog(): DesktopAppCatalog {
-  const serial = createSerialQueue()
-  let handles = new Map<string, CatalogApplication>()
-  const iconCache = new Map<string, string | null>()
-  let cached: CatalogScan | null = null
-  let scannedAt = 0
-  let revision = 0
-
-  async function scan(): Promise<CatalogScan> {
+export function macosCatalogSource(): CatalogSource {
+  async function scan(): Promise<Omit<CatalogScan, 'revision'>> {
     const deadline = Date.now() + SCAN_BUDGET_MS
     const seen = new Set<string>()
     const items: CatalogApplication[] = []
@@ -175,48 +165,14 @@ export function createMacosAppCatalog(): DesktopAppCatalog {
     }
 
     items.sort((first, second) => first.name.localeCompare(second.name))
-    handles = new Map(items.map(item => [item.id, item]))
-    iconCache.clear()
-    revision += 1
-    scannedAt = Date.now()
-    cached = { revision, sources, items }
 
-    return cached
+    return { items, sources }
   }
 
   return {
-    get: () => serial(() => (cached && Date.now() - scannedAt < CACHE_TTL_MS ? cached : scan())),
-    current: requestedRevision => (cached?.revision === requestedRevision ? cached : null),
-    refresh: () => serial(scan),
-    resolve: id => handles.get(id) ?? null,
-    findPackagedApplication: () => Promise.resolve(null),
-    icons: async ids => {
-      if (ids.length > MAX_ICON_BATCH) {
-        throw new Error('一次最多读取 64 个图标。')
-      }
-
-      const currentHandles = handles
-      const queue = [...new Set(ids)].filter(id => !iconCache.has(id))
-
-      for (let index = 0; index < queue.length; index += 4) {
-        await Promise.all(
-          queue.slice(index, index + 4).map(async id => {
-            const item = currentHandles.get(id)
-
-            if (!item || handles !== currentHandles) {
-              return
-            }
-
-            const icon = await readMacosApplicationIcon(item.target)
-
-            if (handles === currentHandles) {
-              iconCache.set(id, icon)
-            }
-          })
-        )
-      }
-
-      return Object.fromEntries(ids.map(id => [id, handles === currentHandles ? (iconCache.get(id) ?? null) : null]))
-    }
+    scan,
+    iconBatchSize: 4,
+    readIcon: item => readMacosApplicationIcon(item.target),
+    findPackagedApplication: () => Promise.resolve(null)
   }
 }

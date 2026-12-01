@@ -14,15 +14,16 @@ from .voice_models import CustomVoice
 
 async def sync_voice_assets(db: AsyncSession) -> None:
     owners: dict[int, list[CustomVoice]] = defaultdict(list)
-    for row in set(db.new) | set(db.dirty):
+    for row in db.new | db.dirty:
         if not isinstance(row, CustomVoice):
             continue
-        changed = inspect(row).attrs
+        state = inspect(row)
+        changed = state.attrs
         references_changed = any(changed[field].history.has_changes() for field in ("reference_path", "preview_path"))
         became_live = (row.is_current or row.expires_at is not None and ensure_utc(row.expires_at) > utc_now()) and any(
             changed[field].history.has_changes() for field in ("is_current", "expires_at", "version")
         )
-        if row in db.new or references_changed or became_live:
+        if state.pending or references_changed or became_live:
             owners[row.user_id].append(row)
     for user_id, voices in owners.items():
         paths = asset_paths([value for row in voices for value in (row.reference_path, row.preview_path)], user_id)

@@ -5,9 +5,7 @@ from infrastructure.ai.providers.base import (
     ImageGenProvider,
     ImageGenRequest,
     ImageGenResult,
-    ProviderConfig,
 )
-from infrastructure.ai.providers.http import get_http
 from infrastructure.ai.providers.qwen._errors import raise_for_qwen_response
 
 # 千问文生图/图像编辑用「宽*高」；尺寸保持请求的画幅比例。
@@ -43,10 +41,6 @@ class QwenImageGenProvider(ImageGenProvider):
     supports_image_edit: ClassVar[bool] = True
     max_images_per_request: ClassVar[int | None] = 6
 
-    def __init__(self, config: ProviderConfig) -> None:
-        super().__init__(config)
-        self._client = get_http(config.base_url, config.api_key)
-
     async def generate(self, req: ImageGenRequest) -> ImageGenResult:
         content: list[dict] = []
         if req.reference_image:
@@ -72,7 +66,7 @@ class QwenImageGenProvider(ImageGenProvider):
             "input": {"messages": [{"role": "user", "content": content}]},
             "parameters": parameters,
         }
-        resp = await self._client.post("/services/aigc/multimodal-generation/generation", json=payload)
+        resp = await self.http_client.post("/services/aigc/multimodal-generation/generation", json=payload)
         body = raise_for_qwen_response(resp)
 
         urls = [

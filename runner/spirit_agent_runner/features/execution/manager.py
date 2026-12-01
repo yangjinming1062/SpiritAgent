@@ -7,9 +7,9 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from spirit_agent_runner.contracts.context import invocation_scope
+from spirit_agent_runner.contracts.context import bind_context, invocation_scope
 from spirit_agent_runner.contracts.tooling import ToolContext
-from spirit_agent_runner.features.execution.api import EnvironmentBusyError, execution_scope
+from spirit_agent_runner.features.execution.api import EXECUTION_MANAGER, EnvironmentBusyError
 from spirit_agent_runner.features.execution.environments._env_base import BaseEnvironment, EnvironmentSpec
 from spirit_agent_runner.features.execution.environments.config import environment_spec, normalize_environment_config
 from spirit_agent_runner.features.execution.environments.factory import create_environment
@@ -132,7 +132,7 @@ class ExecutionManager:
         while not self._stop_event.is_set():
             try:
                 config = self._get_config()
-                with execution_scope(self), invocation_scope(ToolContext(config=config)):
+                with bind_context(EXECUTION_MANAGER, self), invocation_scope(ToolContext(config=config)):
                     self.cleanup_inactive(normalize_environment_config(config)["lifetime_seconds"])
             except Exception:
                 logger.warning("Execution idle cleanup failed", exc_info=True)
@@ -146,7 +146,7 @@ class ExecutionManager:
         self._stop_event.set()
         if self._cleanup_thread is not None:
             self._cleanup_thread.join()
-        with execution_scope(self), invocation_scope(ToolContext(config=self._get_config())):
+        with bind_context(EXECUTION_MANAGER, self), invocation_scope(ToolContext(config=self._get_config())):
             self.processes.close()
             with self._environment_lock:
                 environment = self._environment

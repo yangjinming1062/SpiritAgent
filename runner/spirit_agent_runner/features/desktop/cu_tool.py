@@ -14,7 +14,7 @@ from spirit_agent_runner.infrastructure.clean import clean_output
 from spirit_agent_runner.infrastructure.constants import IS_MACOS, IS_WINDOWS
 from spirit_agent_runner.infrastructure.images import MAX_BASE64_BYTES
 
-from .manager import current_manager
+from .manager import DESKTOP_MANAGER
 
 logger = logging.getLogger(__name__)
 
@@ -243,11 +243,11 @@ def handle_computer_use(args: dict[str, Any]) -> dict[str, Any]:
             "hint": "Destructive system shortcuts are hard-blocked.",
         }
     # 目标状态和后端生命周期共用锁，避免动作执行时停止后端。
-    with current_manager().lock:
+    with DESKTOP_MANAGER.get().lock:
         if is_interrupted():
             return {"error": "Interrupted"}
         try:
-            backend = current_manager().backend()
+            backend = DESKTOP_MANAGER.get().backend()
         except Exception as e:
             return {"error": f"computer_use is unavailable: {e}"}
         try:

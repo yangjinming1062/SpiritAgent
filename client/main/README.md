@@ -82,7 +82,7 @@ Windows 启动先处理待恢复记录；guardian 的异常原因与主进程失
 
 ## Dock 与应用目录
 
-[desktop-dock.ts](ipc/desktop-dock.ts) 装配固定配置、运行快照与图标，条目注册、运行清单、目录投影、图标与启动分在 [dock/](ipc/dock/)；[desktop-app-catalog.ts](ipc/desktop-app-catalog.ts) 装配平台目录。renderer 只取得不透明条目／窗口 ID。
+[desktop-dock.ts](ipc/desktop-dock.ts) 装配固定配置、运行快照与图标，条目注册、运行清单、目录投影、图标与启动分在 [dock/](ipc/dock/)；[desktop-app-catalog.ts](ipc/desktop-app-catalog.ts) 统一管理两端目录的扫描修订、条目句柄和图标缓存。同一修订内的并发图标请求共用读取，刷新后旧句柄和迟到结果一起失效。renderer 只取得不透明条目／窗口 ID。
 
 | 范围 | 实现约束 |
 |---|---|

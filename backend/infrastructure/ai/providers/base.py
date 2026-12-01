@@ -3,14 +3,16 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Collection
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import cached_property
 from typing import ClassVar, Literal
 from uuid import UUID
 
+import httpx
 from openai import AsyncOpenAI
 
 from infrastructure.ai.models import ModelModality
 from infrastructure.ai.providers._companion_format import ChatSchemaResponsesClient
-from infrastructure.ai.providers.http import get_async_client
+from infrastructure.ai.providers.http import get_async_client, get_http
 from infrastructure.ai.speech_contracts import SpeechStyle
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.logger import get_logger
@@ -108,6 +110,10 @@ class BaseProvider(ABC):
                     setattr(self, field, False)
         if config.service_type == ServiceType.video_gen and ModelModality.video not in config.input_modalities:
             self.supports_reference_videos = False
+
+    @cached_property
+    def http_client(self) -> httpx.AsyncClient:
+        return get_http(self.config.base_url, self.config.api_key)
 
 
 class ProviderError(Exception):

@@ -4,19 +4,19 @@ import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from spirit_agent_runner.contracts.context import invocation_scope
+from spirit_agent_runner.contracts.context import bind_context, invocation_scope
 from spirit_agent_runner.features import execution
 from spirit_agent_runner.features.browser import BrowserManager
 from spirit_agent_runner.features.browser import get_tool_definitions as browser_tools
 from spirit_agent_runner.features.desktop import cu_tool, system_tools
-from spirit_agent_runner.features.desktop.manager import DesktopManager, desktop_scope
-from spirit_agent_runner.features.execution.api import execution_scope
+from spirit_agent_runner.features.desktop.manager import DESKTOP_MANAGER, DesktopManager
+from spirit_agent_runner.features.execution.api import EXECUTION_MANAGER
 from spirit_agent_runner.features.execution.manager import ExecutionManager
 from spirit_agent_runner.features.files import file_tools
-from spirit_agent_runner.features.files.manager import FileManager, file_scope
+from spirit_agent_runner.features.files.manager import FILE_MANAGER, FileManager
 from spirit_agent_runner.features.media.vision import get_tool_definitions as media_tools
 from spirit_agent_runner.features.skills import skill_manager_tool, skills_tool
-from spirit_agent_runner.features.skills.manager import SkillManager, skill_scope
+from spirit_agent_runner.features.skills.manager import SKILL_MANAGER, SkillManager
 from spirit_agent_runner.runtime.application import RunnerRuntime
 from spirit_agent_runner.runtime.config import ConfigStore
 from spirit_agent_runner.runtime.tools import ToolCatalog, ToolExecutor
@@ -55,10 +55,10 @@ class RunnerApplication:
     @contextmanager
     def scope(self) -> Iterator[None]:
         with (
-            execution_scope(self.execution),
-            file_scope(self.files),
-            desktop_scope(self.desktop),
-            skill_scope(self.skills),
+            bind_context(EXECUTION_MANAGER, self.execution),
+            bind_context(FILE_MANAGER, self.files),
+            bind_context(DESKTOP_MANAGER, self.desktop),
+            bind_context(SKILL_MANAGER, self.skills),
         ):
             yield
 

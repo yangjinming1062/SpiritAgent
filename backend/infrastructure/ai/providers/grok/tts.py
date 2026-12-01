@@ -1,8 +1,7 @@
 from typing import ClassVar
 
 from infrastructure.ai.providers._provider_errors import raise_for_provider_response
-from infrastructure.ai.providers.base import ProviderConfig, TTSProvider, TTSResult, pick_catalog_voice
-from infrastructure.ai.providers.http import get_http
+from infrastructure.ai.providers.base import TTSProvider, TTSResult, pick_catalog_voice
 from infrastructure.ai.speech_contracts import SpeechStyle
 
 # xAI 内置音色目录的本地子集；合成仅消费下方目录。
@@ -35,10 +34,6 @@ class GrokTTSProvider(TTSProvider):
         for voice_id, label, gender in _GROK_VOICES
     ]
 
-    def __init__(self, config: ProviderConfig) -> None:
-        super().__init__(config)
-        self._client = get_http(config.base_url, config.api_key)
-
     async def synthesize(self, text: str, *, voice: str, speech_style: SpeechStyle | None) -> TTSResult:
         chosen_voice = pick_catalog_voice(voice, self.VOICE_CATALOG, provider=self.provider_name)
         payload = {
@@ -47,7 +42,7 @@ class GrokTTSProvider(TTSProvider):
             "language": "en",
             "output_format": {"codec": "mp3", "sample_rate": 24000, "bit_rate": 128000},
         }
-        resp = await self._client.post("/tts", json=payload)
+        resp = await self.http_client.post("/tts", json=payload)
         # TTS 200 直接返回音频字节；raise_for_provider_response 检查 JSON 信封，体非 JSON 时返回 {}。
         raise_for_provider_response(resp, family=self.provider_name)
         return TTSResult(audio=resp.content, mime="audio/mpeg", voice=chosen_voice)

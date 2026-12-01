@@ -1,3 +1,5 @@
+import { pageCursorTracker } from './paged-rows'
+
 const PAGE_SIZE = 20
 
 interface Page<T> {
@@ -21,11 +23,13 @@ export async function readPages<T extends { id: string }>(
   const append = previous && previous.page < page ? previous : null
   const items = new Map(append?.items.map(item => [item.id, item]))
   let cursor = append?.next_cursor ?? null
+  const checkCursor = pageCursorTracker(cursor)
   let more = !append || cursor !== null
   let buffered = append?.buffered ?? []
 
   async function fetchNext(limit: number) {
     const next = await fetchPage(cursor ?? undefined, limit)
+    checkCursor(next.next_cursor, next.items.length)
     cursor = next.next_cursor
     more = cursor !== null
     return next.items

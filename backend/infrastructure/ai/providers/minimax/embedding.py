@@ -1,7 +1,6 @@
 from typing import ClassVar
 
-from infrastructure.ai.providers.base import EmbeddingProvider, ProviderConfig, ProviderError, ServiceType
-from infrastructure.ai.providers.http import get_http
+from infrastructure.ai.providers.base import EmbeddingProvider, ProviderError, ServiceType
 from infrastructure.ai.providers.minimax._errors import raise_for_minimax_response
 
 
@@ -12,15 +11,11 @@ class MiniMaxEmbeddingProvider(EmbeddingProvider):
     service_type = ServiceType.embedding
     DEFAULT_BASE_URL: ClassVar[str] = "https://api.minimaxi.com"
 
-    def __init__(self, config: ProviderConfig) -> None:
-        super().__init__(config)
-        self._http = get_http(config.base_url, config.api_key)
-
     async def embed(self, texts: list[str], *, purpose: str = "db") -> list[list[float]]:
         if not texts:
             return []
         payload = {"model": self.config.model, "texts": texts, "type": purpose}
-        resp = await self._http.post("/v1/embeddings", json=payload)
+        resp = await self.http_client.post("/v1/embeddings", json=payload)
         body = raise_for_minimax_response(resp)
         vectors = body.get("vectors")
         if not vectors or not isinstance(vectors, list):

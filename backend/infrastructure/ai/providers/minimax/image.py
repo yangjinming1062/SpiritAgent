@@ -10,10 +10,8 @@ from infrastructure.ai.providers.base import (
     ImageGenProvider,
     ImageGenRequest,
     ImageGenResult,
-    ProviderConfig,
     ProviderError,
 )
-from infrastructure.ai.providers.http import get_http
 from infrastructure.ai.providers.minimax._errors import raise_for_minimax_response
 from infrastructure.logger import get_logger
 
@@ -152,10 +150,6 @@ class MiniMaxImageGenProvider(ImageGenProvider):
     supports_environment_reference_image: ClassVar[bool] = True
     supports_image_edit: ClassVar[bool] = True
 
-    def __init__(self, config: ProviderConfig) -> None:
-        super().__init__(config)
-        self._client = get_http(config.base_url, config.api_key)
-
     async def generate(self, req: ImageGenRequest) -> ImageGenResult:
         n = max(1, min(_MAX_IMAGES, int(req.n or 1)))
         references = [
@@ -180,7 +174,7 @@ class MiniMaxImageGenProvider(ImageGenProvider):
         if references:
             payload["images"] = [{"image_url": value} for value in references]
 
-        resp = await self._client.post("/v1/images/edits" if references else "/v1/images/generations", json=payload)
+        resp = await self.http_client.post("/v1/images/edits" if references else "/v1/images/generations", json=payload)
         body = response_json(resp)
         if resp.status_code >= 400 or body.get("base_resp"):
             _raise_error_response(resp, body)

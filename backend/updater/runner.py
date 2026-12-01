@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 
 from infrastructure.async_io import settle_task
+from updater.redact import OmittedLogLine
 
 LineSink = Callable[[str], Awaitable[None]]
 
@@ -55,12 +56,30 @@ async def stream_command(
     program: str,
     *args: str,
     timeout: float,
-    on_line: LineSink,
+    on_line: Callable[[str | OmittedLogLine], Awaitable[None]],
     env: Mapping[str, str] | None = None,
     cwd: str | None = None,
 ) -> int:
     async with _command(program, args, timeout, env, cwd, stream=True) as process:
         assert process.stdout is not None
-        while raw := await process.stdout.readline():
-            await on_line(raw.decode("utf-8", "replace").rstrip("\n"))
+        omitted = None
+        while True:
+            try:
+                raw = await process.stdout.readuntil(b"\n")
+            except asyncio.LimitOverrunError as exc:
+                # 构建工具可能输出很长的进度行。持续抽干该行，保留后续日志和真实退出码。
+                if omitted is None:
+                    omitted = OmittedLogLine()
+                omitted.consume(await process.stdout.readexactly(exc.consumed))
+                continue
+            except asyncio.IncompleteReadError as exc:
+                raw = exc.partial
+            if omitted is not None:
+                omitted.consume(raw.removesuffix(b"\n"))
+                await on_line(omitted)
+                omitted = None
+            elif raw:
+                await on_line(raw.removesuffix(b"\n").decode("utf-8", "replace"))
+            if not raw.endswith(b"\n"):
+                break
         return await process.wait()

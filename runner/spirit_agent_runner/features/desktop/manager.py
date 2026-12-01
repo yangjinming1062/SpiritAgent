@@ -1,7 +1,6 @@
 import logging
 import threading
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from contextvars import ContextVar
 
 from .cu_backend import ComputerUseBackend
@@ -41,17 +40,4 @@ class DesktopManager:
                 backend.stop()
 
 
-_CURRENT: ContextVar[DesktopManager] = ContextVar("desktop_manager")
-
-
-def current_manager() -> DesktopManager:
-    return _CURRENT.get()
-
-
-@contextmanager
-def desktop_scope(manager: DesktopManager) -> Iterator[None]:
-    token = _CURRENT.set(manager)
-    try:
-        yield
-    finally:
-        _CURRENT.reset(token)
+DESKTOP_MANAGER: ContextVar[DesktopManager] = ContextVar("desktop_manager")

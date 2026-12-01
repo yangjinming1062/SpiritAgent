@@ -28,7 +28,7 @@ import {
 } from '@/ui'
 import type { VisualItem, VisualJob, VisualJobCommand } from '@protocol'
 
-import { showVisualJobActivity, VISUAL_LIBRARY_SECTIONS } from '../../../../../shared/visuals'
+import { isPendingVisualState, showVisualJobActivity, VISUAL_LIBRARY_SECTIONS } from '../../../../../shared/visuals'
 import { $actions, refreshActions } from '../actions'
 import { $sceneLibrary, loadSceneLibrary } from '../environment'
 import { $outfits, hydrateWardrobe } from '../wardrobe'
@@ -56,7 +56,7 @@ import { VisualCreatePanel } from './visual-create-panel'
 import { VisualDetailView } from './visual-detail-view'
 import { VisualJobDetail, VisualJobRow } from './visual-job-row'
 import type { VisualsCopy } from './visual-labels'
-import { isPendingState, visualDisplayTitle, visualJobLabel } from './visual-labels'
+import { visualDisplayTitle, visualJobLabel } from './visual-labels'
 import { PlayBadge } from './visual-play-badge'
 import { $visualsUi, selectVisualsSection, updateStudio, updateVisualsFilters } from './visuals-state'
 
@@ -599,7 +599,7 @@ function VisualCard({
     url: item.poster_url || (item.media_kind === 'image' ? item.media_url : '')
   })
 
-  const analysisPending = isPendingState(item.analysis_state)
+  const analysisPending = isPendingVisualState(item.analysis_state)
   const title = visualDisplayTitle(item, t)
   const marks: React.JSX.Element[] = []
 

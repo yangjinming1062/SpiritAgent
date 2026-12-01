@@ -120,7 +120,6 @@ class MemoryRevision(ModelBase):
         ),
         UniqueConstraint("memory_id", "content_version", name="uq_memory_revision_version"),
         CheckConstraint("content_version > 0", name="revision_content_version"),
-        Index("ix_memory_revisions_memory", "memory_id", "content_version"),
     )
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
     memory_id: Mapped[int] = mapped_column(BigInteger)

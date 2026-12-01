@@ -62,10 +62,6 @@ async def material_has_external_references(
                 (VisualJob.result_image_id.is_(None) | (VisualJob.result_image_id != exclude_visual_id)),
             )
         )
-    for query in (visual_query, version_query, job_query):
-        if await db.scalar(query.limit(1).execution_options(discover_private_works=True)) is not None:
-            return True
-
     # 播放快照冻结成品的素材 ID；静态舞台和基础组合各自持有素材引用。
     json_id = str(material_id)
     ref_key = _MATERIAL_JSON_KEYS[kind]
@@ -81,8 +77,7 @@ async def material_has_external_references(
                 VisualPresentation.composition_json[f"{kind}_material"][ref_key].astext == json_id,
             )
         )
-    if await db.scalar(select(VisualPresentation.user_id).where(VisualPresentation.user_id == user_id, or_(*on_stage))):
-        return True
+    stage_query = select(VisualPresentation.user_id).where(VisualPresentation.user_id == user_id, or_(*on_stage))
 
     # 用户选用已有素材后，即使同一导入任务的另一条目还在排队，也要保留所选素材。
     components = func.jsonb_array_elements(VisualImportJob.result_json["components"]).table_valued(
@@ -121,4 +116,9 @@ async def material_has_external_references(
         VisualImportJob.user_id == user_id,
         or_(linked_component, pending_publication),
     )
-    return await db.scalar(import_query.limit(1).execution_options(discover_private_works=True)) is not None
+    references = (visual_query, version_query, job_query, stage_query, import_query)
+    return bool(
+        await db.scalar(
+            select(or_(*(query.exists() for query in references))).execution_options(discover_private_works=True)
+        )
+    )

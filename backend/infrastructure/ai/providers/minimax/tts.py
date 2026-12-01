@@ -10,7 +10,6 @@ from websockets.asyncio.client import ClientConnection
 from infrastructure.ai.providers._provider_errors import parse_stream_event
 from infrastructure.ai.providers.base import (
     ProviderCapabilityError,
-    ProviderConfig,
     ProviderError,
     TTSProvider,
     TTSResult,
@@ -18,7 +17,6 @@ from infrastructure.ai.providers.base import (
     VoiceDesignResult,
     VoiceReferenceAudio,
 )
-from infrastructure.ai.providers.http import get_http
 from infrastructure.ai.providers.minimax._errors import extract_minimax_audio, raise_for_minimax_response
 from infrastructure.ai.providers.speech_style import speech_style_matches, styled_speech_text
 from infrastructure.ai.speech_contracts import MiniMaxSpeechStyle, SpeechStyle
@@ -687,10 +685,6 @@ class MiniMaxTTSProvider(TTSProvider):
         },
     ]
 
-    def __init__(self, config: ProviderConfig) -> None:
-        super().__init__(config)
-        self._client = get_http(config.base_url, config.api_key)
-
     def _request_payload(self, text: str, voice: str, speech_style: SpeechStyle | None) -> dict:
         style = (
             speech_style
@@ -714,7 +708,7 @@ class MiniMaxTTSProvider(TTSProvider):
 
     async def synthesize(self, text: str, *, voice: str, speech_style: SpeechStyle | None) -> TTSResult:
         payload = self._request_payload(text, voice, speech_style)
-        resp = await self._client.post("/v1/t2a_v2", json=payload)
+        resp = await self.http_client.post("/v1/t2a_v2", json=payload)
         audio = extract_minimax_audio(raise_for_minimax_response(resp))
         return TTSResult(audio=audio, mime="audio/mpeg", voice=payload["voice_setting"]["voice_id"])
 
@@ -820,7 +814,7 @@ class MiniMaxTTSProvider(TTSProvider):
 
     async def design_voice(self, prompt: str, *, preview_text: str) -> VoiceDesignResult:
         payload: dict = {"prompt": prompt, "preview_text": preview_text}
-        resp = await self._client.post("/v1/voice_design", json=payload)
+        resp = await self.http_client.post("/v1/voice_design", json=payload)
         body = raise_for_minimax_response(resp)
         voice_id = body.get("voice_id", "")
         if not voice_id:

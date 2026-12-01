@@ -1017,12 +1017,13 @@ async def _run_image_chain(
                         continue
                     data, mime = await image_asset_bytes(candidate.path)
                     uri = await asyncio.to_thread(build_data_uri, data, mime)
+
+                    async def save_evidence(evidence: ReviewEvidence) -> None:
+                        candidate.evidence = evidence
+                        await _save_progress(state, save_progress)
+
+                    evidence = candidate.evidence or (candidate.review.evidence if candidate.review else None)
                     if isinstance(inputs, SceneImageInput):
-
-                        async def save_scene_evidence(evidence: ReviewEvidence) -> None:
-                            candidate.evidence = evidence
-                            await _save_progress(state, save_progress)
-
                         candidate.review = await review_scene_image(
                             user_id,
                             uri,
@@ -1030,36 +1031,22 @@ async def _run_image_chain(
                             reference_uri=review_identity_uri or "",
                             before_submit=before_submit,
                             task=task,
-                            evidence=candidate.evidence or (candidate.review.evidence if candidate.review else None),
+                            evidence=evidence,
                             previous=candidate.review,
-                            save_evidence=save_scene_evidence,
+                            save_evidence=save_evidence,
                         )
-                        candidate.evidence = None
-                        candidate.evaluated = True
                     elif inputs.purpose == "plain":
-
-                        async def save_plain_evidence(evidence: ReviewEvidence) -> None:
-                            candidate.evidence = evidence
-                            await _save_progress(state, save_progress)
-
                         candidate.review = await review_media_quality(
                             user_id,
                             (uri,),
                             generation_prompt=state.daily_goal or inputs.prompt,
                             task=task,
-                            evidence=candidate.evidence or (candidate.review.evidence if candidate.review else None),
+                            evidence=evidence,
                             previous=candidate.review,
-                            save_evidence=save_plain_evidence,
+                            save_evidence=save_evidence,
                             before_submit=before_submit,
                         )
-                        candidate.evidence = None
-                        candidate.evaluated = True
                     else:
-
-                        async def save_evidence(evidence: ReviewEvidence) -> None:
-                            candidate.evidence = evidence
-                            await _save_progress(state, save_progress)
-
                         candidate.review = await review_character_image_goal(
                             user_id,
                             identity_uri or "",
@@ -1073,11 +1060,11 @@ async def _run_image_chain(
                             previous=candidate.review,
                             task=task,
                             before_submit=before_submit,
-                            evidence=candidate.evidence or (candidate.review.evidence if candidate.review else None),
+                            evidence=evidence,
                             save_evidence=save_evidence,
                         )
-                        candidate.evidence = None
-                        candidate.evaluated = True
+                    candidate.evidence = None
+                    candidate.evaluated = True
                     if state.daily_goal:
                         if candidate.review.status == "blocked":
                             state.stop_reason = "goal_review_blocked"

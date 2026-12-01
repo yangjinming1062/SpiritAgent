@@ -27,7 +27,7 @@ from features.media.video_queue.service import video_attempt_queue_info
 from features.media.visual_semantics import DayPhase
 
 from .client_assets import client_body
-from .eligibility import actor_body_ready, automatic_media_blocks, automatic_media_ready, existing_asset
+from .eligibility import actor_body_ready, automatic_media_blocks, existing_asset
 from .geometry import visual_aspect_matches
 from .import_jobs import import_job_view
 from .import_operations import import_analysis_state
@@ -339,7 +339,7 @@ async def reusable_actor_clip(
                 and frozen.identity_reference_role == source.identity_reference_role
                 and frozen.outfit.content_hash == source.outfit.content_hash
                 and frozen.action.media_basis() == source.action.media_basis()
-                and automatic_media_ready(
+                and not automatic_media_blocks(
                     media_kind="video",
                     asset_kind="actor",
                     media_path=path,
@@ -687,7 +687,7 @@ async def list_visuals(
             action_clip_kind = values.pop("action_clip_kind")
             values.pop("source_kind")
             approved = values.pop("presentation_approved")
-            values["auto_playable"] = automatic_media_ready(
+            values["auto_playable"] = not automatic_media_blocks(
                 media_kind=values["media_kind"],
                 asset_kind=values["asset_kind"],
                 media_path=row["media_path"],
@@ -1360,7 +1360,7 @@ async def ambient_catalog(
                 target_height=state.target_height,
             ):
                 continue
-            if not automatic_media_ready(
+            if automatic_media_blocks(
                 media_kind=row.media_kind,
                 asset_kind=row.asset_kind,
                 media_path=row.media_path,
@@ -1479,7 +1479,7 @@ async def _has_idle_actor(db: AsyncSession, state: VisualPresentation) -> bool:
                 and frozen.identity_hash == identity_hash
                 and frozen.outfit.content_hash == outfit.content_hash
                 and (frozen.clip_kind if frozen.kind == "analysis" else frozen.action.clip_kind) == "loop"
-                and automatic_media_ready(
+                and not automatic_media_blocks(
                     media_kind="video",
                     asset_kind="actor",
                     media_path=version.media_path,
@@ -1537,7 +1537,7 @@ async def ambient_scene_catalog(db: AsyncSession, user_id: int, scene: SceneMedi
     phases: set[str | None] = set()
     try:
         async for row in rows:
-            if row.day_phase in phases or not automatic_media_ready(
+            if row.day_phase in phases or automatic_media_blocks(
                 media_kind="video",
                 asset_kind="scene",
                 media_path=row.media_path,
@@ -2060,7 +2060,7 @@ async def visual_play_catalog(user_id: int, trigger: str) -> list[VisualPlayOpti
                 if source["kind"] in ("actor", "cinematic", "analysis") and source.get("action")
                 else None
             )
-            if not automatic_media_ready(
+            if automatic_media_blocks(
                 media_kind=row.media_kind,
                 asset_kind=row.asset_kind,
                 media_path=row.media_path,

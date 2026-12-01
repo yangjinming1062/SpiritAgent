@@ -1,14 +1,13 @@
 from typing import ClassVar, Literal
 
 from infrastructure.ai.providers.base import (
-    ProviderConfig,
     ProviderError,
     VideoGenProvider,
     VideoGenRequest,
     VideoJobState,
     VideoJobStatus,
 )
-from infrastructure.ai.providers.http import ProviderResultUnknownError, get_http
+from infrastructure.ai.providers.http import ProviderResultUnknownError
 from infrastructure.ai.providers.qwen._errors import raise_for_qwen_response
 from infrastructure.logger import get_logger
 
@@ -47,10 +46,6 @@ class QwenVideoGenProvider(VideoGenProvider):
     aspect_ratios = ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9")
     adaptive_aspect_ratio_range = (1 / 8, 8.0)
     first_frame_size_range = (240, 8000)
-
-    def __init__(self, config: ProviderConfig) -> None:
-        super().__init__(config)
-        self._client = get_http(config.base_url, config.api_key)
 
     def native_resolution(self, resolution: str) -> str | None:
         return _RESOLUTION_TO_API.get(resolution.upper())
@@ -107,7 +102,7 @@ class QwenVideoGenProvider(VideoGenProvider):
                 "watermark": False,
             },
         }
-        resp = await self._client.post(
+        resp = await self.http_client.post(
             "/services/aigc/video-generation/video-synthesis", json=payload, headers={"X-DashScope-Async": "enable"}
         )
         body = raise_for_qwen_response(resp)
@@ -120,7 +115,7 @@ class QwenVideoGenProvider(VideoGenProvider):
         return VideoJobStatus(task_id=task_id, status="queued")
 
     async def poll(self, task_id: str) -> VideoJobStatus:
-        resp = await self._client.get(f"/tasks/{task_id}")
+        resp = await self.http_client.get(f"/tasks/{task_id}")
         body = raise_for_qwen_response(resp)
         output = body.get("output") or {}
         raw_status = str(output.get("task_status") or "").upper()
@@ -140,7 +135,7 @@ class QwenVideoGenProvider(VideoGenProvider):
         )
 
     async def cancel(self, task_id: str) -> Literal["cancelled", "finished", "not_cancellable", "unsupported"]:
-        resp = await self._client.post(f"/tasks/{task_id}/cancel")
+        resp = await self.http_client.post(f"/tasks/{task_id}/cancel")
         if resp.status_code == 404:
             return "finished"
         if resp.status_code == 400 and resp.json().get("code") == "UnsupportedOperation":

@@ -26,8 +26,7 @@ class VisualIdentityNotReadyError(VisualReasoningError):
 
 async def get_visual_identity_asset(db: AsyncSession, user_id: int, *, lock: bool = False) -> AvatarAsset | None:
     if any(
-        isinstance(row, (AvatarAsset, AppearancePreparationJob)) and row.user_id == user_id
-        for row in set(db.new) | set(db.dirty)
+        isinstance(row, (AvatarAsset, AppearancePreparationJob)) and row.user_id == user_id for row in db.new | db.dirty
     ):
         await flush_appearance(db, user_id)
     query = (

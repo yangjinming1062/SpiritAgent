@@ -6,7 +6,7 @@ from urllib.parse import unquote
 from spirit_agent_runner.contracts.config import load_config
 from spirit_agent_runner.contracts.tooling import tool_error
 from spirit_agent_runner.features.browser.helpers import _truncate_snapshot
-from spirit_agent_runner.features.browser.ownership import current_manager
+from spirit_agent_runner.features.browser.ownership import BROWSER_MANAGER
 from spirit_agent_runner.features.browser.session import allow_private_urls
 from spirit_agent_runner.features.browser.supervisor import CDPSupervisor
 from spirit_agent_runner.infrastructure.redact import SECRET_PREFIX_RE
@@ -101,7 +101,7 @@ def compact_snapshot(supervisor: CDPSupervisor) -> dict[str, Any]:
 @contextmanager
 def browser_session(*, create: bool = False) -> Iterator[CDPSupervisor | None]:
     """持有会话至工具返回；create 时按当前配置连接或启动，无会话由调用方返回错误。"""
-    manager = current_manager()
+    manager = BROWSER_MANAGER.get()
     with manager.session(create=create) as info:
         supervisor = info.supervisor if info is not None else None
         if create:

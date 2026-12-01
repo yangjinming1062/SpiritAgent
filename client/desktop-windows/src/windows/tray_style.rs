@@ -190,8 +190,7 @@ impl RestoreTrayStyle {
             && state.host_created == self.host_created
             && state.explorer_pid == self.target.pid
             && state.taskbar == self.target.handle
-            // 旧版只同步位置的会话仍须允许恢复。
-            && state.reserved <= 1
+            && state.reserved == 0
     }
 
     fn matches_placement(&self, state: &PlacementState) -> bool {
