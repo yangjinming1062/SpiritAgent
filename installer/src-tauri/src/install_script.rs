@@ -47,32 +47,16 @@ impl Payload {
     }
 }
 
-fn remove_previous_payload(home: &Path) -> std::io::Result<()> {
-    let cache = home.join("bootstrap-payload");
-    let payload = cache.join("payload");
-    for path in [&cache, &payload] {
-        match path.symlink_metadata() {
-            Ok(metadata) if metadata.file_type().is_dir() => {}
-            Ok(_) => return Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-        }
-    }
-    // 仅此子目录由单 EXE 自行解压；Home 和缓存根中的其它内容归原所有者。
-    std::fs::remove_dir_all(payload)
-}
-
 /// 每次安装只选择一次载荷根目录。开发脚本可覆盖该目录内的脚本。
 pub fn resolve(resource_dir: Option<&Path>, kind: ScriptKind) -> Result<(PathBuf, Payload)> {
-    if matches!(kind, ScriptKind::Ps1) {
-        if let Err(error) = remove_previous_payload(&crate::paths::spiritagent_home()) {
-            tracing::warn!(%error, "could not reclaim previous installer payload");
-        }
-    }
     let dev_script = std::env::var_os("SPIRITAGENT_SETUP_DEV_REPO_ROOT")
         .map(|root| PathBuf::from(root).join("installer").join(kind.filename()))
         .filter(|path| path.is_file());
-    let desktop_ext = if cfg!(target_os = "windows") { "exe" } else { "dmg" };
+    let desktop_ext = if cfg!(target_os = "windows") {
+        "exe"
+    } else {
+        "dmg"
+    };
     let bundled = resource_dir
         .map(|dir| dir.join("payload"))
         .filter(|dir| payload_layout::files(dir, desktop_ext).is_ok());

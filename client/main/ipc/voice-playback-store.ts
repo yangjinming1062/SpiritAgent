@@ -42,12 +42,12 @@ function parseSnapshot(value: unknown): VoicePlaybackSnapshot {
       typeof record.positionSeconds !== 'number' ||
       !Number.isFinite(record.positionSeconds) ||
       record.positionSeconds < 0 ||
-      ('read' in record && typeof record.read !== 'boolean')
+      typeof record.read !== 'boolean'
     ) {
       throw new Error('Invalid voice playback record')
     }
 
-    entries[key] = { listened: record.listened, positionSeconds: record.positionSeconds, read: record.read === true }
+    entries[key] = { listened: record.listened, positionSeconds: record.positionSeconds, read: record.read }
   }
 
   return { records: entries, revision }

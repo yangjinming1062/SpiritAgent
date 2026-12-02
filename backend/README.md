@@ -55,7 +55,11 @@ ORM 留在数据所有者内部。跨域读取返回 DTO/冻结快照，写入�
 
 [system_settings.py](features/configuration/system_settings.py) 串行合并并校验整批运营参数，数据库提交成功后才更新运行时及相关资源；启动水合覆盖文件中的动态值，非法持久值中止启动，启动专用键不能在管理页修改。用户点键配置统一经 [settings/values.py](features/configuration/settings/values.py) 读写。
 
-启动执行 `alembic upgrade head`。空库从 [`0001` 基线](alembic/versions/baseline.py)建立结构，已部署的库从当前修订继续升级。[`0002`](alembic/versions/media_chain_format.py) 在启动恢复任务前统一媒体检查点，保留原尝试编号、供应商作业句柄和候选。[`0003`](alembic/versions/redundant_lookup_indexes.py) 移除由唯一约束覆盖的话题反馈和记忆修订索引。[`0004`](alembic/versions/message_voice_assets.py) 依据已交付语音快照补登消息文件引用。[`0005`](alembic/versions/companion_contact_delivery.py) 建立陪伴事项的现场依赖、来源会话及留言索引。显式执行 `alembic downgrade base` 会删除业务表、触发器函数和播放序列，仅用于隔离库验证。
+启动执行 `alembic upgrade head`，从唯一修订 [`001`](alembic/versions/001_initial.py) 初始化空数据库。切换到此基线时，先停止原 Backend，再配置空 PostgreSQL 数据库和独立的数据目录，然后构建并启动 Backend。默认 Compose 的数据目录对应宿主机 `backend/data`。启动后检查 `/health`，在 Backend 容器内执行 `uv run alembic current`，确认当前修订为 `001 (head)`。重新设置模型等运营参数，并创建账户。
+
+继续使用同一访问地址时，重新激活桌面端前，从系统托盘的「切换账户 → 移除账户」清除原账户的本机数据。手机端关闭旧页面并清除该地址的站点数据，再重新扫码配对。空库会重新分配账户及会话 ID，原设备缓存中的标识可能与新记录重合。
+
+`alembic downgrade base` 仅用于隔离库验证，会删除业务表、触发器函数和播放序列。
 
 ### 装配与启停
 

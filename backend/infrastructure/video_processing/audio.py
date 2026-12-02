@@ -97,14 +97,12 @@ def verified_voice_duration(path: Path, expected_duration: float, *, duration_fr
     if not elapsed.isdigit() or int(elapsed) <= 0:
         return None
     duration = int(elapsed) / 1_000_000
-    # 容器时长可能包含编码器首尾填充，尤其是低采样率的 MP3。
-    matches_decoded = abs(duration - expected_duration) <= 0.25
-    if path.suffix.lower() == ".mp3" and (duration_from_metadata or not matches_decoded):
+    # 新合成的 MP3 可能按首帧码率估时；保存时以解码时长为准。
+    if duration_from_metadata and path.suffix.lower() == ".mp3":
         estimate = _mp3_size_estimate(path)
         if estimate is not None:
-            # 历史快照保存的是估时；截断后的实际时长可能恰好接近原估值。
             return duration if math.isclose(estimate, expected_duration) else None
-    return duration if matches_decoded else None
+    return duration if abs(duration - expected_duration) <= 0.25 else None
 
 
 def probe_audio(path: Path) -> float:

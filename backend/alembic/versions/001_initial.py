@@ -5,7 +5,7 @@ import sqlalchemy as sa
 from alembic import context, op
 from sqlalchemy.dialects import postgresql
 
-revision: str = "0001"
+revision: str = "001"
 down_revision: str | None = None
 branch_labels: tuple[str, ...] | None = None
 depends_on: str | None = None
@@ -790,6 +790,7 @@ def upgrade() -> None:
         sa.Column("expires_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
         sa.Column("id", sa.BigInteger(), sa.Identity(always=False), nullable=False),
+        sa.Column("requires_desktop", sa.Boolean(), server_default=sa.false(), nullable=False),
         sa.ForeignKeyConstraint(
             ["user_id", "conversation_id"],
             ["conversations.user_id", "conversations.id"],
@@ -1658,6 +1659,7 @@ def upgrade() -> None:
         sa.Column("call_duration_ms", sa.BigInteger(), nullable=True),
         sa.Column("life_excerpt_id", sa.BigInteger(), nullable=True),
         sa.Column("gesture_request_id", sa.Uuid(), nullable=True),
+        sa.Column("inbox_delivery", sa.Boolean(), server_default=sa.false(), nullable=False),
         sa.CheckConstraint(
             "(content_type = 'companion_reply') = (reply_json IS NOT NULL)",
             name=op.f("ck_messages_ck_messages_reply_delivery"),
@@ -1712,6 +1714,13 @@ def upgrade() -> None:
         ["conversation_id", "id"],
         unique=False,
         postgresql_where=sa.text("role = 'user' AND content IS NOT NULL AND content != ''"),
+    )
+    op.create_index(
+        "ix_messages_proactive_inbox",
+        "messages",
+        ["user_id", "conversation_id", sa.text("id DESC")],
+        unique=False,
+        postgresql_where=sa.text("inbox_delivery"),
     )
     op.create_index(op.f("ix_messages_subtype"), "messages", ["subtype"], unique=False)
     op.create_index(op.f("ix_messages_user_id"), "messages", ["user_id"], unique=False)
@@ -1874,6 +1883,8 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
         sa.Column("life_event_id", sa.BigInteger(), nullable=True),
+        sa.Column("requires_desktop", sa.Boolean(), server_default=sa.false(), nullable=False),
+        sa.Column("conversation_id", sa.BigInteger(), nullable=True),
         sa.CheckConstraint(
             "(source_kind IS NOT DISTINCT FROM 'life') = (life_event_id IS NOT NULL)",
             name=op.f("ck_companion_intents_intent_life_source"),
@@ -1881,6 +1892,12 @@ def upgrade() -> None:
         sa.CheckConstraint(
             "cron_job_id IS NULL OR source_kind IS NOT DISTINCT FROM 'cron'",
             name=op.f("ck_companion_intents_intent_cron_source"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["user_id", "conversation_id"],
+            ["conversations.user_id", "conversations.id"],
+            name="fk_companion_intents_conversation_owner",
+            ondelete="CASCADE",
         ),
         sa.ForeignKeyConstraint(
             ["user_id", "cron_job_id"],
@@ -1932,9 +1949,6 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id", name=op.f("companion_topic_feedback_pkey")),
         sa.UniqueConstraint("topic_id", name="uq_topic_feedback_topic"),
         sa.UniqueConstraint("user_id", "id", name="uq_companion_topic_feedback_owner_id"),
-    )
-    op.create_index(
-        op.f("ix_companion_topic_feedback_topic_id"), "companion_topic_feedback", ["topic_id"], unique=False
     )
     op.create_index(op.f("ix_companion_topic_feedback_user_id"), "companion_topic_feedback", ["user_id"], unique=False)
     op.create_table(
@@ -2107,7 +2121,6 @@ def upgrade() -> None:
         sa.UniqueConstraint("memory_id", "content_version", name="uq_memory_revision_version"),
         sa.UniqueConstraint("user_id", "id", name="uq_memory_revisions_owner_id"),
     )
-    op.create_index("ix_memory_revisions_memory", "memory_revisions", ["memory_id", "content_version"], unique=False)
     op.create_table(
         "message_assets",
         sa.Column("user_id", sa.BigInteger(), nullable=False),

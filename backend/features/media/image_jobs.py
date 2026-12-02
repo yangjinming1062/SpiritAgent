@@ -135,10 +135,6 @@ async def produce_image_batch(
     parent_image: str | None = None,
 ) -> MediaJobView:
     frozen_plan = asdict(plan)
-    if plan.pose_goal is None:
-        frozen_plan.pop("pose_goal")
-    if not plan.performance_context:
-        frozen_plan.pop("performance_context")
     fingerprint = hashlib.sha256(repr((frozen_plan, len(media_ids))).encode()).hexdigest()
     async with SESSION_LOCAL() as db:
         await lock_domain(db, user_id, f"media.image.request:{request_id}")

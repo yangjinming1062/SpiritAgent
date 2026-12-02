@@ -197,11 +197,13 @@ async def _synthesize_reply_audio(
                     raise LookupError("Voice bubble not found")
                 if audio := target.audio:
                     digest = await registered_asset_hash(db, user_id, audio.url)
-                    decoded = await run_blocking(_verified_audio_duration, user_id, audio.url, audio.duration, digest)
+                    decoded = (
+                        await run_blocking(_verified_audio_duration, user_id, audio.url, audio.duration, digest)
+                        if digest is not None
+                        else None
+                    )
                     if decoded is None:
                         target.audio = None
-                    else:
-                        await bind_message_audio(db, row, audio.url, None)
             await db.commit()
         pending = _start_bubble_tasks(
             user_id, reply, directory, name=f"reply-audio:{user_id}:{message_id}", bubble_index=bubble_index
