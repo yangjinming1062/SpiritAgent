@@ -2,7 +2,6 @@ import { useStore } from '@nanostores/react'
 import type React from 'react'
 import { type RefObject, useEffect, useId, useRef, useState } from 'react'
 
-import { enqueueGesture } from '@/features/creation/visuals'
 import { MediaViewerOverlay, MediaViewHost } from '@/features/media'
 import { PanelActivityProvider } from '@/shared/context/panel-activity'
 import { useEscapeKey } from '@/shared/hooks/use-escape-key'
@@ -64,7 +63,6 @@ export function ConversationPage({
   const cycleFocus = createFocusCycleHandler('button, input, [tabindex="0"]')
   const sidebarToggle = useRef<HTMLButtonElement>(null)
   const railToggle = useRef<HTMLButtonElement>(null)
-  const companionVisible = useRef<string | null>(null)
   const sidebarId = useId()
   const railId = useId()
   const strings = useStrings()
@@ -130,16 +128,6 @@ export function ConversationPage({
   })
 
   const companion = sessionPresetId === 'companion'
-
-  useEffect(() => {
-    const next = active && visible && foreground && companion && !callActive ? sessionId : null
-
-    if (next && next !== companionVisible.current) {
-      enqueueGesture('chat_opened', next)
-    }
-
-    companionVisible.current = next
-  }, [active, visible, foreground, companion, callActive, sessionId])
 
   return (
     <MediaViewHost viewId={viewId}>

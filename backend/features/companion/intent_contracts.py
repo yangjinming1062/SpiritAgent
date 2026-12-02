@@ -38,12 +38,16 @@ class ContactWindow(BaseModel):
 class DeferredReply(ContactWindow):
     after_seconds: int = Field(gt=0)
     purpose: str = Field(min_length=1, max_length=500)
+    requires_desktop: StrictBool = Field(
+        default=False, description="Whether this follow-up needs the desktop or a local tool."
+    )
 
 
 class CompanionWaitRequest(ContactWindow):
     intent: str = Field(min_length=1, max_length=4000)
     after_seconds: int | None = Field(default=None, gt=0)
     wake_on: CompanionWakeEvent | None = None
+    requires_desktop: StrictBool | None = None
 
     @model_validator(mode="after")
     def has_wake_condition(self) -> Self:
@@ -58,6 +62,8 @@ class CompanionIntentView(BaseModel):
     id: ResourceId
     source_kind: str | None = Field(default=None, exclude=True)
     life_event_id: ResourceId | None = Field(default=None, exclude=True)
+    requires_desktop: bool
+    conversation_id: ResourceId | None = Field(default=None, exclude=True)
     intent: str = Field(min_length=1)
     status: CompanionIntentStatus
     not_before_at: datetime

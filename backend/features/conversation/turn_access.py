@@ -23,6 +23,7 @@ def conversation_snapshot(conv: Conversation) -> ConversationSnapshot:
         conv.settings_json,
         conv.context_after_message_id,
         conv.title,
+        conv.updated_at,
         conv.history_revision,
     )
 

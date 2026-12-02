@@ -106,6 +106,7 @@ def chat_operations(
             return SessionSnapshotResponse(
                 session_id=runtime.session_id,
                 message_count=message_count,
+                last_active=int(conv.updated_at.timestamp() * 1000),
                 messages=messages,
                 info=info,
                 current_seq=current_seq,

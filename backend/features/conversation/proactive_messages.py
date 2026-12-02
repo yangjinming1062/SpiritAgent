@@ -4,6 +4,7 @@ from datetime import datetime
 from uuid import UUID
 
 from infrastructure.domain_locks import lock_domain
+from infrastructure.text import utc_now
 from runtime.events.emit import emit_ws_event
 from runtime.memory_scope import MemoryScope
 from runtime.presets import COMPANION_PRESET_ID
@@ -18,6 +19,40 @@ from .models import Conversation, Message
 from .replies import CompanionReply
 from .reply_audio import client_reply_bubbles
 from .reply_media import bind_reply_videos
+from .schemas import CompanionInboxEntry, CompanionInboxPage
+
+
+async def companion_inbox(db: AsyncSession, user_id: int, cursor: int | None) -> CompanionInboxPage:
+    """按会话分页，只回源每个会话最近一次实际送达的位置。"""
+    query = (
+        select(
+            Message.conversation_id,
+            Message.id,
+            Message.created_at,
+            Conversation.kind,
+            Conversation.title,
+            Conversation.archived_at,
+        )
+        .join(Conversation)
+        .where(Message.user_id == user_id, Message.inbox_delivery, Message.id > Conversation.context_after_message_id)
+        .distinct(Message.conversation_id)
+        .order_by(Message.conversation_id, Message.id.desc())
+    )
+    if cursor is not None:
+        query = query.where(Message.conversation_id > cursor)
+    rows = (await db.execute(query.limit(101))).all()
+    entries = [
+        CompanionInboxEntry(
+            session_id=sid,
+            message_id=mid,
+            timestamp=int(at.timestamp() * 1000),
+            is_main=kind == "special",
+            title=title if kind != "special" else None,
+            archived=archived_at is not None,
+        )
+        for sid, mid, at, kind, title, archived_at in rows[:100]
+    ]
+    return CompanionInboxPage(entries=entries, next_cursor=entries[-1].session_id if len(rows) > 100 else None)
 
 
 async def append_companion_message(
@@ -31,6 +66,7 @@ async def append_companion_message(
     gesture_request_id: UUID | None = None,
     gesture_at: datetime | None = None,
     read_aloud: bool = False,
+    notify_desktop: bool,
 ) -> bool:
     reply.validate_content(content)
     if gesture_request_id is not None:
@@ -59,6 +95,8 @@ async def append_companion_message(
         content_type="companion_reply",
         reply_json=reply.model_dump(mode="json"),
         subtype="status_proactive",
+        inbox_delivery=True,
+        created_at=utc_now(),
         gesture_request_id=gesture_request_id,
         life_excerpt_id=life_excerpt_id,
     )
@@ -77,6 +115,8 @@ async def append_companion_message(
             **({"gesture_at": gesture_at.isoformat(), "read_aloud": read_aloud} if gesture_at is not None else {}),
             "session_id": str(conversation.id),
             "message_id": message.id,
+            "timestamp": int(message.created_at.timestamp() * 1000),
+            "notify_desktop": notify_desktop,
             "is_main": conversation.kind == "special",
         },
     )

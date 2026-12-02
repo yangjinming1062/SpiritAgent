@@ -89,9 +89,9 @@ ACTION_PRESETS: tuple[ActionPreset, ...] = (
         semantic_tags=["attention", "interaction"],
         performance_role="reaction",
         motion_intensity="normal",
-        use_when=["用户恢复操作", "开始交流"],
-        avoid_when=["仅因时间经过而没有交流或返回情境"],
-        allowed_triggers=["user_return", "chat", "manual"],
+        use_when=["对方轻点或开口，适合用动作回应"],
+        avoid_when=["这一刻没有需要回应的互动"],
+        allowed_triggers=["chat", "manual"],
     ),
     ActionPreset(
         key="smile",

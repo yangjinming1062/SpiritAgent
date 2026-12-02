@@ -30,6 +30,24 @@ class DesktopSessionListResponse(BaseModel):
     sessions: list[DesktopSessionInfo]
 
 
+class CompanionInboxEntry(BaseModel):
+    session_id: ResourceId
+    message_id: ResourceId
+    timestamp: int
+    is_main: bool
+    title: str | None
+    archived: bool
+
+
+class CompanionInboxPage(BaseModel):
+    entries: list[CompanionInboxEntry]
+    next_cursor: ResourceId | None
+
+
+class SessionReadBoundary(BaseModel):
+    message_id: ResourceId | None
+
+
 class SessionCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

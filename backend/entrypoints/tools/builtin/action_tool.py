@@ -123,7 +123,7 @@ def register(registry: ToolsRegistry) -> None:
         "avoid_when": "应避免使用的条件。",
         "allowed_triggers": (
             "允许发起动作的情境：chat 为对话回应，manual 为用户点播，periodic 为自主日常活动，"
-            "user_return 为用户回来；省略或空列表使用 chat 与 manual。"
+            "省略或空列表使用 chat 与 manual。"
         ),
         "reason": "为何需要新动作；已有合适的入库动作时先复用。",
         "duration_seconds": "预计时长（整秒），按一次可见表达与必要停留填写。",

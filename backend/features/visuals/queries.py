@@ -108,7 +108,6 @@ from .stage_selection import (
 _STAGE_PREFERENCE_WINDOW_SECONDS = 4.0
 _STAGE_CINEMATIC_LIMIT = 6
 _STAGE_REACTION_LIMIT = 24
-_STAGE_REACTION_TRIGGERS = ("chat", "user_return")
 _LIBRARY_SECTIONS = {"complete": ("scene", "cinematic"), "sprite": ("actor",)}
 
 
@@ -1156,18 +1155,15 @@ def _presentation_catalog(
         and entry.performance_role == "reaction"
         and entry.media_semantics is not None
         and not {"sleeping", "waking"}.intersection(entry.media_semantics.semantic_tags)
-        and any(trigger in entry.allowed_triggers for trigger in _STAGE_REACTION_TRIGGERS)
+        and "chat" in entry.allowed_triggers
         and entry.scene_content_hash == scene_hash
         and phase_compatible(entry.day_phase, stage.day_phase, asleep=asleep)
         and compatible_activity(entry, stage.activity_type, scene_tags, required=False)
     ]
-    # 先保留已受理和已开播的版本，以及每个受支持触发器的首个合格候选。
+    # 先保留已受理和已开播的版本，再按原目录顺序填充。
     reserved = {
         (entry.visual_id, entry.version): entry for entry in reactions if (entry.visual_id, entry.version) in retained
     }
-    for trigger in _STAGE_REACTION_TRIGGERS:
-        if entry := next((entry for entry in reactions if trigger in entry.allowed_triggers), None):
-            reserved.setdefault((entry.visual_id, entry.version), entry)
     remaining = [entry for entry in reactions if (entry.visual_id, entry.version) not in reserved]
     return [*actors, *[*reserved.values(), *remaining][:_STAGE_REACTION_LIMIT]]
 
@@ -1329,7 +1325,7 @@ async def ambient_catalog(
                         category = "waking"
                     elif frozen_action.get("performance_role") == "reaction":
                         allowed = frozen_action.get("allowed_triggers") or ()
-                        interaction = tuple(trigger for trigger in _STAGE_REACTION_TRIGGERS if trigger in allowed)
+                        interaction = ("chat",) if "chat" in allowed else ()
                     if not (keep_version or category == "waking" or interaction):
                         continue
                 bucket_key = (

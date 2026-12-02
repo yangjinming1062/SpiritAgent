@@ -1,6 +1,8 @@
 import inspect
 import json
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Literal, get_args
@@ -18,6 +20,22 @@ from runtime.tools.domains import apply_search_tools_catalog
 from runtime.tools.toolsets import disabled_backend_tool_names
 
 logger = get_logger(__name__)
+
+_DESKTOP_TOOLS = ContextVar("desktop_tools", default=True)
+
+
+def desktop_tools_allowed() -> bool:
+    return _DESKTOP_TOOLS.get()
+
+
+@contextmanager
+def without_desktop_tools() -> Iterator[None]:
+    """异步留言的模型输入、工具搜索与实际派发共用同一能力范围。"""
+    token = _DESKTOP_TOOLS.set(False)
+    try:
+        yield
+    finally:
+        _DESKTOP_TOOLS.reset(token)
 
 
 def schema_name(schema: dict[str, Any]) -> str:
@@ -151,7 +169,7 @@ class ToolsRegistry:
             except Exception as e:
                 logger.warning("availability_check raised; hiding tool", extra={"tool_name": name, "error_msg": str(e)})
         schemas.extend(schema for name, schema in self._memory_tools.items() if name not in disabled)
-        if MANAGER.is_connected(user_id):
+        if desktop_tools_allowed() and MANAGER.is_connected(user_id):
             schemas.extend(self._runner_tools.get(user_id, {}).values())
         # exclude 先收窄再装饰目录；调用方再收窄集合时需自行重装饰。
         return apply_search_tools_catalog([schema for schema in schemas if schema_name(schema) not in exclude])
@@ -161,7 +179,7 @@ class ToolsRegistry:
             return "backend", tool.schema
         if (schema := self._memory_tools.get(tool_name)) is not None:
             return "memory", schema
-        if (schema := self._runner_tools.get(user_id, {}).get(tool_name)) is not None:
+        if desktop_tools_allowed() and (schema := self._runner_tools.get(user_id, {}).get(tool_name)) is not None:
             return "runner", schema
         return None
 

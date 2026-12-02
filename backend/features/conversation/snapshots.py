@@ -16,6 +16,7 @@ class ConversationSnapshot:
     settings_json: dict[str, Any] | None
     context_after_message_id: int
     title: str
+    updated_at: datetime
     history_revision: int = 0
 
 

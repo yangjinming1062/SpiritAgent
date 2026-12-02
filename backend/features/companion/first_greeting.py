@@ -14,7 +14,7 @@ from features.configuration.settings.values import get_user_setting
 
 logger = get_logger(__name__)
 
-# 有效期内仍须通过在线、档位与冷却闸门；逾期静默作废，不补发。
+# 有效期内仍须通过作息、档位与冷却闸门；逾期静默作废，不补发。
 _FIRST_GREETING_TTL = timedelta(hours=2)
 
 _BG = TaskScope("companion.first_greeting")
@@ -33,7 +33,7 @@ async def enqueue_first_greeting(db: AsyncSession, user_id: int) -> None:
 
 
 def schedule_first_greeting_claim(user_id: int) -> None:
-    """提交后在后台尝试认领；桌面尚未上报可用时，由可用性信号与等待扫描稍后认领。"""
+    """提交后在后台尝试认领；未就绪的意图由后台扫描恢复。"""
     task = asyncio.create_task(claim_companion_intent(user_id), name=f"companion.first_greeting.{user_id}")
     _BG.add(task, user_id=user_id, on_error=_log_claim_error)
 

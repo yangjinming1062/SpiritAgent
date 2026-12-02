@@ -1,46 +1,69 @@
-import { onMount } from 'nanostores'
+import { atom, onMount } from 'nanostores'
 
-import { accountStorageKey, definePersistedAtom } from '@/shared/lib/storage'
+import {
+  accountStorageKey,
+  registerCompanionStorageKey,
+  registerStorageClearHandler,
+  registerStorageRestoreHandler
+} from '@/shared/lib/storage'
 import type { VoicePlaybackRecord } from '@ipc/contracts'
 
-import { clearPendingMessages } from './pending-messages'
+import { createInboxReadPositions, isNewMessage } from '../../../../shared/companion-inbox'
 
-const READ_AT_KEY = 'da.conversation.readAt'
+const READ_KEY = registerCompanionStorageKey('da.conversation.readThrough')
 
-// 已读水位按设备保存：早于水位的消息不再提示未读，其后创建的消息仍有红点。
-const chatReadAt = definePersistedAtom<{ at: number }>({
-  key: READ_AT_KEY,
-  fallback: { at: 0 },
-  normalize: value => {
-    const at = (value as { at?: unknown } | null)?.at
+function readPrefix(): string | null {
+  return accountStorageKey(READ_KEY)
+}
 
-    return { at: typeof at === 'number' && Number.isFinite(at) && at > 0 ? at : 0 }
-  }
+const positions = createInboxReadPositions(readPrefix)
+export const $chatReadThrough = atom(positions.get('all'))
+
+function refreshBoundary(): void {
+  $chatReadThrough.set(positions.get('all'))
+}
+
+registerStorageClearHandler(() => {
+  positions.clear()
+  $chatReadThrough.set(undefined)
 })
+registerStorageRestoreHandler(refreshBoundary)
 
-export const $chatReadAt = chatReadAt.$atom
+export function isChatReadStorageKey(key: string): boolean {
+  const prefix = readPrefix()
 
-export function markAllConversationsRead(): void {
-  chatReadAt.set({ at: Date.now() })
-  clearPendingMessages()
+  return prefix !== null && key.startsWith(prefix + ':')
+}
+
+export function advanceChatReadBoundary(messageId: string | null | undefined): void {
+  if (messageId) {
+    positions.advance('all', messageId)
+    refreshBoundary()
+  }
+}
+
+export function isProactiveUnread(sessionId: string, messageId: string): boolean {
+  return isNewMessage(messageId, positions.get('all')) && isNewMessage(messageId, positions.get(sessionId))
+}
+
+export function advanceSessionReadBoundary(sessionId: string, messageId: string): void {
+  positions.advance(sessionId, messageId)
 }
 
 export function isVoiceUnread(
   record: VoicePlaybackRecord | undefined,
-  timestamp: number | undefined,
-  readAt: number
+  messageId: string | undefined,
+  readThroughId: string | undefined
 ): boolean {
-  return (
-    record?.listened !== true &&
-    record?.read !== true &&
-    !(typeof timestamp === 'number' && timestamp > 0 && timestamp <= readAt)
-  )
+  return record?.listened !== true && record?.read !== true && (!messageId || isNewMessage(messageId, readThroughId))
 }
 
-onMount($chatReadAt, () => {
+onMount($chatReadThrough, () => {
+  refreshBoundary()
+
   const refresh = (event: StorageEvent): void => {
-    if (event.key === null || event.key === accountStorageKey(READ_AT_KEY)) {
-      chatReadAt.reload()
+    if (event.key === null || event.key === readPrefix() + ':all') {
+      refreshBoundary()
     }
   }
 

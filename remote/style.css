@@ -714,6 +714,12 @@ dd {
   font-size: var(--fs-body);
   line-height: 1.8;
 }
+.bubble .message-time {
+  display: block;
+  margin-bottom: var(--sp-1);
+  color: var(--text-muted);
+  font-size: var(--fs-meta);
+}
 .bubble p {
   white-space: pre-wrap;
 }

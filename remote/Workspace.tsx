@@ -1,7 +1,8 @@
 import { IconDeviceTv, IconHeart, IconMessageCircle, IconSettings, IconSparkles } from '@tabler/icons-react'
 import type { ReactElement } from 'react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
+import { createInboxReadPositions, type InboxEntry, isNewMessage, loadCompanionInbox } from '../shared/companion-inbox'
 import type { GatewayEvent } from '../shared/gateway'
 import { isRecord } from '../shared/is-record'
 
@@ -96,6 +97,30 @@ export function Workspace({
   const [unreadRefresh, setUnreadRefresh] = useState(0)
   const unreadKey = `remote:${session.user.id}:${session.device.id}:unread`
   const [unread, setUnread] = useState(() => savedUnread(unreadKey))
+  const readKey = `${unreadKey}:proactive`
+  const [inbox, setInbox] = useState<InboxEntry[]>([])
+  const readIds = useMemo(() => createInboxReadPositions(() => readKey), [readKey])
+  const [, setReadRevision] = useState(0)
+  const unreadSessions = new Set(
+    inbox.filter(entry => isNewMessage(entry.message_id, readIds.get(entry.session_id))).map(entry => entry.session_id)
+  )
+  const markNoteRead = useCallback(
+    (sessionId: string, messageId: string) => {
+      if (readIds.advance(sessionId, messageId)) {
+        setReadRevision(value => value + 1)
+      }
+    },
+    [readIds]
+  )
+  useEffect(() => {
+    const sync = (event: StorageEvent) => {
+      if (event.key?.startsWith(readKey + ':')) {
+        setReadRevision(value => value + 1)
+      }
+    }
+    window.addEventListener('storage', sync)
+    return () => window.removeEventListener('storage', sync)
+  }, [readKey])
   const refreshSnapshot = useCallback(() => {
     setRefresh(value => value + 1)
     setUnreadRefresh(value => value + 1)
@@ -113,14 +138,15 @@ export function Workspace({
     const removeState = gateway.subscribeState((open, message) => {
       setConnected(open)
       setConnectionError(message)
-      if (open && !wasOpen && gateway.lastRecovery?.recovery === 'snapshot_required') {
+      if (open && !wasOpen) {
         refreshSnapshot()
       }
       wasOpen = open
     })
     const removeEvent = gateway.subscribeEvent(event => {
       if (
-        ((event.type === 'message.complete' && !event.payload.decision) || event.type === 'companion.message') &&
+        event.type === 'message.complete' &&
+        !event.payload.decision &&
         (currentPage.current !== 'messages' || document.visibilityState !== 'visible')
       ) {
         setUnread(previous => ({ ...previous, messages: true }))
@@ -128,7 +154,14 @@ export function Workspace({
       if (contentChanged(currentPage.current, event.type)) {
         dirtyPage = currentPage.current
       }
-      unreadDirty ||= event.type === 'companion.diary.created' || event.type === 'companion.diary.read'
+      unreadDirty ||=
+        event.type === 'companion.diary.created' ||
+        event.type === 'companion.diary.read' ||
+        event.type === 'companion.message' ||
+        event.type === 'session.list_changed' ||
+        event.type === 'message.replaced' ||
+        event.type === 'message.deleted' ||
+        event.type === 'command.result'
       if ((!dirtyPage && !unreadDirty) || timer !== undefined) {
         return
       }
@@ -168,6 +201,17 @@ export function Workspace({
     }
 
     let current = true
+    void loadCompanionInbox(cursor => api.invoke('sessions.get_companion_inbox', { query: { cursor } }))
+      .then(entries => {
+        if (current) {
+          setInbox(entries)
+        }
+      })
+      .catch((error: unknown) => {
+        if (current) {
+          console.warn('远程聊天未读状态校准失败', errorText(error))
+        }
+      })
     void api
       .invoke('companion_journal.get_diary_unread')
       .then(result => {
@@ -233,10 +277,13 @@ export function Workspace({
         {tab === 'messages' ? (
           <Chat
             api={api}
+            archivedNotes={inbox.filter(entry => entry.archived)}
             connected={connected}
             device={session.device.id}
             gateway={gateway}
+            onNoteRead={markNoteRead}
             refresh={refresh}
+            unreadSessions={unreadSessions}
             userId={session.user.id}
           />
         ) : tab === 'life' ? (
@@ -265,7 +312,8 @@ export function Workspace({
           >
             <span>
               <item.icon size={23} stroke={1.7} />
-              {(item.id === 'messages' && unread.messages) || (item.id === 'life' && unread.diary) ? (
+              {(item.id === 'messages' && (unread.messages || unreadSessions.size > 0)) ||
+              (item.id === 'life' && unread.diary) ? (
                 <i aria-label="有未读内容" className="unread-dot" />
               ) : null}
             </span>

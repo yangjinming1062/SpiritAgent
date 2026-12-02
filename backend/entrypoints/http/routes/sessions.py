@@ -16,15 +16,18 @@ from features.conversation.http_contracts import (
     SessionUndoResult,
     TurnCancelResult,
 )
+from features.conversation.proactive_messages import companion_inbox
 from features.conversation.replies import VoiceBubbleView
 from features.conversation.reply_audio import client_reply_bubbles, synthesize_reply_audio
 from features.conversation.schemas import (
+    CompanionInboxPage,
     DesktopSessionListResponse,
     DesktopSessionOperationResponse,
     DesktopSessionPatchRequest,
     SessionCreateRequest,
     SessionForkRequest,
     SessionHistoryResponse,
+    SessionReadBoundary,
 )
 from features.conversation.session_operations import (
     ConversationNotFoundError,
@@ -147,6 +150,16 @@ async def list_sessions(
     return await list_session_resources(
         user.id, db, limit=limit, cursor=cursor, archived=archived, order=order, query=q
     )
+
+
+@router.get("/companion-inbox", response_model=CompanionInboxPage)
+async def get_companion_inbox(user: CurrentUser, db: DbSession, cursor: ResourceId | None = None) -> CompanionInboxPage:
+    return await companion_inbox(db, user.id, cursor)
+
+
+@router.get("/read-boundary", response_model=SessionReadBoundary)
+async def get_read_boundary(user: CurrentUser, db: DbSession) -> SessionReadBoundary:
+    return SessionReadBoundary(message_id=await session_management.latest_message_id(db, user.id))
 
 
 @router.post("", response_model=SessionCreateResult)

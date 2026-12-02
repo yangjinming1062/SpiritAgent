@@ -16,6 +16,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import type { ApiResponse } from '../shared/api'
 import { EVENT_POLICIES } from '../shared/api.generated'
+import { type InboxEntry, observeProactiveMessages } from '../shared/companion-inbox'
 import { eventsAfterSnapshot } from '../shared/gateway'
 import { isRecord } from '../shared/is-record'
 import { mergePagedRows } from '../shared/paged-rows'
@@ -50,7 +51,10 @@ export function Chat({
   connected,
   refresh,
   userId,
-  device
+  device,
+  archivedNotes,
+  unreadSessions,
+  onNoteRead
 }: {
   api: RemoteApi
   gateway: RemoteGateway
@@ -58,6 +62,9 @@ export function Chat({
   refresh: number
   userId: string
   device: string
+  archivedNotes: readonly InboxEntry[]
+  unreadSessions: ReadonlySet<string>
+  onNoteRead: (sessionId: string, messageId: string) => void
 }): ReactElement {
   const alive = useAlive()
   const { run, runLatest, busy, error } = useTask()
@@ -158,6 +165,13 @@ export function Chat({
   } | null>(null)
   const applyEvent = useRef<(event: GatewayEvent) => void>(() => {})
   const listRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const root = listRef.current
+    if (!root || !selected || callView.isOpen) {
+      return
+    }
+    return observeProactiveMessages(root, id => onNoteRead(selected, id))
+  }, [selected, messages, callView.isOpen, onNoteRead])
   const fileRef = useRef<HTMLInputElement>(null)
   const pending = useRef<PendingPrompt | null>(null)
   const settledRequests = useRef(new Set<string>())
@@ -341,7 +355,10 @@ export function Chat({
         }
         if (document.visibilityState === 'visible') {
           setSeenAt(previous => {
-            const next = { ...previous, [id]: Date.now() / 1000 }
+            if (result.last_active <= (previous[id] ?? 0)) {
+              return previous
+            }
+            const next = { ...previous, [id]: result.last_active }
             try {
               localStorage.setItem(`remote:${userId}:${device}:read`, JSON.stringify(next))
             } catch {
@@ -684,7 +701,25 @@ export function Chat({
 
   if (!selected) {
     const mainSession = sessions.find(session => session.id === mainId)
-    const listed = sessions.filter(session => session.kind !== 'special')
+    const archivedUnread = archivedNotes.filter(note => unreadSessions.has(note.session_id))
+    const archivedIds = new Set(archivedUnread.map(note => note.session_id))
+    const listed = [
+      ...archivedUnread.map(note => ({
+        id: note.session_id,
+        title: note.title,
+        preview: '已归档 · 伙伴留言',
+        last_active: note.timestamp,
+        unread: true
+      })),
+      ...sessions
+        .filter(session => session.kind !== 'special' && !archivedIds.has(session.id))
+        .map(session => ({
+          ...session,
+          unread:
+            unreadSessions.has(session.id) ||
+            (session.message_count > 0 && session.last_active > (seenAt[session.id] ?? 0))
+        }))
+    ]
 
     return (
       <div className="page">
@@ -746,6 +781,7 @@ export function Chat({
               type="button"
             >
               <span className="avatar">✦</span>
+              {unreadSessions.has(mainId) && <i aria-label="未读" className="session-unread" />}
               <span>
                 <strong>{mainSession?.title?.trim() || '我的伙伴'}</strong>
                 <small>陪伴、灵感，还有日常的每一件小事</small>
@@ -769,10 +805,8 @@ export function Chat({
                 <strong>{item.title || '新的会话'}</strong>
                 <small>{item.preview || '开始一段新的对话'}</small>
               </span>
-              <time>{timestamp(item.last_active)}</time>
-              {item.message_count > 0 && item.last_active > (seenAt[item.id] ?? 0) ? (
-                <i aria-label="未读" className="session-unread" />
-              ) : null}
+              <time>{timestamp(new Date(item.last_active).toISOString())}</time>
+              {item.unread && <i aria-label="未读" className="session-unread" />}
             </button>
           ))}
         </div>
@@ -795,7 +829,9 @@ export function Chat({
   }
 
   const title =
-    sessions.find(item => item.id === selected)?.title?.trim() || (selected === mainId ? '我的伙伴' : '新的对话')
+    sessions.find(item => item.id === selected)?.title?.trim() ||
+    archivedNotes.find(note => note.session_id === selected)?.title?.trim() ||
+    (selected === mainId ? '我的伙伴' : '新的对话')
   const lastReplyMessageId = messages.findLast(item => item.role === 'assistant' || item.role === 'user')?.id
 
   const refreshMessages = () => {

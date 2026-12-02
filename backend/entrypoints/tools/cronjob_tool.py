@@ -47,14 +47,22 @@ async def _handle_cron_action(
     name: str | None,
     kind: str | None,
     cursor: int | None,
+    requires_desktop: bool | None,
 ) -> str:
+    if requires_desktop is not None and not isinstance(requires_desktop, bool):
+        return tool_error("requires_desktop must be a boolean")
     if schedule and compute_next_run_at(schedule, utc_now()) is None:
         return tool_error(_INVALID_SCHEDULE.format(schedule=schedule))
     if action == "create":
         if not schedule or not prompt:
             return tool_error("schedule and prompt are required for create")
         job = await create_job(
-            scope=scope, prompt=prompt, schedule=schedule, name=name or "cron job", kind=kind or "standard"
+            scope=scope,
+            prompt=prompt,
+            schedule=schedule,
+            name=name or "cron job",
+            kind=kind or "standard",
+            requires_desktop=requires_desktop is True,
         )
         return json.dumps(
             {"success": True, "message": f"Cron job '{job.get('name')}' created.", "job": _job_payload(job)},
@@ -89,6 +97,8 @@ async def _handle_cron_action(
         return json.dumps({"success": True, "job": _job_payload(job)}, ensure_ascii=False)
 
     updates = _build_updates(prompt, name, schedule, kind) if action == "update" else {"is_paused": action == "pause"}
+    if action == "update" and requires_desktop is not None:
+        updates["requires_desktop"] = requires_desktop
     job = await update_job(scope=scope, job_id=job_id, updates=updates)
     if not job:
         return tool_error(f"Cron job #{job_id_raw} not found.")
@@ -108,13 +118,16 @@ async def cronjob(
     name: str | None = None,
     kind: str | None = None,
     cursor: ResourceId | None = None,
+    requires_desktop: bool | None = None,
     **_: object,
 ) -> str:
     normalized = (action or "").strip().lower()
     try:
         async with SESSION_LOCAL() as db:
             scope = await resolve_memory_scope(db, user_id, parent_session_id)
-        return await _handle_cron_action(normalized, scope, job_id, prompt, schedule, name, kind, cursor)
+        return await _handle_cron_action(
+            normalized, scope, job_id, prompt, schedule, name, kind, cursor, requires_desktop
+        )
     except ValueError as e:
         # 参数与作用域校验的提示可直接回给模型；其他异常交给注册表脱敏并记录，不把 SQL 与参数暴露为工具结果。
         return tool_error(str(e))
@@ -142,6 +155,7 @@ CRONJOB_SCHEMA = {
                 "description": CRONJOB_PARAM_DESCS["kind"],
                 "default": "standard",
             },
+            "requires_desktop": {"type": "boolean", "description": CRONJOB_PARAM_DESCS["requires_desktop"]},
         },
         "required": ["action"],
     },

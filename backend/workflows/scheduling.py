@@ -20,11 +20,15 @@ from features.automation.scheduling import (
     delete_expired_jobs,
     due_jobs,
 )
-from features.companion.disturbance import get_disturbance_tier, is_still
-from features.companion.intents import claim_companion_intent, enqueue_companion_intent, has_due_companion_intent
+from features.companion.disturbance import get_disturbance_tier
+from features.companion.intents import (
+    claim_companion_intent,
+    due_companion_users,
+    enqueue_companion_intent,
+    has_due_companion_intent,
+)
 from features.companion.persona_service import onboarded_user_ids
 from features.companion.proactive_runtime import (
-    can_start_companion_turn,
     get_user_proactive_record,
     has_recent_contact_review,
     note_outreach_throttle,
@@ -34,6 +38,7 @@ from features.companion.queries import complete_user_ids
 from features.companion.rhythm import due_rhythm_users, read_rhythm
 from features.configuration.settings.queries import timezone_settings
 from features.configuration.settings.values import get_user_setting
+from features.conversation.context_window import load_recent_companion_exchange
 from features.conversation.evidence import companion_conversation_users
 from features.life.execution import execution_user_ids
 from features.life.queries import due_review_user_ids
@@ -193,11 +198,10 @@ async def drain() -> None:
 
 async def _due_job_pages(now: datetime) -> AsyncIterator[list[DueJob]]:
     """固定本轮截止时间，跨过仍需静候或处于维护的账户，逐页推进后面的任务。"""
-    online = MANAGER.local_user_ids()
     cursor = None
     while True:
         async with SESSION_LOCAL() as db:
-            jobs = await due_jobs(db, now, online, limit=_DUE_PAGE_SIZE, cursor=cursor)
+            jobs = await due_jobs(db, now, limit=_DUE_PAGE_SIZE, cursor=cursor)
         if not jobs:
             return
         yield jobs
@@ -216,7 +220,13 @@ async def _bulk_cas_advance(due_jobs: list[DueJob], now: datetime) -> list[DueJo
         for job in sorted(fired, key=lambda row: (row.user_id, row.id)):
             if job.kind != STANDARD_CRON_KIND:
                 await enqueue_companion_intent(
-                    db, job.user_id, job.prompt, source_kind="cron", cron_job_id=job.id, expires_at=job.expires_at
+                    db,
+                    job.user_id,
+                    job.prompt,
+                    source_kind="cron",
+                    cron_job_id=job.id,
+                    expires_at=job.expires_at,
+                    requires_desktop=job.requires_desktop,
                 )
         await delete_consumed_one_shots(db, fired)
         await db.commit()
@@ -231,35 +241,7 @@ async def _advance_due_jobs(due_jobs: list[DueJob], now: datetime) -> None:
             await delete_expired_jobs(db, expired_ids, now)
             await db.commit()
 
-    online_users = set(MANAGER.local_user_ids())
-    deferred_users = {
-        job.user_id
-        for job in due_jobs
-        if job.id not in expired_ids
-        and job.kind != STANDARD_CRON_KIND
-        and job.expires_at is not None
-        and job.user_id in online_users
-    }
-    still_results = await asyncio.gather(*(is_still(user_id) for user_id in deferred_users), return_exceptions=True)
-    still_by_user: dict[int, bool] = {}
-    for user_id, result in zip(deferred_users, still_results, strict=True):
-        if isinstance(result, BaseException):
-            # 档位读不到时按静止处理：问候保持到期，下个 tick 重试。
-            logger.warning("cron: disturbance tier lookup failed", exc_info=result, extra={"user_id": user_id})
-            still_by_user[user_id] = True
-        else:
-            still_by_user[user_id] = result
-    # 带 expires_at 的夜间主动问候在用户离线或静止档时保持 due；普通 special cron 仍按原周期语义推进。
-    deliverable = [
-        job
-        for job in due_jobs
-        if job.id not in expired_ids
-        and (
-            job.kind == STANDARD_CRON_KIND
-            or job.expires_at is None
-            or (job.user_id in online_users and not still_by_user.get(job.user_id, True))
-        )
-    ]
+    deliverable = [job for job in due_jobs if job.id not in expired_ids]
     if not deliverable:
         return
     fired = await _bulk_cas_advance(deliverable, now)
@@ -288,26 +270,24 @@ async def _advance_due_jobs(due_jobs: list[DueJob], now: datetime) -> None:
 
 
 async def _discover_companion_waits() -> list[ScheduledWork]:
-    return [
-        ScheduledWork("claim", partial(claim_companion_intent, user_id), user_id)
-        for user_id in MANAGER.event_user_ids()
-    ]
+    async with SESSION_LOCAL() as db:
+        users = await due_companion_users(db, utc_now())
+    users.update(MANAGER.local_user_ids())
+    return [ScheduledWork("claim", partial(claim_companion_intent, user_id), user_id) for user_id in users]
 
 
 async def _consider_contact(user_id: int) -> None:
     """开放一次低频判断机会，是否联系由主动回合决定。"""
     now = time.monotonic()
     rec = get_user_proactive_record(user_id)
-    if not can_start_companion_turn(user_id) or (
-        rec.last_outreach_ts > 0 and now - rec.last_outreach_ts < _CONTACT_REVIEW_INTERVAL_SECONDS
-    ):
+    if rec.busy_count or (rec.last_outreach_ts > 0 and now - rec.last_outreach_ts < _CONTACT_REVIEW_INTERVAL_SECONDS):
         return
     async with user_request_scope(user_id) as acquired:
         if not acquired:
             return
         async with SESSION_LOCAL() as db:
             if (
-                await get_disturbance_tier(user_id, db=db) == "still"
+                await get_disturbance_tier(user_id, db=db, for_message=True) == "still"
                 or await has_due_companion_intent(db, user_id)
                 or user_id not in await onboarded_user_ids(db, (user_id,))
                 or (await read_rhythm(db, user_id)).state == "asleep"
@@ -319,6 +299,9 @@ async def _consider_contact(user_id: int) -> None:
                 return
             language = resolve_language(await get_user_setting(db, user_id, "language"))
             has_topics = await has_unshared_topics(db, MemoryScope(user_id, COMPANION_PRESET_ID), utc_now())
+            if not has_topics and not await load_recent_companion_exchange(db, user_id, current_interaction=False):
+                note_outreach_throttle(user_id)
+                return
             prompt = json.dumps(
                 {
                     "kind": "contact_opportunity",
@@ -333,9 +316,11 @@ async def _consider_contact(user_id: int) -> None:
 
 
 async def _discover_contact_reviews() -> list[ScheduledWork]:
+    async with SESSION_LOCAL() as db:
+        users = await onboarded_user_ids(db, (await db.scalars(complete_user_ids(active_account_ids()))).all())
     return [
         ScheduledWork("consider", partial(_consider_contact, user_id), user_id)
-        for user_id in MANAGER.local_user_ids()
+        for user_id in users
         if not is_user_in_maintenance(user_id)
     ]
 
@@ -347,7 +332,7 @@ async def _discover_gc() -> list[ScheduledWork]:
 async def run_tick() -> None:
     """登记周期扫描并派发到期 job；扫描在后台执行，不阻塞 tick。"""
     _SCANS.every("companion_waits", interval=0, discover=_discover_companion_waits)
-    _SCANS.every("contact_reviews", interval=0, discover=_discover_contact_reviews)
+    _SCANS.every("contact_reviews", interval=60, discover=_discover_contact_reviews)
     _SCANS.every("life_state", interval=60, discover=_discover_life_work)
     _SCANS.every(
         "nightly_activity", interval=SETTINGS.nightly_scan_interval_seconds, discover=_discover_nightly_activity

@@ -6,6 +6,7 @@ import {
   invalidateSessionHistory,
   pendingReplyText,
   rememberPendingMessage,
+  rememberProactiveMessage,
   setCompanionSessionId,
   showMediaHint
 } from '@/features/conversation'
@@ -34,15 +35,21 @@ export function handleDeliveryEvent(event: GatewayEvent): void {
         setCompanionSessionId(payload.session_id)
       }
 
-      if (pendingText) {
-        rememberPendingMessage(payload.session_id, pendingText)
+      const live =
+        payload.notify_desktop &&
+        event.voiceReceivedAt !== null &&
+        $effectiveTier.get() !== 'still' &&
+        !$screenLocked.get()
+
+      const updated = rememberProactiveMessage(payload, pendingText, !live)
+      const runtime = findConversationRuntime(payload.session_id)
+      runtime?.finalizeCompanionReply(bubbles, payload.message_id, undefined, true, payload.timestamp)
+
+      if (live && updated) {
+        runtime?.enqueueCompanionVoices(payload.message_id, bubbles, { receivedAt: event.voiceReceivedAt })
       }
 
-      const runtime = findConversationRuntime(payload.session_id)
-      runtime?.finalizeCompanionReply(bubbles, payload.message_id, undefined, true)
-      runtime?.enqueueCompanionVoices(payload.message_id, bubbles, { receivedAt: event.voiceReceivedAt })
-
-      if (displayText && $effectiveTier.get() !== 'still' && isSpriteOverlayVisible()) {
+      if (live && updated && displayText && isSpriteOverlayVisible()) {
         if (payload.gesture_at) {
           if (Date.now() - Date.parse(payload.gesture_at) < 15_000 && !$screenLocked.get()) {
             if (payload.read_aloud) {

@@ -20,7 +20,7 @@ SPECIAL_CRON_KIND = "special"
 STANDARD_CRON_KIND = "standard"
 _CRON_KINDS = frozenset({SPECIAL_CRON_KIND, STANDARD_CRON_KIND})
 _JOB_IMMUTABLE_FIELDS = frozenset({"id", "user_id", "conversation_id", "system_preset_id"})
-_INTENT_INVALIDATING_FIELDS = ("prompt", "schedule", "kind", "expires_at", "is_paused")
+_INTENT_INVALIDATING_FIELDS = ("prompt", "schedule", "kind", "expires_at", "is_paused", "requires_desktop")
 JobIntentInvalidator = Callable[[AsyncSession, int, int], Awaitable[None]]
 _invalidate_job_intents: JobIntentInvalidator | None = None
 
@@ -92,9 +92,13 @@ async def create_job(
     one_shot: bool = False,
     kind: str = STANDARD_CRON_KIND,
     expires_at: datetime | None = None,
+    *,
+    requires_desktop: bool = False,
 ) -> dict[str, Any]:
     async with SESSION_LOCAL() as db:
-        job = await create_job_in_session(db, scope, prompt, schedule, name, one_shot, kind, expires_at)
+        job = await create_job_in_session(
+            db, scope, prompt, schedule, name, one_shot, kind, expires_at, requires_desktop=requires_desktop
+        )
         await db.commit()
         return job
 
@@ -110,9 +114,12 @@ async def create_job_in_session(
     expires_at: datetime | None = None,
     *,
     next_run_at: datetime | None = None,
+    requires_desktop: bool = False,
 ) -> dict[str, Any]:
     """在调用方事务内创建任务；一次性业务安排可指定准确的受理时刻。"""
     normalized_kind = _validate_kind(kind, scope)
+    if requires_desktop and normalized_kind != SPECIAL_CRON_KIND:
+        raise ValueError("requires_desktop applies only to a special companion schedule")
     _validate_job_text(name, schedule, prompt)
     validate_memory_scope(scope)
     user_id = scope.user_id
@@ -126,6 +133,7 @@ async def create_job_in_session(
         schedule=schedule,
         prompt=prompt,
         kind=normalized_kind,
+        requires_desktop=requires_desktop,
         is_paused=False,
         one_shot=one_shot,
         expires_at=expires_at,
@@ -184,12 +192,16 @@ async def update_job(scope: MemoryScope, job_id: int, updates: dict[str, Any]) -
         if not job:
             return None
         previous_intent = tuple(getattr(job, field) for field in _INTENT_INVALIDATING_FIELDS)
+        if updates.get("requires_desktop") and updates.get("kind", job.kind) != SPECIAL_CRON_KIND:
+            raise ValueError("requires_desktop applies only to a special companion schedule")
         for key, value in updates.items():
             if key in _JOB_IMMUTABLE_FIELDS or not hasattr(job, key):
                 continue
             setattr(job, key, value)
         if "schedule" in updates or "is_paused" in updates and not job.one_shot:
             _refresh_schedule(job)
+        if job.kind == STANDARD_CRON_KIND:
+            job.requires_desktop = False
         if job.kind == STANDARD_CRON_KIND and job.conversation_id is None:
             job.conversation_id = await create_task_conversation(db, user_id, job.name)
         elif job.kind == SPECIAL_CRON_KIND:

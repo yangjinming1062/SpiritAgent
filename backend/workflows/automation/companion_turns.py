@@ -1,5 +1,6 @@
 import asyncio
 import json
+from contextlib import nullcontext
 
 from features.companion.disturbance import get_disturbance_tier
 from features.companion.intent_contracts import CompanionIntentView, CompanionTurnRequest
@@ -25,7 +26,7 @@ from infrastructure.database import SESSION_LOCAL
 from infrastructure.logger import get_logger
 from infrastructure.redact import redact_sensitive_text
 from infrastructure.text import resolve_language, resolve_prompt_text, utc_now
-from runtime.desktop.connection import MANAGER
+from runtime.tools.registry import without_desktop_tools
 from runtime.user_maintenance import user_request_scope
 
 from workflows.chat.chat_emitter import HeadlessEmitter
@@ -68,11 +69,18 @@ def _build_proactive_hint(
     source: DeferredReplySource | None,
     life_experience: dict[str, str] | None,
     recent_exchange: str,
+    previous_messages: str,
 ) -> str:
-    data = {"intent": intent.model_dump(mode="json"), "disturbance_tier": disturbance_tier}
+    data = {
+        "purpose": intent.intent,
+        "expires_at": intent.expires_at.isoformat(),
+        "origin": "deferred_reply" if source else intent.source_kind or "followup",
+        "disturbance_tier": disturbance_tier,
+        "recent_exchange": json.loads(recent_exchange or "[]"),
+        "previous_outreach": json.loads(previous_messages or "[]"),
+    }
     if life_experience is not None:
         data["life_experience"] = life_experience
-        data["recent_exchange"] = recent_exchange
     if source is not None:
         data["deferred_from_user_message"] = {"id": str(source.message_id), "content": source.content}
     return resolve_prompt_text(PROACTIVE_CONTEXT_LABELS, language) + "\n" + json.dumps(data, ensure_ascii=False)
@@ -108,8 +116,6 @@ async def execute_companion_turn(user_id: int, payload: dict[str, object]) -> No
     except ValueError:
         logger.warning("Invalid companion turn event", extra={"user_id": user_id})
         return
-    if not (MANAGER.is_connected(user_id) or MANAGER.has_connected_remote(user_id)):
-        return
     async with user_request_scope(user_id) as acquired:
         if acquired:
             await _execute_claimed_turn(user_id, trigger)
@@ -135,21 +141,25 @@ async def _execute_claimed_turn(user_id: int, trigger: CompanionTurnRequest) -> 
                     source = await deferred_reply_source(db, user_id, intent.source_kind)
                     conversation_id = source.conversation_id if source is not None else None
                 else:
-                    conversation_id = (await ensure_main_conversation(db, user_id)).id
+                    conversation_id = intent.conversation_id or (await ensure_main_conversation(db, user_id)).id
                 life_experience = (
                     await read_contact_excerpt(db, user_id, intent.life_event_id) if intent.life_event_id else None
                 )
                 if intent.source_kind == "life" and life_experience is None:
                     raise LookupError("Selected experience is no longer available")
-                recent_exchange = (
-                    await load_recent_companion_exchange(db, user_id, current_interaction=False)
-                    if life_experience
-                    else ""
+                recent_exchange = await load_recent_companion_exchange(db, user_id, current_interaction=False)
+                previous_messages = await load_recent_companion_exchange(
+                    db, user_id, current_interaction=False, proactive_only=True
                 )
                 message_id = await latest_user_message_id(db, user_id)
-                disturbance_tier = await get_disturbance_tier(user_id, db=db)
+                disturbance_tier = await get_disturbance_tier(user_id, db=db, for_message=True)
                 language = resolve_language(await get_user_setting(db, user_id, "language"))
-            if conversation_id is None:
+            if disturbance_tier == "still":
+                await finish_companion_intent(
+                    user_id, trigger, contact_revision=revision, user_message_id=message_id, interrupted=True
+                )
+                return
+            if conversation_id is None or intent.source_kind == "first_greeting" and recent_exchange:
                 await finish_companion_intent(user_id, trigger, contact_revision=revision, user_message_id=message_id)
                 return
             if (
@@ -163,29 +173,25 @@ async def _execute_claimed_turn(user_id: int, trigger: CompanionTurnRequest) -> 
                 session_id=str(conversation_id),
                 message=ChatMessageRequest(
                     content=_build_proactive_hint(
-                        intent, disturbance_tier, language, source, life_experience, recent_exchange
+                        intent, disturbance_tier, language, source, life_experience, recent_exchange, previous_messages
                     )
                 ),
             )
-            with companion_turn_plan(user_id, intent.id, intent.expires_at) as plan:
+            with (
+                companion_turn_plan(user_id, intent.id, intent.expires_at) as plan,
+                nullcontext() if intent.requires_desktop else without_desktop_tools(),
+            ):
                 await run_chat_turn(
                     request,
                     user_id,
                     emitter,
-                    ephemeral=True,
+                    proactive_tier=disturbance_tier,
                     contact_evidence={"selected_experience": life_experience, "recent_dialogue": recent_exchange}
                     if life_experience is not None
                     else None,
                     headless=True,
-                    # 常规档主动回合只提供文字能力：语音由回合装配按档位关闭，视觉表达在此排除。
                     excluded_tool_names=frozenset({"send_message_tool", "agent_delegate_tool"})
-                    | (
-                        frozenset()
-                        if disturbance_tier == "autonomous"
-                        else frozenset(
-                            {"visual_play", "visual_generate", "image_generate", "image_regenerate", "video_generate"}
-                        )
-                    ),
+                    | (frozenset() if intent.requires_desktop else {"visual_play"}),
                 )
             reply = emitter.final_reply
             reply_content = emitter.final_reply_content
@@ -197,6 +203,7 @@ async def _execute_claimed_turn(user_id: int, trigger: CompanionTurnRequest) -> 
                 trigger,
                 reply=reply,
                 reply_content=reply_content,
+                reply_tier=disturbance_tier,
                 followup=plan.followup,
                 contact_revision=revision,
                 user_message_id=message_id,

@@ -4,7 +4,7 @@ import { useMemo } from 'react'
 
 import { voicePlaybackKey } from '@ipc/contracts'
 
-import { $chatReadAt, isVoiceUnread } from './chat-read'
+import { $chatReadThrough, isVoiceUnread } from './chat-read'
 import { getConversationRuntime } from './chat-store'
 import { pendingMessages } from './pending-messages'
 import { getVoicePlaybackStore } from './voice-playback'
@@ -22,9 +22,9 @@ export function useConversationUnread(sessionId: string | null) {
           runtime.$chatMessageBodies,
           playback.$voicePlaybackRecords,
           playback.$voicePlaybackLoaded,
-          $chatReadAt
+          $chatReadThrough
         ],
-        (list, bodies, records, loaded, readAt) => {
+        (list, bodies, records, loaded, readThrough) => {
           if (!sessionId || !loaded) {
             return null
           }
@@ -42,7 +42,7 @@ export function useConversationUnread(sessionId: string | null) {
             ) {
               const key = voicePlaybackKey(item.backendMessageId, body.replyIndex)
 
-              if (isVoiceUnread(records[key], item.timestamp, readAt.at)) {
+              if (isVoiceUnread(records[key], item.backendMessageId, readThrough)) {
                 return key
               }
             }

@@ -28,10 +28,10 @@ export function ProactiveBubble(): React.JSX.Element | null {
   const pending = useStore(pendingMessages.$atom)
   const tier = useStore($effectiveTier)
   const locked = useStore($screenLocked)
-  const state = transient ?? pending.at(-1)
+  const state = transient ?? pending.findLast(item => !item.silent)
   const chatVisible = useStore($chatVisible)
 
-  if (!state || chatVisible || tier === 'still' || locked) {
+  if (!state?.text || chatVisible || tier === 'still' || locked) {
     return null
   }
 

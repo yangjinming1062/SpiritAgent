@@ -323,6 +323,7 @@ function MessageBubbleWithBody({
           ? voicePlaybackKey(message.backendMessageId, body.replyIndex)
           : undefined
       }
+      data-proactive-id={message.subtype === 'status_proactive' ? message.backendMessageId : undefined}
       onContextMenu={isUser || body.replyLink ? handleContextMenu : undefined}
       ref={isUser || body.replyLink ? bubbleRef : undefined}
       tabIndex={isUser || body.replyLink ? -1 : undefined}
@@ -352,6 +353,7 @@ function MessageBubbleWithBody({
               </div>
             ) : (
               <ChatVoiceBar
+                backendMessageId={message.backendMessageId}
                 duration={body.replyAudio?.duration}
                 messageId={message.id}
                 playbackKey={
@@ -360,7 +362,6 @@ function MessageBubbleWithBody({
                     : undefined
                 }
                 text={displayText}
-                timestamp={message.timestamp}
               />
             )
           ) : !hideTextBubble && (!toolOnly || showCompanionToolWait) ? (

@@ -6,8 +6,7 @@ from infrastructure.ai.media_guidance import IMAGE_GOAL_GUIDANCE, VIDEO_GOAL_GUI
 COMPANION_WAIT_DESC = (
     "Save a one-time follow-up for a later time or desktop event, list saved follow-ups, or cancel one. Use it "
     "for something the user asked or agreed to, or a concrete check the task needs later; save it here instead of "
-    "waiting or polling. Use cronjob for recurring schedules. A follow-up wakes only while the desktop is online "
-    "and available, so never promise an exact time."
+    "waiting or polling. A message can be left when no device is online. Use cronjob for recurring schedules."
 )
 
 COMPANION_WAIT_PARAM_DESCS = {
@@ -16,6 +15,7 @@ COMPANION_WAIT_PARAM_DESCS = {
     "intent": "Required for schedule, together with at least one of after_seconds or wake_on. State the purpose and what remains to check. A plan is not a completed action or new authorization.",
     "after_seconds": "Wake-up delay in seconds. With wake_on, either condition wakes the follow-up.",
     "wake_on": "desktop_available wakes when the desktop becomes available again; context_changed wakes when the application category or fullscreen state changes. Neither shows the user is free.",
+    "requires_desktop": "Set true when the follow-up needs a local tool, a visible performance, or someone present at the desktop. An ordinary message can be left asynchronously. When rescheduling, omit this field to keep the existing requirement.",
     "expires_seconds": "How long the follow-up stays valid, measured from this decision. Required for schedule and later than after_seconds.",
 }
 
@@ -176,7 +176,8 @@ CRONJOB_PARAM_DESCS = {
     "prompt": "Required for create, optional for update: self-contained instructions with the task, relevant context, authorization boundary and expected result. The future run does not inherit this conversation's full history.",
     "schedule": "For create/update: five-field UTC cron (minute hour day month weekday), e.g. '0 9 * * *' means 09:00 UTC daily. Convert an explicitly requested local time using its timezone; a fixed UTC cron does not follow daylight-saving changes. Updating the schedule also resumes a paused job.",
     "name": "Optional human-friendly name.",
-    "kind": "special is available only in the companion preset and triggers a primary-conversation turn, gated by desktop availability and disturbance settings; it may remain silent. standard runs in a separate task conversation and posts a system notification; local tools still need the desktop online. Defaults to standard.",
+    "kind": "special considers contact in the primary companion conversation, including asynchronous messages, and may remain silent. standard runs in a separate task conversation and posts a system notification; local tools need the desktop online. Defaults to standard.",
+    "requires_desktop": "For special schedules, set true when the purpose needs a local tool, visible performance or someone present. Ordinary reminders and messages can be left asynchronously.",
 }
 
 WEB_SUMMARY_INSTRUCTIONS = (

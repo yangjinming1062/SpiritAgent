@@ -55,7 +55,7 @@ ORM 留在数据所有者内部。跨域读取返回 DTO/冻结快照，写入�
 
 [system_settings.py](features/configuration/system_settings.py) 串行合并并校验整批运营参数，数据库提交成功后才更新运行时及相关资源；启动水合覆盖文件中的动态值，非法持久值中止启动，启动专用键不能在管理页修改。用户点键配置统一经 [settings/values.py](features/configuration/settings/values.py) 读写。
 
-启动执行 `alembic upgrade head`。空库从 [`0001` 基线](alembic/versions/baseline.py)建立结构，已部署的库从当前修订继续升级。[`0002`](alembic/versions/media_chain_format.py) 在启动恢复任务前统一媒体检查点，保留原尝试编号、供应商作业句柄和候选。[`0003`](alembic/versions/redundant_lookup_indexes.py) 移除由唯一约束覆盖的话题反馈和记忆修订索引。[`0004`](alembic/versions/message_voice_assets.py) 依据已交付语音快照补登消息文件引用。显式执行 `alembic downgrade base` 会删除业务表、触发器函数和播放序列，仅用于隔离库验证。
+启动执行 `alembic upgrade head`。空库从 [`0001` 基线](alembic/versions/baseline.py)建立结构，已部署的库从当前修订继续升级。[`0002`](alembic/versions/media_chain_format.py) 在启动恢复任务前统一媒体检查点，保留原尝试编号、供应商作业句柄和候选。[`0003`](alembic/versions/redundant_lookup_indexes.py) 移除由唯一约束覆盖的话题反馈和记忆修订索引。[`0004`](alembic/versions/message_voice_assets.py) 依据已交付语音快照补登消息文件引用。[`0005`](alembic/versions/companion_contact_delivery.py) 建立陪伴事项的现场依赖、来源会话及留言索引。显式执行 `alembic downgrade base` 会删除业务表、触发器函数和播放序列，仅用于隔离库验证。
 
 ### 装配与启停
 

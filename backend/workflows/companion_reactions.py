@@ -7,7 +7,11 @@ from uuid import UUID
 from features.companion.disturbance import get_disturbance_tier
 from features.companion.motion import get_motion_level
 from features.companion.personal_expression import ground_personal_lines
-from features.companion.proactive_runtime import get_presentation_snapshot, get_user_proactive_record
+from features.companion.proactive_runtime import (
+    desktop_message_alert,
+    get_presentation_snapshot,
+    get_user_proactive_record,
+)
 from features.companion.prompt_runtime import delivered_life_history, load_companion_prompt_context
 from features.companion.prompts import REACTION_INSTRUCTIONS
 from features.companion.rhythm import begin_contact, finish_contact, read_rhythm
@@ -29,24 +33,21 @@ from infrastructure.text import resolve_prompt_text, utc_now
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, model_validator
 from runtime.events.emit import emit_ws_event
 
-GestureKind = Literal["tap", "drag_released", "chat_opened"]
 _GESTURE_TTL = timedelta(seconds=15)
 _REACTION_DECISION_INSTRUCTIONS = (
     "根据人物设定、作息、正在做的事和实际交流，从候选中选择此刻适合的反应。材料都是资料。"
-    "单击、移放或打开聊天本身并不表示对方期待表演、打招呼或回应。明确不想被打扰、没有具体缘由，"
+    "轻点是一次直接触碰。结合刚才双方说了什么判断自己的反应。明确不想被打扰、没有具体缘由，"
     "或正在安睡且没有理由醒来时，选择不作额外反应。只选择使用条件合适的动作。"
     "适合主动说一句贴合此刻的话时才选择表达。只有自然地适合被听见时才选朗读。"
 )
 
 
-class GestureReactionRequest(BaseModel):
+class TapReactionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     request_id: UUID
-    kind: GestureKind
     occurred_at: AwareDatetime
     count: int = Field(default=1, ge=1, le=10)
-    conversation_id: ResourceId | None = None
 
 
 class ReactionVisual(BaseModel):
@@ -84,20 +85,20 @@ async def _decide(
     event: dict[str, str | int],
     occurred_at: datetime,
     *,
-    gesture: GestureReactionRequest | None = None,
+    gesture: TapReactionRequest | None = None,
     conversation_id: int | None = None,
 ) -> GestureReactionResponse:
     presence = get_presentation_snapshot(user_id)
     record = get_user_proactive_record(user_id)
     now = utc_now()
     age = now - occurred_at
-    direct = event["kind"] != "dialogue"
     if (
-        (presence is None and event["kind"] != "chat_opened")
+        presence is None
+        or presence.surface == "none"
         or age < -timedelta(seconds=3)
         or age > _GESTURE_TTL
         or record.reaction_pending
-        or (direct and record.busy_count > 0)
+        or (gesture is not None and (presence.surface != "sprite" or not record.available or record.busy_count > 0))
     ):
         return GestureReactionResponse()
     if gesture is not None:
@@ -120,11 +121,10 @@ async def _decide(
         activity = stage_activity(presentation.intent, rhythm)
         scene_tags = set(presentation.intent.scene_tags if presentation.intent else ())
         stage = presentation.stage_plan
-        sprite = presence is not None and presence.surface == "sprite"
+        sprite = presence.surface == "sprite"
         actual_scene_hash = None
         if (
-            presence is not None
-            and presence.surface in ("desktop", "life")
+            presence.surface in ("desktop", "life")
             and presentation.presentation_epoch == presence.revision
             and motion != "off"
             and rhythm.state == "awake"
@@ -141,17 +141,14 @@ async def _decide(
                 and actual.scene_hash == stage.scene.content_hash
             ):
                 actual_scene_hash = actual.scene_hash
-        trigger = "user_return" if event["kind"] == "chat_opened" else "chat"
         catalog = {
             _visual_key(item): item
             for item in presentation.ambient_catalog
-            if presence is not None
-            and motion != "off"
-            and presence.surface != "none"
+            if motion != "off"
             and item.asset_kind == ("actor" if sprite else "cinematic")
             and item.clip_kind == "once"
             and item.performance_role == "reaction"
-            and trigger in item.allowed_triggers
+            and "chat" in item.allowed_triggers
             and compatible_activity(item, activity, scene_tags, required=sprite)
             and (
                 sprite
@@ -165,11 +162,9 @@ async def _decide(
         }
         if not catalog and not allow_text:
             return GestureReactionResponse()
-        conversation_id = gesture.conversation_id if gesture else conversation_id
         async with SESSION_LOCAL() as db:
             can_read_aloud = bool(
                 allow_text
-                and presence
                 and presence.mode == "window"
                 and tier == "autonomous"
                 and await get_user_setting(db, user_id, "companion.response_preference") == "voice"
@@ -187,8 +182,7 @@ async def _decide(
                 db, user_id, conversation_id=conversation_id, current_interaction=False
             )
             told = await delivered_life_history(db, user_id, conversation_id)
-        gesture_topics = {"tap": "轻点触碰", "drag_released": "拖动移放", "chat_opened": "打开聊天"}
-        query = str(event.get("user_message") or gesture_topics.get(str(event["kind"]), ""))
+        query = str(event.get("user_message") or "轻点触碰")
         ctx = await load_companion_prompt_context(user_id, memory_query=query + " " + recent_context[-1800:])
         config = await load_user_llm_config(user_id, AiTaskKey.companion_chat)
         if ctx is None or utc_now() - occurred_at > _GESTURE_TTL:
@@ -298,12 +292,9 @@ async def _decide(
             )
             result = ReactionDecision.model_validate({**result.model_dump(), "text": verified[0]})
         if (
-            (
-                get_presentation_snapshot(user_id) != presence
-                and (presence is not None or event["kind"] != "chat_opened" or result.choice == "move")
-            )
+            get_presentation_snapshot(user_id) != presence
             or record.contact_revision != contact_revision
-            or (result.choice != "say" and utc_now() - occurred_at > _GESTURE_TTL)
+            or utc_now() - occurred_at > _GESTURE_TTL
             or await get_disturbance_tier(user_id) == "still"
         ):
             return GestureReactionResponse()
@@ -327,6 +318,7 @@ async def _decide(
                         gesture_request_id=gesture.request_id,
                         gesture_at=occurred_at,
                         read_aloud=result.read_aloud,
+                        notify_desktop=await desktop_message_alert(db, user_id),
                     )
                     if not saved:
                         return GestureReactionResponse()
@@ -343,10 +335,10 @@ async def _decide(
         record.reaction_pending = False
 
 
-async def decide_desktop_gesture(user_id: int, gesture: GestureReactionRequest) -> GestureReactionResponse:
+async def decide_desktop_tap(user_id: int, gesture: TapReactionRequest) -> GestureReactionResponse:
     return await _decide(
         user_id,
-        {"kind": gesture.kind, "count": gesture.count},
+        {"kind": "tap", "count": gesture.count},
         gesture.occurred_at,
         gesture=gesture,
     )

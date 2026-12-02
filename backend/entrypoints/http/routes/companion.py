@@ -103,7 +103,7 @@ from infrastructure.library_visibility import released_work_file
 from infrastructure.logger import get_logger
 from infrastructure.request_errors import RequestError
 from pydantic import ValidationError
-from workflows.companion_reactions import GestureReactionRequest, GestureReactionResponse, decide_desktop_gesture
+from workflows.companion_reactions import GestureReactionResponse, TapReactionRequest, decide_desktop_tap
 
 from entrypoints.http.auth import CurrentUser, OptionalSession
 from entrypoints.http.rate_limit import limiter
@@ -114,10 +114,10 @@ router = get_router()
 logger = get_logger(__name__)
 
 
-@router.post("/gesture", response_model=GestureReactionResponse, openapi_extra=operation_policy(wait_for_model=True))
-async def react_to_gesture(user: CurrentUser, body: GestureReactionRequest) -> GestureReactionResponse:
+@router.post("/tap", response_model=GestureReactionResponse, openapi_extra=operation_policy(wait_for_model=True))
+async def react_to_tap(user: CurrentUser, body: TapReactionRequest) -> GestureReactionResponse:
     try:
-        return await decide_desktop_gesture(user.id, body)
+        return await decide_desktop_tap(user.id, body)
     except LLMRuntimeError as exc:
         logger.info("desktop gesture decision failed", extra={"user_id": user.id, "reason": exc.classified.reason})
         raise RequestError(status_code=503, message="互动暂未生成") from exc

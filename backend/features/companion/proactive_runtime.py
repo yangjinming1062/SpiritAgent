@@ -6,13 +6,14 @@ from datetime import datetime
 from uuid import UUID
 
 from infrastructure.async_io import KeyedLocks
-from infrastructure.config import SETTINGS
 from infrastructure.database import SESSION_LOCAL
 from pydantic import BaseModel, ConfigDict
+from runtime.desktop.connection import MANAGER
 from runtime.presentation import PresentationMode, VisualSurface
 from sqlalchemy import Sequence, exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from features.companion.disturbance import get_disturbance_tier
 from features.companion.intent_models import CompanionIntent
 
 PRESENCE_TTL_SECONDS: int = 90
@@ -26,7 +27,6 @@ class UserProactiveRecord:
     last_outreach_ts: float = 0.0
     recent_gestures: dict[UUID, datetime] = field(default_factory=dict)
     reaction_pending: bool = False
-    last_user_contact_ts: float = 0.0
     contact_revision: int = 0
     busy_count: int = 0
     available: bool = False
@@ -65,7 +65,6 @@ def clear_user_proactive_state(user_id: int) -> None:
 def user_turn_activity(user_id: int, *, enabled: bool) -> Iterator[None]:
     rec = get_user_proactive_record(user_id)
     if enabled:
-        rec.last_user_contact_ts = time.monotonic()
         rec.contact_revision += 1
         rec.busy_count += 1
     try:
@@ -73,7 +72,6 @@ def user_turn_activity(user_id: int, *, enabled: bool) -> Iterator[None]:
     finally:
         if enabled:
             rec.busy_count -= 1
-            rec.last_user_contact_ts = time.monotonic()
 
 
 def note_outreach_throttle(user_id: int) -> None:
@@ -122,14 +120,12 @@ async def observe_companion_presence(
         return became_available
 
 
-def can_start_companion_turn(user_id: int) -> bool:
+def desktop_contact_available(user_id: int) -> bool:
     rec = get_user_proactive_record(user_id)
-    now = time.monotonic()
     return (
-        rec.available
-        and now - rec.observed_at <= PRESENCE_TTL_SECONDS
-        and rec.busy_count == 0
-        and (
-            rec.last_user_contact_ts == 0 or now - rec.last_user_contact_ts >= SETTINGS.companion_contact_quiet_seconds
-        )
+        MANAGER.is_connected(user_id) and rec.available and time.monotonic() - rec.observed_at <= PRESENCE_TTL_SECONDS
     )
+
+
+async def desktop_message_alert(db: AsyncSession, user_id: int) -> bool:
+    return desktop_contact_available(user_id) and await get_disturbance_tier(user_id, db=db) != "still"

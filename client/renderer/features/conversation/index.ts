@@ -22,7 +22,14 @@ export { $conversationViews, isConversationActive } from './conversation-view'
 export { handleConversationEvent } from './gateway-events'
 
 export { openWhisper } from './open-whisper'
-export { consumePendingMessages, pendingMessages, rememberPendingMessage } from './pending-messages'
+export {
+  consumePendingMessages,
+  pendingMessages,
+  recoverCompanionInbox,
+  rememberPendingMessage,
+  rememberProactiveMessage,
+  silenceInboxPreviews
+} from './pending-messages'
 export { pendingReplyText } from './pending-reply'
 export { presetDisplayName } from './preset-labels'
 export {

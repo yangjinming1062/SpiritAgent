@@ -28,7 +28,7 @@ export function DesktopCompanionBubble({
 
   const text =
     visible && tier !== 'still' && !readingCompanion
-      ? (pending.findLast(item => item.sessionId === companionSessionId)?.text ?? null)
+      ? (pending.findLast(item => item.sessionId === companionSessionId && !item.silent)?.text ?? null)
       : null
 
   return text ? <CompanionBubbleView onOpen={onOpen} text={text} /> : null

@@ -112,6 +112,7 @@ class Conversation(ModelBase, TimestampMixin):
 class Message(ModelBase):
     __tablename__ = "messages"
     gesture_request_id: Mapped[UUID | None] = mapped_column()
+    inbox_delivery: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     life_excerpt_id: Mapped[int | None] = mapped_column(ForeignKey("life_events.id", ondelete="SET NULL"))
     __table_args__ = (
         UniqueConstraint("user_id", "id", name="uq_messages_user_id"),
@@ -143,6 +144,13 @@ class Message(ModelBase):
             postgresql_where=text("gesture_request_id IS NOT NULL"),
         ),
         Index("ix_messages_conversation_order", "conversation_id", "id"),
+        Index(
+            "ix_messages_proactive_inbox",
+            "user_id",
+            "conversation_id",
+            text("id DESC"),
+            postgresql_where=text("inbox_delivery"),
+        ),
         Index(
             "ix_messages_conversation_user_preview",
             "conversation_id",

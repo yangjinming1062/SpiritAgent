@@ -52,6 +52,10 @@ _preview_subquery = (
 )
 
 
+async def latest_message_id(db: AsyncSession, user_id: int) -> int | None:
+    return await db.scalar(select(func.max(Message.id)).where(Message.user_id == user_id))
+
+
 def _conversation_to_session_info(
     conv: Conversation, *, msg_count: int, preview: str | None, companion_name: str | None
 ) -> DesktopSessionInfo:

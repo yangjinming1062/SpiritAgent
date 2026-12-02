@@ -5,16 +5,19 @@ import { type RefObject, useEffect, useMemo, useRef } from 'react'
 import { useAtomListen } from '@/shared/hooks/use-atom-listen'
 import { cn } from '@/shared/lib/utils'
 import { presentationPorts } from '@/shared/presentation-ports'
+import { $whisperOpen } from '@/shared/store/chat-visibility'
 import { $gatewayState } from '@/shared/store/gateway'
 import { $surfaceOpen, $surfaceOpenVisible, $surfaceRole } from '@/shared/store/surfaces'
 import { useStrings } from '@/shared/strings'
+
+import { observeProactiveMessages } from '../../../../shared/companion-inbox'
 
 import { type ConversationVariant, MessageBubble } from './chat-dock-message-bubble'
 import { CompanionAvatar } from './companion-avatar'
 import { collectTimeDividerIds } from './conversation-time'
 import { useConversationView } from './conversation-view'
 import { createVisibleMessageList, isMessageGroupRow } from './message-presentation'
-import { consumePendingMessages, pendingMessages } from './pending-messages'
+import { consumePendingMessages, markProactiveRead, pendingMessages } from './pending-messages'
 import { conversationVoiceSink } from './voice-link'
 
 interface ConversationSurfaceProps {
@@ -66,28 +69,21 @@ export function ConversationSurface({
   const surfaceOpen = useStore($surfaceOpen)
   const surfaceOpenVisible = useStore($surfaceOpenVisible)
   const surfaceRole = useStore($surfaceRole)
+  const whisperOpen = useStore($whisperOpen)
+
+  const readable =
+    !locked &&
+    view.eligible &&
+    historyHydrated &&
+    (view.scoped ||
+      (surfaceRole === 'sprite' && whisperOpen && !surfaceOpen) ||
+      (surfaceRole === 'main' && surfaceOpen && surfaceOpenVisible))
+
   useEffect(() => {
-    if (
-      sessionId &&
-      !locked &&
-      view.eligible &&
-      historyHydrated &&
-      (view.scoped || (surfaceRole === 'main' && surfaceOpen && surfaceOpenVisible)) &&
-      pending.some(item => item.sessionId === sessionId)
-    ) {
+    if (readable && sessionId && pending.some(item => item.sessionId === sessionId && !item.messageId)) {
       consumePendingMessages(sessionId)
     }
-  }, [
-    sessionId,
-    pending,
-    surfaceOpen,
-    surfaceOpenVisible,
-    surfaceRole,
-    locked,
-    view.eligible,
-    view.scoped,
-    historyHydrated
-  ])
+  }, [sessionId, readable, pending])
   const dict = useStrings()
 
   const $visibleMessages = useMemo(
@@ -96,6 +92,15 @@ export function ConversationSurface({
   )
 
   const list = useStore($visibleMessages)
+  useEffect(() => {
+    const root = scrollRef.current
+
+    if (!readable || !sessionId || !root) {
+      return
+    }
+
+    return observeProactiveMessages(root, id => markProactiveRead(sessionId, id))
+  }, [sessionId, readable, list, scrollRef])
   const editing = useStore($chatEditDraft)
   const lastAssistantStreaming = useStore($lastAssistantStreaming)
   const chatTurnInFlight = useStore($chatTurnInFlight)

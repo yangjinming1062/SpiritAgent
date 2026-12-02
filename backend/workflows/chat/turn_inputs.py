@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, get_args
 
-from features.companion.disturbance import get_disturbance_tier
+from features.companion.disturbance import ContactTier
 from features.companion.persona_service import build_system_prompt_extras, load_persona_definition, render_extras
 from features.companion.prompt_runtime import delivered_life_history, get_companion_memory_context
 from features.companion.rhythm import rhythm_prompt_context
@@ -54,7 +54,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from workflows.chat.native_memory import NativeMemory
 from workflows.chat.prompt_blocks import AgentPromptConfig
-from workflows.chat.prompt_presets import preset_excluded_tool_names
+from workflows.chat.prompt_presets import COMPANION_MEDIA_TOOL_NAMES, preset_excluded_tool_names
 from workflows.chat.system_prompt import build_system_prompt
 from workflows.chat.tool_dispatch import INTERRUPTED_RUNNING_ERROR
 from workflows.tool_availability import unavailable_action_tool_names
@@ -279,7 +279,7 @@ async def build_turn_inputs(
     proactive_memory_embedding: QueryEmbedding | None = None,
     recalled_memories: list[MemoryRecallResult] | None = None,
     life_context_query: str | None = None,
-    companion_proactive_turn: bool = False,
+    proactive_tier: ContactTier | None = None,
     excluded_tool_names: frozenset[str] = frozenset(),
     history: list[MessageSnapshot] | None = None,
 ) -> TurnInputs:
@@ -301,6 +301,8 @@ async def build_turn_inputs(
     excluded_tool_names = (
         excluded_tool_names | preset_excluded_tool_names(preset_id) | disabled_backend_tool_names(user_settings)
     )
+    if proactive_tier == "normal":
+        excluded_tool_names |= {"visual_play", "visual_generate", *COMPANION_MEDIA_TOOL_NAMES, "life_share_work"}
     action_excluded = await unavailable_action_tool_names(user_id)
     all_schemas = REGISTRY.get_all_schemas(
         user_id, user_settings=user_settings, exclude=excluded_tool_names | action_excluded
@@ -375,7 +377,7 @@ async def build_turn_inputs(
     agent_config = AgentPromptConfig(
         language=session_lang,
         valid_tool_names=[schema_name(s) for s in all_schemas],
-        companion_proactive_turn=companion_proactive_turn,
+        companion_proactive_turn=proactive_tier is not None,
         client_context=_merge_client_context(session_client_context, req.client_context),
         persona_extras=build_system_prompt_extras(persona, language=session_lang),
         user_profile_extras=user_profile_extras,
@@ -408,7 +410,7 @@ async def build_turn_inputs(
     # 陪伴用户会话提供语音；主动回合仅在自主档位提供语音能力。
     speech_config: ProviderConfig | None = None
     speech_voice = ""
-    if is_companion and (not companion_proactive_turn or await get_disturbance_tier(user_id, db=db) == "autonomous"):
+    if is_companion and proactive_tier != "normal":
         selected_voice = user_settings.get("companion.voice_id")
         speech_config, speech_voice = await resolve_reply_voice(
             db,

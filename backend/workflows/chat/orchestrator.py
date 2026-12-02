@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, Literal
 
+from features.companion.disturbance import ContactTier
 from features.companion.intents import list_companion_intents
 from features.companion.proactive_runtime import user_turn_activity
 from features.companion.prompts import PENDING_INTENTIONS_LABELS
@@ -45,7 +46,7 @@ from runtime.memory_scope import MemoryScope
 from runtime.presets import COMPANION_PRESET_ID
 from runtime.tools.domains import apply_search_tools_catalog
 from runtime.tools.presentation import VISUAL_TOOL_NAMES
-from runtime.tools.registry import REGISTRY, schema_name
+from runtime.tools.registry import REGISTRY, desktop_tools_allowed, schema_name
 from runtime.tools.tool_guardrails import ToolCallGuardrailController
 from runtime.turn_ownership import conversation_call_conflict, conversation_lock
 
@@ -304,7 +305,7 @@ async def _prepare_turn(
     emitter: Emitter,
     session_client_context: ChatRequestClientContext | None,
     *,
-    ephemeral: bool,
+    proactive_tier: ContactTier | None,
     headless: bool,
     has_viewer: bool,
     persisted_message_id: int | None,
@@ -316,6 +317,7 @@ async def _prepare_turn(
     call_record_id: int | None,
 ) -> _TurnContext | None:
     """上下文阶段：召回与工具装配、自动压缩、截断与媒体状态；`None` 表示已发错误帧结束本轮。"""
+    ephemeral = proactive_tier is not None
     async with SESSION_LOCAL() as db:
         try:
             inputs = await build_turn_inputs(
@@ -331,7 +333,7 @@ async def _prepare_turn(
                 proactive_memory_embedding=memory_embedding,
                 recalled_memories=recalled_memories,
                 life_context_query=setup.related_context_query,
-                companion_proactive_turn=ephemeral,
+                proactive_tier=proactive_tier,
                 excluded_tool_names=excluded_tool_names,
                 history=setup.history,
             )
@@ -443,6 +445,7 @@ async def _prepare_turn(
             task=setup.task.value,
             structured_reply=companion_reply,
             request=req.message.content,
+            allow_media=proactive_tier != "normal",
             source_message_id=setup.user_message_id,
             request_scope=f"user:{setup.user_message_id}"
             if setup.user_message_id is not None
@@ -544,7 +547,7 @@ async def _refresh_turn_material(
             for artifact in media_turn.artifacts.values():
                 if artifact.bound_message_id == replacement.previous.id:
                     artifact.bound_message_id = None
-        if conv.system_preset_id == COMPANION_PRESET_ID and conv.parent_id is None:
+        if conv.system_preset_id == COMPANION_PRESET_ID and conv.parent_id is None and desktop_tools_allowed():
             action_view = await build_action_view(user_id)
             environment = await build_companion_environment_prompt(
                 db, user_id, language=inputs.language, action_view=action_view
@@ -579,7 +582,7 @@ async def run_chat_turn(
     replace_reply_message_id: int | None = None,
     submission_request_id: str | None = None,
     rhythm_contact_id: str | None = None,
-    ephemeral: bool = False,
+    proactive_tier: ContactTier | None = None,
     contact_evidence: LifeContactEvidence | None = None,
     headless: bool = False,
     has_viewer: bool = True,
@@ -588,7 +591,8 @@ async def run_chat_turn(
     call_record_id: int | None = None,
     call_owner: object | None = None,
 ) -> None:
-    """执行一个对话回合；自动化与回合后整理由会话决定。``ephemeral`` 只用于主动陪伴：内部资料、不落库、可沉默，调用方同时 ``headless``。``has_viewer=False`` 表示帧只被程序捕获（子 Agent 委派）：缓冲交付，不做气泡停顿。"""
+    """主动陪伴按本轮档位装配能力，唤醒资料只用于本轮。``headless`` 控制桌面工作态；无查看者的委派回合缓冲交付。"""
+    ephemeral = proactive_tier is not None
     async with AsyncExitStack() as turn_scope:
         await turn_scope.enter_async_context(conversation_lock(req.session_id))
         if conversation_call_conflict(req.session_id, call_owner):
@@ -667,7 +671,7 @@ async def run_chat_turn(
             user_id,
             emitter,
             session_client_context,
-            ephemeral=ephemeral,
+            proactive_tier=proactive_tier,
             headless=headless,
             has_viewer=has_viewer,
             persisted_message_id=persisted_message_id,

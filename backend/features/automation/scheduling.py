@@ -4,8 +4,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any
 
-from infrastructure.models import id_in
-from sqlalchemy import DateTime, bindparam, delete, or_, select, text, tuple_, update
+from sqlalchemy import DateTime, bindparam, delete, select, text, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.accounts.queries import active_account_ids
@@ -26,20 +25,17 @@ class DueJob:
     kind: str
     conversation_id: int | None
     expires_at: datetime | None
+    requires_desktop: bool
 
 
 async def due_jobs(
     db: AsyncSession,
     now: datetime,
-    online_user_ids: list[int],
     *,
     limit: int,
     cursor: tuple[datetime, int] | None = None,
 ) -> list[DueJob]:
-    """读取到期 job；未过期的窗口型问候只在用户在线时入选，避免离线等待项堵住全局批次。"""
-    expiring_scope = or_(CronJob.expires_at.is_(None), CronJob.expires_at <= now)
-    if online_user_ids:
-        expiring_scope = or_(expiring_scope, id_in(CronJob.user_id, online_user_ids))
+    """到期计划按时交接；陪伴意图负责有效期和现场资格。"""
     query = select(
         CronJob.id,
         CronJob.user_id,
@@ -51,12 +47,12 @@ async def due_jobs(
         CronJob.kind,
         CronJob.conversation_id,
         CronJob.expires_at,
+        CronJob.requires_desktop,
     ).where(
         CronJob.user_id.in_(active_account_ids()),
         CronJob.is_paused.is_(False),
         CronJob.next_run_at.is_not(None),
         CronJob.next_run_at <= now,
-        expiring_scope,
     )
     if cursor is not None:
         query = query.where(tuple_(CronJob.next_run_at, CronJob.id) > cursor)

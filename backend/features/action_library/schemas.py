@@ -13,7 +13,7 @@ from features.media.visual_semantics import ActionMotionIntensity, ActionPerform
 ABSOLUTE_MAX_DURATION_SECONDS = 15
 
 ActionClipKind = Literal["once", "loop"]
-ActionTrigger = Literal["chat", "manual", "periodic", "user_return"]
+ActionTrigger = Literal["chat", "manual", "periodic"]
 ActionCondition = Annotated[str, Field(max_length=120)]
 ActionAssetStatus = Literal["pending", "reviewing", "approved", "deferred", "rejected", "failed"]
 ActionLibraryGroup = Literal["in_library", "not_in_library"]

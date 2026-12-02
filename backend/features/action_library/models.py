@@ -35,7 +35,7 @@ class ActionDefinition(LibraryMaterial, ModelBase, TimestampMixin):
     motion_description: Mapped[str] = mapped_column(Text)
     use_when_json: Mapped[list[str]] = mapped_column(JSONB, default=list, server_default=text("'[]'"))
     avoid_when_json: Mapped[list[str]] = mapped_column(JSONB, default=list, server_default=text("'[]'"))
-    # 允许发起本动作的情境类别，如 chat、manual、periodic、user_return。
+    # 允许发起本动作的情境类别，如 chat、manual、periodic。
     allowed_triggers_json: Mapped[list[str]] = mapped_column(
         JSONB, default=lambda: ["chat", "manual"], server_default=text('\'["chat", "manual"]\'')
     )

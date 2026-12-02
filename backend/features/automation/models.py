@@ -21,6 +21,7 @@ class CronJob(ModelBase):
     schedule: Mapped[str] = mapped_column(String(CRON_SCHEDULE_MAX_LENGTH))
     prompt: Mapped[str] = mapped_column(Text)
     kind: Mapped[str] = mapped_column(String(16), default="standard", server_default=text("'standard'"))
+    requires_desktop: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     conversation_id: Mapped[int | None] = mapped_column(
         ForeignKey("conversations.id", ondelete="SET NULL"), nullable=True, index=True
     )
@@ -41,6 +42,7 @@ class CronJob(ModelBase):
             "schedule": self.schedule,
             "prompt": self.prompt,
             "kind": self.kind,
+            "requires_desktop": self.requires_desktop,
             "conversation_id": self.conversation_id,
             "is_paused": self.is_paused,
             "one_shot": self.one_shot,

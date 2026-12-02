@@ -12,7 +12,7 @@ export {
   recordStageMediaFailure,
   retryStageMedia
 } from './director'
-export { enqueueGesture } from './gestures'
+export { enqueueTap } from './gestures'
 export {
   clearVisualDetail,
   commandVisualJob,

@@ -1,6 +1,5 @@
 import asyncio
 import secrets
-import time
 from collections.abc import AsyncIterator, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
@@ -14,14 +13,14 @@ from infrastructure.database import SESSION_LOCAL
 from infrastructure.domain_locks import lock_domain
 from infrastructure.redact import redact_sensitive_text
 from infrastructure.text import utc_now
-from runtime.desktop.connection import MANAGER
-from runtime.events.contracts import COMPANION_TURN_EVENT, DEFERRED_REPLY_EVENT, LIFE_CONTACT_EVENT
+from runtime.events.contracts import COMPANION_MESSAGE_TURN_EVENT, COMPANION_TURN_EVENT
 from runtime.events.emit import emit_ws_event
 from runtime.user_maintenance import is_user_in_maintenance, user_request_scope
 from sqlalchemy import ColumnElement, case, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from features.companion.disturbance import get_disturbance_tier
+from features.accounts.queries import active_account_ids, user_is_active
+from features.companion.disturbance import ContactTier, get_disturbance_tier
 from features.companion.intent_contracts import (
     MAX_COMPANION_FAILURES,
     CompanionIntentPage,
@@ -33,7 +32,8 @@ from features.companion.intent_contracts import (
 )
 from features.companion.intent_models import CompanionIntent
 from features.companion.proactive_runtime import (
-    can_start_companion_turn,
+    desktop_contact_available,
+    desktop_message_alert,
     get_user_proactive_record,
     note_outreach_throttle,
 )
@@ -68,6 +68,7 @@ class ScheduledWait:
     wake_at: datetime | None
     wake_on: CompanionWakeEvent | None
     expires_at: datetime
+    requires_desktop: bool | None
 
 
 @dataclass
@@ -146,6 +147,7 @@ async def enqueue_deferred_reply(
             user_id=user_id,
             source_kind=source_kind,
             intent=followup.purpose,
+            requires_desktop=followup.requires_desktop,
             not_before_at=due,
             wake_at=due,
             expires_at=expires_at,
@@ -164,22 +166,22 @@ def companion_turn_plan(user_id: int, intent_id: int, expires_at: datetime) -> I
         _TURN_PLAN.reset(token)
 
 
-def contact_recipients(user_id: int) -> tuple[bool, bool]:
-    desktop = MANAGER.is_connected(user_id) and can_start_companion_turn(user_id)
-    rec = get_user_proactive_record(user_id)
-    remote = (
-        MANAGER.has_connected_remote(user_id)
-        and rec.busy_count == 0
-        and time.monotonic() - rec.last_user_contact_ts >= SETTINGS.companion_contact_quiet_seconds
-    )
-    return desktop, remote
+async def _desktop_contact_ready(db: AsyncSession, user_id: int) -> bool:
+    return desktop_contact_available(user_id) and await get_disturbance_tier(user_id, db=db) != "still"
 
 
-async def _proactive_turn_allowed(db: AsyncSession, user_id: int, source_kind: str | None) -> bool:
-    desktop, remote = contact_recipients(user_id)
+async def _proactive_turn_allowed(
+    db: AsyncSession, user_id: int, *, requires_desktop: bool, rich_media: bool = False
+) -> bool:
+    if get_user_proactive_record(user_id).busy_count:
+        return False
+    if requires_desktop and not await _desktop_contact_ready(db, user_id):
+        return False
+    tier = await get_disturbance_tier(user_id, db=db, for_message=True)
     return (
-        (desktop or remote and (source_kind == "life" or (source_kind or "").startswith("reply:")))
-        and await get_disturbance_tier(user_id, db=db) != "still"
+        tier != "still"
+        and (not rich_media or tier == "autonomous")
+        and await user_is_active(db, user_id)
         and (await read_rhythm(db, user_id)).state == "awake"
     )
 
@@ -194,6 +196,7 @@ async def enqueue_companion_intent(
     life_event_id: int | None = None,
     not_before: datetime | None = None,
     expires_at: datetime | None = None,
+    requires_desktop: bool = False,
 ) -> bool:
     """在生产者事务中保存触发意图；同来源尚未完成时合并，不重复堆积。"""
     if not source_kind or (source_kind == "cron") != (cron_job_id is not None):
@@ -229,6 +232,7 @@ async def enqueue_companion_intent(
             source_kind=source_kind,
             cron_job_id=cron_job_id,
             life_event_id=life_event_id,
+            requires_desktop=requires_desktop,
             not_before_at=not_before or now,
             wake_at=not_before or now,
             expires_at=expires_at or now + timedelta(days=1),
@@ -244,6 +248,8 @@ def _apply_wait(row: CompanionIntent, request: ScheduledWait) -> None:
     row.not_before_at = request.decided_at
     row.wake_at = request.wake_at
     row.wake_event = request.wake_on
+    if request.requires_desktop is not None:
+        row.requires_desktop = request.requires_desktop
     row.event_received_at = None
     row.expires_at = min(row.expires_at, request.expires_at) if row.expires_at is not None else request.expires_at
     row.lease_token = None
@@ -252,11 +258,18 @@ def _apply_wait(row: CompanionIntent, request: ScheduledWait) -> None:
     row.last_error = None
 
 
-async def set_companion_wait(user_id: int, request: CompanionWaitRequest, intent_id: int | None = None) -> int:
+async def set_companion_wait(
+    user_id: int, request: CompanionWaitRequest, intent_id: int | None = None, *, conversation_id: int | None = None
+) -> int:
     now = utc_now()
     due, expires_at = request.bounds(now)
     wait = ScheduledWait(
-        request.intent, now, due if request.after_seconds is not None else None, request.wake_on, expires_at
+        request.intent,
+        now,
+        due if request.after_seconds is not None else None,
+        request.wake_on,
+        expires_at,
+        request.requires_desktop,
     )
     plan = _TURN_PLAN.get()
     if plan is not None:
@@ -289,7 +302,11 @@ async def set_companion_wait(user_id: int, request: CompanionWaitRequest, intent
         if max(utc_now(), due) >= deadline:
             raise ValueError("The wake time must fall within the remaining follow-up window")
         if row is None:
-            row = CompanionIntent(user_id=user_id)
+            if conversation_id is not None:
+                conv = await turn_conversation(db, str(conversation_id), user_id)
+                if conv is None or conv.system_preset_id != "companion" or conv.parent_id or conv.is_automation:
+                    raise ValueError("A follow-up needs its original companion conversation")
+            row = CompanionIntent(user_id=user_id, conversation_id=conversation_id)
             db.add(row)
         _apply_wait(row, wait)
         await db.flush()
@@ -368,14 +385,32 @@ def _ready_wait(now: datetime) -> ColumnElement[bool]:
     )
 
 
+async def due_companion_users(db: AsyncSession, now: datetime) -> set[int]:
+    """即使没有接收设备，也要处理到期留言以及失效的认领。"""
+    scope = CompanionIntent
+    retry_or_expire = scope.status.in_(_ACTIVE_STATUSES) & ((scope.expires_at <= now) | (scope.lease_until <= now))
+    statement = (
+        select(scope.user_id)
+        .distinct()
+        .where(
+            scope.user_id.in_(active_account_ids()),
+            or_(_ready_wait(now) & scope.requires_desktop.is_(False), retry_or_expire),
+        )
+    )
+    return set(await db.scalars(statement))
+
+
 async def has_due_companion_intent(db: AsyncSession, user_id: int) -> bool:
     now = utc_now()
+    ready_wait = _ready_wait(now)
+    if not await _desktop_contact_ready(db, user_id):
+        ready_wait &= CompanionIntent.requires_desktop.is_(False)
     return (
         await db.scalar(
             select(CompanionIntent.id)
             .where(
                 CompanionIntent.user_id == user_id,
-                or_(CompanionIntent.status.in_(("queued", "running")), _ready_wait(now)),
+                or_(CompanionIntent.status.in_(("queued", "running")), ready_wait),
                 CompanionIntent.expires_at > now,
             )
             .limit(1)
@@ -478,19 +513,30 @@ async def _rank_contacts(snapshot: _ContactSnapshot) -> _RankedContact | None:
     return None
 
 
-async def queue_companion_intent(user_id: int, event: CompanionWakeEvent | None = None) -> bool:
+async def queue_companion_intent(
+    user_id: int, event: CompanionWakeEvent | None = None, *, desktop_signal: bool = False
+) -> bool:
     """合并事件并认领已到期意图。在两次短事务之间排序。"""
-    result = await _queue_or_snapshot(user_id, event, prepare_ranking=decision_enabled(), ranked=None)
+    result = await _queue_or_snapshot(
+        user_id, event, prepare_ranking=decision_enabled(), ranked=None, desktop_signal=desktop_signal
+    )
     if isinstance(result, bool):
         return result
     ranked = await _rank_contacts(result)
-    result = await _queue_or_snapshot(user_id, None, prepare_ranking=False, ranked=ranked)
+    result = await _queue_or_snapshot(
+        user_id, None, prepare_ranking=False, ranked=ranked, desktop_signal=desktop_signal
+    )
     assert isinstance(result, bool)
     return result
 
 
 async def _queue_or_snapshot(
-    user_id: int, event: CompanionWakeEvent | None, *, prepare_ranking: bool, ranked: _RankedContact | None
+    user_id: int,
+    event: CompanionWakeEvent | None,
+    *,
+    prepare_ranking: bool,
+    ranked: _RankedContact | None,
+    desktop_signal: bool,
 ) -> bool | _ContactSnapshot:
     async with user_request_scope(user_id) as acquired, SESSION_LOCAL() as db:
         if not acquired:
@@ -550,14 +596,7 @@ async def _queue_or_snapshot(
         cooling = last_attempt is not None and now - last_attempt < timedelta(
             seconds=SETTINGS.companion_min_turn_interval_seconds
         )
-        desktop, remote = contact_recipients(user_id)
-        if (
-            busy
-            or cooling
-            or not (desktop or remote)
-            or await get_disturbance_tier(user_id, db=db) == "still"
-            or (await read_rhythm(db, user_id)).state != "awake"
-        ):
+        if busy or cooling or not await _proactive_turn_allowed(db, user_id, requires_desktop=False):
             await db.commit()
             return False
         ready_at = func.greatest(
@@ -569,11 +608,10 @@ async def _queue_or_snapshot(
                     select(CompanionIntent, ready_at)
                     .where(
                         scope,
+                        CompanionIntent.requires_desktop.is_(True) if desktop_signal else True,
                         True
-                        if desktop
-                        else or_(
-                            CompanionIntent.source_kind == "life", CompanionIntent.source_kind.startswith("reply:")
-                        ),
+                        if await _desktop_contact_ready(db, user_id)
+                        else CompanionIntent.requires_desktop.is_(False),
                         _ready_wait(now),
                         CompanionIntent.expires_at > now,
                     )
@@ -597,7 +635,7 @@ async def _queue_or_snapshot(
             revision = get_user_proactive_record(user_id).contact_revision
             checkin = len(candidates) == 1 and candidates[0].kind == "checkin"
             if prepare_ranking and (len(candidates) > 1 or checkin):
-                recent = (await load_recent_companion_exchange(db, user_id))[-720:]
+                recent = (await load_recent_companion_exchange(db, user_id, current_interaction=False))[-720:]
                 await db.commit()
                 return _ContactSnapshot(candidates, revision, now, recent)
             # 模型等待期间可能有新互动、改期或取消。只有原候选仍全部符合条件时才应用选项。
@@ -619,13 +657,7 @@ async def _queue_or_snapshot(
         emit_ws_event(
             db,
             user_id=user_id,
-            event_type=(
-                LIFE_CONTACT_EVENT
-                if row.source_kind == "life"
-                else DEFERRED_REPLY_EVENT
-                if (row.source_kind or "").startswith("reply:")
-                else COMPANION_TURN_EVENT
-            ),
+            event_type=COMPANION_TURN_EVENT if row.requires_desktop else COMPANION_MESSAGE_TURN_EVENT,
             payload=CompanionTurnRequest(intent_id=row.id, lease_token=lease_token).model_dump(mode="json"),
         )
         await db.commit()
@@ -654,7 +686,7 @@ async def begin_companion_intent(user_id: int, request: CompanionTurnRequest) ->
         ).scalar_one_or_none()
         if row is None:
             return None
-        if not await _proactive_turn_allowed(db, user_id, row.source_kind):
+        if not await _proactive_turn_allowed(db, user_id, requires_desktop=row.requires_desktop):
             row.status = "waiting"
             row.not_before_at = now + timedelta(seconds=60)
             row.lease_token = None
@@ -705,6 +737,7 @@ async def finish_companion_intent(
     *,
     reply: CompanionReply | None = None,
     reply_content: str | None = None,
+    reply_tier: ContactTier | None = None,
     followup: ScheduledWait | None = None,
     contact_revision: int,
     user_message_id: int,
@@ -728,29 +761,64 @@ async def finish_companion_intent(
         if row is None:
             return False
         now = utc_now()
-        tier = await get_disturbance_tier(user_id, db=db)
+        rich_media = reply is not None and any(bubble.type in {"voice", "image", "video"} for bubble in reply.bubbles)
+        if rich_media and reply_tier != "autonomous":
+            error = error or "Media was outside the contact capabilities of this turn."
         is_deferred_reply = (row.source_kind or "").startswith("reply:")
         source = (
             await deferred_reply_source(db, user_id, row.source_kind) if is_deferred_reply and row.source_kind else None
         )
-        desktop, remote = contact_recipients(user_id)
+        excerpt = await read_contact_excerpt(db, user_id, row.life_event_id) if row.life_event_id else None
+        source_missing = (is_deferred_reply and source is None) or (row.life_event_id is not None and excerpt is None)
         context_changed = (
             get_user_proactive_record(user_id).contact_revision != contact_revision
             or await latest_user_message_id(db, user_id) != user_message_id
-            or not (desktop or remote and (is_deferred_reply or row.source_kind == "life"))
-            or tier == "still"
-            or (await read_rhythm(db, user_id, now=now)).state == "asleep"
+            or not await _proactive_turn_allowed(
+                db, user_id, requires_desktop=row.requires_desktop, rich_media=rich_media and not error
+            )
             or is_deferred_reply
             and source != original_source
-            or reply is not None
-            and tier != "autonomous"
-            and any(bubble.type == "voice" for bubble in reply.bubbles)
         )
         delivered = False
-        if is_deferred_reply and source is None:
+        obsolete_greeting = row.source_kind == "first_greeting" and bool(
+            await load_recent_companion_exchange(db, user_id, current_interaction=False)
+        )
+        if (
+            reply
+            and not (source_missing or context_changed or interrupted or error or obsolete_greeting)
+            and now < row.expires_at
+        ):
+            if reply_content is None:
+                raise ValueError("Companion reply requires original content")
+            async with db.begin_nested() as delivery:
+                await append_companion_message(
+                    db,
+                    user_id,
+                    reply,
+                    reply_content,
+                    conversation_id=source.conversation_id if source else row.conversation_id,
+                    life_excerpt_id=int(excerpt["id"]) if excerpt else None,
+                    notify_desktop=await desktop_message_alert(db, user_id),
+                )
+                # 绑定媒体和等待数据库锁期间，用户仍可开口。失效的消息及 outbox 一起撤销。
+                context_changed = (
+                    await latest_user_message_id(db, user_id) != user_message_id
+                    or not await _proactive_turn_allowed(
+                        db, user_id, requires_desktop=row.requires_desktop, rich_media=rich_media
+                    )
+                    or get_user_proactive_record(user_id).contact_revision != contact_revision
+                )
+                now = utc_now()
+                if context_changed or now >= row.expires_at:
+                    await delivery.rollback()
+                else:
+                    delivered = True
+        if obsolete_greeting:
+            row.status = "completed"
+        elif source_missing:
             row.status = "failed" if tools_started else "cancelled"
             if tools_started:
-                row.last_error = "Original message is unavailable; verify previous tool effects."
+                row.last_error = "Original contact source is unavailable; verify previous tool effects."
         elif row.expires_at <= now:
             row.status = "failed" if tools_started else "expired"
             if tools_started:
@@ -769,19 +837,6 @@ async def finish_companion_intent(
                     seconds=60 if interrupted or context_changed else 300 * 2 ** max(0, row.failure_count - 1)
                 )
         else:
-            if reply:
-                excerpt = await read_contact_excerpt(db, user_id, row.life_event_id) if row.life_event_id else None
-                if reply_content is None:
-                    raise ValueError("Companion reply requires original content")
-                await append_companion_message(
-                    db,
-                    user_id,
-                    reply,
-                    reply_content,
-                    conversation_id=source.conversation_id if source else None,
-                    life_excerpt_id=int(excerpt["id"]) if excerpt else None,
-                )
-                delivered = True
             if followup is None:
                 row.status = "completed"
             else:

@@ -7,7 +7,7 @@ import type { RemoteApi } from './api'
 import { useTask } from './tasks'
 import { TopicLink } from './TopicLink'
 import type { CompanionBubble, SessionMessage } from './types'
-import { Media, Notice, pauseMedia, videoQueueText } from './ui'
+import { Media, Notice, pauseMedia, timestamp, videoQueueText } from './ui'
 
 export function Message({
   message,
@@ -34,8 +34,16 @@ export function Message({
   const parts = message.content_type === 'multimodal_v1' ? multimodalParts(content) : null
 
   return (
-    <div className={`message ${message.role}`}>
+    <div
+      className={`message ${message.role}`}
+      data-proactive-id={message.subtype === 'status_proactive' ? message.id : undefined}
+    >
       <div className="bubble">
+        {message.subtype === 'status_proactive' && message.timestamp > 0 && (
+          <time className="message-time" dateTime={new Date(message.timestamp).toISOString()}>
+            {timestamp(new Date(message.timestamp).toISOString())}
+          </time>
+        )}
         {message.content_type === 'companion_reply' ? (
           message.bubbles.map((bubble, index) => (
             <Bubble

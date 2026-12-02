@@ -178,6 +178,8 @@ class SystemNotificationEvent(BaseModel):
 
 class CompanionMessageEvent(BaseModel):
     read_aloud: bool = False
+    timestamp: int
+    notify_desktop: bool
     gesture_at: AwareDatetime | None = None
     is_main: bool = True
     session_id: str

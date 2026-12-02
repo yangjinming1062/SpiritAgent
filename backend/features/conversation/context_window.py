@@ -87,6 +87,8 @@ async def delivered_life_excerpts(
     )
     if conversation_id is not None:
         query = query.where(Conversation.id == conversation_id)
+    else:
+        query = query.where(Message.inbox_delivery)
     rows = await db.scalars(query.order_by(Message.created_at.desc(), Message.id.desc()).limit(12))
     return [
         DeliveredLifeExcerpt(row.life_excerpt_id, row.created_at, companion_context_items(row, dialogue_only=True))
@@ -96,11 +98,21 @@ async def delivered_life_excerpts(
 
 
 async def load_recent_companion_exchange(
-    db: AsyncSession, user_id: int, *, conversation_id: int | None = None, current_interaction: bool = True
+    db: AsyncSession,
+    user_id: int,
+    *,
+    conversation_id: int | None = None,
+    current_interaction: bool = True,
+    proactive_only: bool = False,
 ) -> str:
     """即时状态参考半小时内的互动。关系判断保留最近的带日期往来，可以跨日及同预设顶层会话。"""
     now = utc_now()
     window = [Message.created_at >= now - timedelta(minutes=30)] if current_interaction else []
+    if proactive_only:
+        window.append(Message.inbox_delivery)
+    elif conversation_id is None and not current_interaction:
+        # 跨会话的往来记录只计实际发出的留言，分叉会话内仍可读取自己的完整历史。
+        window.append(Message.subtype.is_distinct_from("status_proactive") | Message.inbox_delivery)
     if conversation_id is not None:
         window.append(Conversation.id == conversation_id)
     elif current_interaction:
@@ -120,7 +132,7 @@ async def load_recent_companion_exchange(
             *window,
         )
         .order_by(Message.created_at.desc(), Message.id.desc())
-        .limit(16)
+        .limit(6 if proactive_only else 16)
     )
     return format_messages_compact(
         list(reversed(rows.all())),

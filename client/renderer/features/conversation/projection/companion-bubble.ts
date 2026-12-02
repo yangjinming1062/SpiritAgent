@@ -19,7 +19,7 @@ export function createCompanionBubbleProjection(
     messageId: string,
     index: number,
     bubble: CompanionBubble,
-    extras?: { reasoning?: string; proactive?: boolean }
+    extras?: { reasoning?: string; proactive?: boolean; timestamp?: number }
   ): string {
     const id = nextChatMessageId()
 
@@ -27,7 +27,7 @@ export function createCompanionBubbleProjection(
       id,
       role: 'assistant',
       backendMessageId: messageId,
-      timestamp: Date.now(),
+      timestamp: extras?.timestamp ?? Date.now(),
       ...(extras?.proactive ? { subtype: 'status_proactive' } : {})
     })
     $chatMessageBodies.setKey(id, {
@@ -94,7 +94,8 @@ export function createCompanionBubbleProjection(
     bubbles: CompanionBubble[],
     messageId: string,
     reasoning?: string,
-    proactive = false
+    proactive = false,
+    timestamp?: number
   ): string[] {
     if (shared.inflight.value?.messageId === messageId) {
       shared.inflight.value = null
@@ -119,7 +120,7 @@ export function createCompanionBubbleProjection(
         }
 
         const next = [...$chatMessageList.get()]
-        const id = insertCompanionBubbleRow(next, messageId, index, bubble)
+        const id = insertCompanionBubbleRow(next, messageId, index, bubble, { proactive, timestamp })
         $chatMessageList.set(next)
 
         if (bubble.type === 'voice' && bubble.audio) {
@@ -157,6 +158,7 @@ export function createCompanionBubbleProjection(
     bubbles.forEach((bubble, index) => {
       const id = insertCompanionBubbleRow(next, messageId, index, bubble, {
         proactive,
+        timestamp,
         reasoning: index === 0 ? reasoning : undefined
       })
 

@@ -1704,7 +1704,6 @@ const SETTINGS_SECTIONS = [
         blocks: [
             ['sub', '互动节流与成本冷却'],
             ['grid', [
-                num('companion_contact_quiet_seconds', '用户接触静默窗口 (秒)', 5),
                 num('desktop_disconnect_grace_seconds', '桌面断线宽限 (秒)', 5),
             ]],
             ['sub', '主动回合预算'],

@@ -23,13 +23,12 @@ import { useStrings } from '@/shared/strings'
 import { Badge, ErrorBanner, IconAction, INPUT_CLASS, Pager, SearchField, Spinner } from '@/ui'
 import type { SessionInfo } from '@protocol'
 
-import { markAllConversationsRead } from './chat-read'
 import { $chatSessionId } from './chat-store'
 import { getConversationRuntime, retainConversationRuntime } from './chat-store'
 import { CompanionAvatar } from './companion-avatar'
 import { forgetConversationDraft } from './conversation-view'
 import { MessageContextMenu } from './message-context-menu'
-import { pendingMessages } from './pending-messages'
+import { markAllConversationsRead, pendingMessages } from './pending-messages'
 import { sessionDisplayTitle } from './preset-labels'
 import { presetIcon, PresetPickerModal } from './preset-picker-modal'
 import { archiveSession, createNewSession, deleteSession, pinSession, renameSession } from './sessions/actions'
@@ -507,7 +506,7 @@ export function SessionSidebar({
             {
               icon: Check,
               label: tActions.markAllRead,
-              onSelect: markAllConversationsRead
+              onSelect: () => void markAllConversationsRead()
             }
           ]}
           label={t.menuLabel}

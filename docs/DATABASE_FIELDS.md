@@ -28,7 +28,7 @@
 
 | 字段组与模型入口 | 语义 |
 |---|---|
-| 会话、消息和媒体引用：[conversation/models.py](../backend/features/conversation/models.py) | `parent_id` 表示依附子会话，`forked_from_id` 表示可失去的分叉来源；预设固定记忆域。消息原文与交付快照须一致，文件和本地声音另有关系表；统计由[消息触发器](../backend/features/conversation/statistics.py)派生。`gesture_request_id` 对一次手势产生的发言去重。生活联系实际送达时，`life_excerpt_id` 将发言关联到当次选定的摘选。通话记录与通话发言也是同一表的行，`call_record_id` 表达归属，`call_last_seen_at` 与 `call_duration_ms` 是结算依据 |
+| 会话、消息和媒体引用：[conversation/models.py](../backend/features/conversation/models.py) | `parent_id` 表示依附子会话，`forked_from_id` 表示可失去的分叉来源；预设固定记忆域。消息原文与交付快照须一致，文件和本地声音另有关系表；统计由[消息触发器](../backend/features/conversation/statistics.py)派生。`gesture_request_id` 对一次轻点产生的发言去重，`inbox_delivery` 标记有设备未读位置的实际投递原件。生活联系实际送达时，`life_excerpt_id` 将发言关联到当次选定的摘选。通话记录与通话发言也是同一表的行，`call_record_id` 表达归属，`call_last_seen_at` 与 `call_duration_ms` 是结算依据 |
 | 受理账本：[submission_models.py](../backend/features/conversation/submission_models.py) | 请求标识和内容指纹决定重放资格，结果/替换回复是实体关系；批量输入经有序关联与请求一次提交；`is_realtime_call` 区分通话受理与普通提交 |
 | 话题资料、分享和反馈：[topics/models.py](../backend/features/topics/models.py) | 批次保存日期、搜索进度与完成情况。候选按批次及平台来源键去重，记录详情、审阅进度与精选结果。入库来源保存原文依据，usage 才表示随消息实际分享；反馈不自动成为聊天消息或用户事实 |
 
@@ -77,7 +77,7 @@
 | 伙伴成长：同一[生活模型](../backend/features/life/models.py) | `life_growth` 按具体认识保存类型、内在变化、相处倾向和同账户来源经历，分别修订或撤回。 |
 | 执行请求与提交：同一[模型文件](../backend/features/life/models.py) | `life_action_admissions` 独立保存请求身份、能力、受理时间和提交状态，供重启与恢复核对 |
 | 夜间账本：[nightly/models.py](../backend/workflows/nightly/models.py) | 按账户/本地日期保存阶段摘要、计划输入和动作身份；计划项唯一关联本账户生活步骤，只保存未受理项的跳过或阻断原因，执行状态与成果读取步骤；账本计划不证明执行完成 |
-| 自动化与等待：[automation/models.py](../backend/features/automation/models.py)、[intent_models.py](../backend/features/companion/intent_models.py) | Cron 保存计划和任务会话，陪伴意图保存等待条件、租约和终态；`source_kind` 区分来源，`cron_job_id` 与 `life_event_id` 分别关联计划和伙伴选择的生活经历 |
+| 自动化与等待：[automation/models.py](../backend/features/automation/models.py)、[intent_models.py](../backend/features/companion/intent_models.py) | Cron 和陪伴意图用 `requires_desktop` 标记现场依赖。等待意图可绑定发起会话，保存唤醒条件、租约和终态。`source_kind` 区分来源，`cron_job_id` 与 `life_event_id` 分别关联计划和伙伴选择的生活经历 |
 
 事实、受理、来源权限与恢复规则见 [生活契约](PROTOCOL.md#生活状态与生活事件)和[调度契约](PROTOCOL.md#调度)。
 

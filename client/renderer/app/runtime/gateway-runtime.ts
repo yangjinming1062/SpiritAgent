@@ -1,7 +1,9 @@
 import {
   conversationRuntimes,
   findConversationRuntime,
+  recoverCompanionInbox,
   requestSessionSnapshot,
+  silenceInboxPreviews,
   syncSessionHistory
 } from '@/features/conversation'
 import { captureAuthScope } from '@/shared/lib/authed-api'
@@ -34,6 +36,7 @@ export function startGatewayView(
   const gateway = createGatewayView(presentationHost)
   let disposed = false
   let syncGeneration = 0
+  let inboxGeneration = 0
   let observedState: ConnectionState | undefined
   let observedSnapshot: DesktopGatewaySnapshot | undefined
   let receivedState = false
@@ -41,6 +44,17 @@ export function startGatewayView(
   const isCurrent = (): boolean => !disposed && authScope() && $gateway.get() === gateway
 
   setPrimaryGateway(gateway)
+
+  const syncInbox = (): void => {
+    const generation = ++inboxGeneration
+    void recoverCompanionInbox(() => isCurrent() && generation === inboxGeneration && observedState === 'open').catch(
+      error => {
+        if (isCurrent() && generation === inboxGeneration) {
+          log.warn('gateway-boot', 'Companion inbox recovery failed:', error)
+        }
+      }
+    )
+  }
 
   const syncConversations = (replayed = false): void => {
     const generation = ++syncGeneration
@@ -106,11 +120,19 @@ export function startGatewayView(
       notifyError(snapshot.error, getStrings().boot.errors.desktopBootFailed)
     }
 
+    if (presentationHost && (firstState || snapshot.state !== 'open')) {
+      silenceInboxPreviews()
+    }
+
     if (!stateChanged) {
       return
     }
 
     if (snapshot.state === 'open' || firstState) {
+      if (snapshot.state === 'open' && presentationHost) {
+        syncInbox()
+      }
+
       if (presentationHost) {
         void resumeHostHistory(isCurrent, snapshot.recovery === 'replayed')
       } else {
@@ -131,6 +153,18 @@ export function startGatewayView(
   const offEvent = desktop.onGatewayEvent(payload => {
     if (isCurrent() && payload.authSessionId === authSessionId) {
       handleGatewayEvent(payload.event)
+      const event = payload.event
+
+      if (
+        presentationHost &&
+        observedState === 'open' &&
+        (event.type === 'message.deleted' ||
+          event.type === 'message.replaced' ||
+          event.type === 'session.list_changed' ||
+          (event.type === 'command.result' && event.payload.result.status === 'ok' && event.payload.result.hydrate))
+      ) {
+        syncInbox()
+      }
     }
   })
 

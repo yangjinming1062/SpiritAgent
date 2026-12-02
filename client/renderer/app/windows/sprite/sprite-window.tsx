@@ -20,7 +20,7 @@ import {
 } from '@/features/character'
 import { SpriteStage } from '@/features/character'
 import { CharacterStage } from '@/features/character/rendering'
-import { enqueueGesture } from '@/features/creation/visuals'
+import { enqueueTap } from '@/features/creation/visuals'
 import { MediaViewerOverlay } from '@/features/media'
 import { checkVoiceValidity } from '@/features/speech'
 import { useMainProcessListener } from '@/shared/hooks/use-main-process-listener'
@@ -40,14 +40,6 @@ import { SpriteContextMenu } from './context-menu'
 import { DeveloperOverlay } from './developer-overlay'
 import { ProactiveBubble } from './proactive-bubble'
 import { toggleWhisper, WhisperOverlay } from './whisper'
-
-function reportTap(): void {
-  enqueueGesture('tap')
-}
-
-function reportDragReleased(): void {
-  enqueueGesture('drag_released')
-}
 
 export function SpriteWindow(): React.JSX.Element {
   useWindowMouseCapture()
@@ -155,8 +147,7 @@ export function SpriteWindow(): React.JSX.Element {
           openContextMenu({ x: e.clientX, y: e.clientY })
         }}
         onDoubleTap={toggleWhisper}
-        onDragReleased={reportDragReleased}
-        onTap={reportTap}
+        onTap={enqueueTap}
       >
         {showCompanion && <CharacterStage />}
       </SpriteStage>

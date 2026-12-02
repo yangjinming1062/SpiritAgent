@@ -177,6 +177,10 @@ class ConnectionManager:
         peers = self.event_dispatchers(user_id, event_type)
         if not peers:
             return False
+        if event_type == "companion.message" and isinstance(payload, dict) and payload.get("notify_desktop"):
+            desktop = self.get_dispatcher(user_id)
+            if desktop is None or not desktop.has_sender or payload.get("timestamp", 0) < desktop.connected_at_ms:
+                payload = {**payload, "notify_desktop": False}
         results = await asyncio.gather(
             *(peer.enqueue_event(event_type, payload, session_id=session_id, event_id=event_id) for peer in peers),
             return_exceptions=True,

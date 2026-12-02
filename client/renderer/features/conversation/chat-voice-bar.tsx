@@ -10,7 +10,7 @@ import { useStrings } from '@/shared/strings'
 import { Spinner } from '@/ui'
 import { clamp } from '@runtime'
 
-import { $chatReadAt, isVoiceUnread } from './chat-read'
+import { $chatReadThrough, isVoiceUnread } from './chat-read'
 import styles from './chat-voice-bar.module.css'
 import { useConversationView } from './conversation-view'
 import { MessageContextMenu } from './message-context-menu'
@@ -30,7 +30,7 @@ interface ChatVoiceBarProps {
   messageId: string
   playbackKey?: string
   text: string
-  timestamp?: number
+  backendMessageId?: string
 }
 
 export function ChatVoiceBar({
@@ -38,7 +38,7 @@ export function ChatVoiceBar({
   messageId,
   playbackKey,
   text,
-  timestamp
+  backendMessageId
 }: ChatVoiceBarProps): React.JSX.Element {
   const dict = useStrings()
   const t = dict.chat.voice
@@ -53,7 +53,7 @@ export function ChatVoiceBar({
   const { $voicePlaybackRecords } = getVoicePlaybackStore(runtime.$chatSessionId.get())
   const records = useStore($voicePlaybackRecords, { keys: playbackKey ? [playbackKey] : [] })
   const record = playbackKey ? records[playbackKey] : undefined
-  const readAt = useStore($chatReadAt)
+  const readThrough = useStore($chatReadThrough)
   const unavailable = Boolean(failedIds[messageId])
   const [expanded, setExpanded] = useState(false)
   const [menuPosition, setMenuPosition] = useState<{ x: number; y: number } | null>(null)
@@ -77,7 +77,7 @@ export function ChatVoiceBar({
   const isLoading = loadingId === messageId
   const position = record?.positionSeconds ?? 0
   const listened = record?.listened === true
-  const unread = isVoiceUnread(record, timestamp, readAt.at)
+  const unread = isVoiceUnread(record, backendMessageId, readThrough)
   const isPaused = !isPlaying && !isLoading && (pausedId === messageId || position > 0)
 
   const hasRealDuration = typeof duration === 'number' && duration > 0

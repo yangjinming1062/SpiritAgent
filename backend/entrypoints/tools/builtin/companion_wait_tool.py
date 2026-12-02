@@ -27,6 +27,7 @@ COMPANION_WAIT_SCHEMA: dict[str, object] = {
                 "description": COMPANION_WAIT_PARAM_DESCS["intent_id"],
             },
             "intent": {"type": "string", "description": COMPANION_WAIT_PARAM_DESCS["intent"]},
+            "requires_desktop": {"type": "boolean", "description": COMPANION_WAIT_PARAM_DESCS["requires_desktop"]},
             "after_seconds": {
                 "type": "integer",
                 "minimum": 1,
@@ -51,12 +52,14 @@ COMPANION_WAIT_SCHEMA: dict[str, object] = {
 async def companion_wait(
     action: Literal["schedule", "list", "cancel"],
     user_id: ResourceId,
+    parent_session_id: str,
     intent: str | None = None,
     intent_id: ResourceId | None = None,
     after_seconds: int | None = None,
     wake_on: CompanionWakeEvent | None = None,
     expires_seconds: int | None = None,
     cursor: str | None = None,
+    requires_desktop: bool | None = None,
     **kwargs: object,
 ) -> str:
     try:
@@ -75,9 +78,13 @@ async def companion_wait(
         if expires_seconds is None:
             raise ValueError("Provide expires_seconds for schedule")
         request = CompanionWaitRequest(
-            intent=intent or "", after_seconds=after_seconds, wake_on=wake_on, expires_seconds=expires_seconds
+            intent=intent or "",
+            after_seconds=after_seconds,
+            wake_on=wake_on,
+            expires_seconds=expires_seconds,
+            requires_desktop=requires_desktop,
         )
-        result = await set_companion_wait(user_id, request, intent_id)
+        result = await set_companion_wait(user_id, request, intent_id, conversation_id=int(parent_session_id))
         return json.dumps({"intent_id": str(result), "scheduled": True})
     except ValueError as exc:
         return tool_error(str(exc))

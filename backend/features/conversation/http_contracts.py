@@ -32,6 +32,7 @@ class ActiveTurnView(BaseModel):
 class SessionSnapshotResponse(BaseModel):
     session_id: str
     message_count: int
+    last_active: int
     messages: list[SessionMessageView]
     info: SessionRuntimeInfo
     current_seq: int | None = None

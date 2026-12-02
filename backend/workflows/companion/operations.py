@@ -1,6 +1,7 @@
-from features.companion.intents import contact_recipients, queue_companion_intent
+from features.companion.intents import queue_companion_intent
 from features.companion.proactive_runtime import (
     PresentationSnapshot,
+    desktop_contact_available,
     get_presentation_snapshot,
     observe_companion_presence,
 )
@@ -8,7 +9,7 @@ from features.visuals.repository import VisualError, notify_visuals_updated
 from features.visuals.service import restore_presentation
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.logger import get_logger
-from runtime.events.contracts import COMPANION_TURN_EVENT, COMPANION_TURN_EVENTS
+from runtime.events.contracts import COMPANION_TURN_EVENT
 from runtime.events.loop import interrupt_user_event_tasks
 
 logger = get_logger(__name__)
@@ -21,10 +22,8 @@ def forget_companion_state(user_id: int) -> None:
 
 
 async def interrupt_unavailable_companion_turns(user_id: int) -> None:
-    desktop, remote = contact_recipients(user_id)
-    if not desktop:
-        unavailable = (COMPANION_TURN_EVENT,) if remote else COMPANION_TURN_EVENTS
-        await interrupt_user_event_tasks(user_id, *unavailable)
+    if not desktop_contact_available(user_id):
+        await interrupt_user_event_tasks(user_id, COMPANION_TURN_EVENT)
 
 
 async def companion_signal(user_id: int, params: dict) -> dict[str, bool]:
@@ -55,7 +54,9 @@ async def companion_signal(user_id: int, params: dict) -> dict[str, bool]:
                     _restored_presentations[user_id] = presentation
     if not available:
         return {"queued": False}
-    queued = await queue_companion_intent(user_id, "desktop_available" if became_available else event)
+    queued = await queue_companion_intent(
+        user_id, "desktop_available" if became_available else event, desktop_signal=True
+    )
     if became_available and event == "context_changed":
-        queued = await queue_companion_intent(user_id, event) or queued
+        queued = await queue_companion_intent(user_id, event, desktop_signal=True) or queued
     return {"queued": queued}

@@ -29,6 +29,8 @@ from pydantic import ValidationError
 from runtime.business_actor import BusinessActor
 from runtime.chat_accounts import acquire_account_runtime, release_account_runtime
 from runtime.desktop.connection import MANAGER
+from runtime.events.contracts import COMPANION_TURN_EVENTS
+from runtime.events.loop import interrupt_user_event_tasks
 from runtime.presets import COMPANION_PRESET_ID
 from runtime.turn_ownership import conversation_lock, release_call, reserve_call
 from runtime.user_maintenance import is_user_in_maintenance
@@ -177,6 +179,7 @@ async def realtime_voice_websocket(
                 await websocket.accept()
                 monitor = asyncio.create_task(monitor_identity(), name="call.authorization")
                 activity.enter_context(user_turn_activity(identity.user_id, enabled=True))
+                await interrupt_user_event_tasks(identity.user_id, *COMPANION_TURN_EVENTS)
                 if not await _wait_for_pickup(websocket, session) or not await authorized(identity):
                     return
                 remote = identity.device_id is not None

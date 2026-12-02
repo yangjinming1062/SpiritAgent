@@ -128,6 +128,7 @@ async def load_media_turn(
     task: str,
     structured_reply: bool,
     request: str,
+    allow_media: bool = True,
     retry_after_message_id: int | None = None,
     source_message_id: int | None = None,
     request_scope: str | None = None,
@@ -137,6 +138,8 @@ async def load_media_turn(
     )
     if request_scope:
         state.request_scope = request_scope
+    if not allow_media:
+        return state
     producer_calls: set[str] = set()
     inspection_calls: set[str] = set()
     for message in await load_context_messages(db, conv):

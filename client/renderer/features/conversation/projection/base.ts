@@ -1,5 +1,6 @@
 import type { CompanionBubble } from '@protocol'
 
+import { compareResourceIds } from '../../../../../shared/resource-id'
 import type { ChatMessageBody, ChatMessageListItem } from '../chat-runtime-types'
 import { nextChatMessageId } from '../conversation-state'
 
@@ -103,7 +104,15 @@ export function createRowWriter(shared: ProjectionShared): RowWriter {
       }
     }
 
-    return groupStart >= 0 ? insertAt + 1 : (activeReplyInsertIndex(list) ?? list.length)
+    if (groupStart >= 0) {
+      return insertAt + 1
+    }
+
+    const later = list.findIndex(
+      item => item.backendMessageId && compareResourceIds(item.backendMessageId, messageId) > 0
+    )
+
+    return later >= 0 ? later : (activeReplyInsertIndex(list) ?? list.length)
   }
 
   return {

@@ -76,7 +76,8 @@ export interface CompanionBubbleProjection {
     bubbles: CompanionBubble[],
     messageId: string,
     reasoning?: string,
-    proactive?: boolean
+    proactive?: boolean,
+    timestamp?: number
   ) => string[]
 }
 

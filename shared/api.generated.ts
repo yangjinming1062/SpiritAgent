@@ -3,8 +3,8 @@
 export interface ApiSchemas {
   "AIConfigPublic": { "providers": Array<ApiSchemas["ProviderCardPublic"]>; "capabilities": ApiSchemas["CapabilityChains"]; "tasks": { [key: string]: ApiSchemas["TaskConfig"] } }
   "AIConfigUpdate": { "providers": Array<ApiSchemas["ProviderCardUpdate"]>; "capabilities": ApiSchemas["CapabilityChainsInput"]; "tasks"?: { [key: string]: ApiSchemas["TaskConfigInput"] } }
-  "ActionAssetDesign": { "name": string; "motion_description": string; "use_when": Array<string>; "avoid_when": Array<string>; "allowed_triggers": Array<"chat" | "manual" | "periodic" | "user_return">; "clip_kind": "once" | "loop"; "duration_seconds": number; "semantic_tags": Array<"idle" | "attention" | "interaction" | "reading" | "working" | "creating" | "thinking" | "resting" | "sleeping" | "waking" | "organizing" | "socializing" | "stretching" | "grooming" | "drinking" | "dancing">; "performance_role": ("idle" | "sustained" | "reaction" | null); "motion_intensity": "subtle" | "normal" | "expressive"; "interruptible": boolean; "reason": string }
-  "ActionAssetView": { "id": string; "name": string; "motion_description": string; "use_when": Array<string>; "avoid_when": Array<string>; "allowed_triggers": Array<"chat" | "manual" | "periodic" | "user_return">; "clip_kind": "once" | "loop"; "duration_seconds": number; "semantic_tags": Array<"idle" | "attention" | "interaction" | "reading" | "working" | "creating" | "thinking" | "resting" | "sleeping" | "waking" | "organizing" | "socializing" | "stretching" | "grooming" | "drinking" | "dancing">; "performance_role": "idle" | "sustained" | "reaction"; "motion_intensity": "subtle" | "normal" | "expressive"; "interruptible": boolean; "reason": string; "source": "user_requested" | "autonomous" | "preset"; "preset_key": (string | null); "status": "pending" | "reviewing" | "approved" | "deferred" | "rejected" | "failed"; "review_reason": string; "created_at": string; "updated_at": string }
+  "ActionAssetDesign": { "name": string; "motion_description": string; "use_when": Array<string>; "avoid_when": Array<string>; "allowed_triggers": Array<"chat" | "manual" | "periodic">; "clip_kind": "once" | "loop"; "duration_seconds": number; "semantic_tags": Array<"idle" | "attention" | "interaction" | "reading" | "working" | "creating" | "thinking" | "resting" | "sleeping" | "waking" | "organizing" | "socializing" | "stretching" | "grooming" | "drinking" | "dancing">; "performance_role": ("idle" | "sustained" | "reaction" | null); "motion_intensity": "subtle" | "normal" | "expressive"; "interruptible": boolean; "reason": string }
+  "ActionAssetView": { "id": string; "name": string; "motion_description": string; "use_when": Array<string>; "avoid_when": Array<string>; "allowed_triggers": Array<"chat" | "manual" | "periodic">; "clip_kind": "once" | "loop"; "duration_seconds": number; "semantic_tags": Array<"idle" | "attention" | "interaction" | "reading" | "working" | "creating" | "thinking" | "resting" | "sleeping" | "waking" | "organizing" | "socializing" | "stretching" | "grooming" | "drinking" | "dancing">; "performance_role": "idle" | "sustained" | "reaction"; "motion_intensity": "subtle" | "normal" | "expressive"; "interruptible": boolean; "reason": string; "source": "user_requested" | "autonomous" | "preset"; "preset_key": (string | null); "status": "pending" | "reviewing" | "approved" | "deferred" | "rejected" | "failed"; "review_reason": string; "created_at": string; "updated_at": string }
   "ActionCreateRequest": { "request_id": string; "design": { [key: string]: unknown } }
   "ActionInterpretRequest": { "description": string; "action_id"?: (string | null) }
   "ActionInterpretation": { "draft": { [key: string]: unknown }; "expected_updated_at": (string | null); "summary": string; "details": Array<ApiSchemas["DescribedDetail"]> }
@@ -56,6 +56,8 @@ export interface ApiSchemas {
   "CommandListResponse": { "commands": Array<ApiSchemas["CommandSummary"]> }
   "CommandResult": { "status": "ok" | "error"; "message": string; "payload": (ApiSchemas["SessionClearResult"] | ApiSchemas["SessionCompressionResult"] | ApiSchemas["RememberCommandResult"] | null); "hydrate": boolean }
   "CommandSummary": { "name": string; "aliases": Array<string>; "description": string; "requires_confirmation": boolean }
+  "CompanionInboxEntry": { "session_id": string; "message_id": string; "timestamp": number; "is_main": boolean; "title": (string | null); "archived": boolean }
+  "CompanionInboxPage": { "entries": Array<ApiSchemas["CompanionInboxEntry"]>; "next_cursor": (string | null) }
   "CompanionOperationResponse": { "ok": boolean }
   "CompanionSessionMessageView": { "id": string; "role": "assistant"; "content": (string | null); "subtype": string; "reasoning": (string | null); "timestamp": number; "can_replace_reply": boolean; "media": Array<ApiSchemas["ClientMediaEntry"]>; "tool_calls": ApiSchemas["JsonValue"]; "tool_call_id": (string | null); "tool_name": string; "content_type": "companion_reply"; "bubbles": Array<ApiSchemas["ReplyBubbleView"]> }
   "CompressionUsage": { "total_tokens": number; "context_window": number }
@@ -86,7 +88,6 @@ export interface ApiSchemas {
   "FullbodyReferenceGenerateRequest": { "feedback"?: (string | null); "image"?: (string | null); "content_type"?: (string | null); "mode": "edit" | "regenerate"; "candidate_id"?: (string | null) }
   "GatewayTicketRequest": { "stream_id"?: (string | null) }
   "GatewayTicketResponse": { "ticket": string; "expires_in": number }
-  "GestureReactionRequest": { "request_id": string; "kind": "tap" | "drag_released" | "chat_opened"; "occurred_at": string; "count"?: number; "conversation_id"?: (string | null) }
   "GestureReactionResponse": { "visual": (ApiSchemas["ReactionVisual"] | null) }
   "HumanReviewApproval": { "request_id": string; "approved_at": string; "content_basis_id": string; "dimensions": Array<"identity" | "goal" | "quality"> }
   "ImageJobParams": { "request": string; "request_scope": string; "goal": string; "pose_goal": (string | null); "performance_context": string; "prompt": string; "size": string; "subject": ("self" | null); "reference_image": (string | null); "secondary_reference_image": (string | null); "identity_json": (string | null); "identity_reference_mode": "primary" | "portrait_and_outfit"; "task": ApiSchemas["AiTaskKey"]; "directory": string; "media_ids": Array<string>; "goal_ids": Array<string>; "parent_media_id": (string | null); "edit_reference": (string | null) }
@@ -188,7 +189,7 @@ export interface ApiSchemas {
   "RpcComboMaterialRef": { "material_id": (string | null); "name": string; "path": string; "content_hash": string; "description": string; "revision": (string | null) }
   "RpcCommandDispatchResult": { "command": string; "result": ApiSchemas["RpcCommandResult"] }
   "RpcCommandResult": { "status": "ok" | "error"; "message": string; "payload": (ApiSchemas["RpcSessionClearResult"] | ApiSchemas["RpcSessionCompressionResult"] | ApiSchemas["RpcRememberCommandResult"] | null); "hydrate": boolean }
-  "RpcCompanionMessageEvent": { "read_aloud": boolean; "gesture_at": (string | null); "is_main": boolean; "session_id": string; "message_id": string; "bubbles": Array<ApiSchemas["RpcReplyBubbleView"]> }
+  "RpcCompanionMessageEvent": { "read_aloud": boolean; "timestamp": number; "notify_desktop": boolean; "gesture_at": (string | null); "is_main": boolean; "session_id": string; "message_id": string; "bubbles": Array<ApiSchemas["RpcReplyBubbleView"]> }
   "RpcCompanionReactionEvent": { "visual_id": string; "version": number; "occurred_at": string }
   "RpcCompanionSessionMessageView": { "id": string; "role": "assistant"; "content": (string | null); "subtype": string; "reasoning": (string | null); "timestamp": number; "can_replace_reply": boolean; "media": Array<ApiSchemas["RpcClientMediaEntry"]>; "tool_calls": ApiSchemas["RpcJsonValue"]; "tool_call_id": (string | null); "tool_name": string; "content_type": "companion_reply"; "bubbles": Array<ApiSchemas["RpcReplyBubbleView"]> }
   "RpcCompanionSignalResult": { "queued": boolean }
@@ -323,9 +324,10 @@ export interface ApiSchemas {
   "SessionForkRequest": { "source_message_id": string }
   "SessionHistoryResponse": { "messages": Array<ApiSchemas["SessionMessageView"]>; "next_cursor": (string | null); "has_more": boolean }
   "SessionMessageView": (ApiSchemas["PlainSessionMessageView"] | ApiSchemas["CompanionSessionMessageView"])
+  "SessionReadBoundary": { "message_id": (string | null) }
   "SessionRuntimeInfo": { "model": (string | null); "provider": string; "running": boolean; "system_preset_id": string; "settings": { [key: string]: unknown }; "context_window": (number | null); "kind": string; "is_automation": boolean }
   "SessionSettingsPatch": { "temperature"?: (number | null); "context_compression_threshold"?: (number | null); "reasoning_effort"?: ("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | null) }
-  "SessionSnapshotResponse": { "session_id": string; "message_count": number; "messages": Array<ApiSchemas["SessionMessageView"]>; "info": ApiSchemas["SessionRuntimeInfo"]; "current_seq": (number | null); "stream_id": (string | null); "active_turn": (ApiSchemas["ActiveTurnView"] | null); "last_submission": (ApiSchemas["LastSubmissionSnapshot"] | null); "truncated": boolean; "next_cursor": (string | null); "history_revision": number }
+  "SessionSnapshotResponse": { "session_id": string; "message_count": number; "last_active": number; "messages": Array<ApiSchemas["SessionMessageView"]>; "info": ApiSchemas["SessionRuntimeInfo"]; "current_seq": (number | null); "stream_id": (string | null); "active_turn": (ApiSchemas["ActiveTurnView"] | null); "last_submission": (ApiSchemas["LastSubmissionSnapshot"] | null); "truncated": boolean; "next_cursor": (string | null); "history_revision": number }
   "SessionUndoRequest": { "source_message_id": string; "confirmed"?: boolean }
   "SessionUndoResult": { "session_id": string; "deleted_count": number; "anchor": ApiSchemas["UndoAnchor"]; "messages": Array<ApiSchemas["SessionMessageView"]> }
   "SocialAccountList": { "accounts": Array<ApiSchemas["SocialAccountView"]> }
@@ -342,6 +344,7 @@ export interface ApiSchemas {
   "StagePlaybackPlan": { "activity_type": "idle" | "reading" | "working" | "creating" | "thinking" | "resting" | "organizing" | "socializing"; "life_revision": number; "day_phase": "dawn" | "day" | "dusk" | "night"; "next_phase_at": (string | null); "scene": (ApiSchemas["SceneMediaRef"] | null); "scene_media": (ApiSchemas["StageLayerMedia"] | null); "actor_variants": Array<ApiSchemas["AmbientCatalogEntry"]>; "fallback_actor_variants": Array<ApiSchemas["AmbientCatalogEntry"]>; "cinematic_variants": Array<ApiSchemas["AmbientCatalogEntry"]>; "actor_still_url": (string | null); "wake_actor": (ApiSchemas["AmbientCatalogEntry"] | null); "wake_cinematic": (ApiSchemas["AmbientCatalogEntry"] | null); "wake_cinematic_from": (ApiSchemas["ActorClipRef"] | null); "wake_scene": (ApiSchemas["SceneMediaRef"] | null); "wake_scene_media": (ApiSchemas["StageLayerMedia"] | null) }
   "StagePresentation": { "request_id": string; "presentation_epoch": number; "state_revision": number; "life_revision": number; "outfit": (ApiSchemas["ComboMaterialRef"] | null); "scene": (ApiSchemas["SceneMediaRef"] | null); "identity_path": (string | null); "identity_hash": (string | null); "receipt_kind": ("window_static" | "desktop_static" | null); "error": (string | null); "retry_at": (string | null) }
   "StageReceipt": { "request_id": string; "presentation_epoch": number; "state_revision": number; "receipt_kind": "window_static" | "desktop_static"; "status": "started" | "failed"; "error"?: (string | null) }
+  "TapReactionRequest": { "request_id": string; "occurred_at": string; "count"?: number }
   "TaskConfig": { "chains": { [key: string]: ApiSchemas["ChainPolicy"] } }
   "TaskConfigInput": { "chains"?: { [key: string]: ApiSchemas["ChainPolicyInput"] } }
   "TextBubble": { "type": "text"; "text": string }
@@ -432,7 +435,7 @@ export interface ApiOperations {
   "admin.upsert_model_config": { path: { "user_id": string }; query: Record<string, never>; body: ApiSchemas["UserModelConfigRequest"]; input: { path: { "user_id": string }; query?: never; body: ApiSchemas["UserModelConfigRequest"] }; response: ApiSchemas["MessageResponse"] }
   "admin.delete_model_config": { path: { "user_id": string }; query: Record<string, never>; body: undefined; input: { path: { "user_id": string }; query?: never; body?: never }; response: ApiSchemas["MessageResponse"] }
   "gateway.gateway_ticket": { path: Record<string, never>; query: Record<string, never>; body: (ApiSchemas["GatewayTicketRequest"] | null); input: { path?: never; query?: never; body?: (ApiSchemas["GatewayTicketRequest"] | null) }; response: ApiSchemas["GatewayTicketResponse"] }
-  "companion.react_to_gesture": { path: Record<string, never>; query: Record<string, never>; body: ApiSchemas["GestureReactionRequest"]; input: { path?: never; query?: never; body: ApiSchemas["GestureReactionRequest"] }; response: ApiSchemas["GestureReactionResponse"] }
+  "companion.react_to_tap": { path: Record<string, never>; query: Record<string, never>; body: ApiSchemas["TapReactionRequest"]; input: { path?: never; query?: never; body: ApiSchemas["TapReactionRequest"] }; response: ApiSchemas["GestureReactionResponse"] }
   "companion.retry_appearance_preparation": { path: { "avatar_id": string }; query: Record<string, never>; body: ApiSchemas["PreparationRetryRequest"]; input: { path: { "avatar_id": string }; query?: never; body: ApiSchemas["PreparationRetryRequest"] }; response: ApiSchemas["AvatarAssetResponse"] }
   "companion.get_persona": { path: Record<string, never>; query: Record<string, never>; body: undefined; input: { path?: never; query?: never; body?: never }; response: ApiSchemas["PersonaResponse"] }
   "companion.put_persona": { path: Record<string, never>; query: Record<string, never>; body: ApiSchemas["PersonaUpdate"]; input: { path?: never; query?: never; body: ApiSchemas["PersonaUpdate"] }; response: ApiSchemas["PersonaResponse"] }
@@ -559,6 +562,8 @@ export interface ApiOperations {
   "sessions.retry_voice_bubble": { path: { "message_id": string; "bubble_index": number }; query: Record<string, never>; body: undefined; input: { path: { "message_id": string; "bubble_index": number }; query?: never; body?: never }; response: ApiSchemas["VoiceBubbleView"] }
   "sessions.list_sessions": { path: Record<string, never>; query: { "limit"?: number; "cursor"?: (string | null); "archived"?: "only" | "exclude" | "include"; "order"?: "recent" | "created" | "messages"; "q"?: (string | null) }; body: undefined; input: { path?: never; query?: { "limit"?: number; "cursor"?: (string | null); "archived"?: "only" | "exclude" | "include"; "order"?: "recent" | "created" | "messages"; "q"?: (string | null) }; body?: never }; response: ApiSchemas["DesktopSessionListResponse"] }
   "sessions.create_session": { path: Record<string, never>; query: Record<string, never>; body: ApiSchemas["SessionCreateRequest"]; input: { path?: never; query?: never; body: ApiSchemas["SessionCreateRequest"] }; response: ApiSchemas["SessionCreateResult"] }
+  "sessions.get_companion_inbox": { path: Record<string, never>; query: { "cursor"?: (string | null) }; body: undefined; input: { path?: never; query?: { "cursor"?: (string | null) }; body?: never }; response: ApiSchemas["CompanionInboxPage"] }
+  "sessions.get_read_boundary": { path: Record<string, never>; query: Record<string, never>; body: undefined; input: { path?: never; query?: never; body?: never }; response: ApiSchemas["SessionReadBoundary"] }
   "sessions.get_main_session": { path: Record<string, never>; query: Record<string, never>; body: undefined; input: { path?: never; query?: never; body?: never }; response: ApiSchemas["SessionCreateResult"] }
   "sessions.get_session": { path: { "session_id": string }; query: Record<string, never>; body: undefined; input: { path: { "session_id": string }; query?: never; body?: never }; response: ApiSchemas["SessionCreateResult"] }
   "sessions.patch_session": { path: { "session_id": string }; query: Record<string, never>; body: ApiSchemas["DesktopSessionPatchRequest"]; input: { path: { "session_id": string }; query?: never; body: ApiSchemas["DesktopSessionPatchRequest"] }; response: ApiSchemas["SessionCreateResult"] }
@@ -867,8 +872,8 @@ export const API_OPERATIONS = {
     "wait_for_model": false,
     "ipc": false
   },
-  "companion.react_to_gesture": {
-    "path": "/api/companion/gesture",
+  "companion.react_to_tap": {
+    "path": "/api/companion/tap",
     "method": "POST",
     "encoding": "json",
     "response": "json",
@@ -2347,6 +2352,30 @@ export const API_OPERATIONS = {
   "sessions.create_session": {
     "path": "/api/sessions",
     "method": "POST",
+    "encoding": "json",
+    "response": "json",
+    "identities": [
+      "desktop",
+      "remote"
+    ],
+    "wait_for_model": false,
+    "ipc": true
+  },
+  "sessions.get_companion_inbox": {
+    "path": "/api/sessions/companion-inbox",
+    "method": "GET",
+    "encoding": "json",
+    "response": "json",
+    "identities": [
+      "desktop",
+      "remote"
+    ],
+    "wait_for_model": false,
+    "ipc": true
+  },
+  "sessions.get_read_boundary": {
+    "path": "/api/sessions/read-boundary",
+    "method": "GET",
     "encoding": "json",
     "response": "json",
     "identities": [

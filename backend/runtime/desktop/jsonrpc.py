@@ -15,6 +15,7 @@ from infrastructure.constants import (
     JSONRPC_PARSE_ERROR,
 )
 from infrastructure.logger import get_logger
+from infrastructure.text import utc_now
 from pydantic import JsonValue
 
 from runtime.desktop.buffer import BufferedFrame, ReplayBuffer
@@ -51,6 +52,7 @@ class JsonRpcDispatcher:
     def __init__(self, send: Sender) -> None:
         self.stream_id = uuid4().hex
         self._sender: Sender | None = send
+        self.connected_at_ms = int(utc_now().timestamp() * 1000)
         self.replay_buffer = ReplayBuffer()
         self._handlers: dict[str, Handler] = {}
         self._concurrent_methods: set[str] = set()
@@ -68,6 +70,8 @@ class JsonRpcDispatcher:
         ] = {}  # seq → outbox 事件 ID：任一发送路径送达时回收为 delivered 记账
 
     def set_sender(self, send: Sender | None) -> None:
+        if send is not None:
+            self.connected_at_ms = int(utc_now().timestamp() * 1000)
         self._sender = send
 
     @property
