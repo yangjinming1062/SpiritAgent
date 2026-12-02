@@ -143,12 +143,6 @@ class Settings(BaseSettings):
         default="full", validation_alias="TOPIC_DISCOVERY_MODE"
     )
 
-    # 与会话级覆盖同范围：会话设置中低于 0.3 的阈值按无效处理。
-    context_compression_threshold: float = Field(
-        default=0.70, ge=0.3, le=1, validation_alias="CONTEXT_COMPRESSION_THRESHOLD"
-    )
-    context_summary_target_tokens: int = Field(default=5000, gt=0, validation_alias="CONTEXT_SUMMARY_TARGET_TOKENS")
-    enable_context_compression: bool = Field(default=True, validation_alias="ENABLE_CONTEXT_COMPRESSION")
     ipc_future_timeout_seconds: float = Field(default=720.0, gt=0, validation_alias="IPC_FUTURE_TIMEOUT_SECONDS")
 
     desktop_disconnect_grace_seconds: float = Field(

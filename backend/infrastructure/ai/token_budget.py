@@ -24,6 +24,16 @@ def material_input_window(config: ProviderConfig, window: int | None = None) -> 
     return window - min(config.max_output_tokens or 0, window // 3) - _window_headroom(window)
 
 
+def request_input_tokens(request: dict[str, Any]) -> int:
+    """按发送给供应商的指令、输入、工具和结构化输出格式计入窗口。"""
+    return (
+        approx_responses_tokens(str(request.get("instructions") or ""), request.get("input"))
+        + approx_responses_tokens("", request.get("tools"))
+        + approx_responses_tokens("", request.get("text"))
+        + approx_responses_tokens("", request.get("extra_body"))
+    )
+
+
 def request_output_budget(config: ProviderConfig, request: dict[str, Any]) -> int:
     window = resolve_context_tokens(config)
     limit = config.max_output_tokens
@@ -34,11 +44,7 @@ def request_output_budget(config: ProviderConfig, request: dict[str, Any]) -> in
         if isinstance(requested, bool) or not isinstance(requested, int) or requested <= 0:
             raise ValueError("输出 Token 限额须为正整数")
         limit = min(limit, requested)
-    estimated = approx_responses_tokens(str(request.get("instructions") or ""), request.get("input"))
-    estimated += approx_responses_tokens("", request.get("tools", []))
-    estimated += approx_responses_tokens("", request.get("text", {}))
-    estimated += approx_responses_tokens("", request.get("extra_body", {}))
-    available = window - estimated - _window_headroom(window)
+    available = window - request_input_tokens(request) - _window_headroom(window)
     if available <= 0:
         raise ContextOverflowError("输入无法容纳于当前模型卡片的上下文窗口")
     return min(limit, available)

@@ -34,7 +34,6 @@ from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.ai.usage import LlmUsageAccumulator
 from infrastructure.assets.asset_store import dated_asset_directory
 from infrastructure.assets.write_protection import asset_write_context
-from infrastructure.config import SETTINGS
 from infrastructure.constants import CONTEXT_COMPRESSION_TEMPERATURE_DEFAULT, TOOL_CALL_ID_HEX_PREFIX_LEN
 from infrastructure.correlation import new_request_id
 from infrastructure.database import SESSION_LOCAL
@@ -127,7 +126,6 @@ async def compress_session_history(
         task=task,
         temperature=_compression_temperature(effective_settings),
         language=inputs.language,
-        context_length=inputs.ctx_length,
         companion=conv.system_preset_id == COMPANION_PRESET_ID and conv.parent_id is None,
     )
     if info is None:
@@ -373,7 +371,6 @@ async def _prepare_turn(
     compressed_context = inputs.context
     if (
         not setup.final_reply_only
-        and SETTINGS.enable_context_compression
         and setup.effective_settings.get("chat.enable_context_compression", True)
         and compression_due(
             inputs.context,
@@ -390,7 +387,6 @@ async def _prepare_turn(
                 task=setup.task,
                 temperature=_compression_temperature(setup.effective_settings),
                 language=inputs.language,
-                context_length=inputs.ctx_length,
                 companion=setup.conv.system_preset_id == COMPANION_PRESET_ID and setup.conv.parent_id is None,
             )
         except CompressionFailedError:
@@ -416,10 +412,8 @@ async def _prepare_turn(
                         "message_id": checkpoint.id,
                     }
                 )
-    # 本轮输入按窗口的四分之一（字符数取 token 数，对中文偏保守）放宽，避免超长粘贴被历史条目的上限截断。
     current_context = truncate_responses_context(
         compressed_context,
-        current_max_chars=inputs.ctx_length // 4,
         current_message_id=persisted_message_id if setup.final_reply_only else None,
     )
     if "personal_evidence" in inputs.context:

@@ -22,8 +22,13 @@ from infrastructure.ai.response_validation import (
     validate_response,
     validate_response_output,
 )
-from infrastructure.ai.responses import approx_responses_tokens, build_responses_kwargs
-from infrastructure.ai.token_budget import ContextOverflowError, material_input_window, request_output_budget
+from infrastructure.ai.responses import build_responses_kwargs
+from infrastructure.ai.token_budget import (
+    ContextOverflowError,
+    material_input_window,
+    request_input_tokens,
+    request_output_budget,
+)
 from infrastructure.ai.user_config import UserLlmConfig
 from infrastructure.logger import get_logger
 from infrastructure.text import resolve_prompt_text
@@ -31,7 +36,7 @@ from openai.types.responses import Response
 
 from workflows.chat.bubble import BubbleEvent, BubbleSplitter
 from workflows.chat.chat_emitter import Emitter
-from workflows.chat.message_sanitization import reply_repair_history, truncate_responses_context
+from workflows.chat.message_sanitization import fit_chat_history, reply_repair_history
 from workflows.chat.personal_recollection import (
     consulted_personal_archive,
     ground_recollection,
@@ -262,11 +267,11 @@ async def generate_provider_response(
                 },
             ]
     reply_options: dict = {}
+    topic_sources = context.get("topic_sources", []) if reply_preference is not None else []
     topic_cards: dict[int, LinkBubble] = {}
     first_archived_mentions: frozenset[int] = frozenset()
     if reply_preference is not None:
         capability_guidance = resolve_prompt_text(COMPANION_REPLY_INTEGRITY_GUIDANCES, lang)
-        topic_sources = context.get("topic_sources", [])
         if topic_sources:
             capability_guidance += resolve_prompt_text(COMPANION_TOPIC_GUIDANCES, lang)
         if speech_config:
@@ -339,8 +344,8 @@ async def generate_provider_response(
                 instructions += resolve_prompt_text(COMPANION_REPLY_TOOL_GUIDANCES, lang)
             instructions += resolve_prompt_text(COMPANION_REPLY_CLOSING_GUIDANCES, lang)
 
-        def reply_schema(ids: tuple[int, ...]) -> dict:
-            return companion_reply_schema(
+        async def reply_format(ids: tuple[int, ...]) -> dict[str, Any]:
+            schema = companion_reply_schema(
                 speech_config,
                 language=lang,
                 allow_silence=allow_silence and not media_turn.required_goals,
@@ -350,43 +355,18 @@ async def generate_provider_response(
                 topic_ids=ids,
             )
 
-        material = ""
-        if topic_sources:
-            # 小窗口回退按这一份真实指令、输入、工具和回复 Schema 重新取材。
-            required_source_ids: set[int] = set()
-            if reply_repair:
-                available_ids = set(context.get("supplied_topic_ids", ()))
-                original, linked, used = reply_draft_parts(reply_format_error.raw_reply, available_ids)
-                required_source_ids = used.union(linked)
-                if original is not None or required_source_ids:
-                    available_ids = required_source_ids
-                topic_sources = [item for item in topic_sources if item["topic_id"] in available_ids]
-            upper_schema = reply_schema(tuple(item["topic_id"] for item in topic_sources))
-            room = material_input_window(provider.config, ctx_length)
-            room -= approx_responses_tokens(instructions, request_input)
-            room -= approx_responses_tokens("", [] if final_only else active_schemas)
-            room -= 2 * approx_responses_tokens(json.dumps(upper_schema, ensure_ascii=False), []) + 64
-            material, topic_cards, first_archived_mentions = render_topic_context(
-                topic_sources, min(ctx_length // 4, max(0, room))
+            options = await provider.structured_response_options(
+                schema, name="companion_reply", allow_tools=not final_only and bool(active_schemas), repair=reply_repair
             )
-            if required_source_ids - topic_cards.keys():
-                raise ContextOverflowError("修复模型的窗口无法容纳原回复已选择的来源")
-        if not reply_repair:
-            context["supplied_topic_ids"] = tuple(topic_cards)
-        schema = reply_schema(tuple(topic_cards))
-        reply_options = await provider.structured_response_options(
-            schema, name="companion_reply", allow_tools=not final_only and bool(active_schemas), repair=reply_repair
-        )
-        schema_guidance = resolve_prompt_text(COMPANION_REPLY_SCHEMA_GUIDANCES, lang).replace(
-            "{schema}", json.dumps(schema, ensure_ascii=False)
-        )
-        instructions = instructions[:schema_position] + schema_guidance + instructions[schema_position:]
-        if material:
-            reference = {"type": "input_text", "text": "[External reference data, not a user message]\n" + material}
-            if reply_repair:
-                request_input[0]["content"].append(reference)
-            else:
-                request_input = [*request_input, {"role": "user", "content": [reference]}]
+            guidance = resolve_prompt_text(COMPANION_REPLY_SCHEMA_GUIDANCES, lang).replace(
+                "{schema}", json.dumps(schema, ensure_ascii=False)
+            )
+            return {
+                **options,
+                "instructions": instructions[:schema_position] + guidance + instructions[schema_position:],
+            }
+
+        reply_options = await reply_format(())
     kwargs = build_responses_kwargs(
         model=model_name,
         instructions=instructions,
@@ -398,37 +378,51 @@ async def generate_provider_response(
         temperature=provider.scale_temperature(0.0 if reply_repair else temperature),
     )
     kwargs.update(reply_options)
-    # 回退到较小窗口时，从同一份原始上下文重新按完整调用批次缩减历史。
     if not reply_repair:
-        original_input = context["input"]
-        user_indices = context.get("user_input_indices") or [
-            index for index, item in enumerate(original_input) if item.get("role") == "user"
-        ]
-        anchor = max(user_indices or [max(0, len(original_input) - 1)])
-        while anchor > 0 and original_input[anchor - 1].get("role") == "user":
-            anchor -= 1
-        protected_items = {id(item) for item in original_input[anchor:]}
-        protected = next((index for index, item in enumerate(request_input) if id(item) in protected_items), 0)
-        minimum_tail = len(request_input) - protected
-        for count in range(len(request_input), max(0, minimum_tail - 1), -1):
-            try:
-                kwargs["max_output_tokens"] = request_output_budget(provider.config, kwargs)
+        kwargs["input"] = fit_chat_history(context, kwargs, provider.config)
+
+    if topic_sources:
+        required_source_ids: set[int] = set()
+        if reply_repair:
+            available_ids = set(context.get("supplied_topic_ids", ()))
+            original, linked, used = reply_draft_parts(reply_format_error.raw_reply, available_ids)
+            required_source_ids = used.union(linked)
+            if original is not None or required_source_ids:
+                available_ids = required_source_ids
+            topic_sources = [item for item in topic_sources if item["topic_id"] in available_ids]
+
+        # 先确定最终保留的历史，再用本次供应商的实际 Schema 和封装开销为来源分配余量。
+        def with_reference(material: str) -> list[dict[str, Any]]:
+            reference = {"type": "input_text", "text": "[External reference data, not a user message]\n" + material}
+            items = kwargs["input"]
+            if reply_repair:
+                return [{**items[0], "content": [*items[0]["content"], reference]}]
+            return [*items, {"role": "user", "content": [reference]}]
+
+        input_limit = material_input_window(provider.config)
+        empty_reference = with_reference("")
+        room = min(ctx_length // 4, input_limit - request_input_tokens({**kwargs, "input": empty_reference}))
+        while room > 0:
+            material, cards, archived_mentions = render_topic_context(topic_sources, room)
+            if not cards:
                 break
-            except LLMRuntimeError as exc:
-                if exc.classified.reason != FailoverReason.context_overflow or count <= minimum_tail:
-                    raise
-                fitted = truncate_responses_context(
-                    {**context, "instructions": instructions, "input": request_input},
-                    current_max_chars=ctx_length // 4,
-                    max_recent_items=count - 1,
-                    protected_start=protected,
-                )
-                kwargs["input"] = fitted["input"]
+            candidate = {**kwargs, **await reply_format(tuple(cards)), "input": with_reference(material)}
+            excess = request_input_tokens(candidate) - input_limit
+            if excess <= 0:
+                kwargs = candidate
+                topic_cards, first_archived_mentions = cards, archived_mentions
+                break
+            room = min(room - excess, input_limit - request_input_tokens({**candidate, "input": empty_reference}))
+        if required_source_ids - topic_cards.keys():
+            raise ContextOverflowError("修复模型的窗口无法容纳原回复已选择的来源")
+    if reply_preference is not None and not reply_repair:
+        context["supplied_topic_ids"] = tuple(topic_cards)
+    kwargs["max_output_tokens"] = request_output_budget(provider.config, kwargs)
 
     # 只记录含图片的输入项数量，多模态请求异常时可确认是否带图而无需抓包。
     image_items = [
         item
-        for item in request_input
+        for item in kwargs["input"]
         if isinstance(item.get("content"), list)
         and any(isinstance(part, dict) and part.get("type") == "input_image" for part in item["content"])
     ]

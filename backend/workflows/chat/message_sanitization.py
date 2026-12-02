@@ -1,8 +1,16 @@
 import json
 from typing import Any
 
+from infrastructure.ai.providers.base import ProviderConfig
+from infrastructure.ai.responses import approx_responses_tokens
+from infrastructure.ai.token_budget import (
+    ContextOverflowError,
+    material_input_window,
+    request_input_tokens,
+    request_output_budget,
+)
 from infrastructure.logger import get_logger
-from infrastructure.text import is_time_context_text
+from infrastructure.text import approx_text_tokens, is_time_context_text
 
 logger = get_logger(__name__)
 
@@ -181,24 +189,32 @@ def _is_user_anchor(item: dict[str, Any]) -> bool:
     return True
 
 
-def _trailing_user_start(items: list[dict[str, Any]]) -> int:
-    """末尾连续用户消息（本轮用户输入与运行时资料）的起点；它们是本轮任务，不适用历史条目的字符上限。"""
-    start = len(items)
-    while start > 0 and items[start - 1].get("role") == "user":
+def _user_run_start(items: list[dict[str, Any]], start: int, checkpoints: set[int]) -> int:
+    while start > 0 and items[start - 1].get("role") == "user" and start - 1 not in checkpoints:
         start -= 1
     return start
 
 
 def truncate_responses_context(
     context: dict[str, Any],
-    current_max_chars: int = 0,
+    *,
     current_message_id: int | None = None,
     max_recent_items: int | None = None,
     protected_start: int | None = None,
 ) -> dict[str, Any]:
-    """deterministic Responses input-window fallback; instructions are never dropped。``current_max_chars`` 是本轮用户输入的字符上限（不低于历史条目上限），由调用方按上下文窗口给出。"""
+    """按完整工具批次选取历史。检查点和本轮输入留到实际模型请求中按窗口取舍。"""
     items = context["input"]
-    keep_start = max(0, len(items) - (_MAX_RECENT_ITEMS if max_recent_items is None else max_recent_items))
+    checkpoint_indices = set(context.get("checkpoint_indices", ()))
+    if protected_start is None:
+        # 手动重试的工具结果可排在原请求之后，按持久化来源保护发起请求的连续用户输入。
+        user_start = len(items)
+        if current_message_id is not None:
+            user_start = next(
+                (i for i, mid in enumerate(context["source_message_ids"]) if mid == current_message_id), user_start
+            )
+        protected_start = _user_run_start(items, user_start, checkpoint_indices)
+    count = _MAX_RECENT_ITEMS if max_recent_items is None else max_recent_items
+    keep_start = min(protected_start, max(0, len(items) - count))
     call_positions = {
         item["call_id"]: index
         for index, item in enumerate(items)
@@ -212,29 +228,17 @@ def truncate_responses_context(
         if item.get("type") == "function_call_output":
             keep_start = min(keep_start, call_positions.get(item.get("call_id"), index))
 
-    tail = items[keep_start:]
-    kept_indices: list[int | None] = list(range(keep_start, len(items)))
-    checkpoint_indices = set(context.get("checkpoint_indices", ()))
-    current_start = _trailing_user_start(items)
-    # 手动重试时工具结果排在原请求之后，按持久化来源保留原请求的长度预算和附件。
-    current_indices = {
-        index
-        for index, source_id in enumerate(context.get("source_message_ids", []))
-        if current_message_id is not None and source_id == current_message_id
-    }
-    if protected_start is not None:
-        current_indices.update(range(protected_start, len(items)))
-    current_chars = max(current_max_chars, _MAX_CHARS_PER_ITEM)
-    kept = [
-        _normalize_older_response_item(
-            item,
-            replace_images=index < len(tail) - _MEDIA_RECENT_ITEMS and keep_start + index not in current_indices,
-            max_chars=current_chars
-            if keep_start + index >= current_start or keep_start + index in current_indices
-            else _MAX_CHARS_PER_ITEM,
+    def retained_item(index: int) -> dict[str, Any]:
+        if index in checkpoint_indices or index >= protected_start:
+            return items[index]
+        return _normalize_older_response_item(
+            items[index],
+            replace_images=index < max(keep_start, len(items) - _MEDIA_RECENT_ITEMS),
+            max_chars=_MAX_CHARS_PER_ITEM,
         )
-        for index, item in enumerate(tail)
-    ]
+
+    kept_indices: list[int | None] = list(range(keep_start, len(items)))
+    kept = [retained_item(i) for i in range(keep_start, len(items))]
     if keep_start > 0:
         anchor_index = next(
             (
@@ -244,33 +248,29 @@ def truncate_responses_context(
             ),
             None,
         )
-        if max_recent_items is not None and any(_is_user_anchor(item) for item in tail):
+        if max_recent_items is not None and any(_is_user_anchor(item) for item in items[keep_start:]):
             anchor_index = None
         retained_indices = sorted(index for index in checkpoint_indices if index < keep_start)
         if anchor_index is not None:
             retained_indices.append(anchor_index)
             retained_indices.sort()
+        prefix = [retained_item(i) for i in retained_indices]
+        kept_indices = [*retained_indices, *kept_indices]
         removed = keep_start - len(retained_indices)
-        marker = {
-            "role": "user",
-            "content": [
+        if removed:
+            prefix.append(
                 {
-                    "type": "input_text",
-                    "text": f"[... {removed} early conversation items removed for context window management ...]",
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": f"[... {removed} early conversation items removed for context window management ...]",
+                        }
+                    ],
                 }
-            ],
-        }
-        prefix = [
-            _normalize_older_response_item(
-                items[index],
-                replace_images=index not in current_indices,
-                max_chars=current_chars if index in current_indices else _MAX_CHARS_PER_ITEM,
             )
-            for index in retained_indices
-        ]
-        prefix.append(marker)
+            kept_indices.insert(len(retained_indices), None)
         kept = prefix + kept
-        kept_indices = [*retained_indices, None, *kept_indices]
     user_indices = set(context.get("user_input_indices", ()))
     return {
         "instructions": context["instructions"],
@@ -278,3 +278,100 @@ def truncate_responses_context(
         "user_input_indices": [index for index, original in enumerate(kept_indices) if original in user_indices],
         "checkpoint_indices": [index for index, original in enumerate(kept_indices) if original in checkpoint_indices],
     }
+
+
+def _fit_input_text(
+    request: dict[str, Any], config: ProviderConfig, indices: set[int], room: int, *, summary: bool
+) -> list[dict[str, Any]]:
+    """在请求副本中裁剪正文，保留工具配对、媒体和本轮长文本末尾的修正。"""
+    items = request["input"]
+
+    def shorten(text: str, limit: int) -> str:
+        if len(text) <= limit:
+            return text
+        label = "Conversation summary truncated" if summary else "Truncated"
+        marker = f"[... {label} from {len(text)} chars to fit the context window ...]"
+        head = limit if summary else (limit + 1) // 2
+        tail = limit - head
+        parts = (text[:head], marker, text[len(text) - tail :])
+        clipped = "\n\n".join(part for part in parts if part)
+        return clipped if approx_text_tokens(clipped) < approx_text_tokens(text) else text
+
+    def candidate(limit: int) -> list[dict[str, Any]]:
+        fitted = list(items)
+        for index in indices:
+            item = items[index]
+            key = "output" if item.get("type") == "function_call_output" else "content"
+            content = item.get(key)
+            if isinstance(content, str):
+                fitted[index] = {**item, key: shorten(content, limit)}
+            elif isinstance(content, list):
+                fitted[index] = {
+                    **item,
+                    key: [
+                        {**part, "text": shorten(part["text"], limit)}
+                        if isinstance(part, dict)
+                        and part.get("type") in {"input_text", "output_text"}
+                        and isinstance(part.get("text"), str)
+                        else part
+                        for part in content
+                    ],
+                }
+        return fitted
+
+    best = candidate(0)
+    minimum = approx_responses_tokens("", best)
+    if not summary:
+        # 必需输入已经超窗。扣除指令、媒体和工具等固定开销，在剩余空间中兼顾本轮正文和回复。
+        available = request_output_budget(config, {**request, "input": best})
+        room = max(room, minimum + 2 * available // 3)
+    if minimum >= room:
+        return best
+    low, high = 0, 4 * room
+    while low < high:
+        middle = (low + high + 1) // 2
+        trial = candidate(middle)
+        if approx_responses_tokens("", trial) <= room:
+            best, low = trial, middle
+        else:
+            high = middle - 1
+    return best
+
+
+def fit_chat_history(context: dict[str, Any], request: dict[str, Any], config: ProviderConfig) -> list[dict[str, Any]]:
+    """优先留出回复空间，依次缩减较早历史和检查点。必需输入单独超窗时才裁剪本轮正文。"""
+    items = request["input"]
+    room = material_input_window(config) - request_input_tokens({**request, "input": []})
+    if not items or approx_responses_tokens("", items) <= room:
+        return items
+
+    original = context["input"]
+    checkpoints = set(context.get("checkpoint_indices", ()))
+    users = context.get("user_input_indices") or [
+        i for i, item in enumerate(original) if item.get("role") == "user" and i not in checkpoints
+    ]
+    anchor = _user_run_start(original, max(users, default=max(0, len(original) - 1)), checkpoints)
+    protected_items = {id(item) for item in original[anchor:]}
+    protected = next((i for i, item in enumerate(items) if id(item) in protected_items), 0)
+    checkpoint_items = {id(original[i]) for i in checkpoints}
+    checkpoint_indices = [i for i, item in enumerate(items) if id(item) in checkpoint_items]
+    # 终端重试可移除推理帧、改写工具项，检查点位置按此次请求重新映射。
+    source = {"instructions": request["instructions"], "input": items, "checkpoint_indices": checkpoint_indices}
+    fitted = source
+    for drop_count in range(1, protected + 1):
+        fitted = truncate_responses_context(source, max_recent_items=len(items) - drop_count, protected_start=protected)
+        if approx_responses_tokens("", fitted["input"]) <= room:
+            return fitted["input"]
+
+    kept = fitted["input"]
+    if fitted["checkpoint_indices"]:
+        kept = _fit_input_text(
+            {**request, "input": kept}, config, set(fitted["checkpoint_indices"]), room, summary=True
+        )
+    try:
+        request_output_budget(config, {**request, "input": kept})
+    except ContextOverflowError:
+        required = {id(item) for item in items[protected:]}
+        editable = {i for i, item in enumerate(kept) if id(item) in required}
+        kept = _fit_input_text({**request, "input": kept}, config, editable, room, summary=False)
+    return kept

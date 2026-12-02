@@ -1689,17 +1689,6 @@ const SETTINGS_SECTIONS = [
         ],
     },
     {
-        title: '对话编排与上下文压缩', hint: '长会话摘要压缩与异步等待参数',
-        blocks: [
-            ['field', bool('enable_context_compression', '启用长会话自动上下文压缩摘要')],
-            ['grid', [
-                num('context_compression_threshold', '压缩触发阈值 (占上下文比例)', 0.05, { min: 0.3, max: 1 }),
-                num('context_summary_target_tokens', '摘要压缩目标 Token 数', 100, { min: 100 }),
-                num('ipc_future_timeout_seconds', 'IPC 异步调用等待超时 (秒)', 10, { min: 10 }),
-            ], true],
-        ],
-    },
-    {
         title: '陪伴交互与主动行为', hint: '桌面互动节流、主动回合与动作制作开关',
         blocks: [
             ['sub', '互动节流与成本冷却'],
@@ -1775,13 +1764,14 @@ const SETTINGS_SECTIONS = [
         ],
     },
     {
-        title: '远程与系统运行时', hint: '公网地址与日志调优',
+        title: '远程与系统运行时', hint: '公网地址、本机工具等待与日志调优',
         blocks: [
             ['sub', '运行时与日志调优'],
             ['grid', [
                 text('public_base_url', '公网访问基础地址 (public_base_url)', 'https://example.com'),
                 num('temp_file_ttl_hours', '临时媒体文件存活时长 (小时)', 1, { min: 1 }),
                 num('access_token_expire_minutes', '登录令牌有效期 (用户与管理端，分钟)', 1, { min: 1, max: 5256000 }),
+                num('ipc_future_timeout_seconds', '本机工具 IPC 等待超时 (秒)', 10, { min: 10 }),
                 sel('log_level', '日志输出级别', ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'].map(v => [v, v])),
                 sel('log_format', '日志格式', [['json', 'json'], ['text', 'text']]),
             ]],

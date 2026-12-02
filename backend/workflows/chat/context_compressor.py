@@ -9,15 +9,15 @@ from infrastructure.ai.decision import (
     decision_enabled,
     decision_input_fits,
 )
+from infrastructure.ai.error_classifier import classify_api_error
 from infrastructure.ai.llm_fallback import execute_with_fallback
 from infrastructure.ai.llm_retry import call_with_retry
 from infrastructure.ai.providers.base import ChatProvider, ProviderConfig
-from infrastructure.ai.providers.registry import resolve_context_tokens
+from infrastructure.ai.response_validation import validate_response
 from infrastructure.ai.responses import approx_responses_tokens, build_responses_kwargs
 from infrastructure.ai.tasks import AiTaskKey
+from infrastructure.ai.token_budget import ContextOverflowError, material_input_window
 from infrastructure.ai.user_config import load_user_llm_config
-from infrastructure.config import SETTINGS
-from infrastructure.constants import CONTEXT_SUMMARY_HEADROOM_FACTOR
 from infrastructure.logger import get_logger
 from infrastructure.text import resolve_prompt_text
 
@@ -135,9 +135,7 @@ def _pick_compressible_block(
     return rest[:keep_start], rest[keep_start:]
 
 
-def _summary_input(
-    block: list[dict[str, Any]], target_tokens: int, included_indices: set[int] | None
-) -> list[dict[str, Any]]:
+def _summary_input(block: list[dict[str, Any]], included_indices: set[int] | None) -> list[dict[str, Any]]:
     if included_indices is not None:
         block = [item for index, item in enumerate(block) if index in included_indices]
     return [
@@ -147,7 +145,7 @@ def _summary_input(
                 {
                     "type": "input_text",
                     "text": json.dumps(
-                        {"target_tokens": target_tokens, "conversation_items": _summary_items(block)},
+                        {"conversation_items": _summary_items(block)},
                         ensure_ascii=False,
                         default=str,
                     ),
@@ -161,8 +159,8 @@ def _fit_summary_block(
     block: list[dict[str, Any]],
     source_ids: list[int | None],
     *,
+    first_new_index: int,
     input_budget: int,
-    target_tokens: int,
     instructions: str,
     included_indices: set[int] | None,
 ) -> list[dict[str, Any]]:
@@ -176,21 +174,20 @@ def _fit_summary_block(
         elif item.get("type") == "function_call_output":
             pending_calls.discard(call_id)
         end = index + 1
-        if not pending_calls and (end == len(block) or source_ids[index] != source_ids[end]):
+        if end > first_new_index and not pending_calls and (end == len(block) or source_ids[index] != source_ids[end]):
             boundaries.append(end)
+    if not boundaries:
+        raise ContextOverflowError("摘要请求没有可覆盖的完整历史批次")
     lo, hi = 0, len(boundaries)
     while lo < hi:
         mid = (lo + hi) // 2
-        tokens = approx_responses_tokens(
-            instructions, _summary_input(block[: boundaries[mid]], target_tokens, included_indices)
-        )
+        tokens = approx_responses_tokens(instructions, _summary_input(block[: boundaries[mid]], included_indices))
         if tokens <= input_budget:
             lo = mid + 1
         else:
             hi = mid
-    if lo == 0:
-        raise CompressionFailedError("first complete message exceeds summary input budget")
-    return block[: boundaries[lo - 1]]
+    # 首个能推进覆盖边界的完整批次可使用预留空间。调用层按实际请求核算可用输出，超窗时尝试下一模型。
+    return block[: boundaries[max(0, lo - 1)]]
 
 
 async def _summarize_block(
@@ -199,26 +196,23 @@ async def _summarize_block(
     client: Any,
     model: str,
     config: ProviderConfig,
-    target_tokens: int,
-    output_budget: int,
     temperature: float,
     instructions: str,
     included_indices: set[int] | None,
-) -> tuple[str, bool, int, int]:
+) -> tuple[str, int, int]:
     """通过 Responses API 对输入项生成摘要；响应未完成时保留原上下文。"""
     request = build_responses_kwargs(
         model=model,
         instructions=instructions,
-        input_items=_summary_input(block, target_tokens, included_indices),
+        input_items=_summary_input(block, included_indices),
         temperature=temperature,
-        max_output_tokens=output_budget,
     )
     response = await call_with_retry(client, config=config, **request)
-    completed = response.status == "completed"
+    validate_response(response)
     usage = getattr(response, "usage", None)
     prompt_tokens = getattr(usage, "input_tokens", 0) if usage else 0
     completion_tokens = getattr(usage, "output_tokens", 0) if usage else 0
-    return response.output_text.strip(), completed, prompt_tokens, completion_tokens
+    return response.output_text.strip(), prompt_tokens, completion_tokens
 
 
 def compression_due(
@@ -240,7 +234,6 @@ async def compress_history(
     task: AiTaskKey,
     temperature: float,
     language: str,
-    context_length: int,
     companion: bool = False,
 ) -> tuple[dict[str, Any], CompressionInfo | None]:
     """摘要沿所属任务的调用链回退；每家都从原历史计算完整批次的覆盖边界。"""
@@ -254,13 +247,16 @@ async def compress_history(
             config=provider.config,
             temperature=provider.scale_temperature(temperature),
             language=language,
-            context_length=min(context_length, resolve_context_tokens(provider.config)),
             companion=companion,
         )
 
     try:
         return await execute_with_fallback(config.chain, ChatProvider, summarize, user_id=user_id)
     except Exception as exc:
+        logger.warning(
+            "Context compression failed",
+            extra={"reason": classify_api_error(exc).reason.value, "error_type": type(exc).__name__},
+        )
         raise CompressionFailedError("summary call failed") from exc
 
 
@@ -272,44 +268,37 @@ async def _compress_history_with_provider(
     config: ProviderConfig,
     temperature: float,
     language: str,
-    context_length: int,
     companion: bool = False,
 ) -> tuple[dict[str, Any], CompressionInfo | None]:
-    """压缩可总结的历史前缀；成功返回压缩后的 Responses 上下文，无可压缩内容返回原上下文；摘要调用失败、未完成或为空时抛 CompressionFailedError，历史不变。"""
+    """按当前模型窗口选择历史前缀。仅完整、通过校验的摘要可以覆盖原消息。"""
     source_ids: list[int | None] = context["source_message_ids"]
     block, keep = _pick_compressible_block(context["input"], source_message_ids=source_ids)
-    if not block:
-        return context, None
+    checkpoint_indices = set(context.get("checkpoint_indices", ()))
+    checkpoint_ids = {source_ids[index] for index in checkpoint_indices}
     dialogue_ids = set(context["dialogue_message_ids"])
-    included_indices = (
-        {
-            index
-            for index, source_id in enumerate(source_ids[: len(block)])
-            if source_id in dialogue_ids or index in context.get("checkpoint_indices", ())
-        }
-        if companion
-        else None
-    )
-    if included_indices is not None:
-        if not included_indices:
-            return context, None
-        included_indices.update(context.get("time_context_indices", ()))
+    time_context_indices = set(context.get("time_context_indices", ()))
+    included_indices: set[int] | None = None
+    if companion:
+        dialogue_indices = {
+            index for index, source_id in enumerate(source_ids[: len(block)]) if source_id in dialogue_ids
+        }.difference(checkpoint_indices, time_context_indices)
+        first_new_index = min(dialogue_indices, default=len(block))
+        included_indices = dialogue_indices | checkpoint_indices | time_context_indices
+    else:
+        first_new_index = next(
+            (index for index, source_id in enumerate(source_ids[: len(block)]) if source_id not in checkpoint_ids),
+            len(block),
+        )
+    if first_new_index == len(block):
+        return context, None
     instructions = resolve_prompt_text(
         COMPANION_CONTEXT_SUMMARY_PROMPTS if companion else CONTEXT_SUMMARY_PROMPTS, language
     )
-    # 小窗口按比例缩小摘要与输出预留，安全余量最多占四分之一，保留完整原消息的输入空间。
-    target = min(SETTINGS.context_summary_target_tokens, max(1, context_length // 4))
-    output_budget = min(
-        config.max_output_tokens or 0, target * CONTEXT_SUMMARY_HEADROOM_FACTOR, max(1, context_length // 2)
-    )
-    input_budget = context_length - output_budget - min(max(1024, context_length // 20), context_length // 4)
-    if input_budget <= 0:
-        raise CompressionFailedError("context window cannot fit summary input and output")
     bounded = _fit_summary_block(
         block,
         source_ids,
-        input_budget=input_budget,
-        target_tokens=target,
+        first_new_index=first_new_index,
+        input_budget=material_input_window(config),
         instructions=instructions,
         included_indices=included_indices,
     )
@@ -321,34 +310,21 @@ async def _compress_history_with_provider(
         index < len(block) and (included_indices is None or index in included_indices) for index in call_indices
     )
 
-    try:
-        summary, completed, prompt_tokens, completion_tokens = await _summarize_block(
-            block,
-            client=client,
-            model=model,
-            config=config,
-            target_tokens=target,
-            output_budget=output_budget,
-            temperature=temperature,
-            instructions=instructions,
-            included_indices=included_indices,
-        )
-    except Exception as exc:
-        logger.warning("context_compressor: summary call failed, leaving history unchanged", exc_info=True)
-        raise CompressionFailedError("summary call failed") from exc
-
-    if not completed:
-        logger.warning(
-            "context_compressor: summary response did not complete, leaving history unchanged",
-            extra={"input_item_count": len(block)},
-        )
-        raise CompressionFailedError("summary response did not complete")
+    summary, prompt_tokens, completion_tokens = await _summarize_block(
+        block,
+        client=client,
+        model=model,
+        config=config,
+        temperature=temperature,
+        instructions=instructions,
+        included_indices=included_indices,
+    )
 
     if not summary:
         logger.warning("context_compressor: LLM returned empty summary; leaving history unchanged")
         raise CompressionFailedError("summary response was empty")
     review_indices = (set(range(len(block))) if included_indices is None else included_indices).difference(
-        context.get("checkpoint_indices", ()), context.get("time_context_indices", ())
+        checkpoint_indices, time_context_indices
     )
     if await _summary_conflicts(block, review_indices, summary):
         logger.warning("Context summary conflicts with source evidence")

@@ -33,8 +33,13 @@ from infrastructure.ai.providers.registry import resolve_context_tokens
 from infrastructure.ai.responses import approx_responses_tokens, message_to_response_items
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.ai.user_config import UserLlmConfig
-from infrastructure.config import SETTINGS
-from infrastructure.constants import DEFAULT_LANGUAGE, SESSION_TO_GLOBAL_KEY_ALIASES, TEMPERATURE_MAX, TEMPERATURE_MIN
+from infrastructure.constants import (
+    CONTEXT_COMPRESSION_THRESHOLD_DEFAULT,
+    DEFAULT_LANGUAGE,
+    SESSION_TO_GLOBAL_KEY_ALIASES,
+    TEMPERATURE_MAX,
+    TEMPERATURE_MIN,
+)
 from infrastructure.search import QueryEmbedding
 from infrastructure.text import (
     format_day_marker,
@@ -100,11 +105,11 @@ def resolve_inference_settings(settings: dict[str, Any]) -> InferenceSettings:
     reasoning = settings.get("agent.reasoning_effort")
     reasoning = _parse_reasoning_effort(reasoning) if isinstance(reasoning, str) else None
     threshold = parse_temperature(
-        settings.get("chat.context_compression_threshold"), SETTINGS.context_compression_threshold
+        settings.get("chat.context_compression_threshold"), CONTEXT_COMPRESSION_THRESHOLD_DEFAULT
     )
     return InferenceSettings(
         temperature=parse_temperature(settings.get("agent.temperature"), DEFAULT_CONFIG["agent"]["temperature"]),
-        context_compression_threshold=threshold if threshold >= 0.3 else SETTINGS.context_compression_threshold,
+        context_compression_threshold=threshold if threshold >= 0.3 else CONTEXT_COMPRESSION_THRESHOLD_DEFAULT,
         reasoning_effort=reasoning or DEFAULT_CONFIG["agent"]["reasoning_effort"],
     )
 
