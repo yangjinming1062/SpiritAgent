@@ -27,9 +27,7 @@
   opacity: 0.45;
 }
 .bottomBar {
-  --desktop-right-rail-width: calc(
-    var(--desktop-icon-size) + var(--desktop-item-gap) + var(--desktop-navigation-width)
-  );
+  --desktop-right-rail-width: var(--desktop-navigation-width);
   --desktop-wing-width: max(var(--desktop-dock-width), var(--desktop-right-rail-width));
   --desktop-bar-width: min(
     calc(2 * var(--desktop-wing-width) + var(--desktop-avatar-size) + 4 * var(--desktop-bar-padding)),
@@ -92,8 +90,82 @@
   height: var(--desktop-avatar-size);
   pointer-events: auto;
 }
+.orbitFan {
+  position: absolute;
+  bottom: calc(50% + var(--orbit-item) / 2);
+  left: 50%;
+  z-index: 0;
+  width: var(--orbit-width);
+  height: calc(var(--orbit-height) - var(--orbit-item) / 2);
+  transform: translateX(-50%);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    opacity 120ms ease,
+    visibility 0s linear 120ms;
+}
+.orbitFan[data-open='true'] {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition:
+    opacity 140ms ease,
+    visibility 0s;
+}
+.orbitNav {
+  position: absolute;
+  inset: 0;
+}
+.orbitItem {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--orbit-item);
+  height: var(--orbit-item);
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--ui-text-strong);
+  opacity: 0;
+  transform: translate(-50%, 50%) scale(0.84);
+  pointer-events: none;
+  transition:
+    opacity 100ms ease,
+    transform 140ms cubic-bezier(0.2, 0.75, 0.25, 1);
+}
+.orbitFan[data-open='true'] .orbitItem {
+  opacity: 1;
+  transform: translate(-50%, 50%) scale(1);
+  pointer-events: auto;
+}
+.orbitItem:hover .dockGlyph,
+.orbitItem:focus-visible .dockGlyph {
+  background: var(--ui-accent-soft);
+}
+.orbitItem:active .dockGlyph {
+  opacity: 0.72;
+}
+.orbitItem:focus-visible {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 2px;
+}
+.orbitItem[data-current='true'] .dockGlyph {
+  background: var(--ui-accent-soft);
+}
+.orbitItem[data-current='true'] .runningDot {
+  width: 12px;
+  background: var(--ui-accent);
+}
+.orbitItem[data-minimized='true'] .runningDot {
+  background: var(--ui-app-bg);
+  box-shadow: inset 0 0 0 1px var(--ui-text-muted);
+}
 .avatarCircle {
   position: relative;
+  z-index: 1;
   display: grid;
   place-items: center;
   width: var(--desktop-avatar-size);
@@ -387,7 +459,6 @@
   flex: 0 0 var(--desktop-icon-size);
 }
 .appIcon,
-.internalDockItem,
 .allAppsButton {
   width: var(--desktop-icon-size);
   height: var(--desktop-bar-height);
@@ -427,7 +498,6 @@
   opacity: 0.55;
 }
 .appIcon:active .dockGlyph,
-.internalDockItem:active .dockGlyph,
 .allAppsButton:active .dockGlyph {
   opacity: 0.72;
 }
@@ -436,9 +506,6 @@
   align-items: center;
   min-width: 0;
   gap: var(--desktop-item-gap);
-}
-.chatSlot {
-  flex: 0 0 auto;
 }
 .productWing {
   display: flex;
@@ -506,12 +573,6 @@
   align-self: end;
   margin-inline-start: auto;
 }
-.productNav {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: center;
-  gap: var(--desktop-item-gap);
-}
 .productTooltip {
   position: fixed;
   z-index: 80;
@@ -547,23 +608,13 @@
   left: 50%;
   transform: translateX(-50%);
 }
-.internalDockItem[data-current='true'] .runningDot {
-  width: 12px;
-  background: var(--ui-accent);
-}
-.internalDockItem[data-minimized='true'] .runningDot {
-  background: var(--ui-app-bg);
-  box-shadow: inset 0 0 0 1px var(--ui-text-muted);
-}
 .allAppsButton {
   color: var(--ui-accent);
 }
-.allAppsButton[aria-expanded='true'] .dockGlyph,
-.internalDockItem[data-current='true'] .dockGlyph {
+.allAppsButton[aria-expanded='true'] .dockGlyph {
   background: var(--ui-accent-soft);
 }
 .appIcon:focus-visible,
-.internalDockItem:focus-visible,
 .allAppsButton:focus-visible {
   outline: 2px solid var(--ui-accent);
   outline-offset: -3px;
@@ -572,13 +623,6 @@
 .dockPicker button:focus-visible {
   outline: 2px solid var(--ui-accent);
   outline-offset: 2px;
-}
-.dockDivider {
-  height: 20px;
-  width: 1px;
-  margin: 5px 3px;
-  background: var(--ui-line-standard);
-  flex-shrink: 0;
 }
 .dockMenu {
   position: fixed;

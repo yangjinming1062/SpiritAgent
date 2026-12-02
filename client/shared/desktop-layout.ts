@@ -22,7 +22,7 @@ export function getDesktopRailLayout(viewportWidth: number) {
   const barPadding = compact ? 4 : narrow ? 8 : 12
   const iconSize = narrow ? 40 : 48
   const itemGap = narrow ? 4 : 8
-  // 头像两侧等宽，每侧至少放下两个按钮。右翼的第一个按钮留给聊天。
+  // 头像两侧等宽，每侧至少放下两个按钮；右翼承载未固定的运行程序与托盘。
   const minimumWidth = DESKTOP_LAYOUT.avatarSize + 4 * barPadding + 2 * (2 * iconSize + itemGap)
   const width = Math.max(0, viewportWidth - 2 * (controlEdge + controlSize + controlGap))
 

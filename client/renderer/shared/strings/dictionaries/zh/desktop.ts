@@ -41,6 +41,8 @@ export const desktop = {
       '在系统设置 → 隐私与安全性 → 辅助功能中允许唤生，即可查看运行窗口、关闭窗口和跨屏移动。固定程序与应用目录仍可正常启动。',
     accessibilityGranted: '已允许查看和管理运行窗口。',
     allApps: '所有程序',
+    builtinEntries: '内置入口',
+    avatarHint: '悬停展开内置入口，点击打开伙伴会话',
     appLaunchFailed: '程序启动失败，请重试',
     repairApp: '重新选择程序',
     moveLeft: '向左移动',

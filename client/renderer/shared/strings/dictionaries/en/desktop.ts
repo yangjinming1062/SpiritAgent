@@ -42,6 +42,8 @@ export const desktop: Pick<Dictionary, 'desktopShell'> = {
       'Allow SpiritAgent in System Settings → Privacy & Security → Accessibility to view, close, and move running windows between displays. Pinned apps and the app catalog can still launch apps.',
     accessibilityGranted: 'Viewing and managing running windows is allowed.',
     allApps: 'All apps',
+    builtinEntries: 'Built-in entries',
+    avatarHint: 'Hover for built-in entries; click to open the companion chat',
     appLaunchFailed: 'Could not start app. Try again.',
     repairApp: 'Choose app again',
     moveLeft: 'Move left',

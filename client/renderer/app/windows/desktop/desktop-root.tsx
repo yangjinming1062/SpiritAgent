@@ -23,7 +23,7 @@ import {
 import { ConversationPage } from '@/features/conversation/conversation-page'
 import { $creationAttention } from '@/features/creation'
 import { $diaryHasUnread } from '@/features/life/diary'
-import { isPointInteractive, useInteractiveRegion } from '@/shared/lib/interactive-regions'
+import { isPointInteractive } from '@/shared/lib/interactive-regions'
 import { desktopPlatform, shellApi } from '@/shared/platform/desktop'
 import { $auth } from '@/shared/store/auth'
 import { $desktopChatActive } from '@/shared/store/chat-visibility'
@@ -36,12 +36,10 @@ import { useStrings } from '@/shared/strings'
 import { DESKTOP_LAYOUT, getDesktopRailLayout } from '@client-shared/desktop-layout'
 import type { AppPage } from '@ipc/contracts'
 
-import { DesktopAvatarSignal } from './desktop-avatar-signal'
+import { DesktopAvatarOrbit } from './desktop-avatar-orbit'
 import { DesktopBottomBar } from './desktop-bottom-bar'
-import { DesktopCompanionBubble } from './desktop-companion-bubble'
 import { DesktopControls } from './desktop-controls'
 import { useDesktopLayout } from './desktop-layout'
-import { DesktopProductNav } from './desktop-product-nav'
 import { useDesktopVisualWallpaper, useDesktopWallpaperStatus } from './desktop-visual-wallpaper'
 import { DesktopWindow } from './desktop-window'
 import styles from './desktop.module.css'
@@ -92,7 +90,7 @@ export function DesktopRoot(): React.JSX.Element {
   const wallpaper = useDesktopWallpaperStatus()
 
   const [mainChatFocused, setMainChatFocused] = useState(false)
-  const [overlay, setOverlay] = useState<'controls' | 'dock' | 'product' | null>(null)
+  const [overlay, setOverlay] = useState<'controls' | 'dock' | null>(null)
 
   const [area, setArea] = useState<{ width: number; height: number; left: number; top: number }>({
     width: 1000,
@@ -104,8 +102,6 @@ export function DesktopRoot(): React.JSX.Element {
   const handledNavigationRevision = useRef(0)
   const workspaceRef = useRef<HTMLDivElement>(null)
   const rootRef = useRef<HTMLDivElement>(null)
-  const avatarRegionRef = useRef<HTMLDivElement>(null)
-  useInteractiveRegion('desktop-avatar', avatarRegionRef)
   const { layout, activate, enterCall, exitCall, updateWindow, close } = useDesktopLayout()
 
   // 通话把聊天内窗临时改成竖版；切页或通话结束时恢复，竖向尺寸不带给其他页面。
@@ -152,16 +148,6 @@ export function DesktopRoot(): React.JSX.Element {
     }
   }, [])
   const activeWindow = layout.windows.findLast(item => !item.minimized)?.id
-  const chatWindow = layout.windows.find(item => item.id === 'chat')
-
-  const chatLabel = [
-    companionUnread ? t.openUnread : t.chat,
-    chatWindow && t.running,
-    chatWindow?.minimized && t.minimizedWindow
-  ]
-    .filter(Boolean)
-    .join(' · ')
-
   // 内置窗口的活动承载以当前页面为准，最小化时不激活隐藏内容。
   const panelsEnabled = foreground && uiStateReady && auth.kind === 'authenticated' && overlay === null
 
@@ -170,10 +156,6 @@ export function DesktopRoot(): React.JSX.Element {
 
   const dockOpenChange = useCallback((open: boolean): void => {
     setOverlay(current => (open ? 'dock' : current === 'dock' ? null : current))
-  }, [])
-
-  const productOpenChange = useCallback((open: boolean): void => {
-    setOverlay(current => (open ? 'product' : current === 'product' ? null : current))
   }, [])
 
   const controlsOpenChange = useCallback((open: boolean): void => {
@@ -356,17 +338,6 @@ export function DesktopRoot(): React.JSX.Element {
     )
   }
 
-  const avatarContent = (
-    <>
-      <DesktopAvatarSignal unread={companionUnread} />
-      {portrait ? (
-        <img alt="" className={styles.avatarPortrait} src={portrait} />
-      ) : (
-        <span className={styles.avatarPortrait}>{strings.brand.name.slice(0, 1)}</span>
-      )}
-    </>
-  )
-
   return (
     <div
       className={styles.desktop}
@@ -426,60 +397,25 @@ export function DesktopRoot(): React.JSX.Element {
       </main>
       <DesktopBottomBar
         avatar={
-          <div className={styles.avatarMenu} ref={avatarRegionRef}>
-            {companionUnread ? (
-              <button
-                aria-label={t.openUnread}
-                className={`${styles.avatarCircle} ${styles.avatarButton}`}
-                data-unread="true"
-                onClick={openCompanionChat}
-                title={t.openUnread}
-                type="button"
-              >
-                {avatarContent}
-              </button>
-            ) : (
-              <div aria-hidden="true" className={styles.avatarCircle} data-unread="false">
-                {avatarContent}
-              </div>
-            )}
-            <DesktopCompanionBubble onOpen={openCompanionChat} visible={desktopVisible && overlay === null} />
-          </div>
-        }
-        chat={
-          <button
-            aria-current={activeWindow === 'chat' ? 'page' : undefined}
-            aria-label={chatLabel}
-            className={styles.internalDockItem}
-            data-current={activeWindow === 'chat'}
-            data-dock-motion
-            data-minimized={chatWindow?.minimized ?? false}
-            onClick={openCompanionChat}
-            title={chatLabel}
-            type="button"
-          >
-            <span aria-hidden="true" className={styles.dockGlyph} data-dock-glyph>
-              <img alt="" draggable={false} src={`${import.meta.env.BASE_URL}desktop/chat.svg`} />
-              {companionUnread && <span className={styles.productUnread} />}
-            </span>
-            {chatWindow && <i aria-hidden="true" className={styles.runningDot} />}
-          </button>
-        }
-        dockOverlayActive={overlay === 'dock'}
-        menuEnabled={desktopVisible}
-        navigation={
-          <DesktopProductNav
+          <DesktopAvatarOrbit
             activeWindow={activeWindow}
+            blockingOverlay={overlay !== null && overlay !== 'dock'}
+            bubbleVisible={desktopVisible && overlay === null}
             creationAttention={creationAttention}
+            iconSize={rail.iconSize}
             lifeUnread={diaryUnread}
+            menuEnabled={desktopVisible}
             onActivate={activatePanel}
-            onBeforeOpen={() => setOverlay('product')}
             onClose={close}
-            onMenuOpenChange={productOpenChange}
-            overlayActive={overlay === 'product'}
+            onDismissPopups={() => setOverlay(current => (current === 'dock' ? null : current))}
+            onOpenCompanion={openCompanionChat}
+            portrait={portrait}
+            unread={companionUnread}
             windows={layout.windows}
           />
         }
+        dockOverlayActive={overlay === 'dock'}
+        menuEnabled={desktopVisible}
         onDockOpen={() => setOverlay('dock')}
         onDockOpenChange={dockOpenChange}
         overlayActive={overlay !== null}
