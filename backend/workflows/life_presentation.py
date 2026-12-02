@@ -2,7 +2,8 @@
 
 后端只产出 Stage Intent 与持久目标（组合或静态），不逐次决定播放；
 本地常驻轮换与互动演出由客户端导演消费呈现目录完成。视觉选择不再依赖主动档位，
-分别检查自主行为权限（仅自主播放/制作）与动态表现设置（motion off 时回落静态目标）。
+分别检查自主行为权限（仅自主播放/制作）与宿主实际可显示的完整影像或环境；
+静态目标只在没有可显示画面时冻结（动态关闭且无静帧、缺少整景与环境）。
 """
 
 import asyncio
@@ -26,7 +27,7 @@ from features.visuals.schemas import (
     StagePresentation,
 )
 from features.visuals.stage_selection import project_stage_intent
-from features.visuals.static_presentation import present_static
+from features.visuals.static_presentation import drop_pending_static, present_static
 from features.visuals.static_presentation import record_stage_intent as persist_intent
 from infrastructure.ai.decision import decision_enabled
 from infrastructure.assets.asset_store import compute_file_sha256, resolve_asset_reference
@@ -190,25 +191,34 @@ async def _evaluate_life_presentation(user_id: int, *, force: bool = False) -> N
                 or (await read_state(user_id)).presentation_revision != life.presentation_revision
             ):
                 return
-            # 动态关闭、媒体缺失或环境被删除时，重新冻结静态目标；角色视频不能替代环境恢复。
-            # 已有冻结素材直接沿用到新代次（换新请求身份），仅缺失时才重新冻结。
-            composition_media = projection.composition.media if projection.composition is not None else None
-            has_media = (
-                projection.has_idle_actor
-                if presence.surface == "sprite"
-                else bool(
-                    composition_media
-                    and (composition_media.scene is not None or composition_media.cinematic is not None)
-                )
+            # 静态目标只补充宿主没有可显示画面的情况；角色视频不能替代环境恢复。
+            scene_title = life.current_scene.get("title") if life.activity_shared_with_user else ""
+            current_scene = None
+            if scene_title.strip():
+                async with SESSION_LOCAL() as db:
+                    current_scene = await read_ready_stage_scene(db, user_id, scene_title)
+            has_scene = bool(
+                (projection.static_presentation is not None and projection.static_presentation.scene is not None)
+                or (projection.composition is not None and projection.composition.scene_material is not None)
+                or current_scene is not None
             )
-            has_scene = (
-                projection.static_presentation is not None and projection.static_presentation.scene is not None
-            ) or (projection.composition is not None and projection.composition.scene_material is not None)
-            if motion == "off" or not has_media or not has_scene:
+            needs_static = (
+                (motion == "off" or not projection.has_idle_actor or not has_scene)
+                if presence.surface == "sprite"
+                else not has_scene
+            )
+            if needs_static:
                 # 冻结素材沿用，仅缺失或文件已删除时才从库存补齐；新代次换新的请求身份。
                 snapshot = await _fresh_static_snapshot(user_id, presence.revision, life, projection)
                 if not await present_static(user_id, snapshot, expected_state_revision=projection.state_revision):
                     return
+            elif (
+                presence.surface != "sprite"
+                and projection.static_presentation is not None
+                and projection.static_presentation.receipt_kind is None
+            ):
+                # 桌面与生活区已有可显示画面，客户端不会消费环境兜底；丢弃遗留的待确认目标。
+                await drop_pending_static(user_id, request_id=projection.static_presentation.request_id)
             await record_stage_intent(user_id, life)
             await mark_presentation_evaluated(user_id, life.presentation_revision)
 

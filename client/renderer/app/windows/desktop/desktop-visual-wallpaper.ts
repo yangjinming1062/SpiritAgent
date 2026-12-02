@@ -386,6 +386,12 @@ export function useDesktopVisualWallpaper(): void {
 
       if (staticTarget && receipt.playId === staticPresentationKey(staticTarget)) {
         if (receipt.status === 'started' && visualSurface() === 'desktop') {
+          log.info(
+            'desktop-visual',
+            'Static target displayed',
+            receipt.playId,
+            staticTarget.scene?.content_hash ?? null
+          )
           recordDisplayedCompleteVideo(null)
         }
 
@@ -444,40 +450,58 @@ export function useDesktopVisualWallpaper(): void {
   const ambient = useStore($ambientLoopChoice)
   const wake = useStore($wakePerformance)
 
-  const request = useMemo(
-    () =>
-      active && authSessionId
-        ? deriveVisualPresentationTarget({
-            authSessionId,
-            projection,
-            activeCommand,
-            staticTarget,
-            theme,
-            subtle: motionLevel === 'subtle',
-            motionEnabled,
-            reduceMotion,
-            paused,
-            failedMedia,
-            ambient,
-            wake
-          })
-        : null,
-    [
-      active,
+  const request = useMemo(() => {
+    if (!active || !authSessionId) {
+      return null
+    }
+
+    const input = {
       authSessionId,
       projection,
       activeCommand,
-      staticTarget,
       theme,
-      motionLevel,
+      subtle: motionLevel === 'subtle',
       motionEnabled,
       reduceMotion,
       paused,
       failedMedia,
       ambient,
       wake
-    ]
-  )
+    }
+
+    const base = deriveVisualPresentationTarget({ ...input, staticTarget: null })
+
+    if (!staticTarget) {
+      return base
+    }
+
+    const frozen = deriveVisualPresentationTarget({ ...input, staticTarget })
+
+    const complete =
+      base.backgroundKind === 'cinematic' &&
+      base.visualId !== null &&
+      base.visualVersion !== null &&
+      !failedMedia.has(`${base.visualId}:${base.visualVersion}`)
+
+    const frozenScene = staticTarget.scene?.content_hash ?? null
+
+    // 同一场景已有合格完整画面时，静态目标只是环境兜底，不能让它替换掉伙伴本人。
+    return complete && (frozenScene === null || frozenScene === base.sceneHash) ? base : frozen
+  }, [
+    active,
+    authSessionId,
+    projection,
+    activeCommand,
+    staticTarget,
+    theme,
+    motionLevel,
+    motionEnabled,
+    reduceMotion,
+    paused,
+    failedMedia,
+    ambient,
+    wake
+  ])
 
   // 发布只在目标真正变化时发生；失败保留当前画面并把回执记到认领指令上。
   useEffect(() => {

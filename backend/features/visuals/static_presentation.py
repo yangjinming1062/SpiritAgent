@@ -110,6 +110,24 @@ async def present_static(user_id: int, snapshot: StagePresentation, *, expected_
         return True
 
 
+async def drop_pending_static(user_id: int, *, request_id: str | None) -> None:
+    """丢弃已无人消费的待确认目标；只清待确认快照，已确认画面与播放账本不变。"""
+
+    async with SESSION_LOCAL() as db:
+        state = await require_presentation_row(db, user_id, lock=True)
+        raw = state.pending_static_json
+        if raw is None:
+            return
+        if request_id is not None and StagePresentation.model_validate(raw).request_id != request_id:
+            return
+        presence = get_presentation_snapshot(user_id)
+        if presence is None or presence.surface in ("none", "sprite"):
+            # 宿主已切走或不可用时保留目标，避免清掉窗口静态降级正要消费的冻结素材。
+            return
+        state.pending_static_json = None
+        await db.commit()
+
+
 async def restore_static_presentation(
     db: AsyncSession, user_id: int, state: VisualPresentation, *, presentation_epoch: int
 ) -> bool:

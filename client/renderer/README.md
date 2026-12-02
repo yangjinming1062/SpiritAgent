@@ -80,7 +80,7 @@
 
 [panel-activity](shared/context/panel-activity.tsx) 把活动资格传入子面板和 Portal，子级不能解除父级禁用。切页保留对话实例及草稿，但关闭录音和新播放资格；旧麦克风或上传回包不能因重新激活而复活。查看器归发起视图，离开来源页释放。参考图片由 [creation-draft-image.ts](shared/lib/creation-draft-image.ts) 按账户保存并跨窗通知，不等同服务端成品。
 
-[desktop-visual-wallpaper.ts](app/windows/desktop/desktop-visual-wallpaper.ts) 消费呈现状态、认领和回执；正式静态目标优先显示冻结素材并确认回执。短动作结束后接续当前活动，缺少合适画面时使用账户默认壁纸；该壁纸解码失败后，导演从其余合格候选中重新选择。静态回执共用 [performance.ts](features/creation/visuals/performance.ts) 的目标检查，按请求、呈现代次和状态修订去重。回执冲突不当作图片失败，服务端退避期间不重复上报。缓存与预加载使用成品 ID、版本及去签名不可变路径，不用签名 URL 作持久键。
+[desktop-visual-wallpaper.ts](app/windows/desktop/desktop-visual-wallpaper.ts) 消费呈现状态、认领和回执；分层宿主的正式静态目标优先显示冻结素材并确认回执，桌面已有同场景完整画面时保持当前画面。短动作结束后接续当前活动，缺少合适画面时使用账户默认壁纸；该壁纸解码失败后，导演从其余合格候选中重新选择。静态回执共用 [performance.ts](features/creation/visuals/performance.ts) 的目标检查，按请求、呈现代次和状态修订去重。回执冲突不当作图片失败，服务端退避期间不重复上报。缓存与预加载使用成品 ID、版本及去签名不可变路径，不用签名 URL 作持久键。
 
 [背景播放器](app/windows/desktop/player/engine.ts) 预加载完整场景、环境或壁纸，双缓冲等待实际首帧。短动作只能回到仍有效的持续画面。预览、播放和过渡共用 [desktop-media-geometry.ts](../shared/desktop-media-geometry.ts)，失败保留仍适用的画面，主进程同时核对账号与选中路径。
 

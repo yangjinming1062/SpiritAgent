@@ -48,7 +48,19 @@ export async function prepareStaticPoster(scene: DesktopMediaBytes, outfit: Desk
       canvas.toBlob(value => (value ? resolve(value) : reject(new Error('Static composition failed'))), 'image/png')
     )
 
-    return URL.createObjectURL(blob)
+    const composed = URL.createObjectURL(blob)
+
+    try {
+      // 合成结果先解码再交给播放器上屏，避免换帧瞬间露出空白或模糊底。
+      const rendered = new Image()
+      rendered.src = composed
+      await rendered.decode()
+
+      return composed
+    } catch (error) {
+      URL.revokeObjectURL(composed)
+      throw error
+    }
   } finally {
     urls.forEach(url => URL.revokeObjectURL(url))
   }

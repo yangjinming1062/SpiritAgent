@@ -33,6 +33,8 @@ class UserProactiveRecord:
     observed_at: float = 0.0
     presentation_mode: PresentationMode | None = None
     visual_surface: VisualSurface = "none"
+    # 当前呈现代次对应的实际宿主；暂时不可用不参与代次比较。
+    epoch_surface: tuple[PresentationMode, VisualSurface] | None = None
     presentation_revision: int = 0
 
 
@@ -107,12 +109,16 @@ async def observe_companion_presence(
         now = time.monotonic()
         expired = now - rec.observed_at > PRESENCE_TTL_SECONDS
         became_available = available and (not rec.available or expired)
-        if surface != "none" and (
-            rec.presentation_mode != presentation_mode or rec.visual_surface != surface or expired
+        # 只有实际宿主或模式变化、或在场过期才推进代次；切屏、全屏、锁屏造成的暂时不可用不算。
+        if (
+            surface != "none"
+            and presentation_mode is not None
+            and (rec.epoch_surface != (presentation_mode, surface) or expired)
         ):
             # 持久序列区分后端重启、账号运行时回收前后的同一宿主。
             async with SESSION_LOCAL() as db:
                 rec.presentation_revision = (await db.execute(select(_PRESENTATION_EPOCH.next_value()))).scalar_one()
+            rec.epoch_surface = (presentation_mode, surface)
         rec.available = available
         rec.observed_at = now
         rec.presentation_mode = presentation_mode
