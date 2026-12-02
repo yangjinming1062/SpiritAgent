@@ -3,13 +3,8 @@ import type { VisualsPresentation } from './types'
 export type CatalogEntry = VisualsPresentation['ambient_catalog'][number]
 type Intent = VisualsPresentation['intent']
 
-export function motionAllowed(entry: CatalogEntry, subtle: boolean): boolean {
-  const actual = entry.media_semantics
-
-  return Boolean(
-    actual?.auto_selectable &&
-    (!subtle || (entry.motion_intensity === 'subtle' && actual.motion_intensity === 'subtle'))
-  )
+export function canAutoSelect(entry: CatalogEntry): boolean {
+  return entry.media_semantics?.auto_selectable === true
 }
 
 /** 条件来自实际视频检查；未知环境不视为已具备所需场景或道具。 */

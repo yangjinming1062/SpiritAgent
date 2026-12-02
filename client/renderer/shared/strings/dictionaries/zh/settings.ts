@@ -181,14 +181,6 @@ export const settings = {
         still: { label: '不主动联系', hint: '暂停主动联系，仍可发消息或拨打通话' },
         normal: { label: '偶尔主动问候', hint: '用文字轻轻打个招呼，保持在原处' },
         autonomous: { label: '自由互动', hint: '可以主动说话并与你自然互动' }
-      },
-      motionHeading: '动态表现',
-      motionHint: '控制伙伴形象的画面活动强度，与主动联系互不影响；临时安静不会停止静音的待机动画。',
-      motionAriaLabel: '动态表现档位',
-      motions: {
-        off: { label: '关闭动态', hint: '仅显示静态画面，不播放动画' },
-        subtle: { label: '轻量动态', hint: '主要保留安静的待机循环，减少随机动作' },
-        standard: { label: '标准动态', hint: '完整的常驻动态与互动演出' }
       }
     },
     socialAccounts: {

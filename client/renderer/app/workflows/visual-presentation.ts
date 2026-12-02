@@ -13,8 +13,6 @@ interface FullPresentationInput {
   activeCommand: VisualPlayCommand | null
   staticTarget: VisualsPresentation['static_presentation'] | undefined
   surface: 'desktop' | 'life'
-  subtle: boolean
-  motionEnabled: boolean
   paused: boolean
   failedMedia: ReturnType<typeof $failedStageMedia.get>
   ambient: ReturnType<typeof $ambientLoopChoice.get>
@@ -24,7 +22,6 @@ interface FullPresentationInput {
 interface DesktopPresentationInput extends Omit<FullPresentationInput, 'surface'> {
   authSessionId: string
   theme: DesktopBackgroundRequest['theme']
-  reduceMotion: boolean
 }
 
 /** 为同一连续目标复用播放身份；再次进入本地基础画面时另发起一次播放。 */
@@ -54,8 +51,6 @@ export function deriveFullPresentationTarget({
   activeCommand,
   staticTarget,
   surface,
-  subtle,
-  motionEnabled,
   paused,
   failedMedia,
   ambient,
@@ -63,8 +58,6 @@ export function deriveFullPresentationTarget({
 }: FullPresentationInput) {
   const plan = deriveStagePlan(projection, activeCommand, {
     surface,
-    subtle,
-    motionEnabled,
     ambient,
     wake: paused ? null : wake,
     failedMedia
@@ -103,7 +96,7 @@ export function deriveFullPresentationTarget({
   const backgroundKind: DesktopBackgroundRequest['backgroundKind'] = fullCommand || cinematic ? 'cinematic' : 'scene'
   const isCinematic = backgroundKind === 'cinematic'
   const selected = fullCommand || sceneCommand ? null : cinematic
-  const displayVideo = motionEnabled && (activeCommand !== null || !cinematic || plan.cinematicMotion)
+  const displayVideo = activeCommand !== null || !cinematic || plan.cinematicVideoAllowed
 
   const video = !displayVideo
     ? null
@@ -212,7 +205,6 @@ export function deriveVisualPresentationTarget(
     transition: target.transition,
     geometryMode: 'target',
     inputImageHash: target.inputImageHash,
-    reduceMotion: input.reduceMotion || !input.motionEnabled,
     paused: target.pauseMotion,
     backgroundKind: target.backgroundKind,
     phaseMedia: target.phaseMedia,

@@ -250,13 +250,6 @@
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .sa-call-wave span {
-    transform: scaleY(0.12);
-    transition: none;
-  }
-}
-
 .sa-call-covered {
   visibility: hidden;
 }

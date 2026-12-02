@@ -862,7 +862,3 @@ body:has(.modal.open) #toast-wrap { right: auto; bottom: auto; left: var(--sp-6)
     .settings-field input[type=checkbox]:not([data-secret-input]) { appearance: auto; width: 18px; height: 18px; }
     .settings-field input[type=checkbox]:not([data-secret-input])::before { content: none; }
 }
-@media (prefers-reduced-motion: reduce) {
-    *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
-    .skeleton-line { background: var(--surface-2); }
-}

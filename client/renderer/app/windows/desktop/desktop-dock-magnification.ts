@@ -8,9 +8,7 @@ export function useDockMagnification(ref: RefObject<HTMLElement | null>, enabled
       return
     }
 
-    const media = window.matchMedia(
-      '(any-hover: hover) and (any-pointer: fine) and (prefers-reduced-motion: no-preference)'
-    )
+    const media = window.matchMedia('(any-hover: hover) and (any-pointer: fine)')
 
     const viewportSelector = '[data-dock-viewport]'
     const liftProperty = '--desktop-magnification'

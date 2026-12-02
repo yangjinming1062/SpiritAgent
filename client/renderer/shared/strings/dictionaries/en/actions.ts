@@ -66,8 +66,6 @@ export const actions: Pick<Dictionary, 'actions' | 'visuals'> = {
       normal: 'Everyday',
       expressive: 'Expressive'
     },
-    motionIntensityHint:
-      'Under subtle motion the companion only auto-picks subtle actions; reactions you trigger are unrestricted.',
     reviewReasonLabel: 'Review note',
     save: 'Save',
     cancel: 'Cancel',
@@ -204,7 +202,7 @@ export const actions: Pick<Dictionary, 'actions' | 'visuals'> = {
     autoPlayHint:
       'This visual stays in your library and can be previewed, but it is not currently included in ambient rotation or life scenes. Complete the steps below and pass the checks before it can be selected automatically.',
     autoPlayReadyHint:
-      'This visual passed the automatic-use checks. Whether it actually plays still depends on the current outfit, environment, life context and motion setting.',
+      'This visual passed the automatic-use checks. With autonomous presentation on, it can play when the outfit, environment and activity match.',
     autoPlayMeaningTitle: 'What does this mean?',
     autoPlayMeaning:
       '“Automatic playback” means the system may select this visual during ambient rotation or a life scene; it does not mean it will play every time. Previewing it in the library does not change formal presentation.',

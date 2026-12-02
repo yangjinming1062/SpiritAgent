@@ -103,7 +103,6 @@ export function parseDesktopBackgroundRequest(raw: unknown): DesktopBackgroundRe
     ) ||
     (value.continuity === 'base' && value.inputImageHash === null) ||
     typeof value.theme !== 'string' ||
-    typeof value.reduceMotion !== 'boolean' ||
     typeof value.paused !== 'boolean' ||
     typeof value.outfitPose !== 'boolean' ||
     (value.backgroundKind !== 'scene' && value.backgroundKind !== 'cinematic') ||
@@ -143,7 +142,6 @@ export function parseDesktopBackgroundRequest(raw: unknown): DesktopBackgroundRe
     geometryMode: value.geometryMode,
     inputImageHash: value.inputImageHash as string | null,
     theme: normalizeUiTheme(value.theme),
-    reduceMotion: value.reduceMotion,
     paused: value.paused,
     backgroundKind: value.backgroundKind,
     phaseMedia: value.phaseMedia,
@@ -179,7 +177,6 @@ export function emptyDesktopBackground(accountEpoch: number, revision: number, t
     geometryMode: 'target',
     inputImageHash: null,
     theme,
-    reduceMotion: false,
     paused: true,
     backgroundKind: 'scene',
     phaseMedia: false,

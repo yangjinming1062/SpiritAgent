@@ -65,17 +65,13 @@ export function CharacterStage({
     })
 
     layer.current = player
-    const query = window.matchMedia('(prefers-reduced-motion: reduce)')
 
-    const sync = (): void =>
-      player.setPaused(!isCharacterMediaVisible() || query.matches || $presentation.get().fullscreen)
-
-    const stopVisibility = observeCharacterStageVisibility(sync)
-    query.addEventListener('change', sync)
+    const stopVisibility = observeCharacterStageVisibility(() => {
+      player.setPaused(!isCharacterMediaVisible() || $presentation.get().fullscreen)
+    })
 
     return () => {
       stopVisibility()
-      query.removeEventListener('change', sync)
       player.dispose()
       layer.current = null
     }

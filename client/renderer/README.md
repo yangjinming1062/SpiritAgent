@@ -162,15 +162,15 @@ speech 持唯一合成与播放队列，自动和点播共用。[conversation-sp
 
 浮动精灵优先播放透明主体视频，命中读取当前帧 alpha，头部与脚底锚点按画幅适配。主窗口生活区经 [life-presentation.ts](app/workflows/life-presentation.ts) 交付独立整帧目标。图片加载或视频首帧显示后，当前可见宿主确认呈现。切换前保留仍可用的旧画面，失败时恢复有效的静态备用素材。
 
-[stage-plan.ts](features/creation/visuals/stage-plan.ts) 按宿主读取对应候选。桌面与生活区消费服务端给出的整景顺序，关闭动态时用静图或海报，桌面也可回到默认壁纸。完整起身需要已显示的对应安睡视频。
+[stage-plan.ts](features/creation/visuals/stage-plan.ts) 按宿主读取对应候选。桌面与生活区消费服务端给出的整景顺序，视频不可用时选择可显示的静图、海报或环境素材，桌面可回到默认壁纸。完整起身需要已显示的对应安睡视频。
 
 [director.ts](features/creation/visuals/director.ts) 在各宿主的合格循环内从实际开播计时。整景优先采用服务端首选，轮换时按最近使用情况从同一情境的候选中选择。只有当前可见、已显示对应休息画面的宿主消费起身过渡，并在结束后按最新舞台计划恢复。时钟到期或收到实时通知时重新读取权威计划。
 
-[performance-scheduler.ts](features/creation/visuals/performance-scheduler.ts) 继续持有唯一宿主的点播及互动任务，管理优先级、队列和请求去重；[performance.ts](features/creation/visuals/performance.ts) 处理正式播放认领与串行回执。精灵单击、进入对话及身体反应可通过带账户、舞台代次、身份和有效期的信号转发。普通身体反应在安睡或起身期间暂停。切换账户、宿主与动态权限时释放待执行的本地动画。
+[performance-scheduler.ts](features/creation/visuals/performance-scheduler.ts) 继续持有唯一宿主的点播及互动任务，管理优先级、队列和请求去重；[performance.ts](features/creation/visuals/performance.ts) 处理正式播放认领与串行回执。精灵单击、进入对话及身体反应可通过带账户、舞台代次、身份和有效期的信号转发。普通身体反应在安睡或起身期间暂停。切换账户或宿主时释放待执行的本地动画。
 
-视频下载和磁盘缓存由主进程按账户共享；[stage-video-cache.ts](shared/lib/stage-video-cache.ts) 合并本窗口对象地址，每个可见舞台自行解码，引用释放与换号使迟到加载失效。窗口与桌面只在实际播放后回执，首帧预载或取得地址不算开播；短动作结束才完成，普通待机循环不逐圈记账。桌面使用完整视频、同场景静帧或环境图。锁屏、隐藏、减少动态和全屏时保留静帧并暂停解码推进。
+视频下载和磁盘缓存由主进程按账户共享；[stage-video-cache.ts](shared/lib/stage-video-cache.ts) 合并本窗口对象地址，每个可见舞台自行解码，引用释放与换号使迟到加载失效。窗口与桌面只在实际播放后回执，首帧预载或取得地址不算开播；短动作结束才完成，普通待机循环不逐圈记账。桌面使用完整视频、同场景静帧或环境图。锁屏、隐藏或全屏时保留静帧并暂停解码推进。
 
-边缘栖息在有效拖拽结束后贴边；取消不触发吸附。轻量移动由客户端执行，受档位、减少动态、全屏、可见性与交互状态约束，不创建生活经历。
+边缘栖息在有效拖拽结束后贴边；取消不触发吸附。轻量移动由客户端执行，受主动联系档位、锁屏、全屏、可见性与交互状态约束，不创建生活经历。
 
 ## 主题与玻璃效果
 

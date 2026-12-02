@@ -5,7 +5,6 @@ from typing import Literal, Self
 from uuid import UUID
 
 from features.companion.disturbance import get_disturbance_tier
-from features.companion.motion import get_motion_level
 from features.companion.personal_expression import ground_personal_lines
 from features.companion.proactive_runtime import (
     desktop_message_alert,
@@ -117,7 +116,6 @@ async def _decide(
         rhythm = presentation.rhythm
         if rhythm is None:
             return GestureReactionResponse()
-        motion = await get_motion_level(user_id)
         activity = stage_activity(presentation.intent, rhythm)
         scene_tags = set(presentation.intent.scene_tags if presentation.intent else ())
         stage = presentation.stage_plan
@@ -126,7 +124,6 @@ async def _decide(
         if (
             presence.surface in ("desktop", "life")
             and presentation.presentation_epoch == presence.revision
-            and motion != "off"
             and rhythm.state == "awake"
             and stage is not None
             and stage.scene is not None
@@ -144,12 +141,11 @@ async def _decide(
         catalog = {
             _visual_key(item): item
             for item in presentation.ambient_catalog
-            if motion != "off"
-            and item.asset_kind == ("actor" if sprite else "cinematic")
+            if item.asset_kind == ("actor" if sprite else "cinematic")
             and item.clip_kind == "once"
             and item.performance_role == "reaction"
             and "chat" in item.allowed_triggers
-            and compatible_activity(item, activity, scene_tags, required=sprite)
+            and compatible_activity(item.media_semantics, activity, scene_tags, required=sprite)
             and (
                 sprite
                 or (

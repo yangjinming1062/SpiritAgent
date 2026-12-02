@@ -34,7 +34,6 @@ export const $ambientLoopChoice = atom<AmbientChoice | null>(null)
 export const $wakePerformance = atom<WakePerformance | null>(null)
 
 const AMBIENT_INTERVAL_MS = 90_000
-const SUBTLE_AMBIENT_FACTOR = 2
 const INTERACTION_TTL_MS = 15_000
 const CLOCK_RETRY_MS = 5_000
 
@@ -50,8 +49,6 @@ let directorBound = false
 let mechanicallyBlocked: () => boolean = () => false
 let stopBinding: (() => void) | null = null
 let stageEligible: () => boolean = () => false
-let motionSubtle: () => boolean = () => false
-let motionEnabled: () => boolean = () => true
 let surface: VisualTargetSurface = 'sprite'
 interface DisplayedCompleteVideo {
   key: string
@@ -159,9 +156,7 @@ function consumeSignal(value: unknown): void {
 }
 
 function candidates(): CatalogEntry[] {
-  return presentation && motionEnabled()
-    ? ambientCandidates(presentation, motionSubtle(), $failedStageMedia.get(), surface)
-    : []
+  return presentation ? ambientCandidates(presentation, $failedStageMedia.get(), surface) : []
 }
 
 function selectAmbient(entry: CatalogEntry | null): void {
@@ -197,7 +192,6 @@ function syncAmbientChoice(): void {
 function performInteraction(visual: ReactionVisual, eventId: string, at: number): void {
   if (
     !stageEligible() ||
-    !motionEnabled() ||
     mechanicallyBlocked() ||
     !presentation ||
     presentation.rhythm?.state === 'asleep' ||
@@ -273,7 +267,6 @@ function considerWake(previous: VisualsPresentation | null, next: VisualsPresent
     !wake ||
     !plan ||
     !clip ||
-    !motionEnabled() ||
     (surface !== 'sprite' && (!pairedSource || displayedCompleteVideo?.key !== mediaKey(pairedSource))) ||
     previous?.rhythm?.state !== 'asleep' ||
     next.rhythm?.state !== 'awake' ||
@@ -357,7 +350,7 @@ function scheduleAmbient(): void {
     available.length > 1 &&
     current &&
     started !== null
-      ? started + Math.max(AMBIENT_INTERVAL_MS, current.duration_ms ?? 0) * (motionSubtle() ? SUBTLE_AMBIENT_FACTOR : 1)
+      ? started + Math.max(AMBIENT_INTERVAL_MS, current.duration_ms ?? 0)
       : null
 
   if (due === ambientDueAt) {
@@ -488,8 +481,6 @@ export function bindPresentationDirector(
   presentationFeed: () => VisualsPresentation | null,
   eligibility: {
     isEligible: () => boolean
-    isMotionEnabled: () => boolean
-    isSubtle: () => boolean
     isMechanical: () => boolean
     onChanged: (notify: () => void) => () => void
     surface: VisualTargetSurface
@@ -498,8 +489,6 @@ export function bindPresentationDirector(
   stopBinding?.()
   presentation = presentationFeed()
   stageEligible = eligibility.isEligible
-  motionEnabled = eligibility.isMotionEnabled
-  motionSubtle = eligibility.isSubtle
   surface = eligibility.surface
   mechanicallyBlocked = eligibility.isMechanical
   refreshAtBoundary = ports.restore
@@ -526,7 +515,7 @@ export function bindPresentationDirector(
     const eligible = stageEligible() && !mechanicallyBlocked()
     stageVisibleSince = eligible ? (stageVisibleSince ?? Date.now()) : null
 
-    if (!eligible || !motionEnabled()) {
+    if (!eligible) {
       clearWake()
     }
 
@@ -670,6 +659,5 @@ function resolveAmbientLoop(next: VisualsPresentation | null): CatalogEntry | nu
 registerStorageClearHandler(() => {
   stopBinding?.()
   stageEligible = () => false
-  motionSubtle = () => false
   mechanicallyBlocked = () => false
 })

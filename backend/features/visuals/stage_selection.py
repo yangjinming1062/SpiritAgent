@@ -17,9 +17,9 @@ from infrastructure.timezone import parse_timezone
 
 from features.companion.rhythm import RhythmView
 from features.life.schemas import LifeStateView
-from features.media.visual_semantics import ActivityType, DayPhase
+from features.media.visual_semantics import ActionPerformanceRole, ActivityType, DayPhase
 
-from .schemas import ActorClipRef, AmbientCatalogEntry, SceneMediaRef, StageIntent
+from .schemas import ActorClipRef, AmbientCatalogEntry, MediaSemantics, SceneMediaRef, StageIntent
 
 _ACTIVITY_TAGS = {
     "idle": ["idle"],
@@ -181,9 +181,8 @@ def stage_activity(intent: StageIntent | None, rhythm: RhythmView) -> ActivityTy
 
 
 def compatible_activity(
-    entry: AmbientCatalogEntry, activity: ActivityType, scene_tags: set[str], *, required: bool = True
+    actual: MediaSemantics | None, activity: ActivityType, scene_tags: set[str], *, required: bool = True
 ) -> bool:
-    actual = entry.media_semantics
     return bool(
         actual is not None
         and actual.auto_selectable
@@ -195,6 +194,17 @@ def compatible_activity(
 
 def scene_matches(scene: SceneMediaRef | None, title: str) -> bool:
     return bool(scene is not None and title and scene.title.strip().casefold() == title)
+
+
+def cinematic_loop_allowed(
+    actual: MediaSemantics, role: ActionPerformanceRole | None, triggers: Sequence[str], scene_tags: set[str]
+) -> bool:
+    return (
+        (role == "sustained" or (role == "idle" and actual.activity_type == "idle"))
+        and "waking" not in actual.semantic_tags
+        and ("sleeping" in actual.semantic_tags or "periodic" in triggers)
+        and compatible_activity(actual, actual.activity_type, scene_tags | set(actual.scene_tags), required=False)
+    )
 
 
 def cinematic_options(
@@ -216,15 +226,12 @@ def cinematic_options(
         if (
             entry.asset_kind != "cinematic"
             or entry.clip_kind == "once"
-            or entry.performance_role not in (("idle", "sustained") if activity == "idle" else ("sustained",))
             or actual is None
             or actual.activity_type != activity
-            or not compatible_activity(entry, activity, intended_tags | set(actual.scene_tags), required=False)
+            or not cinematic_loop_allowed(actual, entry.performance_role, entry.allowed_triggers, intended_tags)
             or ((match_phase or asleep) and not phase_compatible(actual.day_phase, phase, asleep=asleep))
             or (match_title and title and not scene_matches(candidate.scene, title))
             or ("sleeping" in actual.semantic_tags) != asleep
-            or "waking" in actual.semantic_tags
-            or (not asleep and "periodic" not in entry.allowed_triggers)
         ):
             continue
         matched.append(candidate)
@@ -262,7 +269,7 @@ def actor_options(
             or entry.clip_kind != "loop"
             or actual is None
             or "waking" in actual.semantic_tags
-            or not compatible_activity(entry, activity, scene_tags)
+            or not compatible_activity(actual, activity, scene_tags)
         ):
             continue
         sleeping = "sleeping" in actual.semantic_tags
@@ -306,7 +313,7 @@ def paired_wake(
                 and entry.performance_role == "reaction"
                 and actual is not None
                 and "waking" in actual.semantic_tags
-                and compatible_activity(entry, "resting", scene_tags)
+                and compatible_activity(actual, "resting", scene_tags)
             ):
                 return sleep, entry
     return None

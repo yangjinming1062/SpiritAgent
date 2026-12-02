@@ -16,9 +16,3 @@
     opacity: 1;
   }
 }
-
-@media (prefers-reduced-motion: reduce) {
-  .playing path {
-    animation: none;
-  }
-}

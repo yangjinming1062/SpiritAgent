@@ -92,11 +92,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
   const receipts = createReceiptLog(bridge, () => disposed)
 
   const filterFor = (media: DesktopBackground | null): string =>
-    ambientPhaseFilter(
-      Boolean(media && !media.reduceMotion),
-      media?.backgroundKind !== 'scene' || media.phaseMedia,
-      media?.dayPhase ?? undefined
-    )
+    ambientPhaseFilter(media?.backgroundKind !== 'scene' || media.phaseMedia, media?.dayPhase ?? undefined)
 
   const transition = createTransitionLayer(transitionCanvas, filterFor)
 
@@ -610,7 +606,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     actorLayout = media.layout
     applyOrder(actorLayout)
     const nextImageGeneration = ++imageGeneration
-    paused = media.paused || media.reduceMotion
+    paused = media.paused
     document.documentElement.dataset.theme = media.theme
     document.documentElement.dataset.palette = media.theme.startsWith('night') ? 'night' : 'day'
 
@@ -653,8 +649,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
           ...slot.media,
           revision: media.revision,
           geometryMode: media.geometryMode,
-          paused,
-          reduceMotion: media.reduceMotion
+          paused
         }
         slot.media.backgroundKind = media.backgroundKind
         slot.media.phaseMedia = media.phaseMedia

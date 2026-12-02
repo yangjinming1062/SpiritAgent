@@ -1187,12 +1187,6 @@ html[data-palette='day'] .sa-slider::-moz-range-thumb {
   animation: caret-pulse 0.8s ease-in-out infinite;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .animate-caret-pulse {
-    animation: none;
-  }
-}
-
 .foot-glow {
   background: radial-gradient(ellipse 65% 35% at 50% 65%, var(--foot-glow-color) 0%, transparent 75%);
   bottom: 0;
@@ -1225,11 +1219,6 @@ html[data-palette='day'] .sa-slider::-moz-range-thumb {
   inset: 0;
   position: absolute;
   transition: transform 300ms ease-in-out;
-}
-@media (prefers-reduced-motion: reduce) {
-  .sprite-body {
-    transition: none;
-  }
 }
 
 /* 主窗口打开时隐藏独立精灵舞台，命中区一并失效，避免误触。 */

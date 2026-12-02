@@ -34,7 +34,7 @@ export function createDesktopBackgroundRuntime(options: DesktopBackgroundOptions
   const dispatchedPlays = new Map<string, { accountEpoch: number; revision: number }>()
 
   function backgroundPaused(): boolean {
-    return options.isPaused() || requestedBackground?.paused === true || currentBackground.reduceMotion
+    return options.isPaused() || requestedBackground?.paused === true
   }
 
   function sendBackground(): void {
@@ -92,7 +92,7 @@ export function createDesktopBackgroundRuntime(options: DesktopBackgroundOptions
         request.playId === currentBackground.playId &&
         request.presentationEpoch === currentBackground.presentationEpoch
       ) {
-        currentBackground = { ...currentBackground, theme: request.theme, reduceMotion: request.reduceMotion }
+        currentBackground = { ...currentBackground, theme: request.theme }
         sendBackground()
 
         return
@@ -102,7 +102,6 @@ export function createDesktopBackgroundRuntime(options: DesktopBackgroundOptions
       loadedBackground = null
       currentBackground = {
         ...emptyDesktopBackground(accountEpoch, ++backgroundRevision, request.theme),
-        reduceMotion: request.reduceMotion,
         playId: request.playId,
         presentationEpoch: request.presentationEpoch
       }

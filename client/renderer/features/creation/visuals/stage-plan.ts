@@ -4,7 +4,7 @@ import { currentDayPhase, type DayPhase } from '@/shared/lib/day-phase'
 
 import type { ApiSchemas } from '../../../../../shared/api.generated'
 
-import { type CatalogEntry, motionAllowed } from './selection'
+import { canAutoSelect, type CatalogEntry } from './selection'
 import {
   commandTargetsSurface,
   type VisualPlayCommand,
@@ -51,7 +51,7 @@ export interface StagePlan {
   actorStillUrl: string | null
   scene: StageScenePlan | null
   cinematic: LayerMedia | null
-  cinematicMotion: boolean
+  cinematicVideoAllowed: boolean
   layout: StageLayout
   dayPhase: DayPhase
   localPlay: LocalStagePlay | null
@@ -72,8 +72,6 @@ export interface WakePerformance {
 
 interface StageOptions {
   surface?: VisualTargetSurface
-  subtle?: boolean
-  motionEnabled?: boolean
   ambient?: AmbientChoice | null
   wake?: WakePerformance | null
   failedMedia?: ReadonlySet<string>
@@ -105,7 +103,6 @@ export function pendingStaticPresentation(presentation: VisualsPresentation | nu
 
 export function ambientCandidates(
   presentation: VisualsPresentation,
-  subtle: boolean,
   failed?: ReadonlySet<string>,
   surface: VisualTargetSurface = 'sprite'
 ): CatalogEntry[] {
@@ -115,10 +112,10 @@ export function ambientCandidates(
     return []
   }
 
-  const usable = (entry: CatalogEntry): boolean => !failed?.has(mediaKey(entry)) && motionAllowed(entry, subtle)
+  const usable = (entry: CatalogEntry): boolean => !failed?.has(mediaKey(entry)) && canAutoSelect(entry)
 
   if (surface !== 'sprite') {
-    if (surface === 'desktop' && idleWallpaper(presentation, subtle, failed)) {
+    if (surface === 'desktop' && idleWallpaper(presentation, failed)) {
       return []
     }
 
@@ -137,28 +134,11 @@ function phaseAllowed(media: LayerMedia, phase: DayPhase): boolean {
   return media.day_phase === null || media.day_phase === phase
 }
 
-function wallpaperMotionAllowed(wallpaper: VisualsPresentation['default_wallpaper'] | undefined, subtle: boolean) {
-  return !subtle || wallpaper?.subtle_motion === true
-}
-
-function idleWallpaper(
-  presentation: VisualsPresentation | null,
-  subtle: boolean,
-  failed?: ReadonlySet<string>,
-  motionEnabled = true
-) {
-  const wallpaper = presentation?.default_wallpaper
-  const composition = wallpaper?.composition
+function idleWallpaper(presentation: VisualsPresentation | null, failed?: ReadonlySet<string>) {
+  const composition = presentation?.default_wallpaper?.composition
   const media = composition?.mode === 'cinematic' ? composition.media?.cinematic : composition?.media?.scene
 
-  if (
-    !media ||
-    failed?.has(mediaKey(media)) ||
-    (composition?.mode === 'cinematic' &&
-      media.media_kind === 'video' &&
-      !media.poster_url &&
-      (!motionEnabled || !wallpaperMotionAllowed(wallpaper, subtle)))
-  ) {
+  if (!media || failed?.has(mediaKey(media))) {
     return null
   }
 
@@ -172,7 +152,7 @@ function idleWallpaper(
       entry =>
         entry.media_semantics?.activity_type === plan.activity_type &&
         !failed?.has(mediaKey(entry)) &&
-        (entry.media_kind === 'image' || entry.poster_url || (motionEnabled && motionAllowed(entry, subtle)))
+        (entry.media_kind === 'image' || entry.poster_url || canAutoSelect(entry))
     )
 
   return playingActivity ? null : composition
@@ -232,14 +212,7 @@ function actorFromEntry(entry: LayerMedia | null | undefined): StageActorPlan | 
 export function deriveStagePlan(
   presentation: VisualsPresentation | null,
   command: VisualPlayCommand | null,
-  {
-    surface = 'sprite',
-    subtle = false,
-    motionEnabled = true,
-    ambient = null,
-    wake = null,
-    failedMedia
-  }: StageOptions = {}
+  { surface = 'sprite', ambient = null, wake = null, failedMedia }: StageOptions = {}
 ): StagePlan {
   const target = presentation?.stage_plan
   const dayPhase = target?.day_phase ?? currentDayPhase()
@@ -248,17 +221,16 @@ export function deriveStagePlan(
   const staticTarget = presentation?.static_presentation
   const fallbackMaterial = staticTarget?.scene ?? composition?.scene_material
   const full = surface !== 'sprite'
-  const wallpaper = surface === 'desktop' ? idleWallpaper(presentation, subtle, failedMedia, motionEnabled) : null
+  const wallpaper = surface === 'desktop' ? idleWallpaper(presentation, failedMedia) : null
   const favorite = wallpaper?.media
   const enabled = presentation?.autonomous_enabled === true
-  const candidates = presentation && !full ? ambientCandidates(presentation, subtle, failedMedia) : []
+  const candidates = presentation && !full ? ambientCandidates(presentation, failedMedia) : []
   const selected = candidates.find(entry => ambient && mediaKey(entry) === `${ambient.visualId}:${ambient.version}`)
   const choice = selected ?? candidates[0]
 
-  const regularActor =
-    !full && motionEnabled
-      ? actorFromEntry(choice?.asset_kind === 'actor' ? choice : enabled ? null : media?.actor)
-      : null
+  const regularActor = full
+    ? null
+    : actorFromEntry(choice?.asset_kind === 'actor' ? choice : enabled ? null : media?.actor)
 
   const isUsable = (entry: LayerMedia | null | undefined): entry is LayerMedia =>
     Boolean(entry && !failedMedia?.has(mediaKey(entry)))
@@ -276,20 +248,18 @@ export function deriveStagePlan(
   const committedScene = sceneForStage(isUsable(media?.scene) ? media.scene : null, fallbackMaterial, dayPhase)
   const regularScene = favoriteScene ?? (enabled ? scene : (committedScene ?? scene))
   const fullCandidates = full && enabled ? (target?.cinematic_variants.filter(isUsable) ?? []) : []
-  const fullStill = fullCandidates.find(entry => entry.media_kind === 'image')
 
   const selectedLoop =
     full && presentation && ambient
-      ? ambientCandidates(presentation, subtle, failedMedia, surface).find(
+      ? ambientCandidates(presentation, failedMedia, surface).find(
           entry => entry.visual_id === ambient.visualId && entry.version === ambient.version
         )
       : null
 
-  const preferredFull = motionEnabled
-    ? (selectedLoop ??
-      fullCandidates.find(entry => entry.media_kind === 'image' || motionAllowed(entry, subtle)) ??
-      fullCandidates.find(entry => entry.poster_url))
-    : (fullStill ?? fullCandidates.find(entry => entry.poster_url))
+  const preferredFull =
+    selectedLoop ??
+    fullCandidates.find(entry => entry.media_kind === 'image' || canAutoSelect(entry)) ??
+    fullCandidates.find(entry => entry.poster_url)
 
   const committedCinematic = !enabled && isUsable(media?.cinematic) ? media.cinematic : null
   const selectedCinematic = wallpaper ? favorite?.cinematic : full ? (preferredFull ?? committedCinematic) : null
@@ -300,12 +270,11 @@ export function deriveStagePlan(
     selectedCinematic?.visual_id === configured.visual.id &&
     selectedCinematic.version === configured.visual.version
 
-  const cinematicMotion =
-    motionEnabled &&
-    (usesDefault ? wallpaperMotionAllowed(configured, subtle) : !preferredFull || motionAllowed(preferredFull, subtle))
+  const cinematicVideoAllowed = Boolean(usesDefault || !preferredFull || canAutoSelect(preferredFull))
 
   const cinematic =
-    selectedCinematic && (selectedCinematic.media_kind === 'image' || cinematicMotion || selectedCinematic.poster_url)
+    selectedCinematic &&
+    (selectedCinematic.media_kind === 'image' || cinematicVideoAllowed || selectedCinematic.poster_url)
       ? selectedCinematic
       : null
 
@@ -324,7 +293,7 @@ export function deriveStagePlan(
     actorStillUrl,
     scene: regularScene,
     cinematic,
-    cinematicMotion,
+    cinematicVideoAllowed,
     layout,
     dayPhase,
     localPlay: null
@@ -373,12 +342,12 @@ export function deriveStagePlan(
     return { ...base, actor: null }
   }
 
-  if (wake && motionEnabled && wake.clip.asset_kind === (full ? 'cinematic' : 'actor')) {
+  if (wake && wake.clip.asset_kind === (full ? 'cinematic' : 'actor')) {
     if (full) {
       return {
         ...base,
         cinematic: wake.clip,
-        cinematicMotion: true,
+        cinematicVideoAllowed: true,
         localPlay: {
           id: wake.id,
           visualId: wake.clip.visual_id,
@@ -405,7 +374,7 @@ export function deriveStagePlan(
     }
   }
 
-  if (selected && choice && ambient && motionEnabled && regularActor) {
+  if (selected && choice && ambient && regularActor) {
     base.localPlay = {
       id: ambient.id,
       visualId: choice.visual_id,

@@ -48,15 +48,7 @@ onMount($dayPhase, () => {
   }
 })
 
-/** 环境层滤镜；用户关闭动态表现时返回 none。有时段媒体可用时不叠加滤镜。 */
-export function ambientPhaseFilter(
-  motionEnabled: boolean,
-  phaseMediaAvailable = false,
-  phase: DayPhase = currentDayPhase()
-): string {
-  if (!motionEnabled || phaseMediaAvailable) {
-    return 'none'
-  }
-
-  return PHASE_FILTERS[phase]
+/** 同时段媒体已包含所需色调。 */
+export function ambientPhaseFilter(phaseMediaAvailable: boolean, phase: DayPhase = currentDayPhase()): string {
+  return phaseMediaAvailable ? 'none' : PHASE_FILTERS[phase]
 }

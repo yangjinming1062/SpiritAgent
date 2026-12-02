@@ -19,14 +19,12 @@ const BODY_KEYFRAMES: Record<SpriteGesture['kind'], Keyframe[]> = {
   squeeze: [{ transform: 'scale(1, 1)' }, { offset: 0.4, transform: 'scale(1.04, 0.95)' }, { transform: 'scale(1, 1)' }]
 }
 
-/** 在形象层播放整体形变；降低动态偏好时跳过，新形变从头播放。 */
 export function useSpriteBodyGesture(ref: RefObject<HTMLElement | null>): void {
   useEffect(() => {
-    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
     let running: Animation | null = null
 
     const unlisten = $spriteGesture.listen(gesture => {
-      if (!gesture || reducedMotion.matches) {
+      if (!gesture) {
         return
       }
 

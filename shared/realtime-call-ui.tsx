@@ -118,12 +118,8 @@ function CallWave({ levels, enabled }: { levels: () => CallLevels; enabled: bool
       return
     }
 
-    const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)')
     let previous = 0
     const timer = setInterval(() => {
-      if (reduceMotion.matches) {
-        return
-      }
       const { microphone, playback } = levels()
       const source = microphone >= 0.018 ? 'mic' : 'output'
       const target = Math.min(1, Math.max(0, (source === 'mic' ? microphone : playback) - 0.008) * 7)

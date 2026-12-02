@@ -202,7 +202,7 @@ export function Spinner({
     <Loader2
       aria-label={ariaLabel}
       className={cn(
-        'motion-safe:animate-spin',
+        'animate-spin',
         size === 'sm' ? 'size-3.5' : size === 'lg' ? 'size-5' : 'size-4',
         tone === 'accent' ? 'text-accent' : tone === 'muted' ? 'text-muted' : 'text-faint',
         className

@@ -902,7 +902,6 @@ class DefaultWallpaperView(BaseModel):
 
     visual: VisualItemView
     composition: StageComposition
-    subtle_motion: bool = Field(default=False, description="完整场景的冻结动作与实际成片是否都属于轻量动态")
 
 
 class StageReceipt(BaseModel):
@@ -953,7 +952,6 @@ class AmbientCatalogEntry(StageLayerMedia):
     preset_key: str | None = None
     semantic_tags: SemanticTags = Field(default_factory=list)
     performance_role: ActionPerformanceRole
-    motion_intensity: ActionMotionIntensity = "normal"
     interruptible: bool = True
     media_semantics: MediaSemantics | None = None
     allowed_triggers: list[str] = Field(default_factory=list, max_length=8)

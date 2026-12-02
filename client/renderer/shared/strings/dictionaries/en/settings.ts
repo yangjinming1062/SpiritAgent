@@ -192,15 +192,6 @@ export const settings: Pick<Dictionary, 'settings' | 'skills' | 'toolsets'> = {
         still: { label: 'No proactive contact', hint: 'Pause outreach. You can still send a message or call.' },
         normal: { label: 'Occasional greetings', hint: 'A gentle text greeting while staying in place' },
         autonomous: { label: 'Free to interact', hint: 'May speak and interact naturally' }
-      },
-      motionHeading: 'Motion',
-      motionHint:
-        'Controls how much the visual figure moves, independent of proactive contact; temporary quiet does not stop the muted idle loop.',
-      motionAriaLabel: 'Motion level',
-      motions: {
-        off: { label: 'No motion', hint: 'Show a static picture only' },
-        subtle: { label: 'Subtle motion', hint: 'Mostly a quiet idle loop with fewer random actions' },
-        standard: { label: 'Standard motion', hint: 'Full ambient motion and interaction performances' }
       }
     },
     socialAccounts: {

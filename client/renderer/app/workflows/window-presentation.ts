@@ -2,7 +2,6 @@ import { useStore } from '@nanostores/react'
 import { useEffect } from 'react'
 
 import {
-  $motionLevel,
   $spatialLocomotion,
   $spritePointerHeld,
   $stageOutfitPresented,
@@ -109,8 +108,7 @@ function waitForStage(path: string, current: () => boolean): Promise<void> {
       $auth.listen(check),
       $presentation.listen(check),
       $visualsPresentation.listen(check),
-      $performance.listen(check),
-      $motionLevel.listen(check)
+      $performance.listen(check)
     ]
 
     stop = () => stops.forEach(dispose => dispose())
@@ -168,8 +166,7 @@ function waitForActorVideo(
       $auth.listen(check),
       $presentation.listen(check),
       $visualsPresentation.listen(check),
-      $performance.listen(check),
-      $motionLevel.listen(check)
+      $performance.listen(check)
     ]
 
     stop = () => stops.forEach(dispose => dispose())
@@ -193,9 +190,7 @@ async function settlePendingPlay(): Promise<void> {
     !isCharacterMediaVisible() ||
     settledPlays.has(pending.play_id) ||
     projectingPlay ||
-    Date.parse(pending.expires_at) <= Date.now() ||
-    $motionLevel.get() === 'off' ||
-    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    Date.parse(pending.expires_at) <= Date.now()
   ) {
     return
   }
@@ -209,9 +204,7 @@ async function settlePendingPlay(): Promise<void> {
     return (
       scope() &&
       visualSurface() === 'sprite' &&
-      !window.matchMedia('(prefers-reduced-motion: reduce)').matches &&
       $performance.get().command?.play_id === pending.play_id &&
-      $motionLevel.get() !== 'off' &&
       $presentation.get().effectiveMode === 'window' &&
       !$presentation.get().fullscreen &&
       isCharacterMediaVisible() &&
@@ -318,35 +311,22 @@ function ensureVisualProjection(): void {
     const stageEpoch = $presentation.get().stageEpoch
     stopDirector = bindPresentationDirector(visualPerformancePorts('sprite'), () => $visualsPresentation.get(), {
       surface: 'sprite',
-      isMotionEnabled: () =>
-        $motionLevel.get() !== 'off' && !window.matchMedia('(prefers-reduced-motion: reduce)').matches,
       isEligible: () =>
         visualSurface() === 'sprite' &&
         $auth.get().kind === 'authenticated' &&
-        $motionLevel.get() !== 'off' &&
         $presentation.get().effectiveMode === 'window' &&
         $presentation.get().stageEpoch === stageEpoch &&
         !$presentation.get().fullscreen &&
-        isCharacterMediaVisible() &&
-        !window.matchMedia('(prefers-reduced-motion: reduce)').matches,
-      isSubtle: () => $motionLevel.get() === 'subtle',
+        isCharacterMediaVisible(),
       isMechanical: () => $spatialLocomotion.get() !== 'still' || $spritePointerHeld.get(),
       onChanged: notify => {
         const stops = [
-          $motionLevel.listen(notify),
-          $presentation.listen(notify),
           $spatialLocomotion.listen(notify),
           $spritePointerHeld.listen(notify),
           observeCharacterStageVisibility(notify)
         ]
 
-        const query = window.matchMedia('(prefers-reduced-motion: reduce)')
-        query.addEventListener('change', notify)
-
-        return () => {
-          stops.forEach(stop => stop())
-          query.removeEventListener('change', notify)
-        }
+        return () => stops.forEach(stop => stop())
       }
     })
   }
@@ -377,24 +357,18 @@ function ensureVisualProjection(): void {
     apply($visualsPresentation.get())
   })
 
-  const stopMotion = $motionLevel.listen(() => apply($visualsPresentation.get()))
   const stopMovement = $spatialLocomotion.listen(assembleWindowMedia)
   const stopPointer = $spritePointerHeld.listen(assembleWindowMedia)
   const stopVisibility = observeCharacterStageVisibility(() => apply($visualsPresentation.get()))
-  const motion = window.matchMedia('(prefers-reduced-motion: reduce)')
-  const motionChanged = (): void => apply($visualsPresentation.get())
-  motion.addEventListener('change', motionChanged)
 
   stopProjection = () => {
     stopState()
     stopPlan()
     stopLocalPlayback()
     stopPerformance()
-    stopMotion()
     stopMovement()
     stopPointer()
     stopVisibility()
-    motion.removeEventListener('change', motionChanged)
   }
 
   apply($visualsPresentation.get())
@@ -534,21 +508,16 @@ function assembleWindowMedia(): void {
   const auth = $auth.get()
   const presentation = $visualsPresentation.get()
 
-  const motion = $motionLevel.get()
-
   const plan = deriveStagePlan(presentation, windowCommand, {
     ambient: $ambientLoopChoice.get(),
     wake: $wakePerformance.get(),
-    failedMedia: $failedStageMedia.get(),
-    subtle: motion === 'subtle',
-    motionEnabled: motion !== 'off' && !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    failedMedia: $failedStageMedia.get()
   })
 
   const actor = $spatialLocomotion.get() !== 'still' || $spritePointerHeld.get() ? null : plan.actor
 
   const base = deriveStagePlan(presentation, null, {
-    ambient: $ambientLoopChoice.get(),
-    subtle: motion === 'subtle'
+    ambient: $ambientLoopChoice.get()
   }).actor
 
   if (staticProjection || auth.kind !== 'authenticated' || $presentation.get().effectiveMode !== 'window' || !actor) {

@@ -199,7 +199,6 @@ export function resetToHomePosition(): void {
 
 export function initSpatial(): () => void {
   let disposed = false
-  const motionPreference = window.matchMedia('(prefers-reduced-motion: reduce)')
   const offs: Array<() => void> = [shellApi().sprite.onDefaultScaleChanged(syncDefaultScale)]
   offs.push(
     registerStorageClearHandler(() => {
@@ -226,7 +225,6 @@ export function initSpatial(): () => void {
           disposed ||
           $effectiveTier.get() === 'still' ||
           $screenLocked.get() ||
-          motionPreference.matches ||
           $presentation.get().fullscreen ||
           $spriteState.get() !== 'idle' ||
           $surfaceOpen.get() ||
@@ -324,7 +322,6 @@ export function initSpatial(): () => void {
       $screenLocked.get() ||
       !isSpriteStageShown() ||
       $presentation.get().fullscreen ||
-      motionPreference.matches ||
       document.visibilityState === 'hidden' ||
       ($spatialLocomotion.get() === 'stroll' && $effectiveTier.get() === 'still')
     ) {
@@ -339,7 +336,6 @@ export function initSpatial(): () => void {
     $screenLocked.listen(reevaluate)
   )
   offs.push($effectiveTier.listen(reevaluate))
-  motionPreference.addEventListener('change', reevaluate)
   document.addEventListener('visibilitychange', reevaluate)
 
   const clampCurrent = (): void => {
@@ -385,7 +381,6 @@ export function initSpatial(): () => void {
     stopRestore()
     offs.forEach(off => off())
     window.removeEventListener('resize', resize)
-    motionPreference.removeEventListener('change', reevaluate)
     document.removeEventListener('visibilitychange', reevaluate)
     cancelMovement()
     motion.dispose()

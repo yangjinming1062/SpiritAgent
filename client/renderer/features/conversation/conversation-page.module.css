@@ -125,12 +125,6 @@
   background: color-mix(in srgb, var(--ui-app-bg) 90%, transparent);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .layout * {
-    scroll-behavior: auto;
-  }
-}
-
 html[class~='no-blur'] .layout,
 html[class~='no-blur'] .sidebar,
 html[class~='no-blur'] .surface,

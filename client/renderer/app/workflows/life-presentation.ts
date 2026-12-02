@@ -1,7 +1,7 @@
 import { useStore } from '@nanostores/react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
-import { $motionLevel, isCharacterMediaVisible, observeCharacterStageVisibility } from '@/features/character'
+import { isCharacterMediaVisible, observeCharacterStageVisibility } from '@/features/character'
 import {
   $ambientLoopChoice,
   $failedStageMedia,
@@ -31,25 +31,8 @@ import { $lifeStageMedia, type LifeFrameStatus } from '@/shared/store/window-sta
 
 import { createCompletePlaybackAttempt, deriveFullPresentationTarget, reportStageFrame } from './visual-presentation'
 
-function observeLifeStage(notify: () => void): () => void {
-  const stopVisibility = observeCharacterStageVisibility(notify)
-  const stopMotion = $motionLevel.listen(notify)
-  const motion = window.matchMedia('(prefers-reduced-motion: reduce)')
-  motion.addEventListener('change', notify)
-
-  return () => {
-    stopVisibility()
-    stopMotion()
-    motion.removeEventListener('change', notify)
-  }
-}
-
 function visibleLifeStage(): boolean {
   return visualSurface() === 'life' && isCharacterMediaVisible()
-}
-
-function allowsLifeMotion(): boolean {
-  return $motionLevel.get() !== 'off' && !window.matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
 /** 主窗口只在可见生活区认领整景指令，正式回执由实际展示的首帧驱动。 */
@@ -59,9 +42,7 @@ export function useLifeVisualPresentation(): void {
   const stageEpoch = useStore($presentation).stageEpoch
   const projection = useStore($visualsPresentation)
   const pending = useStore($performance).command
-  const motion = useStore($motionLevel)
   const [visible, setVisible] = useState(false)
-  const [motionEnabled, setMotionEnabled] = useState(false)
   const [claimed, setClaimed] = useState<VisualPlayCommand | null>(null)
   const [playbackAttempt] = useState(createCompletePlaybackAttempt)
   const [claimClient] = useState(() => crypto.randomUUID())
@@ -70,14 +51,7 @@ export function useLifeVisualPresentation(): void {
   const ambient = useStore($ambientLoopChoice)
   const wake = useStore($wakePerformance)
 
-  useEffect(() => {
-    const refresh = (): void => {
-      setVisible(visibleLifeStage())
-      setMotionEnabled(allowsLifeMotion())
-    }
-
-    return observeLifeStage(refresh)
-  }, [])
+  useEffect(() => observeCharacterStageVisibility(() => setVisible(visibleLifeStage())), [])
 
   useEffect(() => {
     settled.current.clear()
@@ -90,10 +64,8 @@ export function useLifeVisualPresentation(): void {
     const stop = bindPresentationDirector(visualPerformancePorts('life'), () => $visualsPresentation.get(), {
       surface: 'life',
       isEligible: visibleLifeStage,
-      isMotionEnabled: allowsLifeMotion,
-      isSubtle: () => $motionLevel.get() === 'subtle',
       isMechanical: () => false,
-      onChanged: observeLifeStage
+      onChanged: observeCharacterStageVisibility
     })
 
     void refreshVisualPresentation()
@@ -107,7 +79,6 @@ export function useLifeVisualPresentation(): void {
       !visible ||
       !pending ||
       !commandTargetsSurface(pending, 'life') ||
-      (pending.media_kind === 'video' && !motionEnabled) ||
       Date.parse(pending.expires_at) <= Date.now()
     ) {
       return
@@ -134,20 +105,9 @@ export function useLifeVisualPresentation(): void {
     return () => {
       active = false
     }
-  }, [sessionId, visible, pending, motionEnabled, claimClient])
+  }, [sessionId, visible, pending, claimClient])
 
-  const command =
-    visible && claimed && claimed.play_id === pending?.play_id && (claimed.media_kind === 'image' || motionEnabled)
-      ? claimed
-      : null
-
-  useEffect(() => {
-    if (visible && claimed?.media_kind === 'video' && claimed.play_id === pending?.play_id && !motionEnabled) {
-      void sendVisualReceipt(claimed.play_id, { status: 'interrupted', receipt_kind: 'video' }).catch(error =>
-        log.warn('life-stage', 'Playback receipt failed', error)
-      )
-    }
-  }, [claimed, motionEnabled, pending?.play_id, visible])
+  const command = visible && claimed?.play_id === pending?.play_id ? claimed : null
   const staticTarget = pendingStaticPresentation(projection)
 
   const target = useMemo(
@@ -157,14 +117,12 @@ export function useLifeVisualPresentation(): void {
         activeCommand: command,
         staticTarget,
         surface: 'life',
-        subtle: motion === 'subtle',
-        motionEnabled,
         paused: !visible,
         failedMedia,
         ambient,
         wake
       }),
-    [projection, command, staticTarget, motion, motionEnabled, visible, failedMedia, ambient, wake]
+    [projection, command, staticTarget, visible, failedMedia, ambient, wake]
   )
 
   const url = (target.video ?? target.poster)?.split('?')[0] ?? null

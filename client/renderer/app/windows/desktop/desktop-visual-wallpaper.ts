@@ -6,7 +6,6 @@ import {
   deriveVisualPresentationTarget,
   reportStageFrame
 } from '@/app/workflows/visual-presentation'
-import { $motionLevel } from '@/features/character'
 import {
   $ambientLoopChoice,
   $failedStageMedia,
@@ -76,7 +75,6 @@ export function useDesktopWallpaperStatus(): { error: boolean; status: string | 
 
 export function useDesktopVisualWallpaper(): void {
   const auth = useStore($auth)
-  const motionLevel = useStore($motionLevel)
   const presentation = useStore($presentation)
   const locked = useStore($surfaceScreenLocked)
   const theme = useStore($theme)
@@ -87,14 +85,12 @@ export function useDesktopVisualWallpaper(): void {
   const authSessionId = auth.kind === 'authenticated' ? auth.snapshot.sessionId : null
   const [clientId] = useState(() => crypto.randomUUID())
   const [claimed, setClaimed] = useState<VisualPlayCommand | null>(null)
-  const [reduceMotion, setReduceMotion] = useState(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches)
   const claimedPlays = useRef(new Map<string, ClaimedPlay>())
   const publishedKey = useRef('')
   const displayedTarget = useRef<ReturnType<typeof deriveVisualPresentationTarget> | null>(null)
   const [playbackAttempt] = useState(createCompletePlaybackAttempt)
   const visible = active && presentation.stageAvailable && !locked && !presentation.fullscreen
   const paused = !visible
-  const motionEnabled = motionLevel !== 'off' && !reduceMotion
 
   const pendingPlay = performance.command
   const staticTarget = pendingPlay || !visible ? null : pendingStaticPresentation(projection)
@@ -198,14 +194,6 @@ export function useDesktopVisualWallpaper(): void {
   }, [authSessionId, playbackAttempt])
 
   useEffect(() => {
-    const query = window.matchMedia('(prefers-reduced-motion: reduce)')
-    const change = (): void => setReduceMotion(query.matches)
-    query.addEventListener('change', change)
-
-    return () => query.removeEventListener('change', change)
-  }, [])
-
-  useEffect(() => {
     if (!authSessionId) {
       return
     }
@@ -223,8 +211,6 @@ export function useDesktopVisualWallpaper(): void {
 
     return bindPresentationDirector(visualPerformancePorts('desktop'), () => $visualsPresentation.get(), {
       surface: 'desktop',
-      isMotionEnabled: () =>
-        $motionLevel.get() !== 'off' && !window.matchMedia('(prefers-reduced-motion: reduce)').matches,
       isEligible: () =>
         $auth.get().kind === 'authenticated' &&
         visualSurface() === 'desktop' &&
@@ -233,17 +219,11 @@ export function useDesktopVisualWallpaper(): void {
         $presentation.get().stageEpoch === stageEpoch &&
         !$presentation.get().fullscreen &&
         !$surfaceScreenLocked.get(),
-      isSubtle: () => $motionLevel.get() === 'subtle',
       isMechanical: () => false,
       onChanged: notify => {
-        const stops = [$motionLevel.listen(notify), $presentation.listen(notify), $surfaceScreenLocked.listen(notify)]
-        const query = window.matchMedia('(prefers-reduced-motion: reduce)')
-        query.addEventListener('change', notify)
+        const stops = [$presentation.listen(notify), $surfaceScreenLocked.listen(notify)]
 
-        return () => {
-          stops.forEach(stop => stop())
-          query.removeEventListener('change', notify)
-        }
+        return () => stops.forEach(stop => stop())
       }
     })
   }, [active, authSessionId, presentation.stageEpoch])
@@ -266,13 +246,7 @@ export function useDesktopVisualWallpaper(): void {
 
   // 播放认领：仅桌面承载认领待播指令；`queued` 只表示受理，实际回执才更新呈现事实。
   useEffect(() => {
-    if (
-      !visible ||
-      !authSessionId ||
-      !pendingPlay ||
-      !commandTargetsSurface(pendingPlay, 'desktop') ||
-      (pendingPlay.media_kind === 'video' && !motionEnabled)
-    ) {
+    if (!visible || !authSessionId || !pendingPlay || !commandTargetsSurface(pendingPlay, 'desktop')) {
       return
     }
 
@@ -318,7 +292,7 @@ export function useDesktopVisualWallpaper(): void {
     return () => {
       disposed = true
     }
-  }, [visible, authSessionId, pendingPlay, clientId, motionEnabled, recordReceipt])
+  }, [visible, authSessionId, pendingPlay, clientId, recordReceipt])
 
   useEffect(() => {
     const scope = captureAuthScope()
@@ -421,7 +395,6 @@ export function useDesktopVisualWallpaper(): void {
 
   const activeCommand =
     claimed &&
-    (claimed.media_kind === 'image' || motionEnabled) &&
     visible &&
     performance.command?.play_id === claimed.play_id &&
     (performance.state === 'playing' || Date.parse(claimed.expires_at) > Date.now()) &&
@@ -460,9 +433,6 @@ export function useDesktopVisualWallpaper(): void {
       projection,
       activeCommand,
       theme,
-      subtle: motionLevel === 'subtle',
-      motionEnabled,
-      reduceMotion,
       paused,
       failedMedia,
       ambient,
@@ -487,21 +457,7 @@ export function useDesktopVisualWallpaper(): void {
 
     // 同一场景已有合格完整画面时，静态目标只是环境兜底，不能让它替换掉伙伴本人。
     return complete && (frozenScene === null || frozenScene === base.sceneHash) ? base : frozen
-  }, [
-    active,
-    authSessionId,
-    projection,
-    activeCommand,
-    staticTarget,
-    theme,
-    motionLevel,
-    motionEnabled,
-    reduceMotion,
-    paused,
-    failedMedia,
-    ambient,
-    wake
-  ])
+  }, [active, authSessionId, projection, activeCommand, staticTarget, theme, paused, failedMedia, ambient, wake])
 
   // 发布只在目标真正变化时发生；失败保留当前画面并把回执记到认领指令上。
   useEffect(() => {

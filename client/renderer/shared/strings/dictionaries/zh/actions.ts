@@ -65,7 +65,6 @@ export const actions = {
       normal: '日常',
       expressive: '明显'
     },
-    motionIntensityHint: '轻量动态下伙伴只自动选择轻微动作；用户主动触发的反应不受限。',
     reviewReasonLabel: '评审说明',
     save: '保存',
     cancel: '取消',
@@ -197,7 +196,7 @@ export const actions = {
     autoPlayOn: '可自动演出',
     autoPlayHint:
       '这份成品仍保留在影像库中，可以预览；系统暂时不会把它加入常驻轮换或生活演出。完成下方处理并通过检查后，才会进入自动选择。',
-    autoPlayReadyHint: '这份成品已通过自动使用检查。是否实际播放仍取决于当前造型、环境、生活情境和动态设置。',
+    autoPlayReadyHint: '这份成品已通过自动使用检查。开启自主呈现后，造型、环境和生活情境匹配时可自动播放。',
     autoPlayMeaningTitle: '这项资格是什么意思？',
     autoPlayMeaning:
       '“自动演出”指系统可以在常驻轮换或生活情境中自动选择这份成品，不等于每次都会播放。影像库预览不会改变正式呈现。',

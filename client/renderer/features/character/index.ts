@@ -48,15 +48,12 @@ export {
 export {
   $autoplayVoice,
   $companionVoiceId,
-  $motionLevel,
   $responsePreference,
   applyServerCompanionVoiceId,
   initCompanionPrefsSync,
-  type MotionLevel,
   type ResponsePreference,
   setAutoplayVoice,
   setCompanionVoiceId,
-  setMotionLevel,
   setResponsePreference
 } from './prefs'
 export { AccessibilityPermissionButton } from './presentation/accessibility-permission-button'

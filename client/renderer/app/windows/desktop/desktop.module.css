@@ -695,20 +695,6 @@
   border: 1px solid var(--ui-line-standard);
   border-radius: 8px;
 }
-@media (prefers-reduced-motion: reduce) {
-  .desktop *,
-  .desktop *::before,
-  .desktop *::after {
-    transition: none !important;
-    animation: none !important;
-  }
-  .dockGlyph {
-    transform: none;
-  }
-  button[data-dock-motion]:enabled:hover .dockGlyph {
-    background: var(--ui-accent-soft);
-  }
-}
 
 :global(html.no-blur) .bottomBarBackdrop {
   --desktop-dock-glass: var(--ui-app-bg);

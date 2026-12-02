@@ -65,6 +65,7 @@ from .schemas import (
     DefaultWallpaperView,
     DisplayedOutfit,
     ImportAnalysisView,
+    MediaSemantics,
     PresentedScene,
     PresentedVisual,
     SceneMediaRef,
@@ -93,6 +94,7 @@ from .schemas import (
 from .stage_selection import (
     StageMediaCandidate,
     actor_options,
+    cinematic_loop_allowed,
     cinematic_options,
     compatible_activity,
     paired_cinematic_wake,
@@ -998,15 +1000,7 @@ async def _default_wallpaper(
     media = projected.media.cinematic if projected.mode == "cinematic" else projected.media.scene
     if media is None:
         return None
-    action = getattr(source, "action", None)
-    semantics = getattr(source, "media_semantics", None)
-    return DefaultWallpaperView(
-        visual=item_view(item, snapshot),
-        composition=projected,
-        subtle_motion=_subtle_motion(
-            action.motion_intensity if action else None, semantics.motion_intensity if semantics else None
-        ),
-    )
+    return DefaultWallpaperView(visual=item_view(item, snapshot), composition=projected)
 
 
 @dataclass(frozen=True)
@@ -1159,7 +1153,7 @@ def _presentation_catalog(
         and "chat" in entry.allowed_triggers
         and entry.scene_content_hash == scene_hash
         and phase_compatible(entry.day_phase, stage.day_phase, asleep=asleep)
-        and compatible_activity(entry, stage.activity_type, scene_tags, required=False)
+        and compatible_activity(entry.media_semantics, stage.activity_type, scene_tags, required=False)
     ]
     # 先保留已受理和已开播的版本，再按原目录顺序填充。
     reserved = {
@@ -1310,6 +1304,13 @@ async def ambient_catalog(
             source = row.source or {}
             semantics = source.get("media_semantics") or {}
             tags = semantics.get("semantic_tags") or []
+            frozen_action = source.get("action") or {}
+            if row.media_kind == "video":
+                role = frozen_action.get("performance_role")
+                triggers = frozen_action.get("allowed_triggers") or []
+            else:
+                role = "sustained"
+                triggers = ["manual", "periodic"]
             category = row.clip_kind if row.asset_kind == "actor" else None
             keep_version = False
             interaction = ()
@@ -1319,14 +1320,12 @@ async def ambient_catalog(
                 category = "waking"
             bucket_key = (row.asset_kind, category)
             if row.asset_kind == "cinematic":
-                frozen_action = source.get("action") or {}
                 if row.clip_kind == "once":
                     keep_version = retained is not None and (row.id, row.number) in retained
                     if "waking" in tags:
                         category = "waking"
-                    elif frozen_action.get("performance_role") == "reaction":
-                        allowed = frozen_action.get("allowed_triggers") or ()
-                        interaction = ("chat",) if "chat" in allowed else ()
+                    elif role == "reaction" and "chat" in triggers:
+                        interaction = ("chat",)
                     if not (keep_version or category == "waking" or interaction):
                         continue
                 bucket_key = (
@@ -1336,7 +1335,6 @@ async def ambient_catalog(
                     semantics.get("activity_type"),
                     semantics.get("day_phase"),
                     (source.get("scene") or {}).get("content_hash"),
-                    _subtle_motion(frozen_action.get("motion_intensity"), semantics.get("motion_intensity")),
                     interaction,
                 )
             elif bucket_key not in buckets:
@@ -1357,11 +1355,19 @@ async def ambient_catalog(
                 target_height=state.target_height,
             ):
                 continue
+            if semantics.get("auto_selectable") is not True:
+                continue
+            actual = MediaSemantics.model_validate(semantics)
+            if row.asset_kind == "cinematic" and row.clip_kind != "once":
+                # 安睡和跨活动的待机兜底使用各自画面里的环境条件。
+                loop_tags = scene_tags if category != "sleeping" and actual.activity_type == activity else set()
+                if not cinematic_loop_allowed(actual, role, triggers, loop_tags):
+                    continue
             if automatic_media_blocks(
                 media_kind=row.media_kind,
                 asset_kind=row.asset_kind,
                 media_path=row.media_path,
-                auto_selectable=semantics.get("auto_selectable"),
+                auto_selectable=actual.auto_selectable,
                 clip_kind=row.clip_kind,
                 body=row.body_json,
                 presentation_approved=source.get("presentation_approved"),
@@ -1369,11 +1375,11 @@ async def ambient_catalog(
                 reference_source=source,
                 media_content_hash=row.media_content_hash,
                 scene_reference=bool(source.get("scene")),
-                action_clip_kind=(source.get("action") or {}).get("clip_kind"),
+                action_clip_kind=frozen_action.get("clip_kind"),
             ):
                 continue
-            action = ActionMaterialRef.model_validate(source["action"]) if source.get("action") else None
-            if action is None and (row.media_kind != "image" or not semantics):
+            action = ActionMaterialRef.model_validate(frozen_action) if frozen_action else None
+            if action is None and row.media_kind != "image":
                 continue
             if not (keep_version or interaction):
                 selected_items.add(row.id)
@@ -1394,19 +1400,16 @@ async def ambient_catalog(
                 duration_ms=row.duration_ms,
                 description=row.description,
                 body=ActorClipBody.model_validate(row.body_json) if row.body_json else None,
-                day_phase=semantics.get("day_phase"),
+                day_phase=actual.day_phase,
                 scene_content_hash=scene.content_hash if scene else None,
                 action_id=row.action_id,
                 action_name=action.name if action else "",
                 preset_key=preset,
-                semantic_tags=action.semantic_tags if action else semantics.get("semantic_tags", []),
-                performance_role=action.performance_role if action and row.media_kind == "video" else "sustained",
-                motion_intensity=action.motion_intensity if action else semantics.get("motion_intensity", "subtle"),
+                semantic_tags=action.semantic_tags if action else actual.semantic_tags,
+                performance_role=role,
                 interruptible=action.interruptible if action else True,
-                media_semantics=source.get("media_semantics"),
-                allowed_triggers=action.allowed_triggers
-                if action and row.media_kind == "video"
-                else ["manual", "periodic"],
+                media_semantics=actual,
+                allowed_triggers=triggers,
                 use_when=action.use_when if action else [],
                 avoid_when=action.avoid_when if action else [],
             )
@@ -1416,7 +1419,7 @@ async def ambient_catalog(
             if keep_version:
                 retained_entries.append(candidate)
                 continue
-            if interaction and not compatible_activity(entry, activity, scene_tags, required=False):
+            if interaction and not compatible_activity(entry.media_semantics, activity, scene_tags, required=False):
                 continue
             selected_items.add(row.id)
             selected_content.add(row.media_content_hash)
@@ -1573,10 +1576,6 @@ async def ambient_scene_catalog(db: AsyncSession, user_id: int, scene: SceneMedi
     return entries
 
 
-def _subtle_motion(declared: str | None, observed: str | None) -> bool:
-    return declared == observed == "subtle"
-
-
 async def _candidate_scene_ids(db: AsyncSession, user_id: int, candidates: list[StageMediaCandidate]) -> set[int]:
     scene_ids = {
         scene.scene_id
@@ -1597,39 +1596,32 @@ def _candidate_scene_usable(scene: SceneMediaRef, scene_ids: set[int], paths: di
 async def _usable_cinematics(
     db: AsyncSession, user_id: int, candidates: list[StageMediaCandidate], *, scene: SceneMediaRef | None = None
 ) -> list[StageMediaCandidate]:
-    approved: list[tuple[int, StageMediaCandidate]] = []
-    modes: dict[str, tuple[int, StageMediaCandidate]] = {}
+    approved: list[StageMediaCandidate] = []
+    has_static = False
     scene_ids = await _candidate_scene_ids(db, user_id, candidates)
     paths: dict[str, bool] = {}
     scene_hash = scene.content_hash if scene is not None else None
-    for index, candidate in enumerate(candidates):
-        scene = candidate.scene
-        if scene is None or (scene_hash is not None and scene.content_hash != scene_hash):
+    for candidate in candidates:
+        candidate_scene = candidate.scene
+        if candidate_scene is None or (scene_hash is not None and candidate_scene.content_hash != scene_hash):
             continue
-        entry = candidate.entry
-        actual = entry.media_semantics
-        mode = None
-        if entry.media_kind == "image":
-            mode = "image"
-        elif actual and _subtle_motion(entry.motion_intensity, actual.motion_intensity):
-            mode = "subtle"
-        if len(approved) == _STAGE_CINEMATIC_LIMIT and (mode is None or mode in modes):
+        is_static = candidate.entry.media_kind == "image"
+        full = len(approved) == _STAGE_CINEMATIC_LIMIT
+        if full and not is_static:
             continue
-        if not _candidate_scene_usable(scene, scene_ids, paths):
+        if not _candidate_scene_usable(candidate_scene, scene_ids, paths):
             continue
         if scene_hash is None:
-            scene_hash = scene.content_hash
-        if len(approved) < _STAGE_CINEMATIC_LIMIT:
-            approved.append((index, candidate))
-        if mode is not None:
-            modes.setdefault(mode, (index, candidate))
-        if len(approved) == _STAGE_CINEMATIC_LIMIT and len(modes) == 2:
+            scene_hash = candidate_scene.content_hash
+        if full:
+            # 同场景的静图可在视频无法播放时接续。
+            approved[-1] = candidate
             break
-    # 为关闭动效和轻量档保留候选，其余名额沿用原情境排序。
-    reserved = {index for index, _ in modes.values()}
-    alternatives = [pair for pair in approved if pair[0] not in reserved]
-    selected = [*modes.values(), *alternatives][:_STAGE_CINEMATIC_LIMIT]
-    return [candidate for _, candidate in sorted(selected)]
+        approved.append(candidate)
+        has_static = has_static or is_static
+        if len(approved) == _STAGE_CINEMATIC_LIMIT and has_static:
+            break
+    return approved
 
 
 async def _cinematic_scene_options(

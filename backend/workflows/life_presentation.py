@@ -1,9 +1,7 @@
 """生活情境投影：把有意义的生活变化投影为舞台意图，并兜底可显示的画面。
 
-后端只产出 Stage Intent 与持久目标（组合或静态），不逐次决定播放；
-本地常驻轮换与互动演出由客户端导演消费呈现目录完成。视觉选择不再依赖主动档位，
-分别检查自主行为权限（仅自主播放/制作）与宿主实际可显示的完整影像或环境；
-静态目标只在没有可显示画面时冻结（动态关闭且无静帧、缺少整景与环境）。
+后端提供舞台意图和持久目标，本地常驻轮换与互动演出由客户端导演消费呈现目录完成。
+静态目标用于宿主缺少可显示画面的情况。
 """
 
 import asyncio
@@ -12,7 +10,6 @@ from uuid import uuid4
 
 from features.appearance.identity import VisualIdentityNotReadyError, require_visual_identity
 from features.appearance.queries import avatar_snapshot, initial_outfit_snapshot
-from features.companion.motion import get_motion_level
 from features.companion.proactive_runtime import get_presentation_snapshot
 from features.life.queries import active_pursuit_title
 from features.life.schemas import LifeStateView
@@ -173,7 +170,6 @@ async def _evaluate_life_presentation(user_id: int, *, force: bool = False) -> N
             async with SESSION_LOCAL() as db:
                 projection = await stage_recovery_view(db, user_id)
                 pending = user_id in await pending_presentation_users(db, user_id=user_id)
-                motion = await get_motion_level(user_id, db=db)
             stale_static = (
                 projection.static_presentation is not None
                 and projection.static_presentation.presentation_epoch != presence.revision
@@ -202,11 +198,7 @@ async def _evaluate_life_presentation(user_id: int, *, force: bool = False) -> N
                 or (projection.composition is not None and projection.composition.scene_material is not None)
                 or current_scene is not None
             )
-            needs_static = (
-                (motion == "off" or not projection.has_idle_actor or not has_scene)
-                if presence.surface == "sprite"
-                else not has_scene
-            )
+            needs_static = not has_scene or (presence.surface == "sprite" and not projection.has_idle_actor)
             if needs_static:
                 # 冻结素材沿用，仅缺失或文件已删除时才从库存补齐；新代次换新的请求身份。
                 snapshot = await _fresh_static_snapshot(user_id, presence.revision, life, projection)

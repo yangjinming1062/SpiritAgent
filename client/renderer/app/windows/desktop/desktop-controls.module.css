@@ -289,9 +289,3 @@
   background: var(--ui-app-bg);
   backdrop-filter: none;
 }
-
-@media (prefers-reduced-motion: reduce) {
-  .trigger {
-    transition: none;
-  }
-}

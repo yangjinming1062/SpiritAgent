@@ -1796,15 +1796,6 @@ dd {
     font-size: var(--fs-meta-xs);
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation: none !important;
-    scroll-behavior: auto !important;
-    transition: none !important;
-  }
-}
 .archive-search {
   margin-top: 20px;
 }

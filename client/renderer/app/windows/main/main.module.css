@@ -225,11 +225,6 @@ html[data-maximized='true'] .shell {
   0%, 100% { transform: scale(1); }
   50% { transform: scale(1.05); }
 }
-@media (prefers-reduced-motion: reduce) {
-  .avatar[data-unread='true'] {
-    animation: none;
-  }
-}
 @media (max-height: 620px) {
   .rail { gap: 12px; padding-top: 12px; }
   .navItem { gap: 3px; min-height: 49px; padding-block: 4px; }

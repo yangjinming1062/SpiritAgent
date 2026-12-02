@@ -2,13 +2,12 @@ import { useStore } from '@nanostores/react'
 import type React from 'react'
 import { useEffect, useMemo, useState } from 'react'
 
-import { $userPreferredTier, type DisturbanceTier, selectDisturbanceTier } from '@/features/character'
 import {
-  $motionLevel,
   $responsePreference,
-  type MotionLevel,
+  $userPreferredTier,
+  type DisturbanceTier,
   type ResponsePreference,
-  setMotionLevel,
+  selectDisturbanceTier,
   setResponsePreference
 } from '@/features/character'
 import { triggerHaptic } from '@/shared/lib/haptics'
@@ -22,8 +21,6 @@ import { CapsuleTabs, HINT_TEXT, PanelSelect, SECTION_TITLE, SettingCard, Settin
 
 const DISTURBANCE_TIERS: readonly DisturbanceTier[] = ['still', 'normal', 'autonomous']
 
-const MOTION_LEVELS: readonly MotionLevel[] = ['off', 'subtle', 'standard']
-
 const RECORDING_OPTIONS = [15, 30, 60, 120, 300] as const
 const DEFAULT_RECORDING_SECONDS = 60
 
@@ -32,7 +29,6 @@ export function InteractionPage({ part = 'companionship' }: { part?: 'companions
   const t = dict.settings.interaction
 
   const tier = useStore($userPreferredTier)
-  const motionLevel = useStore($motionLevel)
   const responsePreference = useStore($responsePreference)
 
   const [maxRecordingSeconds, setMaxRecordingSeconds] = useState<number>(DEFAULT_RECORDING_SECONDS)
@@ -132,71 +128,37 @@ export function InteractionPage({ part = 'companionship' }: { part?: 'companions
           </SettingCard>
         </section>
       ) : (
-        <>
-          <section>
-            <p className={cn(SECTION_TITLE, 'mb-1')}>{t.tierHeading}</p>
-            <p className={cn(HINT_TEXT, 'mb-2')}>{t.tierHint}</p>
-            <SettingCard ariaLabel={t.tierAriaLabel} role="radiogroup">
-              {DISTURBANCE_TIERS.map(id => {
-                const isSelected = tier === id
+        <section>
+          <p className={cn(SECTION_TITLE, 'mb-1')}>{t.tierHeading}</p>
+          <p className={cn(HINT_TEXT, 'mb-2')}>{t.tierHint}</p>
+          <SettingCard ariaLabel={t.tierAriaLabel} role="radiogroup">
+            {DISTURBANCE_TIERS.map(id => {
+              const isSelected = tier === id
 
-                return (
-                  <button
-                    aria-checked={isSelected}
-                    className={cn(
-                      'flex w-full items-center gap-3 px-4 py-3 text-left transition hover:bg-fill-hover',
-                      isSelected && 'bg-accent-soft/35'
-                    )}
-                    key={id}
-                    onClick={() => selectDisturbanceTier(id)}
-                    role="radio"
-                    type="button"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className={cn('text-[13px] font-medium', isSelected ? 'text-strong' : 'text-body')}>
-                        {t.tiers[id].label}
-                      </div>
-                      <div className="mt-0.5 text-[11px] leading-relaxed text-muted">{t.tiers[id].hint}</div>
+              return (
+                <button
+                  aria-checked={isSelected}
+                  className={cn(
+                    'flex w-full items-center gap-3 px-4 py-3 text-left transition hover:bg-fill-hover',
+                    isSelected && 'bg-accent-soft/35'
+                  )}
+                  key={id}
+                  onClick={() => selectDisturbanceTier(id)}
+                  role="radio"
+                  type="button"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className={cn('text-[13px] font-medium', isSelected ? 'text-strong' : 'text-body')}>
+                      {t.tiers[id].label}
                     </div>
-                    {isSelected ? <Check className="size-4 shrink-0 text-accent" /> : null}
-                  </button>
-                )
-              })}
-            </SettingCard>
-          </section>
-
-          <section>
-            <p className={cn(SECTION_TITLE, 'mb-1')}>{t.motionHeading}</p>
-            <p className={cn(HINT_TEXT, 'mb-2')}>{t.motionHint}</p>
-            <SettingCard ariaLabel={t.motionAriaLabel} role="radiogroup">
-              {MOTION_LEVELS.map(id => {
-                const isSelected = motionLevel === id
-
-                return (
-                  <button
-                    aria-checked={isSelected}
-                    className={cn(
-                      'flex w-full items-center gap-3 px-4 py-3 text-left transition hover:bg-fill-hover',
-                      isSelected && 'bg-accent-soft/35'
-                    )}
-                    key={id}
-                    onClick={() => setMotionLevel(id)}
-                    role="radio"
-                    type="button"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className={cn('text-[13px] font-medium', isSelected ? 'text-strong' : 'text-body')}>
-                        {t.motions[id].label}
-                      </div>
-                      <div className="mt-0.5 text-[11px] leading-relaxed text-muted">{t.motions[id].hint}</div>
-                    </div>
-                    {isSelected ? <Check className="size-4 shrink-0 text-accent" /> : null}
-                  </button>
-                )
-              })}
-            </SettingCard>
-          </section>
-        </>
+                    <div className="mt-0.5 text-[11px] leading-relaxed text-muted">{t.tiers[id].hint}</div>
+                  </div>
+                  {isSelected ? <Check className="size-4 shrink-0 text-accent" /> : null}
+                </button>
+              )
+            })}
+          </SettingCard>
+        </section>
       )}
     </div>
   )
