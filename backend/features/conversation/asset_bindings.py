@@ -8,8 +8,9 @@ from sqlalchemy import BigInteger, column, delete, inspect, select, values
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from features.assets.lifecycle import enqueue_asset_cleanup
 from features.assets.references import message_asset_paths
-from features.assets.service import ensure_assets_in_session, referenced_asset_paths
+from features.assets.service import asset_id_for_path, ensure_assets_in_session, referenced_asset_paths
 from features.media.voice_queries import resolve_custom_voice_references
 
 from .models import Message, MessageAsset, MessageVoiceRef
@@ -83,6 +84,24 @@ async def sync_message_assets(db: AsyncSession) -> None:
 async def commit_conversation(db: AsyncSession) -> None:
     await sync_message_assets(db)
     await db.commit()
+
+
+async def bind_message_audio(db: AsyncSession, message: Message, path: str, previous: str | None) -> None:
+    """单泡提交只交接该音频，其他历史气泡的文件可能也正待修复。调用方持有消息行锁。"""
+    user_id = message.user_id
+    assets = await ensure_assets_in_session(db, user_id, [path])
+    await db.execute(
+        insert(MessageAsset)
+        .values(user_id=user_id, message_id=message.id, asset_id=assets[path])
+        .on_conflict_do_nothing(constraint="uq_message_asset")
+    )
+    if previous and previous != path and previous not in message_asset_paths(message, user_id):
+        old_id = await asset_id_for_path(db, user_id, previous)
+        if old_id is not None:
+            await db.execute(
+                delete(MessageAsset).where(MessageAsset.message_id == message.id, MessageAsset.asset_id == old_id)
+            )
+        await enqueue_asset_cleanup(db, user_id, [previous])
 
 
 async def flush_conversation(db: AsyncSession) -> None:

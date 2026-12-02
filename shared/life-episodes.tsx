@@ -84,6 +84,7 @@ export function LifeEpisodes({
   navigate,
   t,
   results,
+  episodeMarker,
   mediaTile
 }: {
   active: boolean
@@ -93,6 +94,7 @@ export function LifeEpisodes({
   navigate: (place: LifeDestination) => void
   t: Copy
   results: LifeResultsView
+  episodeMarker?: (id: string) => ReactNode
   mediaTile: LifeMediaTile
 }) {
   const days = useMemo(() => groupLifeEpisodes(entries), [entries])
@@ -110,6 +112,7 @@ export function LifeEpisodes({
               return (
                 <li key={entry.id}>
                   <article>
+                    {episodeMarker ? episodeMarker(entry.id) : <span aria-hidden="true" className="life-episode-dot" />}
                     <header className="life-entry-heading">
                       {entry.title && <h3>{entry.title}</h3>}
                       <span className="life-kind">{t.episodeLabels[lifeEpisodeLabel(entry)]}</span>

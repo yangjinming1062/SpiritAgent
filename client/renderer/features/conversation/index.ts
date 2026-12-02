@@ -49,6 +49,7 @@ export { useConversationUnread } from './use-conversation-unread'
 export { useIsReadOnlySession } from './use-is-read-only-session'
 
 export {
+  $voiceBarFailedIds,
   activeVoiceMessageId,
   setConversationVoiceSink,
   setVoiceBarControl,

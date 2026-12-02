@@ -1,15 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef } from 'react'
 
-import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
-
-import { useForegroundRestored } from './use-reading-foreground'
-
-interface ReadingReceiptState {
-  scope: string
-  refreshKey: number
-  confirmed: ReadonlySet<string>
-  blockedId?: string
-}
+import { log } from '@/shared/lib/log'
 
 export function useReadingReceipt({
   scope,
@@ -25,63 +16,40 @@ export function useReadingReceipt({
   displayedId?: string
   ready: boolean
   markRead: (ids: string[]) => Promise<boolean>
-}): void {
-  const [state, setState] = useState<ReadingReceiptState>(() => ({
-    scope,
-    refreshKey,
-    confirmed: new Set()
-  }))
+}): () => void {
+  // 正文可能先于未读快照显示。每个账户的同一篇只需一次成功回执，失败允许再次点选。
+  const receipts = useRef(new Set<string>())
 
-  const requestRef = useRef<Promise<boolean> | undefined>(undefined)
-  const beginAsync = useAsyncGuard()
+  const confirm = useCallback((): void => {
+    const key = `${scope}:${displayedId}`
 
-  useEffect(() => {
-    requestRef.current = undefined
-    setState(current => ({
-      scope,
-      refreshKey,
-      confirmed: current.scope === scope ? current.confirmed : new Set()
-    }))
-  }, [scope, refreshKey])
-
-  useForegroundRestored(foreground, () => setState(current => ({ ...current, blockedId: undefined })))
-
-  useEffect(() => {
-    if (state.blockedId && state.blockedId !== displayedId) {
-      setState(current => ({ ...current, blockedId: undefined }))
-    }
-  }, [displayedId, state.blockedId])
-
-  useEffect(() => {
     if (
-      state.scope !== scope ||
-      state.refreshKey !== refreshKey ||
       !ready ||
       !foreground ||
       !displayedId ||
-      state.confirmed.has(displayedId) ||
-      state.blockedId === displayedId ||
-      requestRef.current !== undefined ||
+      receipts.current.has(key) ||
       document.visibilityState !== 'visible' ||
       !document.hasFocus()
     ) {
       return
     }
 
-    const isLive = beginAsync()
-    const request = markRead([displayedId])
-    requestRef.current = request
-    void request.then(ok => {
-      if (!isLive() || requestRef.current !== request) {
-        return
+    const requests = receipts.current
+    requests.add(key)
+    void markRead([displayedId]).then(
+      confirmed => {
+        if (!confirmed) {
+          requests.delete(key)
+        }
+      },
+      error => {
+        requests.delete(key)
+        log.warn('journal', 'Reading receipt failed', error)
       }
+    )
+  }, [scope, ready, foreground, displayedId, markRead])
 
-      requestRef.current = undefined
-      setState(current =>
-        ok
-          ? { ...current, confirmed: new Set([...current.confirmed, displayedId]) }
-          : { ...current, blockedId: displayedId }
-      )
-    })
-  }, [state, scope, refreshKey, ready, foreground, displayedId, markRead, beginAsync])
+  useEffect(confirm, [confirm, refreshKey])
+
+  return confirm
 }

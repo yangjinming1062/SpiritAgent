@@ -75,6 +75,7 @@
 
 .dayCellHasEntry {
   color: var(--ui-text-strong);
+  font-weight: 600;
 }
 
 .dayCellSelected,
@@ -89,17 +90,13 @@
   outline-offset: 1px;
 }
 
-.dot {
-  background: var(--ui-text-muted);
+.dotUnread {
+  background: var(--ui-accent);
   border-radius: 50%;
+  box-shadow: 0 0 0 1px var(--ui-accent);
   height: 4px;
   margin-top: 2px;
   width: 4px;
-}
-
-.dotUnread {
-  background: var(--ui-accent);
-  box-shadow: 0 0 0 1px var(--ui-accent);
 }
 
 .entry {

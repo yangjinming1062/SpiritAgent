@@ -133,7 +133,6 @@ export const chat: Pick<Dictionary, 'chat' | 'conversation'> = {
     },
 
     voice: {
-      retry: 'Voice unavailable',
       retryShort: 'Retry',
       play: 'Play voice',
       pause: 'Pause playback',

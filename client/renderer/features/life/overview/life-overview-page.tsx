@@ -11,15 +11,18 @@ import { PanelSelect } from '@/ui'
 import { LifeReader } from '../../../../../shared/life-reader'
 import styles from '../life.module.css'
 import { $lifeRevision } from '../store'
+import { useReadingForeground } from '../use-reading-foreground'
 
+import { LifeEpisodeMarker } from './life-episode-marker'
 import { DesktopLifeMediaTile } from './life-media'
 import { LifeResultLinks } from './life-results'
 import { $lifeUi, $lifeUiRestoreRevision, enterLifeOverview, updateLifeUi } from './life-state'
 
 const scrollContainer = (root: HTMLElement) => root.parentElement
 
-export function LifeOverviewPage({ visible = true }: { visible?: boolean }) {
+export function LifeOverviewPage({ foreground, visible = true }: { foreground: boolean; visible?: boolean }) {
   const auth = useStore($auth)
+  const reading = useReadingForeground(visible && foreground)
   const gateway = useStore($gatewayState)
   const revision = useStore($lifeRevision)
   const state = useStore($lifeUi)
@@ -45,6 +48,11 @@ export function LifeOverviewPage({ visible = true }: { visible?: boolean }) {
   return (
     <div className={styles.page}>
       <LifeReader
+        episodeMarker={id =>
+          auth.kind === 'authenticated' && (
+            <LifeEpisodeMarker accountId={auth.snapshot.accountId} active={reading} id={id} />
+          )
+        }
         getScroller={scrollContainer}
         key={auth.kind === 'authenticated' ? auth.snapshot.sessionId : auth.kind}
         locale={locale}

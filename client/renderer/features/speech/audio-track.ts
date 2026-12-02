@@ -3,7 +3,8 @@ import { gatewayApi, mediaApi } from '@/shared/platform/desktop'
 
 import { $callAudioBusy } from './call-audio-focus'
 
-export type AudioPlaybackResult = 'completed' | 'interrupted' | 'failed'
+export type AudioPlaybackFailure = 'media-error' | 'output-error'
+export type AudioPlaybackResult = 'completed' | 'interrupted' | AudioPlaybackFailure
 
 export interface AudioPlaybackOptions {
   /** 取消仅结束本次播放，不停止已接管的其他声音。 */
@@ -15,6 +16,17 @@ export interface AudioPlaybackOptions {
 
 let currentDone: (() => void) | null = null
 let playGen = 0
+
+function classifyPlaybackError(mediaError: MediaError | null, cause?: unknown): AudioPlaybackFailure {
+  // Chromium 也把音频输出进程故障记为 MEDIA_ERR_DECODE，具体原因在管线诊断中。
+  if (mediaError?.message.includes('AUDIO_RENDERER_ERROR')) {
+    return 'output-error'
+  }
+
+  return mediaError || (cause instanceof DOMException && cause.name === 'NotSupportedError')
+    ? 'media-error'
+    : 'output-error'
+}
 
 export function stopAudio(): void {
   playGen++
@@ -112,7 +124,7 @@ export async function playDataUrl(dataUrl: string, options: AudioPlaybackOptions
     'error',
     () => {
       log.warn('audio-track', 'Media element failed', audio.error?.code)
-      fireDone('failed')
+      fireDone(classifyPlaybackError(audio.error))
     },
     { signal }
   )
@@ -132,11 +144,11 @@ export async function playDataUrl(dataUrl: string, options: AudioPlaybackOptions
     if (audio.readyState >= 1) {
       resolve()
     }
-  })
+  }).then(() => clearTimeout(preparationTimer))
 
   preparationTimer = setTimeout(() => {
-    log.warn('audio-track', 'Playback preparation timed out')
-    fireDone('failed')
+    log.warn('audio-track', 'Media metadata timed out')
+    fireDone('media-error')
   }, 30_000)
   audio.src = dataUrl
 
@@ -144,7 +156,15 @@ export async function playDataUrl(dataUrl: string, options: AudioPlaybackOptions
 
   const prepare = async (): Promise<void> => {
     // 输出由主进程在启动时准备并持续保持；各窗口只共享就绪结果，不重复播放预热片段。
-    await Promise.race([Promise.all([metadata, mediaApi().media.prepareOutput()]), playbackEnded])
+    const output = mediaApi()
+      .media.prepareOutput()
+      .catch(error => {
+        if (alive()) {
+          log.warn('audio-track', 'Output warmup failed, trying playback', error)
+        }
+      })
+
+    await Promise.race([Promise.all([metadata, output]), playbackEnded])
 
     if (!alive()) {
       return
@@ -157,6 +177,10 @@ export async function playDataUrl(dataUrl: string, options: AudioPlaybackOptions
       audio.currentTime = position
     }
 
+    preparationTimer = setTimeout(() => {
+      log.warn('audio-track', 'Audio output did not start')
+      fireDone('output-error')
+    }, 30_000)
     await audio.play()
 
     if (alive()) {
@@ -170,7 +194,7 @@ export async function playDataUrl(dataUrl: string, options: AudioPlaybackOptions
   void prepare().catch(error => {
     if (!fired) {
       log.warn('audio-track', 'Playback failed', error)
-      fireDone('failed')
+      fireDone(classifyPlaybackError(audio.error, error))
     }
   })
 

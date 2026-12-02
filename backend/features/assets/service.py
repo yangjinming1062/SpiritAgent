@@ -146,6 +146,14 @@ async def ensure_assets_in_session(db: AsyncSession, user_id: int, paths: Collec
     return {path: reference.id for path, reference in references.items()}
 
 
+async def asset_id_for_path(db: AsyncSession, user_id: int, path: str) -> int | None:
+    return await db.scalar(select(Asset.id).where(Asset.user_id == user_id, Asset.path == path))
+
+
+async def registered_asset_hash(db: AsyncSession, user_id: int, path: str) -> str | None:
+    return await db.scalar(select(Asset.content_hash).where(Asset.user_id == user_id, Asset.path == path))
+
+
 async def referenced_asset_paths(db: AsyncSession, user_id: int, asset_ids: Select | CompoundSelect) -> set[str]:
     return set(
         await db.scalars(

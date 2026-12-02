@@ -86,6 +86,7 @@ export function LifeReader({
   setState,
   restoreRevision = 0,
   results,
+  episodeMarker,
   mediaTile,
   statusSelect,
   getScroller
@@ -98,6 +99,7 @@ export function LifeReader({
   setState: Dispatch<SetStateAction<LifeReaderState>>
   restoreRevision?: number
   results: LifeResultsView
+  episodeMarker?: (id: string) => ReactNode
   mediaTile: LifeMediaTile
   statusSelect: (props: StatusSelectProps) => ReactNode
   getScroller: (root: HTMLElement) => HTMLElement | null
@@ -300,6 +302,7 @@ export function LifeReader({
           active={visible}
           context={context}
           entries={entries}
+          episodeMarker={episodeMarker}
           locale={locale}
           mediaTile={mediaTile}
           navigate={navigate}

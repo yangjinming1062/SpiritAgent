@@ -16,7 +16,7 @@ import {
 import { voicePlaybackKey, type VoicePlaybackRecord, type VoicePlaybackScope } from '@ipc/contracts'
 import type { ReplyAudio } from '@protocol'
 
-import { type AudioPlaybackOptions, playDataUrl, stopAudio } from './audio-track'
+import { type AudioPlaybackFailure, type AudioPlaybackOptions, playDataUrl, stopAudio } from './audio-track'
 import { $callAudioBusy, bindCallAudioFocus } from './call-audio-focus'
 
 export interface VoiceBarTarget extends VoicePlaybackScope {
@@ -29,6 +29,7 @@ export interface VoiceBarProjection {
   getVisibleSessionIds(): string[] | undefined
   getSelectedSessionId(): string | null
   getAudio(messageId: string): ReplyAudio | null | undefined
+  needsMediaRetry(messageId: string): boolean
   getRecord(messageId: string): VoicePlaybackRecord | undefined
   getTarget(messageId: string): VoiceBarTarget | null
   resolveId(target: VoiceBarTarget): string | undefined
@@ -40,7 +41,7 @@ export interface VoiceBarProjection {
   setPlaying(messageId: string | null): void
   setLoading(messageId: string | null): void
   setPaused(messageId: string | null): void
-  setFailed(messageId: string, failed: boolean): void
+  setFailed(messageId: string, failure: AudioPlaybackFailure | undefined): void
 }
 
 let projection: VoiceBarProjection | null = null
@@ -202,6 +203,8 @@ async function playItem(messageId: string, target: VoiceBarTarget, manual: boole
   proj.setPaused(null)
   proj.setLoading(messageId)
 
+  let failure: AudioPlaybackFailure = 'output-error'
+
   try {
     await proj.ready(messageId)
 
@@ -215,7 +218,10 @@ async function playItem(messageId: string, target: VoiceBarTarget, manual: boole
       onProgress(0, false, true)
     }
 
-    if (!proj.getAudio(messageId) && manual) {
+    failure = 'media-error'
+    const retrying = manual && proj.needsMediaRetry(messageId)
+
+    if (manual && (retrying || !proj.getAudio(messageId))) {
       await proj.retry(messageId)
     }
 
@@ -226,13 +232,12 @@ async function playItem(messageId: string, target: VoiceBarTarget, manual: boole
     const audio = proj.getAudio(messageId)
 
     if (!audio) {
-      proj.setFailed(messageId, true)
+      proj.setFailed(messageId, 'media-error')
 
       return
     }
 
-    proj.setFailed(messageId, false)
-    const dataUrl = await backendApi().apiAsset({ url: audio.url, preferCache: true })
+    const dataUrl = await backendApi().apiAsset({ url: audio.url, preferCache: !retrying, reload: retrying })
 
     if (!valid()) {
       return
@@ -242,11 +247,14 @@ async function playItem(messageId: string, target: VoiceBarTarget, manual: boole
       throw new Error('Voice audio is unavailable')
     }
 
+    failure = 'output-error'
+
     const result = await playDataUrl(dataUrl, {
       startAtSeconds: fromStart ? 0 : (proj.getRecord(messageId)?.positionSeconds ?? 0),
       onProgress,
       onStarted: () => {
         if (valid()) {
+          proj.setFailed(messageId, undefined)
           proj.setLoading(null)
           proj.setPlaying(messageId)
         }
@@ -257,15 +265,15 @@ async function playItem(messageId: string, target: VoiceBarTarget, manual: boole
       return
     }
 
-    if (result === 'failed') {
-      proj.setFailed(messageId, true)
+    if (result === 'media-error' || result === 'output-error') {
+      proj.setFailed(messageId, result)
     } else if (result === 'interrupted') {
       pausedId = messageId
       proj.setPaused(messageId)
     }
   } catch (error) {
     if (token === playToken) {
-      proj.setFailed(messageId, true)
+      proj.setFailed(messageId, failure)
     }
 
     log.warn('voice-bar', 'Playback failed', error)

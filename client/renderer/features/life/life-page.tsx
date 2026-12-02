@@ -26,7 +26,7 @@ export function LifePage({ foreground, visible }: AppPageProps): React.JSX.Eleme
   const content = (value: LifeSection): React.ReactNode => {
     switch (value) {
       case 'now':
-        return <LifeOverviewPage visible={visible} />
+        return <LifeOverviewPage foreground={foreground} visible={visible} />
 
       case 'diary':
         return <DiaryPage foreground={foreground} />

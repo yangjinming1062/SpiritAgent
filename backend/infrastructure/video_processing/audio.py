@@ -5,6 +5,8 @@ import tempfile
 from pathlib import Path
 
 from mutagen import File as AudioFile
+from mutagen import MutagenError
+from mutagen.mp3 import MP3, BitrateMode
 
 from infrastructure.constants import STT_MAX_AUDIO_BYTES
 from infrastructure.video_processing.ffmpeg import (
@@ -30,7 +32,7 @@ def _audio_info(data: bytes) -> tuple[float, str] | None:
 
 
 def audio_bytes_info(data: bytes) -> tuple[float, str]:
-    """校验合成音频，返回实际时长与文件扩展名。"""
+    """读取合成音频的容器时长与文件扩展名。"""
     info = _audio_info(data)
     if info is None:
         raise ValueError("生成的语音无效")
@@ -45,6 +47,64 @@ def audio_bytes_info(data: bytes) -> tuple[float, str]:
     if extension is None:
         raise ValueError("生成的语音格式不受支持")
     return duration, extension
+
+
+def _mp3_size_estimate(path: Path) -> float | None:
+    """无时长表的 MP3 由 Mutagen 按文件大小和首帧码率估时。"""
+    with path.open("rb") as stream:
+        try:
+            info = MP3(stream).info
+        except MutagenError:
+            return None
+        size = stream.seek(0, io.SEEK_END)
+    if info.bitrate_mode != BitrateMode.UNKNOWN or info.bitrate <= 0:
+        return None
+    estimate = 8 * (size - info.frame_offset) / info.bitrate
+    return estimate if math.isclose(estimate, info.length) else None
+
+
+def verified_voice_duration(path: Path, expected_duration: float, *, duration_from_metadata: bool) -> float | None:
+    """按解码样本数核对时长，音频帧边界处的截断可以正常解码到 EOF。"""
+    result = _run(
+        [
+            _binary("ffmpeg"),
+            "-v",
+            "error",
+            "-nostdin",
+            "-xerror",
+            "-abort_on",
+            "empty_output",
+            "-progress",
+            "pipe:1",
+            "-format_whitelist",
+            "wav,mp3,ogg,flac,mov,aac",
+            "-i",
+            str(path),
+            "-map",
+            "0:a:0",
+            "-af",
+            "asetpts=N/SR/TB",
+            "-f",
+            "null",
+            "-",
+        ],
+        timeout=30,
+    )
+    if result.returncode:
+        return None
+    progress = dict(line.split(b"=", 1) for line in result.stdout.splitlines() if b"=" in line)
+    elapsed = progress.get(b"out_time_us", b"")
+    if not elapsed.isdigit() or int(elapsed) <= 0:
+        return None
+    duration = int(elapsed) / 1_000_000
+    # 容器时长可能包含编码器首尾填充，尤其是低采样率的 MP3。
+    matches_decoded = abs(duration - expected_duration) <= 0.25
+    if path.suffix.lower() == ".mp3" and (duration_from_metadata or not matches_decoded):
+        estimate = _mp3_size_estimate(path)
+        if estimate is not None:
+            # 历史快照保存的是估时；截断后的实际时长可能恰好接近原估值。
+            return duration if math.isclose(estimate, expected_duration) else None
+    return duration if matches_decoded else None
 
 
 def probe_audio(path: Path) -> float:

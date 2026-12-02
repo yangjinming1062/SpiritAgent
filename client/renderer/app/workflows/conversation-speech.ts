@@ -2,6 +2,7 @@ import { $autoplayVoice, setAutoplayVoice } from '@/features/character'
 import {
   $chatSessionId,
   $conversationViews,
+  $voiceBarFailedIds,
   activeVoiceMessageId,
   bindVoicePlaybackUpdates,
   captureVoiceProgress,
@@ -76,6 +77,7 @@ export function bindConversationSpeech(): void {
         : undefined
     },
     getSelectedSessionId: () => $chatSessionId.get(),
+    needsMediaRetry: id => $voiceBarFailedIds.get()[id] === 'media-error',
     getAudio: id => runtimeForMessage(id)?.$chatMessageBodies.get()[id]?.replyAudio,
     getRecord: id => {
       const reference = voiceReference(id)
@@ -168,14 +170,22 @@ export function bindConversationSpeech(): void {
         path: { message_id: reference.messageId, bubble_index: reference.bubbleIndex }
       })
 
+      if (!result.audio) {
+        throw new Error('Voice audio is unavailable')
+      }
+
       const currentAuth = $auth.get()
+      const current = voiceReference(id)
 
       if (
         auth.kind === 'authenticated' &&
         currentAuth.kind === 'authenticated' &&
         currentAuth.snapshot.sessionId === auth.snapshot.sessionId &&
         reference.runtime.isCurrent() &&
-        reference.runtime.$chatMessageBodies.get()[id] === reference.body
+        current?.runtime === reference.runtime &&
+        current.messageId === reference.messageId &&
+        current.bubbleIndex === reference.bubbleIndex &&
+        current.body.replyAudio?.url === reference.body.replyAudio?.url
       ) {
         reference.runtime.updateVoiceBubble(reference.messageId, reference.bubbleIndex, result)
       }

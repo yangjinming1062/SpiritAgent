@@ -137,14 +137,13 @@
 .life-day > ol > li:last-child {
   padding-bottom: 0;
 }
-.life-day > ol > li::before {
+.life-episode-dot {
   position: absolute;
   inset: 8px auto auto -24px;
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: var(--life-accent);
-  content: '';
 }
 .life-day article,
 .life-pursuit-detail {

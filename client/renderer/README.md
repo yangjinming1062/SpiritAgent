@@ -28,7 +28,7 @@
 | 日记与设置 | [diary](features/life/diary/)、[settings](features/settings/) |
 | 通用 UI 与文案 | [UI 库](ui/)、[字典](shared/strings/dictionaries/)；跨端中性文案与错误分类归根 [shared](../../shared/) |
 
-生活与日记的历史搜索共用显式提交表单，查询与结果状态由所属模块持有；文本与日期筛选、日记所选日期及滚动位置参与账户快照。日历按账户未读状态标记具体日期。搜索预览不确认日记已读，打开正文后才使用阅读回执。
+生活与日记的历史搜索共用显式提交表单，查询与结果状态由所属模块持有；文本与日期筛选、日记所选日期及滚动位置参与账户快照。日历按账户未读状态标记具体日期。搜索预览保留未读，前台展示正文即可发出阅读回执，即使未读列表仍在加载。
 
 列表页交互走公共件：异步动作用 [use-panel-action.ts](shared/hooks/use-panel-action.ts)（busy + 换号/卸载守卫 + 失败 toast，key 化支持行级 busy）；列表加载/失败重试/内容三态用 `AsyncSection`；分页用 `Pager`（pages/more 两模式）；素材库工具栏用 [asset-library-header.tsx](ui/asset-library-header.tsx)（搜索 live/submit 两语义 + 筛选插槽 + 主创建按钮 + `secondary`/`preference` 插槽）；列表顶部单条状态用 `LibraryStatusBanner`（失败 > 待核对 > 进行中，同屏至多一条），偏好开关用 `StatusToggle` 就地显示状态点与短标签，次级命令收进 `OverflowMenu`；列表→详情流的滚动保存恢复用 [use-detail-flow.ts](app/navigation/use-detail-flow.ts)；创建提交防重入与修订守卫用 [use-creation-submit.ts](shared/hooks/use-creation-submit.ts)。公共件只接数据与回调，查询与分页状态归各模块 store。
 
@@ -94,7 +94,7 @@
 
 [生活模块](features/life/) 在侧栏读取最近经历与聚焦事项。近况页装配共享阅读组件，通过桌面身份读取轨迹、公开事项和显式提交的搜索，提供桌面筛选器、素材定位及指定版本的影像预览。事件、连接恢复及实际可见性触发刷新，可见生活窗不要求置前。读取不推进判断或制作。
 
-模式交接保存近况的返回路径、时间线已展开到的经历、搜索与筛选、各层滚动位置。普通菜单和重新开窗回到近况首页，侧栏的事项入口直接定位详情。事项调整经聊天。
+近况条目在聚焦的生活页进入可见区域时清除未读点，记录按本机账户和经历 ID 保存并在窗口间同步。模式交接保存近况的返回路径、时间线已展开到的经历、搜索与筛选、各层滚动位置。普通菜单和重新开窗回到近况首页，侧栏的事项入口直接定位详情。事项调整经聊天。
 
 ## 角色呈现契约
 
@@ -138,7 +138,7 @@ speech 持唯一合成与播放队列，自动和点播共用。[conversation-sp
 
 缓冲的实时语音按本机收帧时间核对所属会话是否持续具备自动播放条件，点播要求活动资格；失焦或菜单不阻止可见会话的新语音自动播放。视图登记变动在同轮末合并，防止窗口交接误判隐藏；锁屏、录音或真正隐藏使旧下载和播放回包失效，重新打开不自动重启队列。结果区分完成、中断和失败，抢占不等于不可用。
 
-语音直接经 HTMLAudioElement 输出。[audio-track.ts](features/speech/audio-track.ts) 在查询通话占用前登记播放请求，取消或后续请求使迟到回包失效。已开始的媒体由当前播放实例结算进度与释放资源。启动预热及运行期间的静音保活归主进程，各渲染窗口通过 IPC 共享就绪结果。等待就绪时显示 loading 并保留原断点。实际蓝牙首字听感须在对应设备验收。固定音色试听使用 `playVoiceSample`。
+语音直接经 HTMLAudioElement 输出。[audio-track.ts](features/speech/audio-track.ts) 在查询通话占用前登记播放请求，取消或后续请求使迟到回包失效。已开始的媒体由当前播放实例结算进度与释放资源。启动预热及运行期间的静音保活归主进程，各渲染窗口通过 IPC 共享就绪结果。等待就绪时保留原断点，预热失败后仍尝试播放。实际蓝牙首字听感须在对应设备验收。固定音色试听使用 `playVoiceSample`。
 
 [通话页](features/conversation/call-surface.tsx) 保留聊天视图和草稿，使用 [realtime-call-service.ts](features/speech/realtime-call-service.ts) 和根 shared 的通话控制、AudioWorklet 与页面组件。主进程经 `voiceConnect` 复用现有票据并独占媒体 WebSocket，渲染层的 `useRealtimeCall` 管理连接、AudioWorklet、静音和结束；AudioWorklet 持续采集/播放并以回声消除、降噪、自动增益和 VAD 产生输入回合。实时二进制音频不进入普通语音气泡的播放队列；出站音频按 100 ms 合帧，传输积压时丢弃过期帧而不是结束通话；插话清空旧代次的播放缓冲；锁屏、换号和视图关闭释放设备。
 

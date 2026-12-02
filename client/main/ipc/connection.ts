@@ -67,7 +67,7 @@ interface ConnectionIpcDeps {
   readAsset: ReturnType<typeof createBackendAssetReader>
 }
 
-type AssetRequest = Parameters<IpcInvokeContract['spiritagent:api:asset-buffer']>[0]
+type AssetRequest = Parameters<IpcInvokeContract['spiritagent:api:asset']>[0]
 
 function assetUrl(request?: AssetRequest): string {
   const raw = String(request?.url || '')
@@ -106,7 +106,7 @@ export function createBackendAssetReader({
       }
     }
 
-    if (request?.preferCache && accountId) {
+    if (request?.preferCache && !request.reload && accountId) {
       // 缓存命中无需等待后端就绪，离线启动也能恢复本机资产。
       const cached = await assetDiskCache.get(accountId, raw)
       assertCurrentAuth()
@@ -119,7 +119,7 @@ export function createBackendAssetReader({
     return callBackend(sender, async connection => {
       assertCurrentAuth()
 
-      if (request?.preferCache || isCompanionIdentityAsset(raw, connection.baseUrl)) {
+      if (request?.preferCache || request?.reload || isCompanionIdentityAsset(raw, connection.baseUrl)) {
         if (!accountId) {
           throw new Error('An account is required to cache assets')
         }
@@ -127,6 +127,7 @@ export function createBackendAssetReader({
         const asset = await assetDiskCache.ensureCached({
           accountId,
           preferCache: request?.preferCache,
+          reload: request?.reload,
           baseUrl: connection.baseUrl,
           fetchFn: fetchImpl,
           rawUrl: raw,

@@ -1,12 +1,13 @@
 import { type Atom, atom, map } from 'nanostores'
 
+import type { AudioPlaybackFailure } from '@/features/speech'
 import { createPort } from '@/shared/lib/port'
 import { registerStorageClearHandler } from '@/shared/lib/storage'
 
 export const $voiceBarPlayingId = atom<string | null>(null)
 export const $voiceBarLoadingId = atom<string | null>(null)
 export const $voiceBarPausedId = atom<string | null>(null)
-export const $voiceBarFailedIds = map<Record<string, boolean>>({})
+export const $voiceBarFailedIds = map<Record<string, AudioPlaybackFailure>>({})
 
 registerStorageClearHandler(() => {
   $voiceBarPlayingId.set(null)
@@ -23,8 +24,8 @@ export function setVoiceBarLoading(id: string | null): void {
   $voiceBarLoadingId.set(id)
 }
 
-export function setVoiceBarFailed(id: string, failed: boolean): void {
-  $voiceBarFailedIds.setKey(id, failed ? true : undefined)
+export function setVoiceBarFailed(id: string, failure: AudioPlaybackFailure | undefined): void {
+  $voiceBarFailedIds.setKey(id, failure)
 }
 
 export function setVoiceBarPaused(id: string | null): void {

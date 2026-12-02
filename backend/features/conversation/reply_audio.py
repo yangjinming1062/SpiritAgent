@@ -5,17 +5,19 @@ from typing import Any
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.assets import asset_store
 from infrastructure.assets.asset_store import client_asset_url, dated_asset_directory, save_companion_asset_async
-from infrastructure.assets.write_protection import user_asset_lock
+from infrastructure.assets.paths import parse_companion_asset_path
+from infrastructure.assets.write_protection import asset_write_context, user_asset_lock
 from infrastructure.async_io import KeyedLocks, cancel_and_wait, run_blocking, settle_task
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.logger import get_logger
 from infrastructure.text import utc_now
-from infrastructure.video_processing.audio import audio_bytes_info
+from infrastructure.video_processing.audio import audio_bytes_info, verified_voice_duration
 from runtime.events.emit import emit_ws_event
 from sqlalchemy import select
 
+from features.assets.service import registered_asset_hash
 from features.configuration.settings.timezone import resolve_user_timezone
-from features.conversation.asset_bindings import commit_conversation
+from features.conversation.asset_bindings import bind_message_audio
 from features.conversation.models import Conversation, Message
 from features.conversation.replies import CompanionReply, LinkBubble, MediaBubble, ReplyAudio, VoiceBubble
 from features.media.speech import synthesize_speech
@@ -68,7 +70,44 @@ async def _synthesize_bubble(user_id: int, bubble: VoiceBubble, directory: str) 
     path = await save_companion_asset_async(
         audio.audio, user_id=user_id, label="chat-voice", ext=ext, directory=directory
     )
-    return ReplyAudio(url=path, duration=duration)
+    try:
+        decoded = await run_blocking(_verified_audio_duration, user_id, path, duration, None)
+        if decoded is None:
+            raise ValueError("生成的语音不完整")
+        return ReplyAudio(url=path, duration=decoded)
+    except BaseException:
+        await run_blocking(asset_store.unlink_companion_asset, path)
+        raise
+
+
+def _verified_audio_duration(user_id: int, path: str, duration: float, expected_hash: str | None) -> float | None:
+    location = parse_companion_asset_path(path)
+    if location is None or location[0] != user_id:
+        return None
+    resolved = asset_store.resolve_companion_asset_path(*location)
+    if resolved is None or not resolved[1].startswith("audio/"):
+        return None
+    file, _ = resolved
+    try:
+        if expected_hash and asset_store.compute_file_sha256(file) != expected_hash:
+            return None
+        return verified_voice_duration(file, duration, duration_from_metadata=expected_hash is None)
+    except (FileNotFoundError, PermissionError):
+        return None
+
+
+def _start_bubble_tasks(
+    user_id: int, reply: CompanionReply, directory: str, *, name: str, bubble_index: int | None = None
+) -> dict[int, asyncio.Task[ReplyAudio]]:
+    pending: dict[int, asyncio.Task[ReplyAudio]] = {}
+    # 子任务可先于有序交付或主动消息的采纳结束，文件由负责交接的父任务共同保护。
+    with asset_write_context():
+        for index, bubble in enumerate(reply.bubbles):
+            if isinstance(bubble, VoiceBubble) and not bubble.audio and (bubble_index is None or index == bubble_index):
+                pending[index] = asyncio.create_task(
+                    _synthesize_bubble(user_id, bubble, directory), name=f"{name}:{index}"
+                )
+    return pending
 
 
 async def prepare_reply_audio(user_id: int, reply: CompanionReply) -> None:
@@ -77,14 +116,7 @@ async def prepare_reply_audio(user_id: int, reply: CompanionReply) -> None:
         timezone = await resolve_user_timezone(db, user_id) or "UTC"
     if reply.audio_directory is None:
         reply.audio_directory = dated_asset_directory(utc_now(), timezone=timezone)
-    directory = reply.audio_directory
-    # TTS 网络调用并发先行、按下标顺序消费赋值；未消费的结果按未提交音频清理。
-    pending: dict[int, asyncio.Task[ReplyAudio]] = {}
-    for index, bubble in enumerate(reply.bubbles):
-        if isinstance(bubble, VoiceBubble) and bubble.audio is None:
-            pending[index] = asyncio.create_task(
-                _synthesize_bubble(user_id, bubble, directory), name=f"reply-audio-prepare:{user_id}:{index}"
-            )
+    pending = _start_bubble_tasks(user_id, reply, reply.audio_directory, name=f"reply-audio-prepare:{user_id}")
     consumed: set[int] = set()
     try:
         for index, bubble in enumerate(reply.bubbles):
@@ -157,18 +189,23 @@ async def _synthesize_reply_audio(
                     row.created_at, timezone=await resolve_user_timezone(db, user_id) or "UTC"
                 )
                 row.reply_json = reply.model_dump(mode="json")
-                await commit_conversation(db)
             directory = reply.audio_directory
-        if bubble_index is not None and (
-            not 0 <= bubble_index < len(reply.bubbles) or reply.bubbles[bubble_index].type != "voice"
-        ):
-            raise LookupError("Voice bubble not found")
-        pending: dict[int, asyncio.Task[ReplyAudio]] = {}
-        for index, bubble in enumerate(reply.bubbles):
-            if isinstance(bubble, VoiceBubble) and not bubble.audio and (bubble_index is None or index == bubble_index):
-                pending[index] = asyncio.create_task(
-                    _synthesize_bubble(user_id, bubble, directory), name=f"reply-audio:{user_id}:{message_id}:{index}"
-                )
+            if bubble_index is not None:
+                if not 0 <= bubble_index < len(reply.bubbles) or not isinstance(
+                    target := reply.bubbles[bubble_index], VoiceBubble
+                ):
+                    raise LookupError("Voice bubble not found")
+                if audio := target.audio:
+                    digest = await registered_asset_hash(db, user_id, audio.url)
+                    decoded = await run_blocking(_verified_audio_duration, user_id, audio.url, audio.duration, digest)
+                    if decoded is None:
+                        target.audio = None
+                    else:
+                        await bind_message_audio(db, row, audio.url, None)
+            await db.commit()
+        pending = _start_bubble_tasks(
+            user_id, reply, directory, name=f"reply-audio:{user_id}:{message_id}", bubble_index=bubble_index
+        )
         consumed: set[int] = set()
         try:
             for index, bubble in enumerate(reply.bubbles):
@@ -197,9 +234,11 @@ async def _synthesize_reply_audio(
                                 exclude={"audio"}
                             ) != bubble.model_dump(exclude={"audio"}):
                                 raise LookupError("Voice bubble changed during synthesis")
+                            previous = latest.bubbles[index].audio
                             latest.bubbles[index] = bubble
                             reply = latest
                             current.reply_json = reply.model_dump(mode="json")
+                            await bind_message_audio(db, current, path, previous.url if previous else None)
                             emit_ws_event(
                                 db,
                                 user_id=user_id,

@@ -248,6 +248,7 @@ export interface IpcInvokeContract {
   'spiritagent:api': DesktopApiInvoke
   'spiritagent:api:asset': (request: {
     preferCache?: boolean
+    reload?: boolean
     cacheOnly?: boolean
     url: string
   }) => Promise<string | null> | string | null

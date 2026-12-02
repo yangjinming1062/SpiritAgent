@@ -131,7 +131,6 @@ export const chat = {
     },
 
     voice: {
-      retry: '语音暂不可用',
       retryShort: '重试',
       play: '播放语音',
       pause: '暂停播放',

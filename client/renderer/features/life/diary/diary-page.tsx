@@ -136,12 +136,12 @@ export function DiaryPage({ foreground: suppliedForeground }: { foreground: bool
   const firstDayOffset = days[0] ? (days[0].getDay() + 6) % 7 : 0
   const entry = diaryByDate[selectedDate]
 
-  useReadingReceipt({
+  const confirmRead = useReadingReceipt({
     scope: sessionId ?? authKind,
     refreshKey: reloadKey,
     foreground,
     displayedId: ui.search.applied ? undefined : entry?.id,
-    ready: authKind === 'authenticated' && !loading && !loadFailed,
+    ready: authKind === 'authenticated' && !loading,
     markRead: markDiaryRead
   })
 
@@ -216,12 +216,12 @@ export function DiaryPage({ foreground: suppliedForeground }: { foreground: bool
                       dayEntry && styles.dayCellHasEntry
                     )}
                     key={key}
-                    onClick={() => setSelectedDate(key)}
+                    onClick={() => (selected ? confirmRead() : setSelectedDate(key))}
                     style={index === 0 && firstDayOffset > 0 ? { gridColumnStart: firstDayOffset + 1 } : undefined}
                     type="button"
                   >
                     {d.getDate()}
-                    {dayEntry && <span aria-hidden="true" className={cn(styles.dot, unread && styles.dotUnread)} />}
+                    {unread && <span aria-hidden="true" className={styles.dotUnread} />}
                   </button>
                 )
               })}

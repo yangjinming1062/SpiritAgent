@@ -1,4 +1,4 @@
-export { playDataUrl } from './audio-track'
+export { type AudioPlaybackFailure, playDataUrl } from './audio-track'
 export { useRealtimeCall } from './realtime-call-service'
 export { playVoiceSample, speak, stopSpeaking } from './tts'
 export { useVoiceRecorder } from './use-voice-recorder'

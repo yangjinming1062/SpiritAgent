@@ -54,7 +54,7 @@ export function ChatVoiceBar({
   const records = useStore($voicePlaybackRecords, { keys: playbackKey ? [playbackKey] : [] })
   const record = playbackKey ? records[playbackKey] : undefined
   const readAt = useStore($chatReadAt)
-  const unavailable = failedIds[messageId]
+  const unavailable = Boolean(failedIds[messageId])
   const [expanded, setExpanded] = useState(false)
   const [menuPosition, setMenuPosition] = useState<{ x: number; y: number } | null>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
@@ -97,7 +97,7 @@ export function ChatVoiceBar({
             ? 'listened'
             : 'unheard'
 
-  const action = isPlaying || isLoading ? t.pause : unavailable ? t.retry : isPaused ? t.resume : t.play
+  const action = isPlaying || isLoading ? t.pause : unavailable ? t.retryPlayback : isPaused ? t.resume : t.play
   const label = [t[state], hasRealDuration ? `${Math.ceil(duration)}″` : '', action].filter(Boolean).join(', ')
   const progress = hasRealDuration ? Math.min(100, (position / duration) * 100) : 0
 

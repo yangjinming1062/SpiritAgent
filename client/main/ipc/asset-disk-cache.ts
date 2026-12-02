@@ -26,6 +26,7 @@ export interface AssetDiskCacheOptions {
 
 export interface EnsureAssetOptions {
   preferCache?: boolean
+  reload?: boolean
   baseUrl: string
   fetchFn: typeof globalThis.fetch
   rawUrl: string
@@ -98,7 +99,11 @@ export function createAssetDiskCache({ spiritagentHome }: AssetDiskCacheOptions)
 }
 
 function createAccountAssetCache(cacheDir: string) {
-  const inFlightDownloads = new Map<string, { controller: AbortController; promise: Promise<CachedAsset> }>()
+  const inFlightDownloads = new Map<
+    string,
+    { controller: AbortController; promise: Promise<CachedAsset>; reload: boolean }
+  >()
+
   let clearing: Promise<void> | null = null
   let epoch = 0
 
@@ -191,7 +196,7 @@ function createAccountAssetCache(cacheDir: string) {
 
     const key = normalizeAssetKey(rawUrl)
     const binPath = getBinPath(key)
-    const cachedEntry = await readCachedEntry(rawUrl)
+    const cachedEntry = opts.reload ? null : await readCachedEntry(rawUrl)
     const localCached = cachedEntry?.asset ?? null
     cancellation.throwIfAborted()
 
@@ -223,7 +228,7 @@ function createAccountAssetCache(cacheDir: string) {
       }
 
       const request = async (): Promise<{ body: Buffer | null; response: Response }> => {
-        const response = await fetchFn(targetUrl, { headers, signal })
+        const response = await fetchFn(targetUrl, { headers, signal, cache: opts.reload ? 'reload' : 'default' })
 
         if (!response.ok) {
           return { body: null, response }
@@ -343,6 +348,17 @@ function createAccountAssetCache(cacheDir: string) {
     const pending = inFlightDownloads.get(key)
 
     if (pending) {
+      if (opts.reload && !pending.reload) {
+        // 等旧写入结束再替换缓存，重试不能复用旧字节或被旧请求覆盖。
+        await pending.promise.catch(() => {})
+
+        if (requestEpoch !== epoch) {
+          throw new Error('asset cache cleared')
+        }
+
+        return ensureCached(opts)
+      }
+
       return pending.promise
     }
 
@@ -354,7 +370,7 @@ function createAccountAssetCache(cacheDir: string) {
       }
     })
 
-    inFlightDownloads.set(key, { controller, promise })
+    inFlightDownloads.set(key, { controller, promise, reload: Boolean(opts.reload) })
 
     return await promise
   }

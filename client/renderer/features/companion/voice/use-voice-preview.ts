@@ -93,8 +93,12 @@ export function useVoicePreview({
         throw new Error(t.previewFailed)
       }
 
-      if (live() && (await playDataUrl(dataUrl, { signal })) === 'failed') {
-        throw new Error(t.previewFailed)
+      if (live()) {
+        const result = await playDataUrl(dataUrl, { signal })
+
+        if (result === 'media-error' || result === 'output-error') {
+          throw new Error(t.previewFailed)
+        }
       }
     })
 

@@ -147,11 +147,15 @@ export async function markDiaryRead(ids: string[]): Promise<boolean> {
     return false
   }
 
-  if (version !== unreadRevision || !applyUnreadIds(result.value.unread_diary_ids, snapshotVersion)) {
-    // 已读确认不会逆转，迟到响应只应用本次确认的 ID，其余以补查为准。
+  const overlap = version !== unreadRevision || snapshotVersion !== unreadSnapshotRevision
+
+  // 已提交的回执也使写入期间发起的月份和未读查询失效。
+  if (overlap) {
     const confirmed = new Set(ids)
     applyUnreadIds([...$diaryUnreadIds.get()].filter(id => !confirmed.has(id)))
     void hydrateDiaryUnread()
+  } else {
+    applyUnreadIds(result.value.unread_diary_ids)
   }
 
   return true
