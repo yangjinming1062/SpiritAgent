@@ -16,6 +16,7 @@ export interface PresentationState {
   requestedMode: PresentationMode
   effectiveMode: PresentationMode
   status: 'inactive' | 'starting' | 'active' | 'recovering' | 'failed'
+  windowInputEnabled: boolean
   prepareDesktopMedia: boolean
   failureReason: string | null
   supported: boolean

@@ -13,11 +13,11 @@ pub(crate) fn execute_command(
     command: Command,
 ) -> Result<serde_json::Value> {
     match (command, session.as_mut()) {
-        (Command::Start { parent_pid, takeover, palette, windows, work_area, .. }, current) => {
+        (Command::Prepare { parent_pid, takeover, palette, windows, work_area, .. }, current) => {
             if current.is_some() {
                 return Err("desktop host is already running".into());
             }
-            *session = Some(Session::start(path, parent_pid, takeover, palette, &windows, work_area)?);
+            *session = Some(Session::prepare(path, parent_pid, takeover, palette, &windows, work_area)?);
             Ok(json!(null))
         }
         (Command::Stop { .. }, active) => active.map_or(Ok(()), Session::stop).map(|_| json!(null)),
@@ -30,6 +30,8 @@ pub(crate) fn execute_command(
         }
         (_, None) => Err("desktop is not running".into()),
         (Command::Heartbeat { .. }, Some(active)) => active.heartbeat().map(|_| json!(null)),
+        (Command::Commit { palette, .. }, Some(active)) => active.request_commit(palette).map(|_| json!(null)),
+        (_, Some(active)) if active.preparing() => Err("桌面模式正在准备。".into()),
         (Command::SetPalette { palette, .. }, Some(active)) => active.set_palette(palette).map(|_| json!(null)),
         (Command::SetTrayLayout { layout, .. }, Some(active)) => active.set_tray_layout(layout).map(|_| json!(null)),
         (Command::SetDockPreview { layout, .. }, Some(active)) => active.set_dock_preview(layout).map(|_| json!(null)),

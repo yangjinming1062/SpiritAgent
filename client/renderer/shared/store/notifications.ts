@@ -47,7 +47,10 @@ function defaultDuration(kind: NotificationKind): number {
 }
 
 function cleanErrorText(value: string): string {
-  return value.replace(/^Error:\s*/, '').trim()
+  return value
+    .replace(/^Error invoking remote method 'spiritagent:presentation:set-mode':\s*/, '')
+    .replace(/^Error:\s*/, '')
+    .trim()
 }
 
 function summarizeErrorMessage(message: string, fallback: string): string {

@@ -151,6 +151,13 @@ function buildDesktopTrayStyle(arch = process.arch) {
   const staging = fs.mkdtempSync(path.join(buildRoot, '.tray-style-'))
   const stagedDll = path.join(staging, 'desktop-tray-style.dll')
   try {
+    // Explorer can retain several builds. Each diagnostics class belongs to the DLL selected by its manifest.
+    const tail = fingerprint
+      .slice(16)
+      .match(/../g)
+      .map(byte => `0x${byte}`)
+      .join(',')
+    const tapClass = `{0x${fingerprint.slice(0, 8)},0x${fingerprint.slice(8, 12)},0x${fingerprint.slice(12, 16)},{${tail}}}`
     const args = [
       '/nologo',
       '/std:c++20',
@@ -166,6 +173,7 @@ function buildDesktopTrayStyle(arch = process.arch) {
       '/D_UNICODE',
       '/DWIN32_LEAN_AND_MEAN',
       '/DNOMINMAX',
+      `/DSPIRIT_TRAY_CLASS=${tapClass}`,
       '/DWINVER=0x0A00',
       '/D_WIN32_WINNT=0x0A00',
       `/Fo${path.join(staging, 'tray-style.obj')}`,

@@ -10,6 +10,7 @@ export const $presentation = atom<PresentationState>({
   effectiveMode: 'window',
   prepareDesktopMedia: false,
   status: 'inactive',
+  windowInputEnabled: true,
   failureReason: null,
   supported: false,
   unsupportedReason: null,

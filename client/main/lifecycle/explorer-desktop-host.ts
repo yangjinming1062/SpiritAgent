@@ -21,7 +21,7 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
     journalPath: options.journalPath
   })
 
-  let state: 'idle' | 'starting' | 'running' | 'stopping' = 'idle'
+  let state: 'idle' | 'starting' | 'prepared' | 'running' | 'stopping' = 'idle'
   let child: ChildProcessWithoutNullStreams | null = null
   let nextId = 1
   let generation = 0
@@ -105,6 +105,22 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
     }
   }
 
+  function startHeartbeat(): void {
+    if (heartbeatTimer) {
+      return
+    }
+
+    const currentGeneration = generation
+    heartbeatTimer = setInterval(() => {
+      void request({ command: 'heartbeat' }, 4_000).catch(error => {
+        if (currentGeneration === generation && state !== 'idle' && state !== 'stopping') {
+          reportFailure(error instanceof Error ? error.message : String(error))
+        }
+      })
+    }, 2_000)
+    heartbeatTimer.unref()
+  }
+
   function clearHeartbeat(): void {
     if (heartbeatTimer) {
       clearInterval(heartbeatTimer)
@@ -126,7 +142,7 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
     clearHeartbeat()
     rejectPending(new Error(reason))
 
-    if (!failureReported && state === 'running') {
+    if (!failureReported && (state === 'running' || state === 'prepared')) {
       failureReported = true
       options.log(`Explorer desktop host failed: ${reason}`)
       options.onFailure(reason)
@@ -204,6 +220,10 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
             ready = true
             clearTimeout(timer)
             resolve()
+          } else if (message.event === 'host_preparing') {
+            if (state === 'starting') {
+              startHeartbeat()
+            }
           } else if (message.event === 'failure' && typeof message.reason === 'string') {
             fail(message.reason)
           } else if (
@@ -299,7 +319,7 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
     if (process && !processes.exited(process)) {
       if (!process.killed) {
         try {
-          await request({ command: 'stop' }, 7_000)
+          await request({ command: 'stop' }, 10_000)
         } catch (error) {
           stopError = error
         }
@@ -322,7 +342,8 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
 
     if (stopError || existsSync(options.journalPath)) {
       try {
-        await processes.recoverJournal()
+        const restored = await processes.recoverJournal()
+        options.log(`[desktop] 原生恢复检查完成，${restored ? '已按记录恢复系统桌面' : '没有待恢复记录'}。`)
       } catch (recoveryError) {
         if (!stopError) {
           throw recoveryError
@@ -332,6 +353,8 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
         const recovery = recoveryError instanceof Error ? recoveryError.message : String(recoveryError)
         throw new Error(`${reason}; restoration: ${recovery}`)
       }
+    } else if (process) {
+      options.log('[desktop] Windows 宿主已停止，系统桌面恢复记录已清除。')
     }
   }
 
@@ -553,26 +576,38 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
         failureReported = false
         applicationBatch = null
 
+        const cancel = (): void => {
+          const reason: unknown = input.signal?.reason
+          state = 'stopping'
+          clearHeartbeat()
+          rejectPending(reason instanceof Error ? reason : new Error('桌面准备已取消。'))
+        }
+
+        input.signal?.addEventListener('abort', cancel, { once: true })
+
         try {
+          input.signal?.throwIfAborted()
           await spawnHost()
+          input.signal?.throwIfAborted()
           await request(
             {
-              command: 'start',
+              command: 'prepare',
               parent_pid: input.parentPid,
               takeover: input.takeover,
               palette: input.palette,
               windows,
               work_area: input.workArea
             },
-            15_000
+            30_000
           )
+          input.signal?.throwIfAborted()
+          state = 'prepared'
+          const palette = (await input.beforeCommit?.()) ?? input.palette
+          input.signal?.throwIfAborted()
+          await request({ command: 'commit', palette }, 30_000)
+          input.signal?.throwIfAborted()
           state = 'running'
-          heartbeatTimer = setInterval(() => {
-            void request({ command: 'heartbeat' }, 4_000).catch(error => {
-              reportFailure(error instanceof Error ? error.message : String(error))
-            })
-          }, 2_000)
-          heartbeatTimer.unref()
+          startHeartbeat()
         } catch (error) {
           try {
             await stopHost()
@@ -583,6 +618,8 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
           }
 
           throw error
+        } finally {
+          input.signal?.removeEventListener('abort', cancel)
         }
       }),
     stop: () => serialize(stopHost)

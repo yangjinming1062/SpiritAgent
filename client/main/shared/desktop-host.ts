@@ -42,6 +42,8 @@ export interface DesktopHostOptions {
 export interface DesktopHostOperations {
   start: (options: {
     windows: DesktopHostWindow[]
+    signal?: AbortSignal
+    beforeCommit?: () => Promise<SpiritAgentUiPalette>
     parentPid: number
     takeover: boolean
     palette: SpiritAgentUiPalette

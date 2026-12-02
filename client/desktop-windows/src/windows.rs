@@ -170,6 +170,9 @@ pub(crate) fn shell_windows(display: Bounds) -> Result<Vec<Identity>> {
         if ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"].contains(&class_name(window).as_str())
             && tray::on_display(window, display)?
         {
+            if !captured.is_empty() {
+                return Err("multiple taskbars occupy the interaction display".into());
+            }
             captured.push(Identity::capture(window)?);
         }
     }
@@ -490,6 +493,8 @@ pub(crate) fn restore_locked(path: &Path, expected_session: Option<&str>) -> Res
                 failures.push(error);
             }
         }
+    }
+    if matches!(journal.phase, JournalPhase::Attaching | JournalPhase::Active) {
         if let Some(appbar) = &journal.appbar {
             if let Err(error) = appbar.restore() {
                 failures.push(error);
@@ -717,10 +722,11 @@ pub fn host(path: &Path) -> Result<()> {
     let receiver = commands();
     let mut session: Option<Session> = None;
     let mut last_poll = Instant::now();
+    let mut starting = None;
     emit(json!({ "event": "host_ready" }));
     loop {
         let preview_active = session.as_ref().is_some_and(Session::dock_preview_active);
-        let interval = if preview_active { 20 } else { 200 };
+        let interval = if preview_active || starting.is_some() { 20 } else { 200 };
         let command = receiver.recv_timeout(Duration::from_millis(interval));
         let received = command.is_ok();
         let mut message: MSG = unsafe { zeroed() };
@@ -734,11 +740,20 @@ pub fn host(path: &Path) -> Result<()> {
             Ok(Ok(command)) => {
                 let id = command.id();
                 let exiting = matches!(command, Command::Stop { .. });
+                let preparing = matches!(command, Command::Prepare { .. });
+                let committing = matches!(command, Command::Commit { .. });
                 match execute_command(path, &mut session, command) {
+                    Ok(_) if preparing || committing => {
+                        starting = Some(id);
+                        if preparing { emit(json!({ "event": "host_preparing" })); }
+                    }
                     Ok(result) => emit(json!({ "id": id, "ok": true, "result": result })),
                     Err(reason) => emit(json!({ "id": id, "ok": false, "reason": reason })),
                 }
                 if exiting {
+                    if let Some(id) = starting.take() {
+                        emit(json!({ "id": id, "ok": false, "reason": "桌面准备已取消。" }));
+                    }
                     return Ok(());
                 }
             }
@@ -758,7 +773,20 @@ pub fn host(path: &Path) -> Result<()> {
             if received || !preview_active || last_poll.elapsed() >= Duration::from_millis(200) {
                 last_poll = Instant::now();
                 if let Err(reason) = active.poll() {
+                    if let Some(id) = starting.take() {
+                        let reason = match active.stop() {
+                            Ok(()) => reason,
+                            Err(error) => format!("{reason}；恢复系统桌面失败：{error}"),
+                        };
+                        emit(json!({ "id": id, "ok": false, "reason": reason }));
+                        return Ok(());
+                    }
                     return Err(interrupt_session(Some(active), "host_failure", reason));
+                }
+                if active.awaiting_commit() || !active.preparing() {
+                    if let Some(id) = starting.take() {
+                        emit(json!({ "id": id, "ok": true, "result": null }));
+                    }
                 }
             }
             active.poll_dock_preview();

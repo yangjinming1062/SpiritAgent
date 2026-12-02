@@ -106,7 +106,7 @@ export function MainRoot(): React.JSX.Element {
     uiStateReady &&
     !overlayOpen &&
     !lifeModal &&
-    !['starting', 'recovering'].includes(presentation.status)
+    presentation.windowInputEnabled
 
   const reveal =
     target.focus.page === 'chat' && target.focus.messageKey
@@ -261,10 +261,7 @@ export function MainRoot(): React.JSX.Element {
               </button>
             </div>
           )}
-          <div
-            className={styles.body}
-            inert={!authenticated || !uiStateReady || ['starting', 'recovering'].includes(presentation.status)}
-          >
+          <div className={styles.body} inert={!authenticated || !uiStateReady}>
             {!callActive && (
               <MainRail
                 chatUnread={pending.length > 0 || companionUnread}

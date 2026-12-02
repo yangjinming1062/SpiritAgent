@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs'
+import { release } from 'node:os'
 
 import type { BrowserWindow } from 'electron'
 import { app, type IpcMain, powerMonitor, screen, type WebContents } from 'electron'
@@ -52,6 +53,8 @@ import { createRecoveryJournal } from './desktop/mode'
 import { inspectTrayBounds, systemTrayFromNative, trayLayoutToPhysical, validTrayRect } from './desktop/tray'
 import { createPresentationPreferences } from './presentation-preferences'
 
+class ModeSwitchBlockedError extends Error {}
+
 interface DesktopPresentationOptions {
   userData: string
   preloadPath: string
@@ -97,6 +100,8 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
   let hostReady = false
   let suppressAutoRestore = false
   let startupGeneration = 0
+  let windowsStartup: AbortController | null = null
+  let handingOffWindow = false
   let initialized = false
   let disposed = false
   let desktopRendererHealthy = false
@@ -148,9 +153,17 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       isSenderWindow(sender, options.getMainWindow()) ||
       isSenderWindow(sender, options.getSpriteWindow()),
     isActiveSender: sender =>
-      !['starting', 'recovering'].includes(status) &&
-      (effectiveMode === 'desktop' ? isDesktopSender(sender) : isSenderWindow(sender, options.getMainWindow())),
+      effectiveMode === 'window'
+        ? windowInputEnabled() && isSenderWindow(sender, options.getMainWindow())
+        : status === 'active' && isDesktopSender(sender),
     onBusyChanged: () => {
+      const blocked = uiState.blockedReason()
+
+      if (blocked && status === 'starting' && windowsStartup && !windowsStartup.signal.aborted) {
+        windowsStartup.abort(new ModeSwitchBlockedError(blocked))
+        windows.invalidateReady(blocked)
+      }
+
       publish()
       options.onModeChanged()
     }
@@ -288,6 +301,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       status === 'active' &&
       effectiveMode === 'desktop' &&
       stageEpoch === epoch &&
+      desiredPalette === palette &&
       startupGeneration === generation &&
       options.authenticated() &&
       options.authIdentity() === identity
@@ -301,6 +315,14 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
         scheduleRecovery(`系统托盘主题同步失败：${errorMessage(error)}`)
       }
     })
+  }
+
+  function windowInputEnabled(): boolean {
+    return (
+      effectiveMode === 'window' &&
+      status !== 'recovering' &&
+      (status !== 'starting' || (process.platform === 'win32' && !handingOffWindow))
+    )
   }
 
   function snapshot(): PresentationState {
@@ -323,6 +345,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       requestedMode: preferred.mode,
       effectiveMode,
       status,
+      windowInputEnabled: windowInputEnabled(),
       prepareDesktopMedia,
       failureReason,
       supported: native.availability().supported,
@@ -528,8 +551,9 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
     }).catch(error => options.log(`[desktop] recovery: ${errorMessage(error)}`))
   }
 
-  function invalidateStartup(reason: string): void {
+  function invalidateStartup(reason: string, cancelled = false): void {
     startupGeneration += 1
+    windowsStartup?.abort(cancelled ? new DOMException(reason, 'AbortError') : new Error(reason))
 
     if (process.platform === 'darwin') {
       void native
@@ -661,10 +685,15 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       )
     }
 
+    const startup = process.platform === 'win32' ? new AbortController() : null
+    windowsStartup = startup
     const startingIdentity = options.authIdentity()
     const currentGeneration = startupGeneration
+    let hiddenSource: { win: BrowserWindow; minimized: boolean } | undefined
 
     const assertAttempt = (): void => {
+      startup?.signal.throwIfAborted()
+
       if (
         currentGeneration !== startupGeneration ||
         !options.authenticated() ||
@@ -687,6 +716,10 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
     publish()
 
     try {
+      if (startup) {
+        assertModeInputAvailable('desktop')
+      }
+
       const allDisplays = screen.getAllDisplays()
 
       const preferred = preferences.get()
@@ -723,7 +756,11 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       })
       await windows.load(main, 'desktop')
       desktopRendererHealthy = true
-      await uiState.restore(main)
+
+      if (process.platform !== 'win32') {
+        await uiState.restore(main)
+      }
+
       assertAttempt()
       const backgroundWindow = windows.createBackground(selected)
       await windows.load(backgroundWindow, 'desktop-background')
@@ -739,8 +776,15 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
 
       assertReady()
 
-      await options.closeSurfaces()
-      options.getSpriteWindow()?.hide()
+      if (process.platform === 'win32') {
+        options.log(
+          `[desktop] Windows ${release()} ${process.arch}，客户端 ${app.getVersion()}，Electron ${process.versions.electron}，交互屏 ${selected.bounds.width}×${selected.bounds.height} DIP，缩放 ${selected.scaleFactor}`
+        )
+      } else {
+        await options.closeSurfaces()
+        options.getSpriteWindow()?.hide()
+      }
+
       assertReady()
 
       nativeWorkAreaEpoch = stageEpoch
@@ -751,7 +795,29 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
         assertReady()
       }
 
+      let claimView: (() => void) | undefined
       await native.start({
+        signal: startup?.signal,
+        beforeCommit: startup
+          ? async () => {
+              assertReady()
+              assertModeInputAvailable('desktop')
+              handingOffWindow = true
+              publish()
+              const source = options.getMainWindow()
+
+              if (source && !source.isDestroyed() && uiState.isOwner(source.webContents)) {
+                await uiState.capture(source, startup.signal)
+              }
+
+              assertReady()
+              claimView = await uiState.prepareRestore(main, undefined, startup.signal)
+              assertReady()
+              assertModeInputAvailable('desktop')
+
+              return desiredPalette
+            }
+          : undefined,
         parentPid: process.pid,
         takeover: process.env.SPIRITAGENT_DESKTOP_PROBE !== '1',
         palette: desiredPalette,
@@ -782,6 +848,26 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
         throw new Error('桌面组件未确认系统托盘状态，请修复组件后重试。')
       }
 
+      assertReady()
+
+      if (process.platform === 'win32') {
+        assertModeInputAvailable('desktop')
+
+        if (!claimView) {
+          throw new Error('桌面宿主未确认界面交接。')
+        }
+
+        const source = options.getMainWindow()
+
+        if (source && !source.isDestroyed() && (source.isVisible() || source.isMinimized())) {
+          hiddenSource = { win: source, minimized: source.isMinimized() }
+        }
+
+        await options.closeSurfaces()
+        assertReady()
+        claimView()
+      }
+
       enforceSurfaceBounds()
 
       assertReady()
@@ -804,8 +890,38 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       options.getSpriteWindow()?.hide()
       publish()
     } catch (error) {
-      await leave(errorMessage(error), false, activeDisplay !== null)
-      throw error
+      const cancellation: unknown = startup?.signal.reason
+      const blocked = cancellation instanceof ModeSwitchBlockedError || error instanceof ModeSwitchBlockedError
+      const cancelled = cancellation instanceof DOMException && cancellation.name === 'AbortError'
+      const reason = blocked || cancelled ? undefined : errorMessage(error)
+
+      if (reason) {
+        options.log(`[desktop] 进入桌面模式失败：${reason}`)
+      }
+
+      await leave(reason, false, Boolean(reason) && activeDisplay !== null)
+
+      if (
+        hiddenSource &&
+        !disposed &&
+        startingIdentity === options.authIdentity() &&
+        hiddenSource.win === options.getMainWindow() &&
+        !hiddenSource.win.isDestroyed() &&
+        !hiddenSource.win.isVisible()
+      ) {
+        await options.restoreMain(uiState.getSnapshot()?.navigation ?? DEFAULT_NAVIGATION)
+
+        if (hiddenSource.minimized && !hiddenSource.win.isDestroyed()) {
+          hiddenSource.win.minimize()
+        }
+      }
+
+      if (!cancelled) {
+        throw cancellation instanceof ModeSwitchBlockedError ? cancellation : error
+      }
+    } finally {
+      windowsStartup = null
+      handingOffWindow = false
     }
   }
 
@@ -1099,7 +1215,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
     const blocked = uiState.blockedReason()
 
     if (mode !== effectiveMode && blocked) {
-      throw new Error(blocked)
+      throw new ModeSwitchBlockedError(blocked)
     }
   }
 
@@ -1119,7 +1235,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
     }
 
     if (mode === 'window') {
-      invalidateStartup('桌面准备已取消。')
+      invalidateStartup('桌面准备已取消。', true)
     }
 
     const currentGeneration = startupGeneration
@@ -1144,7 +1260,12 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       publish()
 
       try {
-        if (source && !source.isDestroyed() && uiState.isOwner(source.webContents)) {
+        if (
+          (mode !== 'desktop' || process.platform !== 'win32') &&
+          source &&
+          !source.isDestroyed() &&
+          uiState.isOwner(source.webContents)
+        ) {
           await uiState.capture(source)
         }
 
@@ -1197,6 +1318,10 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
             journal.clearMainInterruption()
           }
         } catch (error) {
+          if (error instanceof ModeSwitchBlockedError) {
+            throw error
+          }
+
           if (snapshot().status !== 'failed') {
             status = 'failed'
             failureReason = errorMessage(error)
@@ -1204,6 +1329,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
           }
 
           if (
+            process.platform !== 'win32' &&
             identity === options.authIdentity() &&
             source &&
             !source.isDestroyed() &&
@@ -1324,7 +1450,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
   }
 
   function stop(): Promise<void> {
-    invalidateStartup('桌面准备已取消。')
+    invalidateStartup('桌面准备已取消。', true)
 
     return serial(() => leave())
   }
@@ -1444,7 +1570,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       prepareDesktopMedia = false
       background.accountChanged()
       hostReady = false
-      invalidateStartup('桌面准备期间账户已变化。')
+      invalidateStartup('桌面准备期间账户已变化。', true)
 
       return serial(async () => {
         if (status !== 'inactive') {

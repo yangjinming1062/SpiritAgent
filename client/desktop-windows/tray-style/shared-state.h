@@ -5,7 +5,14 @@
 
 namespace spirit_tray {
 inline constexpr std::uint32_t state_magic = 0x53545259;
-inline constexpr std::uint32_t state_version = 1;
+inline constexpr std::uint32_t state_version = 3;
+
+// The cache and discovery paths are mutually exclusive. Release is acknowledged separately from styling.
+enum Progress : LONG {
+    discover = 1, cached = 2, registered = 4, replay = 8, target = 16,
+    subscription_held = 32, apply_style = 64, incomplete_replay = 128
+};
+inline constexpr LONG root_lost = 4;
 
 struct SharedState {
     std::uint32_t magic;
@@ -20,13 +27,13 @@ struct SharedState {
     LONG status;
     LONG error;
     std::uint32_t fill_count;
-    std::uint32_t reserved;
+    LONG progress;
 };
 
 static_assert(sizeof(SharedState) == 64);
 static_assert(offsetof(SharedState, active) == 40);
 static_assert(offsetof(SharedState, status) == 48);
-static_assert(offsetof(SharedState, reserved) == 60);
+static_assert(offsetof(SharedState, progress) == 60);
 
 inline constexpr std::uint32_t placement_magic = 0x5354504c;
 inline constexpr std::uint32_t placement_version = 1;

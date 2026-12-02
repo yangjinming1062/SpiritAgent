@@ -115,6 +115,7 @@ pub(crate) struct RestoreWindow {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum JournalPhase {
     Prepared,
+    Styling,
     Attaching,
     Active,
 }

@@ -4,7 +4,7 @@ export const desktop: Pick<Dictionary, 'desktopShell'> = {
     title: 'Desktop',
     desktopMode: 'Desktop mode',
     switchToDesktopMode: 'Switch to desktop mode',
-    switchFailed: 'Could not save the display mode. Try again.',
+    switchFailed: 'Could not switch display modes.',
     needsAttention: 'Needs attention',
     primaryDisplaySuffix: ' (Primary)',
     chooseDisplay: 'Choose a display',

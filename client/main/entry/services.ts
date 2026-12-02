@@ -276,7 +276,7 @@ export function createEntryServices(): EntryServices {
     routeToDesktop: payload => {
       const state = presentation?.getState()
 
-      if (state && ['starting', 'recovering'].includes(state.status)) {
+      if (state && !state.windowInputEnabled && ['starting', 'recovering'].includes(state.status)) {
         throw new Error('正在切换运行模式，请稍后打开主窗口。')
       }
 

@@ -213,6 +213,10 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
+    pub(super) fn is_primary(&self) -> Result<bool> {
+        Ok(info(self.monitor()?)?.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0)
+    }
+
     pub(super) fn monitor(&self) -> Result<HMONITOR> {
         let rectangle = rect(self.display.monitor);
         let monitor = unsafe { MonitorFromRect(&rectangle, MONITOR_DEFAULTTONULL) };

@@ -7,12 +7,14 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <ocidl.h>
+#include <olectl.h>
 #include <xamlom.h>
 #include <windows.ui.xaml.hosting.desktopwindowxamlsource.h>
 #undef GetCurrentTime
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.UI.h>
+#include <winrt/Windows.UI.Core.h>
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Data.h>
@@ -40,25 +42,11 @@ using spirit_tray::SharedState;
 using Inspectable = wf::IInspectable;
 
 // A private TAP class, instantiated directly by XAML diagnostics without registration.
-constexpr CLSID tap_class = {0x7be27828, 0x72b0, 0x4eed, {0xa5, 0xc7, 0x96, 0x31, 0x69, 0xb6, 0xcc, 0x15}};
+constexpr CLSID tap_class = SPIRIT_TRAY_CLASS;
 constexpr wchar_t mapping_prefix[] = L"Local\\SpiritAgentTrayStyle-";
-constexpr wchar_t attach_message[] = L"SpiritAgent.TrayStyle.Attach.v1";
-constexpr HRESULT wait_timeout = HRESULT_FROM_WIN32(WAIT_TIMEOUT);
-constexpr HRESULT operation_timeout = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-constexpr ULONGLONG subscription_retry_ms = 3000;
-constexpr ULONGLONG advise_probe_ms = 1200;
-constexpr ULONGLONG handoff_ms = 1200;
-constexpr ULONGLONG replay_wait_ms = 1500;
-constexpr ULONGLONG attach_budget_ms = 6000;
-constexpr ULONGLONG initialize_budget_ms = 2000;
-// 诊断阶段的终态原因，宿主据此给出可执行的处置而不是笼统超时。
-constexpr HRESULT stage_no_replay = HRESULT_FROM_WIN32(ERROR_NO_DATA);
-constexpr HRESULT stage_no_subscription = HRESULT_FROM_WIN32(ERROR_NOT_READY);
+constexpr wchar_t attach_message[] = L"SpiritAgent.TrayStyle.Attach.v3";
 HMODULE module_handle = nullptr;
 std::mutex session_mutex;
-std::mutex bootstrap_mutex;
-std::atomic<std::uint64_t> tree_revision{0};
-std::atomic<std::uint64_t> connection_serial{0};
 
 struct Handle {
     HANDLE value = nullptr;
@@ -108,6 +96,7 @@ struct Session {
     DWORD explorer_pid = 0;
     std::uint64_t host_created = 0;
     HWND taskbar = nullptr;
+    std::atomic<DWORD> writer_thread{0};
 
     explicit Session(std::wstring const& mapping_name, DWORD expected_pid) : name(mapping_name) {
         winrt::check_bool(valid_mapping_name(name));
@@ -117,7 +106,7 @@ struct Session {
         winrt::check_bool(state != nullptr);
         if (state->magic != spirit_tray::state_magic || state->version != spirit_tray::state_version ||
             state->explorer_pid != expected_pid || !state->host_pid || !state->host_created ||
-            state->reserved != 0 || (state->dark != 0 && state->dark != 1)) {
+            (state->dark != 0 && state->dark != 1)) {
             UnmapViewOfFile(state);
             state = nullptr;
             winrt::throw_hresult(E_INVALIDARG);
@@ -148,8 +137,7 @@ struct Session {
     bool owns_state() const noexcept {
         return state->magic == spirit_tray::state_magic && state->version == spirit_tray::state_version &&
             state->host_pid == host_pid && state->host_created == host_created &&
-            state->explorer_pid == explorer_pid && state->taskbar == reinterpret_cast<std::uintptr_t>(taskbar) &&
-            state->reserved == 0;
+            state->explorer_pid == explorer_pid && state->taskbar == reinterpret_cast<std::uintptr_t>(taskbar);
     }
 
     bool live() const noexcept {
@@ -165,8 +153,23 @@ struct Session {
         return live() && InterlockedCompareExchange(&state->active, 0, 0) == 1;
     }
 
+    LONG progress() const noexcept {
+        return InterlockedCompareExchange(&state->progress, 0, 0);
+    }
+
+    void mark(LONG flags) const noexcept { InterlockedOr(&state->progress, flags); }
+
     void publish(LONG status, HRESULT error = S_OK, std::uint32_t count = 0) const noexcept {
         if (!owns_state()) return;
+        if (status == 1 || status == spirit_tray::root_lost) {
+            // A layout tick cannot reverse a failure or restoration published concurrently.
+            auto previous = InterlockedCompareExchange(&state->status, 0, 0);
+            if ((previous != 0 && previous != 1) || !active()) return;
+            if (count) InterlockedExchange(reinterpret_cast<volatile LONG*>(&state->fill_count), static_cast<LONG>(count));
+            if (FAILED(error)) InterlockedCompareExchange(&state->error, error, S_OK);
+            InterlockedCompareExchange(&state->status, status, previous);
+            return;
+        }
         if (status >= 0 || count) InterlockedExchange(reinterpret_cast<volatile LONG*>(&state->fill_count), static_cast<LONG>(count));
         InterlockedExchange(&state->error, error);
         InterlockedExchange(&state->status, status);
@@ -351,26 +354,46 @@ void install_placement_guard(std::shared_ptr<Session> const& owner) {
     guard->publish(1);
 }
 
-bool placement_ready(std::shared_ptr<Session> const& owner) {
-    PlacementGuard control(owner);
-    auto status = InterlockedCompareExchange(&control.state->status, 0, 0);
-    if (status < 0) winrt::throw_hresult(InterlockedCompareExchange(&control.state->error, 0, 0));
-    return status == 1;
+using XamlSource = xaml::Hosting::DesktopWindowXamlSource;
+using Dispatcher = winrt::Windows::UI::Core::CoreDispatcher;
+
+struct CachedRoot {
+    HWND taskbar = nullptr;
+    winrt::weak_ref<XamlSource> source;
+    winrt::weak_ref<Dispatcher> dispatcher;
+};
+
+CachedRoot cached_root;
+std::weak_ptr<Session> current_session;
+
+std::shared_ptr<Session> registered_session(std::wstring const& name) {
+    std::lock_guard lock(session_mutex);
+    auto owner = current_session.lock();
+    if (!owner || owner->name != name || !owner->active()) {
+        winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_CANCELLED));
+    }
+    return owner;
 }
 
-std::shared_ptr<Session> current_session;
-
-std::shared_ptr<Session> session() {
-    std::lock_guard lock(session_mutex);
-    return current_session;
+bool source_matches(XamlSource const& source, HWND taskbar) {
+    HWND window = nullptr;
+    winrt::check_hresult(source.as<IDesktopWindowXamlSourceNative>()->get_WindowHandle(&window));
+    return window && GetAncestor(window, GA_ROOT) == taskbar;
 }
 
-void set_session(std::shared_ptr<Session> const& next) {
-    std::lock_guard lock(session_mutex);
-    if (!next->active()) winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_CANCELLED));
-    if (current_session && current_session->name == next->name) return;
-    if (current_session && current_session->active()) winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_BUSY));
-    current_session = next;
+bool contains_taskbar(xaml::UIElement const& content) {
+    if (!content) return false;
+    std::vector<xaml::DependencyObject> pending{content};
+    for (unsigned visited = 0; !pending.empty(); ++visited) {
+        if (visited >= 8192) winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW));
+        auto element = pending.back();
+        pending.pop_back();
+        if (winrt::get_class_name(element) == L"Taskbar.TaskbarFrame") return true;
+        for (int i = 0, n = media::VisualTreeHelper::GetChildrenCount(element); i < n; ++i) {
+            pending.push_back(media::VisualTreeHelper::GetChild(element, i));
+        }
+    }
+    return false;
 }
 
 Inspectable saved_value(xaml::DependencyObject const& element, xaml::DependencyProperty const& property) {
@@ -522,36 +545,29 @@ struct TrayItem {
     double width = 0;
 };
 
+struct View;
+thread_local std::shared_ptr<View> thread_view;
+
 struct View : std::enable_shared_from_this<View> {
-    std::unordered_map<InstanceHandle, xaml::Hosting::DesktopWindowXamlSource> sources;
+    std::unordered_map<InstanceHandle, XamlSource> sources;
     std::vector<std::shared_ptr<Property>> properties;
     std::shared_ptr<Session> owner;
+    XamlSource selected{nullptr};
+    xaml::FrameworkElement root{nullptr};
     xaml::DispatcherTimer timer{nullptr};
     std::vector<TrayRows> tray_rows;
     media::SolidColorBrush transparent{nullptr};
     media::SolidColorBrush bitmap_background{nullptr};
-    winrt::event_token tick_token{};
+    winrt::event_token tick_token{}, layout_token{};
     bool dirty = true;
-    bool stopped = false;
     bool claimed = false;
-    bool target_seen = false;
+    bool cached_verified = false;
     LONG dark = -1;
     std::uint64_t generation = 0;
     std::uint64_t layout_generation = 0;
-    std::uint64_t source_revision = 0;
     ULONGLONG missing_since = 0;
-    std::atomic<bool> retired{false};
 
-    // 订阅被替换后停止改样式，避免与新订阅争抢同一依赖属性的原值。
-    void retire() noexcept { retired.store(true); }
-
-    void refresh_sources() {
-        auto revision = tree_revision.load();
-        if (source_revision == revision) return;
-        sources.clear();
-        source_revision = revision;
-        dirty = true;
-    }
+    explicit View(std::shared_ptr<Session> lease) : owner(std::move(lease)) {}
 
     void start() {
         timer = xaml::DispatcherTimer();
@@ -563,13 +579,36 @@ struct View : std::enable_shared_from_this<View> {
         timer.Start();
     }
 
-    // 订阅被替换后本线程不再需要计时器，停掉它，退出这一代后不继续占用 Explorer。
-    void halt() noexcept {
-        if (timer && tick_token) {
-            try { timer.Tick(tick_token); } catch (...) {}
-            tick_token = {};
+    void observe_root(xaml::FrameworkElement const& next) {
+        if (next == root) return;
+        if (root && layout_token) {
+            try { root.LayoutUpdated(layout_token); }
+            catch (winrt::hresult_error const& error) { if (error.code() != RO_E_CLOSED) throw; }
         }
-        timer = nullptr;
+        layout_token = {};
+        root = next;
+        if (root) {
+            std::weak_ptr<View> weak = shared_from_this();
+            layout_token = root.LayoutUpdated([weak](auto const&, auto const&) {
+                if (auto self = weak.lock()) self->dirty = true;
+            });
+        }
+        dirty = true;
+    }
+
+    bool bind(XamlSource const& source, bool cached) {
+        if (!owner->active() || !source_matches(source, owner->taskbar)) return false;
+        auto content = source.Content();
+        if (!contains_taskbar(content)) return false;
+        auto frame = content.try_as<xaml::FrameworkElement>();
+        if (!frame) return false;
+        if (cached && InterlockedCompareExchange(&owner->state->progress, spirit_tray::cached, 0) != 0) return false;
+        DWORD thread = 0;
+        if (!owner->writer_thread.compare_exchange_strong(thread, GetCurrentThreadId()) && thread != GetCurrentThreadId()) return false;
+        selected = source;
+        observe_root(frame);
+        owner->mark(spirit_tray::target);
+        return true;
     }
 
     bool add(xaml::DependencyObject const& target, xaml::DependencyProperty const& dp, Inspectable const& value,
@@ -634,7 +673,6 @@ struct View : std::enable_shared_from_this<View> {
         }
         dark = -1;
         claimed = false;
-        target_seen = false;
         missing_since = 0;
         if (owner && had_properties) {
             if (publish) owner->publish(2);
@@ -642,18 +680,32 @@ struct View : std::enable_shared_from_this<View> {
         }
     }
 
-    bool source_matches(xaml::Hosting::DesktopWindowXamlSource const& source) {
-        HWND window = nullptr;
-        auto native = source.as<IDesktopWindowXamlSourceNative>();
-        winrt::check_hresult(native->get_WindowHandle(&window));
-        return window && GetAncestor(window, GA_ROOT) == owner->taskbar;
+    void remember_root() {
+        if (cached_verified) return;
+        std::lock_guard lock(session_mutex);
+        if (current_session.lock() != owner || !owner->active()) return;
+        try { cached_root = {owner->taskbar, winrt::make_weak(selected), winrt::make_weak(root.Dispatcher())}; }
+        catch (winrt::hresult_error const& error) {
+            if (error.code() != E_NOINTERFACE) throw;
+            cached_root = {};
+        }
+        cached_verified = true;
+    }
+
+    void lose_root(HRESULT cause = S_OK) {
+        std::lock_guard lock(session_mutex);
+        if (current_session.lock() == owner && cached_root.taskbar == owner->taskbar) cached_root = {};
+        owner->publish(spirit_tray::root_lost, cause);
     }
 
     void wait_for_target() {
         dirty = true;
         auto now = GetTickCount64();
         if (!missing_since) missing_since = now;
-        if (now - missing_since >= 2000) winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+        if (now - missing_since >= 2000) {
+            lose_root();
+            stop();
+        }
     }
 
     void contrast_plate(xaml::DependencyObject const& element, media::Brush const& background) {
@@ -835,17 +887,7 @@ struct View : std::enable_shared_from_this<View> {
         xaml::FrameworkElement tray{nullptr};
         std::vector<xaml::FrameworkElement> date_times;
         xaml::FrameworkElement frame{nullptr};
-        for (auto const& [handle, source] : sources) {
-            try {
-                if (source_matches(source)) {
-                    auto content = source.Content();
-                    target_seen = true;
-                    if (content) pending.push_back(content);
-                }
-            } catch (winrt::hresult_error const& error) {
-                if (error.code() != RPC_E_WRONG_THREAD && error.code() != RO_E_CLOSED) throw;
-            }
-        }
+        pending.push_back(root);
         std::size_t visited = 0;
         if (!transparent) transparent = media::SolidColorBrush(winrt::Windows::UI::Color{0, 0, 0, 0});
         if (!bitmap_background) bitmap_background = media::SolidColorBrush(winrt::Windows::UI::Color{224, 242, 242, 242});
@@ -878,8 +920,7 @@ struct View : std::enable_shared_from_this<View> {
             for (int index = 0; index < count; ++index) pending.push_back(media::VisualTreeHelper::GetChild(element, index));
         }
         if (!found_frame) {
-            // Other XAML UI threads may never contain the selected taskbar.
-            if (target_seen || claimed || !properties.empty()) wait_for_target();
+            wait_for_target();
             return;
         }
         auto theme_target = tray ? tray : frame;
@@ -895,269 +936,293 @@ struct View : std::enable_shared_from_this<View> {
         auto fills = std::count_if(properties.begin(), properties.end(), [](auto const& property) {
             return property->role == PropertyRole::BackgroundFill;
         });
-        if (!fills) { wait_for_target(); return; }
+        if (!fills) {
+            // A newly attached frame can still be building its background template.
+            if (cached_verified || (owner->progress() & spirit_tray::cached)) wait_for_target();
+            else { missing_since = 0; dirty = true; }
+            return;
+        }
         missing_since = 0;
         if (!owner->active()) return;
+        remember_root();
         owner->publish(1, S_OK, static_cast<std::uint32_t>(fills));
         dirty = false;
     }
 
+    void stop() {
+        observe_root(nullptr);
+        restore(!owner->active());
+        if (timer) {
+            timer.Stop();
+            timer.Tick(tick_token);
+            timer = nullptr;
+        }
+        sources.clear();
+        selected = nullptr;
+        transparent = nullptr;
+        bitmap_background = nullptr;
+        if (thread_view.get() == this) thread_view.reset();
+    }
+
     void tick() noexcept {
         try {
-            if (retired.load()) {
-                // 订阅被替换后只还原原值，不再改样式；计时器不再需要。
-                halt();
-                if (claimed || !properties.empty()) restore(false);
+            auto status = InterlockedCompareExchange(&owner->state->status, 0, 0);
+            if (!owner->active() || status < 0 || status == spirit_tray::root_lost) {
+                stop();
                 return;
             }
-            refresh_sources();
-            auto next = session();
-            if (next != owner) {
-                restore(true);
-                owner = next;
-                dirty = true;
-                stopped = false;
+            if (!selected && (owner->progress() & spirit_tray::target) && owner->writer_thread != GetCurrentThreadId()) {
+                stop();
+                return;
             }
-            if (!owner) return;
-            if (!owner->active()) {
-                if (!stopped || !properties.empty() || claimed) {
-                    restore(true);
-                    stopped = true;
+            if (!selected) {
+                // XAML calls may synchronously deliver other mutations on this UI thread.
+                auto candidates = sources;
+                for (auto const& [handle, source] : candidates) {
+                    try {
+                        if (bind(source, false)) break;
+                    } catch (winrt::hresult_error const& error) {
+                        if (error.code() != RO_E_CLOSED && error.code() != RPC_E_WRONG_THREAD) throw;
+                        auto it = sources.find(handle);
+                        if (it != sources.end() && it->second == source) sources.erase(it);
+                    }
                 }
+                if (!selected) return;
+                sources.clear();
+            }
+            if (!source_matches(selected, owner->taskbar)) { wait_for_target(); return; }
+            auto content = selected.Content().try_as<xaml::FrameworkElement>();
+            observe_root(content);
+            if (!root || (dirty && !contains_taskbar(content))) { wait_for_target(); return; }
+            if (!(owner->progress() & spirit_tray::apply_style)) {
+                dirty = false;
+                missing_since = 0;
                 return;
             }
-            if (InterlockedCompareExchange(&owner->state->status, 0, 0) < 0) {
-                if (!stopped || !properties.empty() || claimed) restore(false);
-                stopped = true;
-                return;
-            }
-            if (stopped) return;
             if (dark != InterlockedCompareExchange(&owner->state->dark, 0, 0)) dirty = true;
             if (dirty) apply();
             else update_tray_layout();
         } catch (...) {
-            HRESULT error = winrt::to_hresult();
-            bool restored = false;
-            try { restore(false); restored = true; }
-            catch (...) { error = winrt::to_hresult(); }
-            if (owner) {
-                if (restored && !owner->active()) owner->publish(2);
-                else owner->publish(-1, error, restored ? 0 : 1);
+            auto error = winrt::to_hresult();
+            if (owner->active()) {
+                if (error == RO_E_CLOSED) lose_root(error);
+                else owner->publish(-1, error);
             }
-            stopped = true;
+            try { stop(); }
+            catch (...) { owner->publish(-1, winrt::to_hresult(), claimed ? 1 : 0); }
         }
     }
 };
 
-struct Watcher : winrt::implements<Watcher, IVisualTreeServiceCallback2, winrt::non_agile> {
-    enum class Subscription { idle, observing, stopping, release_failed };
-    winrt::com_ptr<IXamlDiagnostics> diagnostics;
-    std::uint64_t connection = 0;
-    std::shared_ptr<std::atomic<bool>> released = std::make_shared<std::atomic<bool>>(false);
-    std::shared_ptr<std::atomic<bool>> wait_for_release;
-    std::atomic<Subscription> subscription{Subscription::idle};
-    std::atomic<std::uint64_t> mutations{0};
-    std::mutex views_mutex;
-    bool retired = false;
-    std::unordered_map<DWORD, std::shared_ptr<View>> views;
-
-    Watcher(winrt::com_ptr<IXamlDiagnostics> const& site, std::uint64_t established,
-        std::shared_ptr<std::atomic<bool>> const& previous)
-        : diagnostics(site), connection(established), wait_for_release(previous) {}
-
-    bool stuck() const noexcept { return subscription.load() == Subscription::release_failed; }
-
-    // 放弃这条连接：下一轮登记必须创建观察者，不能继续用它的树服务。
-    void abandon() noexcept {
-        retire();
-        subscription.store(Subscription::release_failed);
+std::shared_ptr<View> view_for(std::shared_ptr<Session> const& owner) {
+    if (!owner->active()) winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_CANCELLED));
+    if (thread_view && thread_view->owner == owner) return thread_view;
+    if (auto previous = thread_view) {
+        if (previous->owner->active()) winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_BUSY));
+        previous->stop();
     }
+    auto view = std::make_shared<View>(owner);
+    view->start();
+    thread_view = view;
+    return view;
+}
 
-    void retire() noexcept {
-        std::lock_guard lock(views_mutex);
-        retired = true;
-        for (auto const& entry : views) entry.second->retire();
+void select_session(std::shared_ptr<Session> const& owner) {
+    CachedRoot cache;
+    {
+        std::lock_guard lock(session_mutex);
+        if (!owner->active()) winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_CANCELLED));
+        auto previous = current_session.lock();
+        if (previous && previous->name == owner->name) return;
+        if (previous && (previous->active() || (previous->progress() & spirit_tray::subscription_held) ||
+            InterlockedCompareExchange(reinterpret_cast<LONG*>(&previous->state->fill_count), 0, 0))) {
+            winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_BUSY));
+        }
+        current_session = owner;
+        cache = cached_root;
     }
-
-    void advise(IVisualTreeService3* service, std::shared_ptr<Session> const& owner, std::uint64_t before) {
-        // 回放会遍历每个 XAML UI 线程，缺少任务栏的线程可能让整次调用返回 E_UNEXPECTED；
-        // 只要已有树变更送达，回调链路就已建立，后续增删由各线程的视图继续应用。
-        auto deadline = GetTickCount64() + advise_probe_ms;
-        auto result = service->AdviseVisualTreeChange(this);
-        while (result == E_UNEXPECTED && GetTickCount64() < deadline && owner->active()) {
-            if (mutations.load() != before) {
-                OutputDebugStringW(L"SpiritAgent: XAML replay returned 0x8000ffff after delivering changes; subscription established.\n");
+    install_placement_guard(owner);
+    try {
+        if (cache.taskbar == owner->taskbar) {
+            if (auto dispatcher = cache.dispatcher.get()) {
+                dispatcher.RunAsync(winrt::Windows::UI::Core::CoreDispatcherPriority::Normal, [owner, cache] {
+                    if (!owner->active() || owner->progress() != 0) return;
+                    try {
+                        if (auto source = cache.source.get(); source && view_for(owner)->bind(source, true)) return;
+                    } catch (...) {
+                        if (owner->progress() & spirit_tray::cached) {
+                            owner->publish(-1, winrt::to_hresult());
+                            return;
+                        }
+                    }
+                    InterlockedCompareExchange(&owner->state->progress, spirit_tray::discover, 0);
+                });
                 return;
             }
-            if (InterlockedCompareExchange(&owner->state->status, 0, 0) < 0) {
-                winrt::check_hresult(InterlockedCompareExchange(&owner->state->error, 0, 0));
-                break;
-            }
-            Sleep(50);
-            result = service->AdviseVisualTreeChange(this);
         }
-        winrt::check_hresult(result);
+    } catch (winrt::hresult_error const& error) {
+        if (error.code() != RO_E_CLOSED && error.code() != RPC_E_DISCONNECTED) throw;
     }
+    InterlockedCompareExchange(&owner->state->progress, spirit_tray::discover, 0);
+}
 
-    void run(std::shared_ptr<Session> const& owner) {
+struct Watcher : winrt::implements<Watcher, IVisualTreeServiceCallback2, winrt::non_agile> {
+    std::shared_ptr<Session> owner;
+    winrt::agile_ref<IXamlDiagnostics> diagnostics;
+    std::shared_ptr<std::atomic<bool>> detached = std::make_shared<std::atomic<bool>>(false);
+    std::atomic<bool> collecting{true};
+
+    Watcher(std::shared_ptr<Session> lease, winrt::com_ptr<IXamlDiagnostics> site)
+        : owner(std::move(lease)), diagnostics(site) {}
+
+    void run() noexcept {
         auto apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         winrt::com_ptr<IVisualTreeService3> service;
-        auto before = mutations.load();
-        HRESULT failure = S_OK;
-        // 上一代观察者未撤销写入时会覆盖新连接刚应用的原值，先等它释放。
-        if (auto previous = wait_for_release) {
-            auto deadline = GetTickCount64() + handoff_ms;
-            while (!previous->load() && GetTickCount64() < deadline) Sleep(20);
-            wait_for_release = nullptr;
-        }
+        HRESULT advised = E_PENDING;
         try {
             winrt::check_hresult(apartment);
-            // Diagnostics marshals callbacks onto each XAML UI thread.
-            service = diagnostics.as<IVisualTreeService3>();
-            advise(service.get(), owner, before);
-            // 回放成功但一条变更都没有时，这条连接驱动不了样式；不能让它无声占着会话。
-            if (mutations.load() == before) {
-                auto deadline = GetTickCount64() + replay_wait_ms;
-                while (mutations.load() == before && GetTickCount64() < deadline && owner->active()) Sleep(20);
-                if (mutations.load() == before) winrt::throw_hresult(stage_no_replay);
+            if (owner->active() && !detached->load()) {
+                auto site = diagnostics.get();
+                if (!site) winrt::throw_hresult(RPC_E_DISCONNECTED);
+                service = site.as<IVisualTreeService3>();
+                advised = service->AdviseVisualTreeChange(this);
+                // A partial replay may report E_UNEXPECTED after delivering the target tree.
+                if (advised != E_UNEXPECTED) winrt::check_hresult(advised);
+                else InterlockedCompareExchange(&owner->state->error, advised, S_OK);
+                const auto replay_deadline = GetTickCount64() + 1200;
+                while (owner->active() && !detached->load()) {
+                    if ((owner->progress() & spirit_tray::target) ||
+                        InterlockedCompareExchange(&owner->state->status, 0, 0) != 0) break;
+                    if (advised == E_UNEXPECTED && !(owner->progress() & spirit_tray::incomplete_replay) &&
+                        GetTickCount64() >= replay_deadline) {
+                        // The host can rebind once. Its last attempt keeps collecting for the remaining budget.
+                        owner->mark(spirit_tray::incomplete_replay);
+                    }
+                    Sleep(25);
+                }
+            }
+        } catch (...) { if (owner->active()) owner->publish(-1, winrt::to_hresult()); }
+
+        // No successor can subscribe until Windows acknowledges this specific callback's release.
+        collecting = false;
+        DWORD retry_ms = 50;
+        while (service && !detached->load()) {
+            auto hr = service->UnadviseVisualTreeChange(this);
+            // Unadvise checks callback identity. A mismatched callback no longer owns this subscription.
+            if (SUCCEEDED(hr) || hr == E_UNEXPECTED || hr == CONNECT_E_NOCONNECTION ||
+                hr == RO_E_CLOSED || hr == RPC_E_DISCONNECTED) break;
+            // Recovery can outlive the host. Keep the callback and its service together until released.
+            InterlockedExchange(&owner->state->error, hr);
+            Sleep(retry_ms);
+            retry_ms = std::min<DWORD>(retry_ms * 2, 1000);
+        }
+        service = nullptr;
+        InterlockedAnd(&owner->state->progress, ~spirit_tray::subscription_held);
+        if (detached->load() && owner->active() &&
+            !(owner->progress() & spirit_tray::target) && InterlockedCompareExchange(&owner->state->status, 0, 0) == 0) {
+            owner->publish(spirit_tray::root_lost, RPC_E_DISCONNECTED);
+        }
+        if (SUCCEEDED(apartment)) CoUninitialize();
+    }
+
+    HRESULT STDMETHODCALLTYPE OnVisualTreeChange(ParentChildRelation relation, VisualElement element, VisualMutationType mutation) noexcept override {
+        try {
+            auto flags = owner->progress();
+            if (collecting && !detached->load() && !(flags & spirit_tray::target) &&
+                InterlockedCompareExchange(&owner->state->active, 0, 0) == 1) {
+                if (!(flags & spirit_tray::replay)) owner->mark(spirit_tray::replay);
+                const bool typed_source = mutation == Add && element.Type &&
+                    std::wstring_view(element.Type, SysStringLen(element.Type)) == L"Windows.UI.Xaml.Hosting.DesktopWindowXamlSource";
+                if (mutation == Add && (typed_source || !relation.Parent)) {
+                    auto site = diagnostics.get();
+                    if (!site) winrt::throw_hresult(RPC_E_DISCONNECTED);
+                    Inspectable object{nullptr};
+                    auto result = site->GetIInspectableFromHandle(element.Handle,
+                        reinterpret_cast<::IInspectable**>(winrt::put_abi(object)));
+                    if (typed_source) winrt::check_hresult(result);
+                    if (SUCCEEDED(result) && object) {
+                        if (auto source = object.try_as<XamlSource>()) view_for(owner)->sources.insert_or_assign(element.Handle, source);
+                    }
+                } else if (mutation == Remove && thread_view && thread_view->owner == owner) {
+                    thread_view->sources.erase(element.Handle);
+                }
             }
         } catch (...) {
-            failure = winrt::to_hresult();
-            // 没有送达任何树变更说明这条连接已被替换，下一轮必须重新登记。
-            subscription.store(mutations.load() == before ? Subscription::release_failed : Subscription::stopping);
-            if (owner->active()) owner->publish(-1, failure);
+            auto error = winrt::to_hresult();
+            if (owner->active() && error != RO_E_CLOSED && error != RPC_E_WRONG_THREAD) owner->publish(-1, error);
         }
-
-        while (owner->active() ||
-            InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(&owner->state->fill_count), 0, 0) != 0) {
-            Sleep(50);
-        }
-        released->store(true);
-        subscription.store(Subscription::stopping);
-        // 回放失败的登记可能已经装上回调，解除失败要按连接不可用处理。
-        HRESULT unadvise = S_OK;
-        if (service) {
-            auto deadline = GetTickCount64() + subscription_retry_ms;
-            do {
-                unadvise = service->UnadviseVisualTreeChange(this);
-                if ((unadvise != wait_timeout && unadvise != operation_timeout) || GetTickCount64() >= deadline) break;
-                // Explorer can still be dispatching the last mutation when the
-                // owner has already released its lease. Give that callback a
-                // bounded chance to drain before declaring the connection stuck.
-                Sleep(50);
-            } while (true);
-        }
-        // 回放未送达任何变更的连接不可复用，与解除失败同样处理。
-        bool unusable = FAILED(failure) && mutations.load() == before;
-        bool foreign_callback = unadvise == E_UNEXPECTED && FAILED(failure) && mutations.load() == before;
-        bool release_failed = unusable || (FAILED(unadvise) && !foreign_callback);
-        if (release_failed) owner->publish(-1, unusable ? failure : unadvise);
-        service = nullptr;
-        if (SUCCEEDED(apartment)) CoUninitialize();
-        subscription.store(release_failed ? Subscription::release_failed : Subscription::idle);
-        // 3 表示订阅已解除。恢复仍由各 XAML 线程单独确认。
-        if (owner->owns_state() && InterlockedCompareExchange(&owner->state->status, 0, 0) >= 0) {
-            owner->publish(3);
-        }
-    }
-
-    bool begin(std::shared_ptr<Session> const& owner) {
-        auto expected = Subscription::idle;
-        if (!subscription.compare_exchange_strong(expected, Subscription::observing)) return false;
-        try {
-            tree_revision.fetch_add(1);
-            set_session(owner);
-            auto strong = get_strong();
-            std::thread([strong, owner] { strong->run(owner); }).detach();
-            return true;
-        } catch (...) {
-            subscription.store(Subscription::idle);
-            throw;
-        }
-    }
-
-    HRESULT STDMETHODCALLTYPE OnVisualTreeChange(ParentChildRelation, VisualElement element, VisualMutationType mutation) noexcept override {
-        mutations.fetch_add(1);
-        // XAML diagnostics transfers these BSTR allocations to the callback.
-        auto free_strings = [&] {
-            if (mutation != Add) return;
+        if (mutation == Add) {
             SysFreeString(element.SrcInfo.FileName);
             SysFreeString(element.SrcInfo.Hash);
             SysFreeString(element.Name);
             SysFreeString(element.Type);
-        };
-        std::shared_ptr<View> view;
-        std::shared_ptr<Session> callback_owner;
-        try {
-            {
-                std::lock_guard lock(views_mutex);
-                if (retired) { free_strings(); return S_OK; }
-                auto& existing = views[GetCurrentThreadId()];
-                if (!existing) { existing = std::make_shared<View>(); existing->start(); }
-                view = existing;
-            }
-            callback_owner = view->owner;
-            view->refresh_sources();
-            view->dirty = true;
-            if (mutation == Add && element.Type &&
-                std::wstring_view(element.Type, SysStringLen(element.Type)) == L"Windows.UI.Xaml.Hosting.DesktopWindowXamlSource") {
-                Inspectable object{nullptr};
-                winrt::check_hresult(diagnostics->GetIInspectableFromHandle(element.Handle,
-                    reinterpret_cast<::IInspectable**>(winrt::put_abi(object))));
-                auto source = object.try_as<xaml::Hosting::DesktopWindowXamlSource>();
-                if (source) view->sources.insert_or_assign(element.Handle, source);
-            } else if (mutation == Remove) {
-                view->sources.erase(element.Handle);
-            }
-            free_strings();
-            return S_OK;
-        } catch (...) {
-            auto error = winrt::to_hresult();
-            free_strings();
-            if (callback_owner && callback_owner->active()) callback_owner->publish(-1, error);
-            return S_OK;
         }
+        return S_OK;
     }
-
     HRESULT STDMETHODCALLTYPE OnElementStateChanged(InstanceHandle, VisualElementState, LPCWSTR) noexcept override { return S_OK; }
 };
 
-winrt::com_ptr<Watcher> watcher;
-
 struct Site : winrt::implements<Site, IObjectWithSite, winrt::non_agile> {
+    std::mutex mutex;
+    std::uint64_t detach_count = 0;
     winrt::com_ptr<IUnknown> site;
-    std::uint64_t connection = ++connection_serial;
+    std::shared_ptr<std::atomic<bool>> detached;
 
     HRESULT STDMETHODCALLTYPE SetSite(IUnknown* value) noexcept override {
+        std::shared_ptr<Session> owner;
         try {
-            site.copy_from(value);
+            std::uint64_t observed;
+            winrt::com_ptr<IUnknown> previous;
+            {
+                std::lock_guard lock(mutex);
+                if (!value) {
+                    ++detach_count;
+                    if (detached) detached->store(true);
+                    detached.reset();
+                    previous = std::move(site);
+                }
+                observed = detach_count;
+            }
             if (!value) return S_OK;
-            auto diagnostics = site.as<IXamlDiagnostics>();
+            winrt::com_ptr<IXamlDiagnostics> diagnostics;
+            winrt::check_hresult(value->QueryInterface(IID_PPV_ARGS(diagnostics.put())));
             BSTR data = nullptr;
             winrt::check_hresult(diagnostics->GetInitializationData(&data));
-            std::wstring mapping_name(data ? data : L"", data ? SysStringLen(data) : 0);
-            SysFreeString(data);
-            auto next = std::make_shared<Session>(mapping_name, GetCurrentProcessId());
-            winrt::com_ptr<Watcher> active_watcher;
-            {
-                std::lock_guard lock(session_mutex);
-                // 诊断连接在 Explorer 内是单例：新连接会重置旧连接的回调，
-                // 观察者只能绑定建立它的那条连接，解除失败同样换新。
-                std::shared_ptr<std::atomic<bool>> previous_released;
-                if (watcher && (watcher->stuck() || watcher->connection != connection)) {
-                    watcher->retire();
-                    previous_released = watcher->released;
-                    watcher = nullptr;
+            std::unique_ptr<OLECHAR, decltype(&SysFreeString)> mapping(data, SysFreeString);
+            owner = registered_session(std::wstring(data ? data : L"", SysStringLen(data)));
+            const LONG initial = spirit_tray::discover;
+            if (InterlockedCompareExchange(&owner->state->progress,
+                initial | spirit_tray::registered | spirit_tray::subscription_held, initial) != initial) return S_FALSE;
+            try {
+                if (!owner->active()) winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_CANCELLED));
+                auto watcher = winrt::make_self<Watcher>(owner, diagnostics);
+                {
+                    std::lock_guard lock(mutex);
+                    if (detach_count != observed || !owner->active()) winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_CANCELLED));
+                    previous = std::move(site);
+                    site.copy_from(value);
+                    detached = watcher->detached;
                 }
-                if (!watcher) watcher = winrt::make_self<Watcher>(diagnostics, connection, previous_released);
-                active_watcher = watcher;
+                std::thread([watcher] { watcher->run(); }).detach();
+            } catch (...) {
+                InterlockedAnd(&owner->state->progress, ~spirit_tray::subscription_held);
+                throw;
             }
-            if (!active_watcher->begin(next)) return HRESULT_FROM_WIN32(ERROR_BUSY);
             return S_OK;
-        } catch (...) { return winrt::to_hresult(); }
+        } catch (...) {
+            auto error = winrt::to_hresult();
+            if (owner && owner->active()) owner->publish(-1, error);
+            return error;
+        }
     }
 
-    HRESULT STDMETHODCALLTYPE GetSite(REFIID iid, void** result) noexcept override { return site.as(iid, result); }
+    HRESULT STDMETHODCALLTYPE GetSite(REFIID iid, void** result) noexcept override {
+        if (!result) return E_POINTER;
+        *result = nullptr;
+        winrt::com_ptr<IUnknown> current;
+        { std::lock_guard lock(mutex); current = site; }
+        return current ? current->QueryInterface(iid, result) : E_FAIL;
+    }
 };
 
 struct Factory : winrt::implements<Factory, IClassFactory> {
@@ -1202,21 +1267,22 @@ DWORD WINAPI initialize_attempt(void* parameter) noexcept {
     std::unique_ptr<Attempt> attempt(static_cast<Attempt*>(parameter));
     auto self = attempt->self;
     auto apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    attempt->response->result = attempt->function(attempt->endpoint.c_str(), attempt->pid,
-        nullptr, attempt->path.c_str(), tap_class, attempt->mapping.c_str());
-    if (SUCCEEDED(apartment)) CoUninitialize();
+    attempt->response->result = apartment;
+    if (SUCCEEDED(apartment)) {
+        attempt->response->result = attempt->function(attempt->endpoint.c_str(), attempt->pid,
+            nullptr, attempt->path.c_str(), tap_class, attempt->mapping.c_str());
+        CoUninitialize();
+    }
     SetEvent(attempt->response->completed.value);
     attempt.reset();
-    // A timed-out attach may have removed the hook while this API call was still running.
     FreeLibraryAndExitThread(self, 0);
 }
 
-HRESULT initialize(DWORD pid, std::wstring const& mapping_name, DWORD budget) noexcept {
+HRESULT initialize(std::shared_ptr<Session> const& target) noexcept {
     try {
         auto path = module_path();
-        auto started = GetTickCount64();
         HRESULT result = HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
-        for (int index = 1; index <= 64 && GetTickCount64() - started < budget; ++index) {
+        for (int index = 1; index <= 64 && target->active(); ++index) {
             // Initialization is cached per calling thread, so each endpoint needs a fresh one.
             auto attempt = std::make_unique<Attempt>();
             attempt->response = std::make_shared<AttemptResult>();
@@ -1225,21 +1291,22 @@ HRESULT initialize(DWORD pid, std::wstring const& mapping_name, DWORD budget) no
             winrt::check_bool(attempt->xaml_library != nullptr);
             attempt->function = reinterpret_cast<Initialize>(GetProcAddress(attempt->xaml_library, "InitializeXamlDiagnosticsEx"));
             winrt::check_bool(attempt->function != nullptr);
-            attempt->pid = pid;
+            attempt->pid = target->explorer_pid;
             attempt->endpoint = L"VisualDiagConnection" + std::to_wstring(index);
             attempt->path = path;
-            attempt->mapping = mapping_name;
+            attempt->mapping = target->name;
             winrt::check_bool(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                 reinterpret_cast<LPCWSTR>(initialize_attempt), &attempt->self));
             auto response = attempt->response;
             Handle worker(CreateThread(nullptr, 0, initialize_attempt, attempt.get(), 0, nullptr));
             if (!worker.value) { auto error = last_error(); FreeLibrary(attempt->self); return error; }
             attempt.release();
-            auto elapsed = GetTickCount64() - started;
-            auto remaining = elapsed < budget ? budget - static_cast<DWORD>(elapsed) : 0;
-            auto wait = WaitForSingleObject(response->completed.value, remaining);
-            if (wait == WAIT_TIMEOUT) return wait_timeout;
-            if (wait != WAIT_OBJECT_0) return last_error();
+            while (true) {
+                auto wait = WaitForSingleObject(response->completed.value, 50);
+                if (wait == WAIT_OBJECT_0) break;
+                if (wait != WAIT_TIMEOUT) return last_error();
+                if (!target->active()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+            }
             result = response->result;
             if (SUCCEEDED(result) || result != HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) break;
         }
@@ -1247,52 +1314,6 @@ HRESULT initialize(DWORD pid, std::wstring const& mapping_name, DWORD budget) no
     } catch (...) { return winrt::to_hresult(); }
 }
 
-struct BootstrapRequest {
-    std::wstring mapping;
-    HMODULE self = nullptr;
-};
-
-DWORD WINAPI bootstrap(void* value) noexcept {
-    HMODULE self = nullptr;
-    {
-        std::unique_ptr<BootstrapRequest> request(static_cast<BootstrapRequest*>(value));
-        self = request->self;
-        std::shared_ptr<Session> next;
-        try {
-            std::lock_guard lock(bootstrap_mutex);
-            next = std::make_shared<Session>(request->mapping, GetCurrentProcessId());
-            if (!next->active()) winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_CANCELLED));
-            winrt::com_ptr<Watcher> current;
-            {
-                std::lock_guard session_lock(session_mutex);
-                current = watcher;
-            }
-            bool started = false;
-            if (current && !current->stuck()) {
-                // 已有诊断连接时等上一轮订阅释放后直接复用：重复登记会重置它的回调。
-                const auto deadline = GetTickCount64() + handoff_ms;
-                while (GetTickCount64() < deadline) {
-                    if (!next->active()) winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_CANCELLED));
-                    if (current->begin(next)) { started = true; break; }
-                    Sleep(20);
-                }
-                // 上一轮订阅没有释放：放弃这条连接，交给新的诊断连接重新登记。
-                if (!started) current->abandon();
-            }
-            if (!started) {
-                auto error = initialize(GetCurrentProcessId(), request->mapping, initialize_budget_ms);
-                // 登记超时同样是“没有可用的诊断连接”，与初始化失败分开报告。
-                if (FAILED(error) && next->active()) {
-                    next->publish(-1,
-                        error == wait_timeout || error == operation_timeout ? stage_no_subscription : error);
-                }
-            }
-        } catch (...) {
-            if (next && next->active()) next->publish(-1, winrt::to_hresult());
-        }
-    }
-    FreeLibraryAndExitThread(self, 0);
-}
 }
 
 STDAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void** result) {
@@ -1318,18 +1339,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK SpiritAgentHook(int code, WPAR
                 try {
                     owner = std::make_shared<Session>(name, GetCurrentProcessId());
                     if (message->hwnd != owner->taskbar) winrt::throw_hresult(E_ACCESSDENIED);
-                    install_placement_guard(owner);
-                    auto request = std::make_unique<BootstrapRequest>();
-                    request->mapping = name;
-                    winrt::check_bool(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                        reinterpret_cast<LPCWSTR>(bootstrap), &request->self));
-                    Handle worker(CreateThread(nullptr, 0, bootstrap, request.get(), 0, nullptr));
-                    if (!worker.value) {
-                        auto error = last_error();
-                        FreeLibrary(request->self);
-                        winrt::throw_hresult(error);
-                    }
-                    request.release();
+                    select_session(owner);
                 } catch (...) {
                     if (owner) owner->publish(-1, winrt::to_hresult());
                 }
@@ -1343,8 +1353,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI SpiritAgentAttach(DWORD explorer
     try {
         if (!mapping_name) return E_POINTER;
         auto target = std::make_shared<Session>(mapping_name, explorer_pid);
-        auto deadline = GetTickCount64() + attach_budget_ms;
-        // The taskbar thread installs placement and schedules the sole diagnostics bootstrap in Explorer.
+        // The taskbar thread verifies cached XAML objects on their owning dispatcher.
         DWORD actual_pid = 0;
         auto thread = GetWindowThreadProcessId(target->taskbar, &actual_pid);
         if (!thread || actual_pid != explorer_pid) return E_ACCESSDENIED;
@@ -1358,23 +1367,35 @@ extern "C" __declspec(dllexport) HRESULT WINAPI SpiritAgentAttach(DWORD explorer
         auto result = delivered ? S_OK : last_error();
         GlobalDeleteAtom(atom);
         UnhookWindowsHookEx(hook);
-        bool ready = false;
-        try {
-            while (SUCCEEDED(result) && GetTickCount64() < deadline) {
-                auto status = InterlockedCompareExchange(&target->state->status, 0, 0);
-                if (status < 0) { result = target->state->error; break; }
-                if (!target->active()) { result = HRESULT_FROM_WIN32(ERROR_CANCELLED); break; }
-                if (status == 1 && placement_ready(target)) { ready = true; break; }
-                Sleep(25);
+        winrt::check_hresult(result);
+        PlacementGuard placement(target);
+        auto placed = InterlockedCompareExchange(&placement.state->status, 0, 0);
+        if (placed < 0) return placement.state->error;
+        if (placed != 1) return HRESULT_FROM_WIN32(ERROR_NOT_READY);
+        auto cache_deadline = GetTickCount64() + 500;
+        while (target->active()) {
+            auto status = InterlockedCompareExchange(&target->state->status, 0, 0);
+            if (status < 0) return target->state->error;
+            if (status == 1) return S_OK;
+            auto flags = target->progress();
+            if (!flags && GetTickCount64() >= cache_deadline) {
+                InterlockedCompareExchange(&target->state->progress, spirit_tray::discover, 0);
+                flags = target->progress();
             }
-        } catch (...) { result = winrt::to_hresult(); }
-        if (SUCCEEDED(result) && !ready && InterlockedCompareExchange(&target->state->status, 0, 0) == 0) {
-            // 会话始终没有发布状态：诊断订阅没有建立，重试也不会改变这个进程的状态。
-            target->publish(-1, stage_no_subscription);
-            return stage_no_subscription;
+            if (flags == spirit_tray::discover) {
+                auto registration = initialize(target);
+                if (FAILED(registration) && !(target->progress() & spirit_tray::registered)) return registration;
+                break;
+            }
+            Sleep(20);
         }
-        if (FAILED(result)) return result;
-        return ready ? S_OK : wait_timeout;
+        while (target->active()) {
+            auto status = InterlockedCompareExchange(&target->state->status, 0, 0);
+            if (status < 0) return target->state->error;
+            if (status == 1 && !(target->progress() & spirit_tray::subscription_held)) return S_OK;
+            Sleep(25);
+        }
+        return HRESULT_FROM_WIN32(ERROR_CANCELLED);
     } catch (...) { return winrt::to_hresult(); }
 }
 

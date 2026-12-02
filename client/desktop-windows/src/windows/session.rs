@@ -6,7 +6,7 @@ use super::*;
 
 pub(crate) struct Session {
     pub(crate) journal: Journal,
-    pub(crate) layers: DesktopLayers,
+    layers: Option<DesktopLayers>,
     pub(crate) guardian: Child,
     pub(crate) path: PathBuf,
     pub(crate) last_heartbeat: Instant,
@@ -26,8 +26,22 @@ pub(crate) struct Session {
     pub(crate) last_tray: Option<tray::SystemTray>,
     pub(crate) tray_style: Option<TrayStyle>,
     pub(crate) palette: Palette,
+    startup: Option<Startup>,
     dock_preview: Option<DockPreview>,
     dock_selection: Option<DockSelection>,
+}
+
+struct Startup {
+    phase: StartupPhase,
+    deadline: Instant,
+    requires_taskbar: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartupPhase {
+    Discovering,
+    AwaitingCommit,
+    Committing,
 }
 
 struct DockSelection {
@@ -64,7 +78,7 @@ impl Drop for InputAttachment {
 }
 
 impl Session {
-    pub(crate) fn start(
+    pub(crate) fn prepare(
         path: &Path,
         parent_pid: u32,
         takeover: bool,
@@ -103,7 +117,7 @@ impl Session {
             return Err("desktop physical bounds are out of range".into());
         }
         let target = monitor_bounds(overlay.bounds)?;
-        let mut workspace = Workspace::prepare(work_area, overlay.bounds, parent_pid, takeover)?;
+        let workspace = Workspace::prepare(work_area, overlay.bounds, parent_pid, takeover)?;
         if read_journal(path)?.is_some() {
             return Err("an unrecovered desktop journal exists".into());
         }
@@ -176,8 +190,9 @@ impl Session {
                 journal.capture_shell(identity)?;
             }
         }
-        let mut tray = Tray::new(&journal)?;
+        let tray = Tray::new();
         let mut tray_style = TrayStyle::prepare(&journal, palette)?;
+        let requires_taskbar = takeover && (tray_style.is_some() || workspace.is_primary()?);
         journal.tray_style = tray_style.as_ref().map(TrayStyle::record);
         let restoring = RestoringSignal::new(&journal)?;
         workspace.bind_restoration(restoring.handle.0)?;
@@ -262,49 +277,27 @@ impl Session {
             ));
         }
         // 挂载和紧急恢复共享锁，防止恢复后又隐藏系统界面。
-        let transaction = MutexGuard::restoration()?;
-        let attached = (|| {
+        let startup = Startup {
+            phase: StartupPhase::Discovering,
+            deadline: tray_style::discovery_deadline(),
+            requires_taskbar,
+        };
+        let prepared: Result<()> = (|| {
+            let _transaction = MutexGuard::restoration()?;
             require_session(path, &journal.session, &restoring)?;
             workspace.monitor()?;
             monitor_bounds(target)?;
-            journal.phase = JournalPhase::Attaching;
+            journal.phase = JournalPhase::Styling;
             journal.save(path)?;
-            let layers = DesktopLayers::discover(takeover)?;
-            if !layers.icons.visible || !layers.background_parent().visible {
-                return Err("Explorer desktop layer is not visible".into());
+            if let Some(style) = &mut tray_style {
+                style.begin(false)?;
             }
-            for saved in &journal.windows {
-                if saved.role.is_top_level() {
-                    set_top_level(saved, target, false)?;
-                } else {
-                    attach(saved, &layers, target)?;
-                }
-            }
-            if takeover {
-                for item in &journal.shell {
-                    if !item.valid() || !tray::on_display(item.window(), target)? {
-                        return Err("Explorer changed before shell takeover".into());
-                    }
-                }
-                if let Some(style) = tray_style.take() {
-                    tray_style = Some(super::tray_style::start(&mut journal, path, palette, style)?);
-                }
-                tray.apply(&journal, tray_style.as_ref())?;
-                workspace.activate()?;
-            }
-            layers.order(&journal.windows)?;
-            journal.phase = JournalPhase::Active;
-            journal.save(path)?;
-            Ok(layers)
+            Ok(())
         })();
-        drop(transaction);
-        let layers = match attached {
-            Ok(layers) => layers,
-            Err(error) => {
-                let restored = restore(path, Some(&journal.session));
-                return Err(finish_failed_start(error, restored, &mut guardian, false));
-            }
-        };
+        if let Err(error) = prepared {
+            let restored = restore(path, Some(&journal.session));
+            return Err(finish_failed_start(error, restored, &mut guardian, false));
+        }
         let applications = match Applications::new(&journal.session, parent_pid) {
             Ok(applications) => applications,
             Err(error) => {
@@ -312,11 +305,10 @@ impl Session {
                 return Err(finish_failed_start(error, restored, &mut guardian, false));
             }
         };
-        emit(json!({ "event": "system_tray", "tray": tray.state }));
         let last_tray = tray.state;
         Ok(Self {
             journal,
-            layers,
+            layers: None,
             guardian,
             path: path.into(),
             last_heartbeat: Instant::now(),
@@ -336,9 +328,169 @@ impl Session {
             last_tray,
             tray_style,
             palette,
+            startup: Some(startup),
             dock_preview: None,
             dock_selection: None,
         })
+    }
+
+    pub(crate) fn preparing(&self) -> bool {
+        self.startup.is_some()
+    }
+
+    pub(crate) fn awaiting_commit(&self) -> bool {
+        self.startup
+            .as_ref()
+            .is_some_and(|start| start.phase == StartupPhase::AwaitingCommit)
+    }
+
+    pub(crate) fn request_commit(&mut self, palette: Palette) -> Result<()> {
+        let start = self
+            .startup
+            .as_mut()
+            .filter(|start| start.phase == StartupPhase::AwaitingCommit)
+            .ok_or("桌面宿主尚未完成准备。")?;
+        start.deadline = tray_style::discovery_deadline();
+        let _lock = MutexGuard::restoration()?;
+        require_session(&self.path, &self.journal.session, &self.restoring)?;
+        self.palette = palette;
+        self.refresh_shell()?;
+        if let Some(style) = &self.tray_style {
+            style.set_palette(palette);
+        }
+        let start = self.startup.as_mut().ok_or("desktop is already active")?;
+        start.phase = StartupPhase::Committing;
+        Ok(())
+    }
+
+    fn poll_startup(&mut self) -> Result<()> {
+        let startup = self.startup.as_ref().ok_or("desktop is already active")?;
+        let phase = startup.phase;
+        let deadline = startup.deadline;
+        let waiting_for_taskbar = startup.requires_taskbar && self.tray_style.is_none();
+        if phase == StartupPhase::AwaitingCommit {
+            if let Some(style) = &self.tray_style {
+                style.renew();
+            }
+            return Ok(());
+        }
+        let rebinding = self
+            .tray_style
+            .as_ref()
+            .is_some_and(|style| !style.matches_target(&self.journal.shell));
+        if (waiting_for_taskbar || rebinding) && Instant::now() >= deadline {
+            return Err("等待交互屏任务栏重建超时。".into());
+        }
+        if self.takeover
+            && (rebinding || self.last_shell_scan.elapsed() >= Duration::from_millis(250))
+        {
+            let _lock = MutexGuard::restoration()?;
+            require_session(&self.path, &self.journal.session, &self.restoring)?;
+            self.refresh_shell()?;
+            return Ok(());
+        }
+        if waiting_for_taskbar {
+            return Ok(());
+        }
+        if let Some(style) = &mut self.tray_style {
+            if !style.poll_ready(phase == StartupPhase::Committing, Some(deadline))? {
+                return Ok(());
+            }
+        }
+        if phase == StartupPhase::Committing
+            && self.takeover
+            && !self.tray.poll_geometry(&self.journal)?
+        {
+            if Instant::now() >= deadline {
+                return Err("等待系统托盘按钮位置稳定超时。".into());
+            }
+            return Ok(());
+        }
+        let _lock = MutexGuard::restoration()?;
+        require_session(&self.path, &self.journal.session, &self.restoring)?;
+        self.require_display()?;
+        if self.takeover {
+            let shell = shell_windows(self.journal.desktop_bounds)?;
+            if shell.len() != self.journal.shell.len()
+                || shell.iter().any(|item| {
+                    !self
+                        .journal
+                        .shell
+                        .iter()
+                        .any(|saved| saved.same_window(item))
+                })
+            {
+                if Instant::now() >= deadline {
+                    return Err("等待交互屏任务栏稳定超时。".into());
+                }
+                self.refresh_shell()?;
+                return Ok(());
+            }
+            // Record the geometry and visibility at handoff, after any user changes during discovery.
+            if phase == StartupPhase::Committing {
+                self.journal.shell.clear();
+                self.journal.tray_placements.clear();
+                self.journal.regions.clear();
+                for item in shell {
+                    self.journal.capture_shell(item)?;
+                }
+            }
+        }
+        if let Some(startup) = self
+            .startup
+            .as_mut()
+            .filter(|start| start.phase == StartupPhase::Discovering)
+        {
+            startup.phase = StartupPhase::AwaitingCommit;
+            return Ok(());
+        }
+        if self
+            .tray_style
+            .as_ref()
+            .is_some_and(|style| !style.placement_ready())
+        {
+            if Instant::now() >= deadline {
+                return Err("等待系统托盘样式及位置同步超时。".into());
+            }
+            return Ok(());
+        }
+        self.commit_layers()
+    }
+
+    fn commit_layers(&mut self) -> Result<()> {
+        self.journal.phase = JournalPhase::Attaching;
+        self.journal.save(&self.path)?;
+        let layers = DesktopLayers::discover(self.takeover)?;
+        if !layers.icons.visible || !layers.background_parent().visible {
+            return Err("Explorer desktop layer is not visible".into());
+        }
+        for saved in &self.journal.windows {
+            if saved.role.is_top_level() {
+                set_top_level(saved, self.journal.desktop_bounds, false)?;
+            } else {
+                attach(saved, &layers, self.journal.desktop_bounds)?;
+            }
+        }
+        if self.takeover {
+            self.tray.refresh(&self.journal)?;
+            self.tray.apply(&self.journal, self.tray_style.as_ref())?;
+            self.workspace.activate()?;
+        }
+        layers.order(&self.journal.windows)?;
+        if self
+            .tray_style
+            .as_ref()
+            .is_some_and(|style| !style.placement_ready())
+        {
+            return Err("接管期间系统托盘状态已变化。".into());
+        }
+        self.journal.phase = JournalPhase::Active;
+        self.journal.save(&self.path)?;
+        self.layers = Some(layers);
+        self.startup = None;
+        emit(json!({ "event": "system_tray", "tray": self.tray.state }));
+        self.last_tray = self.tray.state;
+        Ok(())
     }
 
     pub(crate) fn set_palette(&mut self, palette: Palette) -> Result<()> {
@@ -531,8 +683,9 @@ impl Session {
             if self.takeover && shell_changed {
                 self.refresh_shell()?;
             }
-            let changed = self.layers.order(&self.journal.windows)?;
-            let verification = self.layers.verify(&self.journal.windows, self.journal.desktop_bounds);
+            let layers = self.layers.as_ref().ok_or("desktop layers are not mounted")?;
+            let changed = layers.order(&self.journal.windows)?;
+            let verification = layers.verify(&self.journal.windows, self.journal.desktop_bounds);
             if changed || verification.is_err() {
                 if self
                     .child_order_pending
@@ -640,7 +793,7 @@ impl Session {
 
     pub(crate) fn shared_desktop_foreground(&self, foreground: HWND) -> bool {
         if foreground.is_null()
-            || window_pid(foreground) != self.layers.icons.pid
+            || self.layers.as_ref().is_none_or(|layers| window_pid(foreground) != layers.icons.pid)
             || !["Progman", "WorkerW", "SHELLDLL_DefView", "SysListView32"]
                 .contains(&class_name(foreground).as_str())
         {
@@ -701,7 +854,7 @@ impl Session {
             require_session(&self.path, &self.journal.session, &self.restoring)?;
             if !self.takeover
                 || !saved.identity.valid()
-                || !self.layers.valid()
+                || !self.layers.as_ref().is_some_and(DesktopLayers::valid)
                 || !unsafe { GetParent(window) }.is_null()
                 || unsafe { IsWindowVisible(window) } == 0
             {
@@ -827,7 +980,8 @@ impl Session {
             return Err("desktop window was destroyed".into());
         }
         self.require_display()?;
-        if !self.layers.valid() {
+        if self.preparing() { return self.poll_startup(); }
+        if !self.layers.as_ref().is_some_and(DesktopLayers::valid) {
             let _transaction = MutexGuard::restoration()?;
             require_session(&self.path, &self.journal.session, &self.restoring)?;
             let replacement = DesktopLayers::discover(self.takeover)?;
@@ -837,7 +991,7 @@ impl Session {
                 }
             }
             self.refresh_shell()?;
-            self.layers = replacement;
+            self.layers = Some(replacement);
         }
         self.refresh_applications(false)?;
         if self.takeover && self.last_shell_scan.elapsed() >= Duration::from_secs(1) {
@@ -950,6 +1104,7 @@ impl Session {
             return Ok(());
         }
         self.require_display()?;
+        let current = shell_windows(self.journal.desktop_bounds)?;
         let original_size = self.journal.shell.len();
         self.journal.shell.retain(Identity::valid);
         self.journal.regions.retain(|saved| saved.identity.valid());
@@ -958,9 +1113,12 @@ impl Session {
         let mut released = Vec::new();
         for item in &self.journal.shell {
             let saved_placement = self.journal.tray_placements.iter().find(|saved| saved.identity.handle == item.handle);
-            if !saved_placement.is_some_and(|saved| saved.monitor == self.journal.desktop_bounds)
-                && !tray::on_display(item.window(), self.journal.desktop_bounds)?
-            {
+            let moved_by_host = !self.preparing() && saved_placement.is_some_and(|saved| saved.monitor == self.journal.desktop_bounds);
+            if !moved_by_host && !current.iter().any(|live| live.same_window(item)) {
+                if self.preparing() {
+                    released.push(item.handle);
+                    continue;
+                }
                 if let Some(saved) = saved_placement {
                     saved.restore()?;
                 }
@@ -984,7 +1142,7 @@ impl Session {
             self.journal.tray_placements.retain(|saved| !released.contains(&saved.identity.handle));
             changed = true;
         }
-        for item in shell_windows(self.journal.desktop_bounds)? {
+        for item in current {
             if !self.journal.shell.iter().any(|saved| saved.same_window(&item)) {
                 self.journal.capture_shell(item)?;
                 changed = true;
@@ -992,12 +1150,20 @@ impl Session {
         }
         let style_matches = self.tray_style.as_ref().map_or(self.journal.shell.is_empty(),
             |style| style.matches_target(&self.journal.shell));
+        let mut rediscovered = false;
         if !style_matches {
-            if let Some(record) = &self.journal.tray_style {
-                record.restore()?;
+            if let Some(style) = &mut self.tray_style {
+                rediscovered = style.needs_rediscovery(&self.journal.shell)?;
+                if !style.release_for_rebind(self.startup.as_ref().map(|start| start.deadline))? {
+                    if changed { self.journal.save(&self.path)?; }
+                    return Ok(());
+                }
             }
             self.tray_style = None;
             self.tray_style = TrayStyle::prepare(&self.journal, self.palette)?;
+            if let Some(start) = &mut self.startup {
+                start.requires_taskbar |= self.tray_style.is_some();
+            }
             self.journal.tray_style = self.tray_style.as_ref().map(TrayStyle::record);
             changed = true;
         }
@@ -1006,12 +1172,14 @@ impl Session {
         }
         if !style_matches {
             if let Some(style) = &mut self.tray_style {
-                style.begin()?;
+                style.begin(rediscovered)?;
             }
         }
-        self.tray.refresh(&self.journal)?;
-        self.tray.apply(&self.journal, self.tray_style.as_ref())?;
-        self.publish_tray();
+        if !self.preparing() {
+            self.tray.refresh(&self.journal)?;
+            self.tray.apply(&self.journal, self.tray_style.as_ref())?;
+            self.publish_tray();
+        }
         self.last_shell_scan = Instant::now();
         Ok(())
     }

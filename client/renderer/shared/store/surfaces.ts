@@ -38,7 +38,7 @@ export function isSpriteStageShown(): boolean {
 
   return (
     presentation.stageOwner === 'sprite' &&
-    !['starting', 'recovering'].includes(presentation.status) &&
+    presentation.windowInputEnabled &&
     !$surfaceOpen.get() &&
     $surfaceSpriteVisible.get()
   )

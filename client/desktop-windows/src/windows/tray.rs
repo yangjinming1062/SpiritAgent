@@ -187,8 +187,8 @@ pub(super) struct Tray {
 }
 
 impl Tray {
-    pub(super) fn new(journal: &Journal) -> Result<Self> {
-        let mut tray = Self {
+    pub(super) fn new() -> Self {
+        Self {
             owner: None,
             raw: None,
             probe: None,
@@ -200,18 +200,12 @@ impl Tray {
             last_position: None,
             corrections: Vec::new(),
             state: None,
-        };
-        let started = Instant::now();
-        tray.refresh(journal)?;
-        // 有可用的原生窗口时，按钮几何在接管后异步更新。
-        while tray.probe.is_some() && tray.raw.is_none() {
-            if started.elapsed() >= PROBE_TIMEOUT {
-                return Err("system tray geometry did not settle".into());
-            }
-            thread::sleep(Duration::from_millis(10));
-            tray.refresh(journal)?;
         }
-        Ok(tray)
+    }
+
+    pub(super) fn poll_geometry(&mut self, journal: &Journal) -> Result<bool> {
+        self.refresh(journal)?;
+        Ok(self.probe.is_none() || self.raw.is_some())
     }
 
     pub(super) fn refresh(&mut self, journal: &Journal) -> Result<()> {

@@ -210,7 +210,8 @@ export function createUiStateBridge(options: UiStateOptions) {
     return saved && authSessionId ? structuredClone({ ...saved, authSessionId }) : null
   }
 
-  function request(win: BrowserWindow, message: UiStateRequest): Promise<void> {
+  function request(win: BrowserWindow, message: UiStateRequest, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted()
     const authSessionId = options.authIdentity()
 
     if (
@@ -227,6 +228,10 @@ export function createUiStateBridge(options: UiStateOptions) {
     return new Promise<void>((resolve, reject) => {
       const onDestroyed = (): void => finish(new Error('界面交接期间窗口已关闭。'))
       const onRendererGone = (): void => finish(new Error('界面交接期间渲染进程已退出。'))
+
+      const onAbort = (): void =>
+        finish(signal?.reason instanceof Error ? signal.reason : new Error('界面交接已取消。'))
+
       const timer = setTimeout(() => finish(new Error('界面状态交接超时。')), 10000)
       sender.once('destroyed', onDestroyed)
       sender.once('render-process-gone', onRendererGone)
@@ -235,6 +240,7 @@ export function createUiStateBridge(options: UiStateOptions) {
         clearTimeout(timer)
         sender.removeListener('destroyed', onDestroyed)
         sender.removeListener('render-process-gone', onRendererGone)
+        signal?.removeEventListener('abort', onAbort)
         waiting.delete(message.requestId)
 
         if (error) {
@@ -251,6 +257,7 @@ export function createUiStateBridge(options: UiStateOptions) {
         resolve: () => finish(),
         reject: error => finish(error)
       })
+      signal?.addEventListener('abort', onAbort, { once: true })
 
       try {
         sender.send(IPC.event.uiStateRequest, message)
@@ -419,48 +426,73 @@ export function createUiStateBridge(options: UiStateOptions) {
     clearInputs()
   }
 
+  async function prepareRestore(
+    win: BrowserWindow,
+    target?: AppNavigationTarget,
+    signal?: AbortSignal
+  ): Promise<() => void> {
+    signal?.throwIfAborted()
+    const identity = options.authIdentity()
+
+    if (!identity) {
+      throw new Error('当前账户状态已失效。')
+    }
+
+    const snapshot = getSnapshot()
+
+    if (snapshot) {
+      if (target) {
+        const next = normalizeAppNavigation(target)
+        snapshot.navigation = next
+
+        if (next.focus.page === 'chat' && next.focus.sessionId) {
+          snapshot.conversation.selectedSessionId = next.focus.sessionId
+        }
+      }
+
+      await request(win, { kind: 'restore', requestId: randomUUID(), authSessionId: identity, snapshot }, signal)
+    }
+
+    const validate = (): void => {
+      signal?.throwIfAborted()
+      const accountId = assertSession(win.webContents, identity)
+
+      if ((states.get(accountId)?.revision ?? 0) !== (snapshot?.revision ?? 0)) {
+        throw new Error('来源界面状态已更新，请重新切换运行模式。')
+      }
+    }
+
+    validate()
+
+    return () => {
+      validate()
+      assignOwner(win.webContents, identity)
+    }
+  }
+
   return {
     register,
     blockedReason,
     getSnapshot,
     isOwner,
     releaseOwner,
-    capture: async (win: BrowserWindow): Promise<MainUiStateSnapshot | null> => {
+    capture: async (win: BrowserWindow, signal?: AbortSignal): Promise<MainUiStateSnapshot | null> => {
       if (!isOwner(win.webContents)) {
         throw new Error('当前界面状态尚未恢复，不能交接。')
       }
 
-      await request(win, { kind: 'capture', requestId: randomUUID(), authSessionId: options.authIdentity() ?? '' })
+      await request(
+        win,
+        { kind: 'capture', requestId: randomUUID(), authSessionId: options.authIdentity() ?? '' },
+        signal
+      )
 
       return getSnapshot()
     },
+    prepareRestore,
     restore: async (win: BrowserWindow, target?: AppNavigationTarget): Promise<void> => {
-      const identity = options.authIdentity()
-
-      if (!identity) {
-        throw new Error('当前账户状态已失效。')
-      }
-
-      const snapshot = getSnapshot()
-
-      if (snapshot) {
-        if (target) {
-          const next = normalizeAppNavigation(target)
-          snapshot.navigation = next
-
-          if (next.focus.page === 'chat' && next.focus.sessionId) {
-            snapshot.conversation.selectedSessionId = next.focus.sessionId
-          }
-        }
-
-        await request(win, { kind: 'restore', requestId: randomUUID(), authSessionId: identity, snapshot })
-      }
-
-      if ((getSnapshot()?.revision ?? 0) !== (snapshot?.revision ?? 0)) {
-        throw new Error('来源界面状态已更新，请重新切换运行模式。')
-      }
-
-      assignOwner(win.webContents, identity)
+      const claim = await prepareRestore(win, target)
+      claim()
     },
     accountChanged: (): void => {
       releaseOwner()

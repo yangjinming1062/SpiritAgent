@@ -95,7 +95,7 @@ enum Palette { Day, Night }
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
-    Start {
+    Prepare {
         id: u32,
         parent_pid: u32,
         takeover: bool,
@@ -103,6 +103,7 @@ enum Command {
         windows: Vec<WindowSpec>,
         work_area: Bounds,
     },
+    Commit { id: u32, palette: Palette },
     Heartbeat {
         id: u32,
     },
@@ -167,7 +168,8 @@ enum Command {
 impl Command {
     fn id(&self) -> u32 {
         match self {
-            Self::Start { id, .. }
+            Self::Prepare { id, .. }
+            | Self::Commit { id, .. }
             | Self::Heartbeat { id }
             | Self::SetPalette { id, .. }
             | Self::SetTrayLayout { id, .. }

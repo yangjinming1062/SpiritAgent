@@ -3,7 +3,7 @@ export const desktop = {
     title: '桌面',
     desktopMode: '桌面模式',
     switchToDesktopMode: '切换到桌面模式',
-    switchFailed: '显示模式未能保存，请重试',
+    switchFailed: '未能切换显示模式',
     needsAttention: '有状态需要留意',
     primaryDisplaySuffix: '（主屏）',
     chooseDisplay: '选择显示屏',

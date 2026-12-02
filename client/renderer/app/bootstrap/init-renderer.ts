@@ -3,8 +3,8 @@ import { installAppUiStateSync } from '@/app/workflows/app-ui-state'
 import { initCompanionPrefsSync } from '@/features/character'
 import { applyNoBlurIfNeeded } from '@/shared/lib/apply-no-blur'
 import { initLocaleSync } from '@/shared/store/locale'
-import { hydratePresentation } from '@/shared/store/presentation'
-import { hydrateSurfaces } from '@/shared/store/surfaces'
+import { $presentation, hydratePresentation } from '@/shared/store/presentation'
+import { $surfaceRole, hydrateSurfaces } from '@/shared/store/surfaces'
 import { initUiThemeSync } from '@/shared/store/theme'
 
 import { bindPresentation } from './bind-presentation'
@@ -23,10 +23,24 @@ export function initRenderer(): void {
   initLocaleSync()
   initCompanionPrefsSync()
   hydrateSurfaces()
-  hydratePresentation()
+  const stopPresentation = hydratePresentation()
+
+  // Freeze the source, including portal dialogs, before the following capture IPC is handled.
+  const stopWindowInput =
+    $surfaceRole.get() === 'desktop'
+      ? undefined
+      : $presentation.subscribe(state => {
+          document.body.inert = !state.windowInputEnabled
+        })
+
   const stopUiState = installAppUiStateSync()
 
   if (import.meta.hot) {
     import.meta.hot.dispose(stopUiState)
+    import.meta.hot.dispose(stopPresentation)
+
+    if (stopWindowInput) {
+      import.meta.hot.dispose(stopWindowInput)
+    }
   }
 }

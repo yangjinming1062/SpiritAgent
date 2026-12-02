@@ -17,11 +17,45 @@ use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 const MAGIC: u32 = 0x53545259;
 const VERSION: u32 = 1;
 const PLACEMENT_MAGIC: u32 = 0x5354504c;
-const E_UNEXPECTED: u32 = 0x8000_ffff;
-const STYLE_TIMEOUT: Duration = Duration::from_secs(7);
-const START_ATTEMPTS: usize = 2;
-const START_RETRY_DELAY: Duration = Duration::from_millis(250);
+const STYLE_VERSION: u32 = 3;
+const STYLE_TIMEOUT: Duration = Duration::from_secs(15);
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_COMPONENT_BYTES: u64 = 16 * 1024 * 1024;
+const DISCOVER: u32 = 1;
+const CACHED: u32 = 2;
+const REGISTERED: u32 = 4;
+const REPLAY: u32 = 8;
+const TARGET: u32 = 16;
+const SUBSCRIPTION_HELD: u32 = 32;
+const APPLY_STYLE: u32 = 64;
+const INCOMPLETE_REPLAY: u32 = 128;
+const ROOT_LOST: i32 = 4;
+
+pub(super) fn discovery_deadline() -> Instant {
+    Instant::now() + STYLE_TIMEOUT
+}
+
+fn stage(flags: u32, placed: bool) -> &'static str {
+    if !placed {
+        "建立任务栏位置同步"
+    } else if flags & APPLY_STYLE != 0 {
+        "应用透明样式"
+    } else if flags & TARGET != 0 && flags & SUBSCRIPTION_HELD != 0 {
+        "解除任务栏诊断订阅"
+    } else if flags & TARGET != 0 {
+        "等待界面交接"
+    } else if flags & CACHED != 0 {
+        "复核已缓存任务栏"
+    } else if flags & REPLAY != 0 {
+        "定位交互屏任务栏"
+    } else if flags & REGISTERED != 0 {
+        "等待任务栏视觉树"
+    } else if flags & DISCOVER != 0 {
+        "登记任务栏诊断连接"
+    } else {
+        "查找已缓存任务栏"
+    }
+}
 
 #[repr(C)]
 struct State {
@@ -37,14 +71,14 @@ struct State {
     status: AtomicI32,
     error: AtomicI32,
     fill_count: AtomicU32,
-    reserved: u32,
+    progress: AtomicU32,
 }
 
 const _: [(); 64] = [(); size_of::<State>()];
 const _: [(); 40] = [(); std::mem::offset_of!(State, active)];
 const _: [(); 48] = [(); std::mem::offset_of!(State, status)];
 const _: [(); 56] = [(); std::mem::offset_of!(State, fill_count)];
-const _: [(); 60] = [(); std::mem::offset_of!(State, reserved)];
+const _: [(); 60] = [(); std::mem::offset_of!(State, progress)];
 
 #[repr(C)]
 struct PlacementState {
@@ -185,12 +219,11 @@ impl RestoreTrayStyle {
 
     fn matches(&self, state: &State) -> bool {
         state.magic == MAGIC
-            && state.version == VERSION
+            && (matches!(state.version, 2 | STYLE_VERSION) || (state.version == VERSION && state.progress.load(Ordering::Acquire) == 0))
             && state.host_pid == self.host_pid
             && state.host_created == self.host_created
             && state.explorer_pid == self.target.pid
             && state.taskbar == self.target.handle
-            && state.reserved == 0
     }
 
     fn matches_placement(&self, state: &PlacementState) -> bool {
@@ -206,11 +239,20 @@ impl RestoreTrayStyle {
         format!("{}-placement", self.channel)
     }
 
-    fn explorer_alive(&self) -> bool {
-        process(self.target.pid)
-            .and_then(|owner| created(owner.0))
-            .is_ok_and(|birth| birth == self.target.created)
-            && is_explorer(self.target.pid)
+    fn explorer_exited(&self) -> bool {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, self.target.pid) };
+        if handle.is_null() {
+            return unsafe { GetLastError() } == ERROR_INVALID_PARAMETER;
+        }
+        let owner = OwnedHandle(handle);
+        (unsafe { WaitForSingleObject(owner.0, 0) } == WAIT_OBJECT_0)
+            || created(owner.0).is_ok_and(|birth| birth != self.target.created)
+    }
+
+    fn released(&self, state: &State) -> bool {
+        (state.fill_count.load(Ordering::Acquire) == 0
+            && state.progress.load(Ordering::Acquire) & SUBSCRIPTION_HELD == 0)
+            || self.explorer_exited()
     }
 
     pub(super) fn restore(&self) -> Result<()> {
@@ -236,10 +278,9 @@ impl RestoreTrayStyle {
                 return Err("tray style recovery session changed".into());
             }
             state.active.store(0, Ordering::Release);
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + RESTORE_TIMEOUT;
             loop {
-                let status = state.status.load(Ordering::Acquire);
-                if status == 2 || state.fill_count.load(Ordering::Acquire) == 0 || !self.explorer_alive() {
+                if self.released(state) {
                     return Ok(());
                 }
                 if Instant::now() >= deadline {
@@ -268,6 +309,9 @@ pub(super) struct TrayStyle {
     child: Option<Child>,
     started: Option<Instant>,
     ready: bool,
+    rediscovered: bool,
+    releasing_since: Option<Instant>,
+    last_progress: Option<(u32, i32, i32, i32)>,
 }
 
 impl TrayStyle {
@@ -282,7 +326,10 @@ impl TrayStyle {
         if !(48..=960).contains(&dpi) {
             return Err("native tray DPI is unavailable".into());
         }
-        component_path()?;
+        let library = component_path()?;
+        emit(json!({ "event": "warning", "notify": false, "reason": format!(
+            "托盘组件 {}，Explorer PID {}", library.file_name().unwrap_or_default().to_string_lossy(), target.pid
+        ) }));
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|error| error.to_string())?
@@ -298,7 +345,7 @@ impl TrayStyle {
         unsafe {
             mapping.view.Value.cast::<State>().write(State {
                 magic: MAGIC,
-                version: VERSION,
+                version: STYLE_VERSION,
                 host_pid: journal.host_pid,
                 explorer_pid: target.pid,
                 host_created: journal.host_created,
@@ -309,7 +356,7 @@ impl TrayStyle {
                 status: AtomicI32::new(0),
                 error: AtomicI32::new(0),
                 fill_count: AtomicU32::new(0),
-                reserved: 0,
+                progress: AtomicU32::new(0),
             });
         }
         let placement = Mapping::create(&record.placement_channel(), size_of::<PlacementState>())?;
@@ -342,6 +389,9 @@ impl TrayStyle {
             child: None,
             started: None,
             ready: false,
+            rediscovered: false,
+            releasing_since: None,
+            last_progress: None,
         }))
     }
 
@@ -350,7 +400,46 @@ impl TrayStyle {
     }
 
     pub(super) fn matches_target(&self, shell: &[Identity]) -> bool {
-        shell.first().is_some_and(|target| target.same_window(&self.record.target))
+        let flags = self.mapping.state().progress.load(Ordering::Acquire);
+        let retry_replay =
+            !self.rediscovered && flags & (INCOMPLETE_REPLAY | TARGET) == INCOMPLETE_REPLAY;
+        self.releasing_since.is_none()
+            && !retry_replay
+            && self.mapping.state().status.load(Ordering::Acquire) != ROOT_LOST
+            && self.record.target.valid()
+            && shell
+                .first()
+                .is_some_and(|target| target.same_window(&self.record.target))
+    }
+
+    pub(super) fn needs_rediscovery(&self, shell: &[Identity]) -> Result<bool> {
+        let same = shell
+            .first()
+            .is_some_and(|target| target.same_window(&self.record.target));
+        if same && self.releasing_since.is_none() {
+            let error = self.mapping.state().error.load(Ordering::Acquire) as u32;
+            emit(
+                json!({ "event": "warning", "notify": false, "reason": format!("交互屏任务栏需要重新发现，HRESULT=0x{error:08x}") }),
+            );
+        }
+        if same && self.rediscovered && !self.ready {
+            return Err("Explorer 的任务栏重新建立后，视觉树再次失去连接。".into());
+        }
+        Ok(same)
+    }
+
+    pub(super) fn release_for_rebind(&mut self, deadline: Option<Instant>) -> Result<bool> {
+        self.set_placement(None)?;
+        let state = self.mapping.state();
+        state.active.store(0, Ordering::Release);
+        let started = self.releasing_since.get_or_insert_with(Instant::now);
+        if self.record.released(state) {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline.unwrap_or(*started + RESTORE_TIMEOUT) {
+            return Err("系统托盘尚未完成上一轮恢复。".into());
+        }
+        Ok(false)
     }
 
     pub(super) fn set_placement(&self, bounds: Option<Bounds>) -> Result<()> {
@@ -414,7 +503,7 @@ impl TrayStyle {
             && placement.status.load(Ordering::Acquire) == 1
     }
 
-    pub(super) fn begin(&mut self) -> Result<()> {
+    pub(super) fn begin(&mut self, rediscovered: bool) -> Result<()> {
         if self.started.is_some() {
             return Err("native tray style component has already started".into());
         }
@@ -426,75 +515,90 @@ impl TrayStyle {
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|error| format!("start native tray style component: {error}"))?;
         self.child = Some(child);
         self.started = Some(Instant::now());
+        self.rediscovered = rediscovered;
         Ok(())
     }
 
-    pub(super) fn start(&mut self) -> Result<()> {
-        self.begin()?;
-        while !self.poll_ready()? {
-            thread::sleep(Duration::from_millis(20));
-        }
-        Ok(())
+    pub(super) fn renew(&self) {
+        self.mapping
+            .state()
+            .heartbeat
+            .store(unsafe { GetTickCount64() }, Ordering::Release);
     }
 
-    fn poll_ready(&mut self) -> Result<bool> {
+    pub(super) fn poll_ready(&mut self, apply: bool, deadline: Option<Instant>) -> Result<bool> {
         let state = self.mapping.state();
         if !self.record.matches(state) {
             return Err("native tray style owner changed".into());
         }
-        state
-            .heartbeat
-            .store(unsafe { GetTickCount64() }, Ordering::Release);
+        self.renew();
         let status = state.status.load(Ordering::Acquire);
         let placement = self.placement.placement();
         if !self.record.matches_placement(placement) {
             return Err("native tray placement owner changed".into());
         }
         let placement_status = placement.status.load(Ordering::Acquire);
-        if status == 1 && placement_status == 1 && state.fill_count.load(Ordering::Acquire) > 0 {
-            self.ready = true;
-            return Ok(true);
-        }
-        if placement_status < 0 {
-            return Err(format!(
-                "系统托盘位置同步未能启用（0x{:08x}）。",
-                placement.error.load(Ordering::Acquire) as u32,
-            ));
-        }
-        if status < 0 {
-            let error = state.error.load(Ordering::Acquire) as u32;
-            if error == E_UNEXPECTED {
-                return Err("系统托盘透明样式未能启用，请重启 Windows 资源管理器后重试（0x8000ffff）。".into());
-            }
-            if error == 0x8007_00e8 {
-                return Err("系统托盘诊断连接没有返回任务栏变更，请重启 Windows 资源管理器后重试（0x800700e8）。".into());
-            }
-            if error == 0x8007_0015 {
-                return Err("系统托盘诊断连接未能登记到 Explorer，请重启 Windows 资源管理器后重试（0x80070015）。".into());
-            }
-            if error == 0x8007_0490 {
-                return Err("系统托盘样式没有找到任务栏背景元素，当前 Windows 任务栏结构可能不受支持（0x80070490）。".into());
-            }
-            if matches!(error, 0x8007_0102 | 0x8007_05b4) {
-                return Err(format!("系统托盘透明样式初始化超时，请稍后重试。若持续失败，请重启 Windows 资源管理器（0x{error:08x}）。"));
-            }
-            return Err(format!(
-                "系统托盘透明样式未能启用（0x{:08x}）。",
-                error,
-            ));
-        }
-        if self.ready || ![0, 1].contains(&status) || ![0, 1].contains(&placement_status) {
-            return Err("系统托盘透明样式已失效，已恢复窗口模式。".into());
-        }
+        let flags = state.progress.load(Ordering::Acquire);
         let started = self
             .started
             .ok_or("native tray style component has not started")?;
+        let deadline = deadline.unwrap_or(started + STYLE_TIMEOUT);
+        let phase = stage(flags, placement_status == 1);
+        let error = if placement_status < 0 {
+            placement.error.load(Ordering::Acquire)
+        } else {
+            state.error.load(Ordering::Acquire)
+        };
+        let progress = (flags, status, placement_status, error);
+        if self.last_progress != Some(progress) {
+            emit(
+                json!({ "event": "warning", "notify": false, "reason": format!(
+                "托盘 {phase} +{}ms 缓存={} 登记={} 回放={} 目标={} 样式={status} 定位={placement_status} HRESULT=0x{:08x}",
+                started.elapsed().as_millis(), flags & CACHED != 0, flags & REGISTERED != 0, flags & REPLAY != 0,
+                flags & TARGET != 0, error as u32
+            ) }),
+            );
+            self.last_progress = Some(progress);
+        }
+        if placement_status < 0 || status < 0 {
+            let (failed_stage, error) = if placement_status < 0 {
+                ("同步任务栏位置", placement.error.load(Ordering::Acquire))
+            } else {
+                (phase, state.error.load(Ordering::Acquire))
+            };
+            return Err(format!(
+                "系统托盘未就绪：{failed_stage}失败（0x{:08x}）。",
+                error as u32
+            ));
+        }
+        if status == ROOT_LOST {
+            return Ok(false);
+        }
+        if (0..=1).contains(&status)
+            && flags & (TARGET | SUBSCRIPTION_HELD) == TARGET
+            && placement_status == 1
+        {
+            self.require_placement_environment()?;
+            if !apply {
+                return Ok(true);
+            }
+            if status == 1 && state.fill_count.load(Ordering::Acquire) > 0 {
+                self.ready = true;
+                return Ok(true);
+            }
+            if flags & APPLY_STYLE == 0 && Instant::now() < deadline {
+                state.progress.fetch_or(APPLY_STYLE, Ordering::AcqRel);
+            }
+        }
+        if self.ready || ![0, 1].contains(&status) || ![0, 1].contains(&placement_status) {
+            return Err("系统托盘透明样式已失效。".into());
+        }
         let stopped = self
             .child
             .as_mut()
@@ -503,60 +607,55 @@ impl TrayStyle {
             .map_err(|error| format!("query native tray style component: {error}"))?
             .flatten()
             .is_some();
-        if stopped || started.elapsed() >= STYLE_TIMEOUT {
-            return Err("系统托盘透明组件未就绪，已恢复窗口模式。".into());
+        if stopped {
+            if let Some(output) = self.child.as_mut().and_then(|child| child.stdout.take()) {
+                let mut detail = String::new();
+                output
+                    .take(4096)
+                    .read_to_string(&mut detail)
+                    .map_err(|error| error.to_string())?;
+                if let Ok(reply) = serde_json::from_str::<serde_json::Value>(&detail) {
+                    if let Some(reason) = reply.get("reason").and_then(|value| value.as_str()) {
+                        return Err(format!("系统托盘未就绪：{phase}，{reason}"));
+                    }
+                }
+            }
+        }
+        if stopped || Instant::now() >= deadline {
+            let reason = if stopped {
+                "组件已退出"
+            } else {
+                "等待超时"
+            };
+            let raw = state.error.load(Ordering::Acquire);
+            let detail = if raw == 0 {
+                String::new()
+            } else {
+                format!("，0x{:08x}", raw as u32)
+            };
+            return Err(format!(
+                "系统托盘未就绪：{phase}，{reason}（{} 毫秒{detail}）。",
+                started.elapsed().as_millis()
+            ));
         }
         Ok(false)
     }
 
+    pub(super) fn set_palette(&self, palette: Palette) {
+        self.mapping
+            .state()
+            .dark
+            .store(i32::from(palette == Palette::Night), Ordering::Release);
+    }
+
     pub(super) fn heartbeat(&mut self, palette: Palette) -> Result<()> {
-        if !self.record.target.valid() {
+        if self.releasing_since.is_some() || !self.record.target.valid() {
             return Ok(());
         }
         self.require_placement_environment()?;
-        let state = self.mapping.state();
-        state
-            .dark
-            .store(i32::from(palette == Palette::Night), Ordering::Release);
-        self.poll_ready()?;
+        self.set_palette(palette);
+        self.poll_ready(true, None)?;
         Ok(())
-    }
-}
-
-// 诊断订阅归 Explorer，附着进程只等待有界的就绪回执；失败重建会话前先结束它。
-pub(super) fn start(
-    journal: &mut Journal,
-    path: &Path,
-    palette: Palette,
-    mut style: TrayStyle,
-) -> Result<TrayStyle> {
-    let mut attempt = 1;
-    loop {
-        match style.start() {
-            Ok(()) => return Ok(style),
-            Err(error) => {
-                let record = style.record();
-                drop(style);
-                // 重试前尽力释放上一次会话，失败不影响换通道，但要留在最终原因里。
-                let released = record.restore();
-                if attempt >= START_ATTEMPTS {
-                    let retries = attempt - 1;
-                    return Err(match released {
-                        Ok(()) => format!("{error}（已重试 {retries} 次）"),
-                        Err(release) => format!(
-                            "{error}（已重试 {retries} 次；释放上一次会话失败：{release}）"
-                        ),
-                    });
-                }
-                // 换新通道重登记：旧会话的位置约束和订阅回执都要先释放。
-                thread::sleep(START_RETRY_DELAY);
-                style = TrayStyle::prepare(journal, palette)?
-                    .ok_or("tray style requires a live Explorer taskbar")?;
-                journal.tray_style = Some(style.record());
-                journal.save(path)?;
-                attempt += 1;
-            }
-        }
     }
 }
 
@@ -725,8 +824,7 @@ pub(super) fn attach(explorer_pid: u32, channel: &str) -> Result<()> {
     let mapping = Mapping::open(channel)?.ok_or("tray style session is missing")?;
     let state = mapping.state();
     if state.magic != MAGIC
-        || state.version != VERSION
-        || state.reserved != 0
+        || state.version != STYLE_VERSION
         || state.explorer_pid != explorer_pid
         || state.host_pid != actual_parent()?
         || !is_explorer(explorer_pid)
