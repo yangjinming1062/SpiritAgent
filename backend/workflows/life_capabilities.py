@@ -8,6 +8,7 @@ from typing import Any, Literal
 from features.accounts.queries import user_is_active
 from features.action_library.queries import action_planning_materials, count_library_actions
 from features.appearance.identity import IDENTITY_NOT_CONFIRMED, load_visual_identity
+from features.appearance.outfit_service import outfit_settings_block_reason
 from features.appearance.queries import count_ready_outfits, outfit_planning_materials
 from features.companion.persona_service import onboarded_user_ids
 from features.companion.visual_state import persona_snapshot
@@ -133,8 +134,10 @@ async def capability_blocks(
                 CapabilityBlock("unavailable", IDENTITY_NOT_CONFIRMED),
             )
         )
-    if persona.outfit_policy == "locked":
-        blocked["outfit.create"] = CapabilityBlock("permission_required", "自主添置造型已关闭")
+    if reason := outfit_settings_block_reason(
+        persona.outfit_policy, image_generation_enabled="outfit_create" not in disabled
+    ):
+        blocked["outfit.create"] = CapabilityBlock("permission_required", reason)
     if persona.scene_policy == "locked" or "scene_create" in disabled:
         blocked["scene.create"] = CapabilityBlock("permission_required", "自主添置环境已关闭")
     if not SETTINGS.action_autocreate_enabled:

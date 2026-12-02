@@ -57,12 +57,13 @@ from .schemas import (
     ActorClipBody,
     ActorClipRef,
     ActorClipSource,
-    ActualPresentationSnapshot,
+    ActualPresentationDetails,
     AmbientCatalogEntry,
     AnalyzingVisualSource,
     CinematicSource,
     ComboMaterialRef,
     DefaultWallpaperView,
+    DisplayedOutfit,
     ImportAnalysisView,
     PresentedScene,
     PresentedVisual,
@@ -1898,20 +1899,20 @@ async def composition_with_media(
     return composition.model_copy(update={"media": media})
 
 
-async def actual_presentation_snapshot(user_id: int) -> ActualPresentationSnapshot:
+async def actual_presentation_snapshot(user_id: int) -> ActualPresentationDetails:
     """读取实际显示的冻结成品与素材；缺失文件的对应路径为空。"""
 
     async with SESSION_LOCAL() as db:
         row = await db.scalar(select(VisualPresentation).where(VisualPresentation.user_id == user_id))
         presence = get_presentation_snapshot(user_id)
         if presence is None or presence.surface == "none":
-            return ActualPresentationSnapshot()
+            return ActualPresentationDetails()
         frame = presented_frame(row, presence)
         if isinstance(frame, PresentedScene):
             scene = frame.scene
             if scene is None or not await scene_reference_usable(db, user_id, scene):
-                return ActualPresentationSnapshot()
-            return ActualPresentationSnapshot(
+                return ActualPresentationDetails()
+            return ActualPresentationDetails(
                 asset_kind="scene",
                 media_kind="image",
                 scene_path=scene.path,
@@ -1923,26 +1924,30 @@ async def actual_presentation_snapshot(user_id: int) -> ActualPresentationSnapsh
         if row and row.current_static_json and item is None:
             static = StagePresentation.model_validate(row.current_static_json)
             if static.presentation_epoch != presence.revision:
-                return ActualPresentationSnapshot()
+                return ActualPresentationDetails()
             outfit = static.outfit if presence.surface == "sprite" else None
             scene = static.scene if presence.surface != "sprite" else None
             outfit_path = existing_asset(outfit.path) if outfit is not None else None
             scene_path = scene.path if scene is not None and await scene_reference_usable(db, user_id, scene) else None
-            return ActualPresentationSnapshot(
+            ready = static.receipt_kind == ("window_static" if presence.mode == "window" else "desktop_static") and (
+                outfit_path is not None or scene_path is not None
+            )
+            return ActualPresentationDetails(
                 outfit_path=outfit_path,
                 outfit_hash=outfit.content_hash if outfit and outfit_path else None,
                 outfit_description=outfit.description if outfit else "",
+                displayed_outfit=DisplayedOutfit(path=outfit_path, description=outfit.description, material=outfit)
+                if ready and outfit and outfit_path
+                else None,
                 scene_path=scene_path,
                 scene_hash=scene.content_hash if scene and scene_path else None,
                 scene_description=scene.description if scene else "",
                 identity_path=existing_asset(static.identity_path),
                 identity_hash=static.identity_hash,
-                ready=static.receipt_kind is not None
-                and static.receipt_kind == ("window_static" if presence.mode == "window" else "desktop_static")
-                and (outfit_path is not None or scene_path is not None),
+                ready=ready,
             )
         if item is None or item.user_id != user_id:
-            return ActualPresentationSnapshot()
+            return ActualPresentationDetails()
         snapshot = visual_snapshot(item)
         source = snapshot.source
         show_full_visual = item.receipt_kind != "window_static"
@@ -1968,7 +1973,18 @@ async def actual_presentation_snapshot(user_id: int) -> ActualPresentationSnapsh
         outfit_description = (item.outfit_description if show_full_visual else "") or (
             outfit.description if outfit else ""
         )
-        return ActualPresentationSnapshot(
+        ready = (
+            show_full_visual
+            and (item.receipt_kind == item.media_kind or item.receipt_kind == "image")
+            and visual_playable(item)
+            and (item.media_kind != "video" or item.receipt_kind != "image" or visual_path is not None)
+        )
+        displayed_outfit = None
+        if not show_full_visual and outfit and outfit_path:
+            displayed_outfit = DisplayedOutfit(path=outfit_path, description=outfit.description, material=outfit)
+        elif ready and character_source and visual_path:
+            displayed_outfit = DisplayedOutfit(path=visual_path, description=item.outfit_description)
+        return ActualPresentationDetails(
             visual_id=item.id,
             media_kind="image" if item.receipt_kind == "image" else item.media_kind,
             asset_kind=item.asset_kind,
@@ -1981,6 +1997,7 @@ async def actual_presentation_snapshot(user_id: int) -> ActualPresentationSnapsh
             outfit_path=outfit_path,
             outfit_hash=outfit.content_hash if outfit and outfit_path else None,
             outfit_description=outfit_description,
+            displayed_outfit=displayed_outfit,
             scene_path=scene_path,
             scene_hash=scene.content_hash if scene and scene_path else None,
             scene_description=scene.description if scene else "",
@@ -1991,10 +2008,7 @@ async def actual_presentation_snapshot(user_id: int) -> ActualPresentationSnapsh
             if identity_path
             else None,
             identity_reference_role=source.identity_reference_role if character_source else "portrait",
-            ready=show_full_visual
-            and (item.receipt_kind == item.media_kind or item.receipt_kind == "image")
-            and visual_playable(item)
-            and (item.media_kind != "video" or item.receipt_kind != "image" or visual_path is not None),
+            ready=ready,
         )
 
 

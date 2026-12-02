@@ -1102,6 +1102,14 @@ class VisualRegenerateRequest(BaseModel):
     video_feedback: str | None = Field(default=None, max_length=2000)
 
 
+class DisplayedOutfit(BaseModel):
+    """画面中已确认显示的造型。静态造型可以直接对应一件衣柜素材。"""
+
+    path: str
+    description: str
+    material: ComboMaterialRef | None = None
+
+
 class ActualPresentationSnapshot(BaseModel):
     """实际呈现快照：窗口读取静态造型与环境资料，桌面与出镜媒体读取成品画面描述。
 
@@ -1127,6 +1135,10 @@ class ActualPresentationSnapshot(BaseModel):
     identity_hash: str | None = None
     identity_reference_role: CharacterReferenceRole = "portrait"
     ready: bool = False
+
+
+class ActualPresentationDetails(ActualPresentationSnapshot):
+    displayed_outfit: DisplayedOutfit | None = Field(default=None, exclude=True)
 
 
 class VisualPresentationResponse(VisualPresentationView):

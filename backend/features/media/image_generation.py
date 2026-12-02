@@ -63,10 +63,12 @@ class ImageGenerationError(Exception):
         self.classified: ClassifiedError | None = None
 
 
-async def _sanitize_prompt_for_moderation(user_id: int, prompt: str, task: AiTaskKey) -> str:
+async def _sanitize_prompt_for_moderation(
+    user_id: int, prompt: str, task: AiTaskKey, before_submit: Callable[[], Awaitable[None]] | None
+) -> str:
     """合规改写被审核拒绝的提示词，失败时返回原文；沿发起流水线的任务链。"""
     try:
-        raw = await chat(user_id, MODERATION_SANITIZATION_PROMPT, prompt, task=task)
+        raw = await chat(user_id, MODERATION_SANITIZATION_PROMPT, prompt, task=task, before_submit=before_submit)
         payload = parse_llm_json(raw)
         sanitized = payload.get("prompt") if isinstance(payload, dict) and set(payload) == {"prompt"} else None
         if isinstance(sanitized, str) and sanitized.strip():
@@ -79,6 +81,8 @@ async def _sanitize_prompt_for_moderation(user_id: int, prompt: str, task: AiTas
                 extra={"user_id": user_id, "output_chars": len(raw)},
             )
         return prompt
+    except LlmCallBlockedError:
+        raise
     except Exception:
         # 失败回退到原文属设计意图：内容审核改写是可选优化；保留 exc_info 供排查 LLM/网络层问题。
         logger.warning(
@@ -90,7 +94,12 @@ async def _sanitize_prompt_for_moderation(user_id: int, prompt: str, task: AiTas
 
 
 async def generate_with_moderation_retry[T](
-    user_id: int, prompt: str, generate: Callable[[str], Awaitable[T]], *, task: AiTaskKey
+    user_id: int,
+    prompt: str,
+    generate: Callable[[str], Awaitable[T]],
+    *,
+    task: AiTaskKey,
+    before_submit: Callable[[], Awaitable[None]] | None = None,
 ) -> T:
     """命中内容审核时用合规改写后的提示词重试一次；结果未知或改写无变化时保留原错误。"""
     try:
@@ -99,7 +108,7 @@ async def generate_with_moderation_retry[T](
         if exc.result_unknown or not is_content_policy_error_message(exc.internal):
             raise
         logger.info("image generation blocked by moderation, sanitizing prompt", extra={"user_id": user_id})
-        sanitized = await _sanitize_prompt_for_moderation(user_id, prompt, task)
+        sanitized = await _sanitize_prompt_for_moderation(user_id, prompt, task, before_submit)
         if sanitized == prompt:
             raise
         first_internal = exc.internal

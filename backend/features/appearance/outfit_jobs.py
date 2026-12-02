@@ -2,19 +2,23 @@
 
 import asyncio
 import hashlib
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import timedelta
+from functools import partial
 
-from infrastructure.assets.asset_store import compute_file_sha256, resolve_asset_reference
+from infrastructure.assets.asset_store import resolve_asset_reference
+from infrastructure.assets.paths import parse_companion_asset_path
 from infrastructure.async_io import KeyedLocks
 from infrastructure.database import SESSION_LOCAL
+from infrastructure.library_visibility import current_library_work
 from infrastructure.text import ensure_utc, utc_now
+from runtime.background import TaskScope
 from runtime.events.emit import emit_ws_event
-from sqlalchemy import select
+from runtime.paid_work import GenerationWorkPaused
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from features.accounts.queries import user_is_active
-from features.companion.visual_state import persona_snapshot
 from features.jobs.service import bind_job_assets, bind_job_request, requested_job_id
 from features.life.schemas import LifeStepRequest
 from features.life.use_cases import (
@@ -25,59 +29,143 @@ from features.life.use_cases import (
     wait_business_media_in_session,
 )
 from features.media.character_images import ImageChainState
-from features.media.continuations import finish_media_operation, wait_for_media
-from features.media.identity_contracts import VisualIdentitySnapshot
+from features.media.continuations import wait_for_media
 from features.media.image_generation import ImageResultDownloadError
+from features.media.review_contracts import review_passes
+from features.media.review_evidence import review_media_intact
 
-from .identity import require_visual_identity, visual_identity_is_current
+from .identity import require_visual_identity
 from .models import AvatarAsset, CompanionOutfit, OutfitCreationJob
-from .outfit_service import OutfitContinuationBlocked, confirm_outfit, create_outfit_draft, get_outfit_policy
+from .outfit_progress import complete_outfit_creation
+from .outfit_service import OutfitContinuationBlocked, confirm_outfit, create_outfit_draft, outfit_creation_block_reason
 
 _LOCKS = KeyedLocks[int]()
+_ADMISSION_LOCKS = KeyedLocks[int]()
+_QUEUED_CREATIONS = TaskScope[int]("appearance.outfit_creations")
 
 
 @dataclass(frozen=True)
 class OutfitCreation:
     id: int
     state: str
+    stage: str
     outfit_id: int | None
     error: str | None
 
 
-async def create_outfit_job(user_id: int, description: str, request: LifeStepRequest) -> OutfitCreation:
-    async with _LOCKS[user_id], SESSION_LOCAL() as db:
-        fingerprint = hashlib.sha256(description.encode()).hexdigest()
-        job_id = await requested_job_id(db, user_id, request.idempotency_key, fingerprint)
-        row = await db.get(OutfitCreationJob, job_id) if job_id is not None else None
-        if row is None:
-            if job_id is not None:
-                raise ValueError("原造型制作已清理，不能重新提交同一请求")
-            await require_step_submission(db, user_id, request)
-            if await get_outfit_policy(db, user_id) == "locked":
-                raise ValueError("自主添置造型已关闭")
-            identity = await require_visual_identity(db, user_id)
-            avatar = await db.get(AvatarAsset, identity.avatar_id)
-            if avatar is None:
-                raise ValueError("确认形象已失效")
-            row = OutfitCreationJob(
-                user_id=user_id,
-                description=description,
-                checkpoint={
-                    "identity": identity.model_dump(mode="json"),
-                    "identity_path": avatar.seed_fullbody_url,
-                },
+@dataclass(frozen=True)
+class OutfitImageReference:
+    path: str
+    description: str | None = None
+
+
+def _view(row: OutfitCreationJob) -> OutfitCreation:
+    outfit_id = row.result_outfit_id if row.state == "succeeded" else None
+    return OutfitCreation(row.id, row.state, row.stage, outfit_id, row.error)
+
+
+async def _matches_adopted_candidate(job: OutfitCreationJob, outfit: CompanionOutfit) -> bool:
+    if outfit.status != "ready" or job.result_outfit_id != outfit.id:
+        return False
+    chain = ImageChainState.model_validate((job.checkpoint or {}).get("image_chain", {}))
+    candidate = chain.best() if chain.phase == "complete" else None
+    if candidate is None or not review_passes(candidate.review, ("identity", "goal", "quality")):
+        return False
+    return await asyncio.to_thread(review_media_intact, candidate.review.evidence, outfit.fullbody_url)
+
+
+async def read_outfit_creation(
+    user_id: int, job_id: int | None = None, *, request_id: str | None = None
+) -> OutfitCreation | None:
+    async with SESSION_LOCAL() as db:
+        if request_id is not None:
+            job_id = await requested_job_id(db, user_id, request_id)
+        if job_id is None:
+            return None
+        row = await db.scalar(
+            select(OutfitCreationJob).where(
+                OutfitCreationJob.id == job_id,
+                OutfitCreationJob.user_id == user_id,
+                OutfitCreationJob.request_source == "autonomous",
             )
-            db.add(row)
-            await db.flush()
-            await bind_job_assets(db, user_id, row.id, {avatar.seed_fullbody_url}, "input")
-            await bind_job_request(db, user_id, row.id, request.idempotency_key, fingerprint)
-            await bind_step_in_session(db, user_id, request, business_ref={"job_id": row.id})
-            await db.commit()
-            await db.refresh(row)
-        return OutfitCreation(row.id, row.state, row.result_outfit_id, row.error)
+        )
+    if row is None and request_id is not None:
+        raise ValueError("原造型制作已清理，不能重新提交同一请求")
+    return _view(row) if row else None
 
 
-async def run_outfit_job(user_id: int, job_id: int) -> OutfitCreation:
+async def create_outfit_job(
+    user_id: int,
+    description: str,
+    request: LifeStepRequest,
+    *,
+    from_chat: bool = False,
+    reference: OutfitImageReference | None = None,
+) -> OutfitCreation:
+    async with _ADMISSION_LOCKS[user_id], SESSION_LOCAL() as db:
+        fingerprint = hashlib.sha256((reference.path if reference else description).encode()).hexdigest()
+        job_id = await requested_job_id(db, user_id, request.idempotency_key, fingerprint)
+        if job_id is not None:
+            row = await db.get(OutfitCreationJob, job_id)
+            if row is None:
+                raise ValueError("原造型制作已清理，不能重新提交同一请求")
+            return _view(row)
+        if reason := await outfit_creation_block_reason(db, user_id):
+            raise ValueError(reason)
+        identity = await require_visual_identity(db, user_id)
+        avatar = await db.get(AvatarAsset, identity.avatar_id)
+        if avatar is None:
+            raise ValueError("确认形象已失效")
+        checkpoint = {"identity": identity.model_dump(mode="json"), "identity_path": avatar.seed_fullbody_url}
+        paths = {avatar.seed_fullbody_url}
+        if reference:
+            parsed = parse_companion_asset_path(reference.path)
+            resolved = resolve_asset_reference(reference.path)
+            if parsed is None or parsed[0] != user_id or resolved is None or not resolved[1].startswith("image/"):
+                raise ValueError("造型参考图不可用")
+            paths.add(reference.path)
+        if from_chat:
+            # 另一条消息可以保留同一设计。绑定其请求回执，继续由原任务和生活步骤负责制作。
+            pending = await db.scalar(
+                select(OutfitCreationJob)
+                .where(
+                    OutfitCreationJob.user_id == user_id,
+                    OutfitCreationJob.library_work_id == current_library_work(),
+                    OutfitCreationJob.request_source == "autonomous",
+                    OutfitCreationJob.state.in_(("queued", "running", "paused", "unknown")),
+                    OutfitCreationJob.cancel_requested.is_(False),
+                    OutfitCreationJob.cleanup_pending.is_(False),
+                    OutfitCreationJob.description == description,
+                    OutfitCreationJob.checkpoint.contains(checkpoint),
+                    OutfitCreationJob.checkpoint["reference_image_path"].astext
+                    == (reference.path if reference else None),
+                )
+                .order_by(OutfitCreationJob.id)
+                .limit(1)
+            )
+            if pending:
+                await bind_job_request(db, user_id, pending.id, request.idempotency_key, fingerprint)
+                await db.commit()
+                return _view(pending)
+            checkpoint["chat_admitted"] = True
+        if reference:
+            checkpoint["reference_image_path"] = reference.path
+            checkpoint["reference_description"] = reference.description
+        await require_step_submission(db, user_id, request)
+        row = OutfitCreationJob(user_id=user_id, description=description, checkpoint=checkpoint)
+        db.add(row)
+        await db.flush()
+        await bind_job_assets(db, user_id, row.id, paths, "input")
+        await bind_job_request(db, user_id, row.id, request.idempotency_key, fingerprint)
+        await bind_step_in_session(db, user_id, request, business_ref={"job_id": row.id})
+        if from_chat:
+            emit_ws_event(db, user_id=user_id, event_type="outfit.creation.continue", payload={"job_id": str(row.id)})
+        await db.commit()
+        await db.refresh(row)
+        return _view(row)
+
+
+async def run_outfit_job(user_id: int, job_id: int, *, recovering: bool = False) -> OutfitCreation:
     async with _LOCKS[user_id]:
         async with SESSION_LOCAL() as db:
             row = await db.scalar(
@@ -85,66 +173,38 @@ async def run_outfit_job(user_id: int, job_id: int) -> OutfitCreation:
             )
             if row is None:
                 raise ValueError("造型制作不存在")
-            if row.stage == "manual_image":
-                return OutfitCreation(row.id, row.state, row.result_outfit_id, row.error)
-            if row.state == "unknown" and (row.checkpoint or {}).get("failure_code") == "result_download_failed":
+            if row.request_source != "autonomous" or row.cancel_requested:
+                return _view(row)
+            progress = row.checkpoint or {}
+            download_retry = row.state == "unknown" and progress.get("failure_code") == "result_download_failed"
+            if download_retry:
                 if row.not_before is not None and ensure_utc(row.not_before) > utc_now():
-                    return OutfitCreation(row.id, row.state, row.result_outfit_id, row.error)
+                    return _view(row)
                 if not await resume_business_media_in_session(db, user_id, "outfit.create", job_id):
-                    return OutfitCreation(row.id, row.state, row.result_outfit_id, row.error)
+                    return _view(row)
                 row.state, row.error, row.not_before = "running", None, None
-                image_chain = ImageChainState.model_validate(row.checkpoint["image_chain"])
-                image_chain.resume_download()
-                row.checkpoint = {**row.checkpoint, "image_chain": image_chain.model_dump(mode="json")}
+                retry_chain = ImageChainState.model_validate(progress["image_chain"])
+                retry_chain.resume_download()
+                progress = {**progress, "failure_code": None, "image_chain": retry_chain.model_dump(mode="json")}
+                row.checkpoint = progress
             if row.state == "unknown" and row.result_outfit_id is not None:
                 outfit = await db.scalar(
                     select(CompanionOutfit).where(
                         CompanionOutfit.user_id == user_id, CompanionOutfit.id == row.result_outfit_id
                     )
                 )
-                chain = ImageChainState.model_validate((row.checkpoint or {}).get("image_chain", {}))
-                candidate = chain.best(0) if chain.phase == "complete" else None
-                original = resolve_asset_reference(candidate.path) if candidate is not None else None
-                adopted = (
-                    resolve_asset_reference(outfit.fullbody_url)
-                    if outfit is not None and outfit.status == "ready"
-                    else None
-                )
-                if (
-                    original
-                    and adopted
-                    and await asyncio.to_thread(compute_file_sha256, original[0])
-                    == await asyncio.to_thread(compute_file_sha256, adopted[0])
-                ):
-                    row.state, row.stage, row.error = "succeeded", "complete", None
-                    await finish_media_operation(
-                        db, user_id, f"outfit:{row.source_key}:continue", {"outfit_id": str(row.result_outfit_id)}
-                    )
-                    emit_ws_event(
-                        db, user_id=user_id, event_type="media.review.updated", payload={"job_id": str(job_id)}
-                    )
-                    await update_business_steps_in_session(
-                        db,
-                        user_id,
-                        kind="outfit.create",
-                        business_ref={"job_id": job_id},
-                        state="completed",
-                        result_ref={"job_id": job_id, "outfit_id": row.result_outfit_id},
-                    )
+                if outfit is not None and await _matches_adopted_candidate(row, outfit):
+                    await complete_outfit_creation(db, row, outfit.id)
                     await db.commit()
             if row.state not in {"queued", "running"}:
-                return OutfitCreation(row.id, row.state, row.result_outfit_id, row.error)
-            frozen = (row.checkpoint or {}).get("identity")
-            persona = await persona_snapshot(db, user_id)
-            if (
-                not await user_is_active(db, user_id)
-                or persona is None
-                or not persona.is_complete
-                or await get_outfit_policy(db, user_id) == "locked"
-                or frozen is None
-                or not await visual_identity_is_current(db, user_id, VisualIdentitySnapshot.model_validate(frozen))
-            ):
-                return await _hold_outfit_permission(db, user_id, row, "原授权或身份已变化，候选与制作进度已保留")
+                return _view(row)
+            if reason := await outfit_creation_block_reason(db, user_id, row):
+                return await _hold_outfit_permission(db, user_id, row, reason)
+            if recovering and not download_retry and row.state == "running" and "image_chain" in progress:
+                image_chain = ImageChainState.model_validate(progress["image_chain"])
+                if image_chain.active_index is not None or image_chain.candidates:
+                    image_chain.resume_download()
+                    row.checkpoint = {**progress, "image_chain": image_chain.model_dump(mode="json")}
             row.state = "running"
             description = row.description
             await db.commit()
@@ -155,100 +215,102 @@ async def run_outfit_job(user_id: int, job_id: int) -> OutfitCreation:
                     outfit = await confirm_outfit(db, user_id, outfit.id, creation_job_id=job_id)
                 if outfit.status != "ready":
                     raise ValueError("原造型未就绪，不能记录完成")
-                row = await db.get(OutfitCreationJob, job_id)
+                row = await db.get(OutfitCreationJob, job_id, with_for_update=True)
                 if row is None:
                     raise ValueError("造型制作已失效")
-                row.result_outfit_id, row.state, row.stage, row.error = outfit.id, "succeeded", "complete", None
-                await finish_media_operation(
-                    db, user_id, f"outfit:{row.source_key}:continue", {"outfit_id": str(outfit.id)}
-                )
-                emit_ws_event(db, user_id=user_id, event_type="media.review.updated", payload={"job_id": str(job_id)})
-                await update_business_steps_in_session(
-                    db,
-                    user_id,
-                    kind="outfit.create",
-                    business_ref={"job_id": job_id},
-                    state="completed",
-                    result_ref={"job_id": job_id, "outfit_id": outfit.id},
-                )
-                await db.commit()
-                return OutfitCreation(job_id, "succeeded", outfit.id, None)
+                if row.state != "succeeded":
+                    if row.state != "running" or not await _matches_adopted_candidate(row, outfit):
+                        raise ValueError("已入柜的造型与原任务的质检结果不一致")
+                    if reason := await outfit_creation_block_reason(db, user_id, row, lock=True):
+                        raise OutfitContinuationBlocked(reason)
+                    await complete_outfit_creation(db, row, outfit.id)
+                    await db.commit()
+                return _view(row)
         except OutfitContinuationBlocked as exc:
             async with SESSION_LOCAL() as db:
                 current = await db.get(OutfitCreationJob, job_id, with_for_update=True)
                 if current is not None and current.state not in {"cancelled", "succeeded"}:
                     return await _hold_outfit_permission(db, user_id, current, str(exc))
-                return OutfitCreation(
-                    job_id,
-                    current.state if current else "cancelled",
-                    current.result_outfit_id if current else None,
-                    str(exc),
-                )
+                return _view(current) if current else OutfitCreation(job_id, "cancelled", "cancelled", None, str(exc))
         except BaseException as exc:
-            pending_review = False
             async with SESSION_LOCAL() as db:
                 row = await db.get(OutfitCreationJob, job_id)
                 if row is not None and row.state == "running":
-                    chain = (row.checkpoint or {}).get("image_chain", {})
+                    progress = row.checkpoint or {}
+                    chain = ImageChainState.model_validate(progress.get("image_chain", {}))
+                    if (
+                        progress.get("chat_admitted")
+                        and isinstance(exc, (asyncio.CancelledError, GenerationWorkPaused))
+                        and not chain.unknown_submission()
+                    ):
+                        raise
                     download_failed = isinstance(exc, ImageResultDownloadError) or isinstance(
                         exc.__cause__, ImageResultDownloadError
                     )
-                    unknown = download_failed or (
-                        isinstance(exc, asyncio.CancelledError)
-                        or chain.get("phase") == "submitting"
-                        or chain.get("stop_reason") == "result_unknown"
-                    )
-                    pending_review = (
-                        row.request_source == "manual"
-                        and not unknown
-                        and bool(ImageChainState.model_validate(chain).optional_candidates())
-                    )
+                    unknown = download_failed or isinstance(exc, asyncio.CancelledError) or chain.unknown_submission()
                     row.state, row.error = (
-                        ("paused" if pending_review else "unknown" if unknown else "failed"),
-                        "可在造型详情中查看候选"
-                        if pending_review
-                        else "制作中断，须核对原结果"
-                        if unknown
-                        else str(exc),
+                        "unknown" if unknown else "failed",
+                        "制作中断，须核对原结果" if unknown else str(exc),
                     )
-                    if pending_review:
-                        row.stage = "review_pending"
-                        await wait_for_media(
-                            db,
-                            user_id=user_id,
-                            owner_kind="outfit.create",
-                            owner_job_id=job_id,
-                            dependency_job_id=job_id,
-                            operation_id=f"outfit:{row.source_key}:continue",
-                            automatic=False,
-                            context={"source": row.request_source},
-                        )
                     if download_failed:
-                        row.checkpoint = {**(row.checkpoint or {}), "failure_code": "result_download_failed"}
+                        row.checkpoint = {**progress, "failure_code": "result_download_failed"}
                         row.not_before = utc_now() + timedelta(minutes=15)
                         row.error = str(exc)
-                    if not pending_review:
-                        await update_business_steps_in_session(
-                            db,
-                            user_id,
-                            kind="outfit.create",
-                            business_ref={"job_id": job_id},
-                            state=row.state,
-                            error=row.error,
-                            failure_code="result_download_failed"
-                            if download_failed
-                            else "result_unknown"
-                            if unknown
-                            else "execution_failed",
-                        )
+                    await update_business_steps_in_session(
+                        db,
+                        user_id,
+                        kind="outfit.create",
+                        business_ref={"job_id": job_id},
+                        state=row.state,
+                        error=row.error,
+                        failure_code="result_download_failed"
+                        if download_failed
+                        else "result_unknown"
+                        if unknown
+                        else "execution_failed",
+                    )
                     await db.commit()
-            if pending_review:
-                return OutfitCreation(job_id, "paused", row.result_outfit_id, row.error)
             raise
 
 
+async def _run_queued_creation(user_id: int, job_id: int, *, recovering: bool) -> None:
+    # 账户维护结束后从同一任务继续。
+    with suppress(GenerationWorkPaused):
+        await run_outfit_job(user_id, job_id, recovering=recovering)
+
+
+def _schedule_creation(user_id: int, job_id: int, *, recovering: bool = False) -> None:
+    _QUEUED_CREATIONS.spawn(
+        job_id,
+        partial(_run_queued_creation, user_id, job_id, recovering=recovering),
+        user_id=user_id,
+    )
+
+
 async def outfit_creation_continue_requested(user_id: int, payload: dict) -> None:
-    await run_outfit_job(user_id, int(payload["job_id"]))
+    _schedule_creation(user_id, int(payload["job_id"]))
+
+
+async def recover_chat_outfit_jobs(user_id: int | None = None) -> None:
+    async with SESSION_LOCAL() as db:
+        query = select(OutfitCreationJob.user_id, OutfitCreationJob.id).where(
+            OutfitCreationJob.checkpoint["chat_admitted"].as_boolean().is_(True),
+            or_(
+                OutfitCreationJob.state.in_(("queued", "running")),
+                (OutfitCreationJob.state == "unknown")
+                & (OutfitCreationJob.checkpoint["failure_code"].astext == "result_download_failed"),
+            ),
+            or_(OutfitCreationJob.not_before.is_(None), OutfitCreationJob.not_before <= utc_now()),
+        )
+        if user_id is not None:
+            query = query.where(OutfitCreationJob.user_id == user_id)
+        jobs = list(await db.execute(query))
+    for owner, job_id in jobs:
+        _schedule_creation(owner, job_id, recovering=True)
+
+
+async def drain_outfit_creations() -> None:
+    await _QUEUED_CREATIONS.drain()
 
 
 async def _hold_outfit_permission(
@@ -268,4 +330,4 @@ async def _hold_outfit_permission(
     )
     await wait_business_media_in_session(db, user_id, "outfit.create", row.id, reason, code="permission_wait")
     await db.commit()
-    return OutfitCreation(row.id, row.state, row.result_outfit_id, row.error)
+    return _view(row)

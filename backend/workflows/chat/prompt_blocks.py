@@ -34,6 +34,8 @@ from workflows.chat.prompts import (
     MEMORY_TOOL_GUIDANCES,
     MEMORY_TOOL_LABELS,
     NO_TOOL_GUIDANCES,
+    OUTFIT_CREATE_GUIDANCES,
+    OUTFIT_TOOL_GUIDANCES,
     PLATFORM_HINTS_TEXTS,
     SCENE_TOOL_GUIDANCES,
     TOOL_USE_ENFORCEMENTS,
@@ -108,6 +110,10 @@ def _companion_tool_guidance_block(config: AgentPromptConfig) -> str:
         parts.append(resolve_prompt_text(COMPANION_SKILL_GUIDANCES, config.language))
     if {"scene_list", "scene_create"}.issubset(config.valid_tool_names):
         parts.append(resolve_prompt_text(SCENE_TOOL_GUIDANCES, config.language))
+    if "outfit_list" in config.valid_tool_names:
+        parts.append(resolve_prompt_text(OUTFIT_TOOL_GUIDANCES, config.language))
+    if "outfit_create" in config.valid_tool_names:
+        parts.append(resolve_prompt_text(OUTFIT_CREATE_GUIDANCES, config.language))
     if "action_design" in config.valid_tool_names:
         parts.append("action_design: " + resolve_prompt_text(ACTION_DESIGN_GUIDANCE, config.language))
     return "\n".join(parts)

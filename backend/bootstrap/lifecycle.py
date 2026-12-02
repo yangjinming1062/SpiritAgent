@@ -12,6 +12,7 @@ from alembic.config import Config
 from entrypoints.scheduler.cron import start_scheduler
 from fastapi import FastAPI
 from features.accounts.queries import list_user_ids
+from features.appearance.outfit_jobs import recover_chat_outfit_jobs
 from features.assets.lifecycle import cleanup_user_assets
 from features.configuration.system_settings import load_and_apply_system_settings
 from features.media.continuations import reconcile_media_waits
@@ -86,6 +87,7 @@ async def _cleanup_formal_assets(*, discover: bool) -> None:
                 logger.warning("Abandoned video cleanup failed", extra={"user_id": user_id}, exc_info=True)
             await _best_effort("image jobs", cleanup_user_image_jobs(user_id), level=logging.WARNING)
             await _best_effort("image recovery", recover_image_jobs(user_id), level=logging.WARNING)
+            await _best_effort("outfit recovery", recover_chat_outfit_jobs(user_id), level=logging.WARNING)
             await _best_effort("video recovery", resume_pending_video_jobs(user_id), level=logging.WARNING)
             await _best_effort("media continuations", reconcile_media_waits(user_id), level=logging.WARNING)
             await _best_effort("life episode media", recover_episode_media(user_id), level=logging.WARNING)

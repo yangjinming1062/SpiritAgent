@@ -28,6 +28,7 @@ from runtime.tools.tool_result_classification import file_mutation_result_landed
 from workflows.chat.chat_emitter import Emitter
 from workflows.chat.message_sanitization import parse_tool_call_arguments
 from workflows.chat.native_memory import NativeMemory
+from workflows.outfits_companion import OutfitTurnState
 
 logger = get_logger(__name__)
 
@@ -52,6 +53,7 @@ class _ToolDispatchContext:
     headless: bool
     excluded_tool_names: frozenset[str]
     scene_turn: SceneTurnState
+    outfit_turn: OutfitTurnState
     proactive_turn: bool
     user_messages: dict[int, str]
     goal: str = ""
@@ -243,6 +245,7 @@ async def _execute_single_tool(tc: dict, ctx: _ToolDispatchContext, progress: _B
                     if name == "search_tools"
                     else ctx.excluded_tool_names,
                     scene_turn=ctx.scene_turn,
+                    outfit_turn=ctx.outfit_turn,
                     media_turn=ctx.media_turn,
                     memory_scope=ctx.memory_scope,
                     tool_call_id=tc["call_id"],

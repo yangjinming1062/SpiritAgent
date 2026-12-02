@@ -1,6 +1,7 @@
 """头像与衣柜视觉提示词装配；调用与传输通过 LLM 公共入口。"""
 
 import json
+from collections.abc import Awaitable, Callable
 
 from infrastructure.ai.prompt_engineer import chat, vision_chat
 from infrastructure.ai.tasks import AiTaskKey
@@ -101,6 +102,7 @@ async def describe_character_form(
     previous_feedback: list[str] | None = None,
     reference_images: tuple[str, ...],
     allow_body_change: bool = False,
+    before_submit: Callable[[], Awaitable[None]] | None = None,
 ) -> str:
     """视觉模型根据开放描述与实际参考判断材质、结构和稳定待机姿态。"""
     return await vision_chat(
@@ -121,6 +123,7 @@ async def describe_character_form(
         ),
         reference_images=reference_images,
         task=task,
+        before_submit=before_submit,
     )
 
 
@@ -135,6 +138,7 @@ async def build_outfit_prompt(
     personality: str = "",
     canvas_aspect: str | None = None,
     require_transparent_background: bool = False,
+    before_submit: Callable[[], Awaitable[None]] | None = None,
 ) -> str:
     """换装与自备图共用动态身体判断；固定统一视觉风格与身份、画幅边界。"""
     direction = await describe_character_form(
@@ -146,6 +150,7 @@ async def build_outfit_prompt(
         outfit_description=requirement,
         reference_images=(reference_image,),
         task=AiTaskKey.outfit,
+        before_submit=before_submit,
     )
     prompt = "\n".join(
         (
@@ -172,7 +177,13 @@ async def build_outfit_prompt(
     return prompt
 
 
-async def describe_garment_image(user_id: int | None, image_uri: str, requirement: str = "") -> str:
+async def describe_garment_image(
+    user_id: int | None,
+    image_uri: str,
+    requirement: str = "",
+    *,
+    before_submit: Callable[[], Awaitable[None]] | None = None,
+) -> str:
     """将服装参考图与文字要求整合为可迁移的着装设计稿。"""
     return await vision_chat(
         user_id,
@@ -180,4 +191,5 @@ async def describe_garment_image(user_id: int | None, image_uri: str, requiremen
         json.dumps({"requirement": requirement.strip()}, ensure_ascii=False),
         reference_images=(image_uri,),
         task=AiTaskKey.outfit,
+        before_submit=before_submit,
     )

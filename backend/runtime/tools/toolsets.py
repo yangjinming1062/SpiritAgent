@@ -8,6 +8,7 @@ _TOOLSET_TOOL_NAMES: dict[str, tuple[str, ...]] = {
         "image_generate",
         "media_inspect",
         "image_regenerate",
+        "outfit_create",
         "scene_list",
         "scene_get",
         "scene_create",

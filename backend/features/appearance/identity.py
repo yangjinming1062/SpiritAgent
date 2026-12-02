@@ -63,13 +63,16 @@ async def require_visual_identity(db: AsyncSession, user_id: int) -> VisualIdent
     return identity
 
 
-async def visual_identity_is_current(db: AsyncSession, user_id: int, snapshot: VisualIdentitySnapshot) -> bool:
+async def visual_identity_is_current(
+    db: AsyncSession, user_id: int, snapshot: VisualIdentitySnapshot, *, fullbody_path: str | None = None
+) -> bool:
     asset = await get_visual_identity_asset(db, user_id, lock=True)
     return (
         asset is not None
         and asset.is_fullbody_confirmed
         and asset.id == snapshot.avatar_id
         and asset.identity_revision == snapshot.revision
+        and (fullbody_path is None or asset.seed_fullbody_url == fullbody_path)
     )
 
 

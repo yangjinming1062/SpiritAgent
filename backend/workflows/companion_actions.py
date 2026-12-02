@@ -7,23 +7,12 @@
 from dataclasses import dataclass, field
 
 from features.visuals.queries import actual_presentation_snapshot, visual_play_catalog
-from features.visuals.schemas import ActualPresentationSnapshot, VisualPlayOption
+from features.visuals.schemas import ActualPresentationDetails, VisualPlayOption
 from infrastructure.text import resolve_language
+from runtime.tools.presentation import VISUAL_TOOL_NAMES
 
 from workflows.companion_action_prompts import ACTION_VIEW_TEXTS
 
-# 影像工具基线：制作与登记不要求已有成品，只有点播要求存在可播影像。
-_ALWAYS_AVAILABLE = frozenset(
-    {
-        "action_search",
-        "action_design",
-        "action_inspect",
-        "visual_search",
-        "visual_inspect",
-        "visual_generate",
-        "outfit_list",
-    }
-)
 _PLAY_TOOL = "visual_play"
 
 
@@ -31,19 +20,21 @@ _PLAY_TOOL = "visual_play"
 class ActionViewSnapshot:
     """本轮冻结的呈现与可播影像快照；执行时再校验目标仍有效。"""
 
-    presentation: ActualPresentationSnapshot
+    presentation: ActualPresentationDetails
     items: tuple[VisualPlayOption, ...] = ()
     available_tool_names: frozenset[str] = field(default_factory=frozenset)
 
     def to_prompt_block(self, *, language: str = "zh") -> str:
         texts = ACTION_VIEW_TEXTS[resolve_language(language)]
         lines: list[str] = []
-        if not self.presentation.ready:
-            lines.append(texts["not_presenting"])
-        elif self.presentation.visual_description:
+        if self.presentation.ready and self.presentation.visual_description:
             lines.append(texts["presenting_image"])
-        elif self.presentation.outfit_description:
+        elif self.presentation.displayed_outfit and (
+            not self.presentation.ready or self.presentation.asset_kind is None
+        ):
             lines.append(texts["presenting_static"])
+        elif not self.presentation.ready:
+            lines.append(texts["not_presenting"])
         else:
             lines.append(texts["presenting_unknown"])
         if self.items:
@@ -62,7 +53,5 @@ async def build_action_view(user_id: int, *, trigger: str = "chat") -> ActionVie
 
     presentation_snapshot = await actual_presentation_snapshot(user_id)
     items = tuple(await visual_play_catalog(user_id, trigger=trigger))
-    names = set(_ALWAYS_AVAILABLE)
-    if items:
-        names.add(_PLAY_TOOL)
-    return ActionViewSnapshot(presentation=presentation_snapshot, items=items, available_tool_names=frozenset(names))
+    names = VISUAL_TOOL_NAMES if items else VISUAL_TOOL_NAMES - {_PLAY_TOOL}
+    return ActionViewSnapshot(presentation=presentation_snapshot, items=items, available_tool_names=names)

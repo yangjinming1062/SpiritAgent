@@ -9,6 +9,7 @@ from entrypoints.tools.builtin.archive_tool import register as register_archive_
 from entrypoints.tools.builtin.companion_wait_tool import register as register_companion_wait
 from entrypoints.tools.builtin.image_generation_tool import register as register_image_generation
 from entrypoints.tools.builtin.life_tool import register as register_life_tools
+from entrypoints.tools.builtin.outfit_tool import register as register_outfits
 from entrypoints.tools.builtin.scene_tool import register as register_scene
 from entrypoints.tools.builtin.send_message_tool import register as register_send_message
 from entrypoints.tools.builtin.video_generation_tool import register as register_video_generation
@@ -155,6 +156,7 @@ def register_tools() -> None:
     search_tools_tool.register(REGISTRY)
     register_actions(REGISTRY)
     register_visuals(REGISTRY)
+    register_outfits(REGISTRY)
     register_companion_wait(REGISTRY)
     register_life_tools(REGISTRY)
     register_archive_tools(REGISTRY)

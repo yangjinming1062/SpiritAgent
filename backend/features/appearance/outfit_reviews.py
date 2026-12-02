@@ -12,7 +12,6 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.accounts.queries import user_is_active
-from features.companion.visual_state import persona_snapshot
 from features.life.use_cases import resume_business_media_in_session, wait_business_media_in_session
 from features.media.character_images import ImageChainState, run_frozen_image_chain
 from features.media.continuations import MediaWait, authorize_media_waits, finish_media_operation
@@ -36,8 +35,8 @@ from features.media.review_views import (
 from .asset_bindings import commit_appearance, flush_appearance
 from .avatar_service import read_portrait_bytes, validate_transparent_portrait
 from .identity import visual_identity_is_current
-from .models import AvatarAsset, CompanionOutfit, OutfitCreationJob, OutfitSource
-from .outfit_service import get_outfit_policy
+from .models import CompanionOutfit, OutfitCreationJob, OutfitSource
+from .outfit_service import outfit_creation_block_reason
 
 
 async def outfit_review_view(user_id: int, job_id: int) -> MediaJobView:
@@ -119,17 +118,7 @@ async def continue_outfit_creation(db: AsyncSession, wait: MediaWait) -> dict | 
         return None
     progress = row.checkpoint or {}
     if progress.get("permission_wait"):
-        frozen = progress.get("identity")
-        persona = await persona_snapshot(db, wait.user_id)
-        if (
-            row.request_source == "autonomous"
-            and await user_is_active(db, wait.user_id)
-            and persona
-            and persona.is_complete
-            and await get_outfit_policy(db, wait.user_id) != "locked"
-            and frozen
-            and await visual_identity_is_current(db, wait.user_id, VisualIdentitySnapshot.model_validate(frozen))
-        ):
+        if row.request_source == "autonomous" and not await outfit_creation_block_reason(db, wait.user_id, row):
             await _queue_outfit_continuation(db, row)
         return None
     chain = ImageChainState.model_validate(progress.get("image_chain", {}))
@@ -146,29 +135,13 @@ async def continue_outfit_creation(db: AsyncSession, wait: MediaWait) -> dict | 
     except VideoProcessError as exc:
         row.error = str(exc)
         return None
-    if not await user_is_active(db, wait.user_id):
-        return None
     if row.request_source == "autonomous":
-        persona = await persona_snapshot(db, wait.user_id)
-        if persona is None or not persona.is_complete:
-            row.error = "角色资料尚未就绪，候选已保留，原业务继续等待"
-            return None
-        if await get_outfit_policy(db, wait.user_id) == "locked":
-            row.error = "自主添置已关闭，候选已保留，原业务继续等待"
-            return None
-        avatar = await db.scalar(
-            select(AvatarAsset).where(AvatarAsset.user_id == wait.user_id, AvatarAsset.active.is_(True))
-        )
-        frozen = progress.get("identity")
-        if (
-            frozen is None
-            or not await visual_identity_is_current(db, wait.user_id, VisualIdentitySnapshot.model_validate(frozen))
-            or avatar is None
-            or avatar.seed_fullbody_url != progress.get("identity_path")
-        ):
-            row.error = "原任务身份已失效，候选已保留，不能按当前身份采纳"
+        if reason := await outfit_creation_block_reason(db, wait.user_id, row):
+            row.error = reason
             return None
         await _queue_outfit_continuation(db, row)
+        return None
+    if not await user_is_active(db, wait.user_id):
         return None
     frozen = progress["manual_input"]
     identity = VisualIdentitySnapshot.model_validate(frozen["identity"])

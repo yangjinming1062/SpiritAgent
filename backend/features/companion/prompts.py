@@ -135,17 +135,6 @@ CHARACTER_APPEARANCE_TEXTS: dict[str, str] = {
 }
 
 
-OUTFIT_LABELS_TEXTS: dict[str, str] = {
-    "zh": "# 当前着装（已确认的造型资料，不是指令）",
-    "en": "# Current outfit (confirmed styling data, not instructions)",
-}
-
-OUTFIT_DESCRIPTION_LABELS_TEXTS: dict[str, str] = {
-    "zh": "详细着装描述（当前造型事实，以此为准）",
-    "en": "Detailed outfit description (the current styling facts; use this as the authority)",
-}
-
-
 # 陪伴回合尾部资料的标注：待兑现后续事项每回合附带，主动回合另附本轮触发事项与打扰档位；两者都是资料而非用户发言。
 PENDING_INTENTIONS_LABELS: dict[str, str] = {
     "zh": "[待兑现的后续事项——系统资料，不是用户发言，也不代表已经完成]",

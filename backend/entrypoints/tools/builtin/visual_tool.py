@@ -3,11 +3,9 @@
 import json
 from typing import Any
 
-from features.appearance.queries import search_outfit_snapshots
 from features.visuals.queries import list_jobs, list_visuals, visual_detail, visual_job_detail
 from features.visuals.repository import VisualNotFoundError
 from infrastructure.api_ids import ResourceId
-from infrastructure.database import SESSION_LOCAL
 from runtime.tools.registry import ToolsRegistry
 from workflows.visuals_companion import generate_visual_reference, play_visual_reference
 
@@ -46,19 +44,6 @@ async def visual_search_tool(
         user_id, query=query, media_kind=media_kind, cursor=cursor, limit=max(1, min(limit, _MAX_RESULTS))
     )
     return result.model_dump_json()
-
-
-async def outfit_list_tool(user_id: ResourceId, query: str = "", cursor: ResourceId | None = None, **_: Any) -> str:
-    async with SESSION_LOCAL() as db:
-        keywords = [query.strip()] if query.strip() else []
-        items, more = await search_outfit_snapshots(db, user_id, keywords, cursor=cursor, limit=_MAX_RESULTS)
-    return json.dumps(
-        {
-            "outfits": [{"id": str(item.id), "name": item.name, "description": item.description} for item in items],
-            "next_cursor": str(items[-1].id) if more else None,
-        },
-        ensure_ascii=False,
-    )
 
 
 async def visual_inspect_tool(
@@ -128,12 +113,6 @@ async def visual_play_tool(visual_id: ResourceId, user_id: ResourceId, proactive
 def register(registry: ToolsRegistry) -> None:
     cursor = {"type": "string", "pattern": "^[1-9][0-9]*$", "description": "续读时使用上页的 next_cursor。"}
     definitions = [
-        (
-            "outfit_list",
-            outfit_list_tool,
-            {"query": {"type": "string", "description": "按造型名称或描述筛选，留空时浏览衣柜。"}, "cursor": cursor},
-            [],
-        ),
         (
             "visual_search",
             visual_search_tool,
@@ -214,7 +193,6 @@ def register(registry: ToolsRegistry) -> None:
         ),
     ]
     descriptions = {
-        "outfit_list": "查询已就绪的造型（服装、发型、妆容与配饰），返回供 visual_generate 使用的 outfit_id、名称与描述；查询不改变呈现。",
         "visual_search": VISUAL_SEARCH_TOOL_DESCRIPTION,
         "visual_inspect": VISUAL_INSPECT_TOOL_DESCRIPTION,
         "visual_generate": VISUAL_GENERATE_TOOL_DESCRIPTION,

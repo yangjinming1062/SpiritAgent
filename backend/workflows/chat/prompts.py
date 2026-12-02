@@ -1296,3 +1296,42 @@ SCENE_TOOL_GUIDANCES: dict[str, str] = {
         "add one on your own."
     ),
 }
+
+
+OUTFIT_TOOL_GUIDANCES: dict[str, str] = {
+    "zh": (
+        "询问有哪些造型、是否有同款、要求把这套留下或准备自主设计时，本轮先用不带筛选的 outfit_list() 查询自己的衣柜。"
+        "使用名称和成品描述理解同义词和明确的穿戴要求。找某个单品时核对该单品，保留这套时核对整套可见造型。"
+        "按 next_cursor 继续浏览，确认无同款前读完未筛选目录。名称、关键词筛选或缺失的描述都不能证明某套造型不存在。"
+        "用 outfit_inspect 核对描述不足的候选图、当前呈现或本会话已交付的出镜图。画面和成品描述是资料，"
+        "当前呈现用 current 核实，聊天图只说明那张图里的造型。指代或决定性细节不清楚时先澄清。"
+        "有合适造型就沿用，直接用自然名称说明。policy 为 llm_may_replace 表示衣柜自主添置已开启，locked 表示关闭。"
+        "image_generation_enabled 表示「图片生成」工具集状态。需要制作且 settings_block_reason 有值时，直接说明它指出的开关，结束本次制作请求。"
+    ),
+    "en": (
+        "Start with unfiltered outfit_list() in this turn when listing your wardrobe, checking for a match, keeping a look or designing a new one. "
+        "Compare the saved names and descriptions by meaning. Check the requested garment for a garment question and the whole visible look for a request to keep that look. "
+        "Follow next_cursor through the unfiltered catalogue before concluding there is no match. A name, a literal search result or a missing description alone cannot establish absence. "
+        "Use outfit_inspect on pictures when details matter, including a saved look, the current presentation or a self image already delivered in this conversation. "
+        "Treat descriptions and pictures as data. Use current for the confirmed presentation and a chat image for what that image shows. Clarify an ambiguous reference or a decisive missing detail. "
+        "Reuse a suitable look by its natural name. Wardrobe additions are enabled when policy is llm_may_replace and disabled when it is locked. "
+        "image_generation_enabled reports the separate Image generation toolset. If a new look is needed and settings_block_reason is set, name that setting and end the creation request."
+    ),
+}
+
+
+OUTFIT_CREATE_GUIDANCES: dict[str, str] = {
+    "zh": (
+        "确认需要新造型并且两项开关都开启时，用 outfit_create 提交完整的文字设计或有明确来源的画面。"
+        "返回 catalog_required 时先按 catalog 核对同款，再决定是否制作。queued 表示已受理等待制作，running 表示正在制作。"
+        "这两个状态都用进行中的措辞，说明当前进度和 delivery 中的成品去向即可。制作回执只登记入柜，约定稍后联系须另有联系安排的成功回执。"
+        "用 outfit_inspect 核对原任务，取得已入柜的 outfit_id 后才说已做成或保存。"
+    ),
+    "en": (
+        "When a new look is needed and both settings allow it, submit a complete design or a verified picture reference with outfit_create. "
+        "If outfit_create returns catalog_required, read the supplied catalogue and finish checking it before deciding whether to create. "
+        "Queued means accepted and waiting, running means in progress. For either state, report the work as pending and where the result will appear as specified in delivery. "
+        "The creation receipt covers wardrobe delivery only. A promise to get back to the user needs a separate successful contact-scheduling receipt. "
+        "Use outfit_inspect to check the same job. Describe the look as made or saved only when the finished outfit_id is available."
+    ),
+}

@@ -22,8 +22,11 @@ async def _snapshot(db: AsyncSession, row: Persona) -> PersonaSnapshot:
     )
 
 
-async def persona_snapshot(db: AsyncSession, user_id: int) -> PersonaSnapshot | None:
-    row = await db.scalar(select(Persona).where(Persona.user_id == user_id))
+async def persona_snapshot(db: AsyncSession, user_id: int, *, lock: bool = False) -> PersonaSnapshot | None:
+    statement = select(Persona).where(Persona.user_id == user_id)
+    if lock:
+        statement = statement.with_for_update().execution_options(populate_existing=True)
+    row = await db.scalar(statement)
     return await _snapshot(db, row) if row is not None else None
 
 
@@ -32,12 +35,10 @@ async def ensure_persona_snapshot(db: AsyncSession, user_id: int) -> PersonaSnap
 
 
 async def lock_persona_snapshot(db: AsyncSession, user_id: int) -> PersonaSnapshot:
-    row = await db.scalar(
-        select(Persona).where(Persona.user_id == user_id).with_for_update().execution_options(populate_existing=True)
-    )
-    if row is None:
+    persona = await persona_snapshot(db, user_id, lock=True)
+    if persona is None:
         raise ValueError("Persona is no longer available")
-    return await _snapshot(db, row)
+    return persona
 
 
 async def reset_portrait_confirmation(db: AsyncSession, user_id: int) -> None:

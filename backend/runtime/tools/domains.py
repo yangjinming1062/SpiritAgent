@@ -89,6 +89,13 @@ DOMAIN_CATALOG: tuple[ToolDomain, ...] = (
         extra_tools=("scene_list", "scene_get", "scene_create"),
     ),
     ToolDomain(
+        id="outfits",
+        description_zh="衣柜造型、当前着装与新造型制作",
+        description_en="Wardrobe, current outfit and outfit creation",
+        aliases=("outfits", "outfit", "wardrobe", "衣柜", "造型", "着装", "服装", "穿搭"),
+        extra_tools=("outfit_list", "outfit_inspect", "outfit_create"),
+    ),
+    ToolDomain(
         id="actions",
         description_zh="动作与图片、视频成品",
         description_en="Actions and finished pictures or videos",
@@ -100,7 +107,6 @@ DOMAIN_CATALOG: tuple[ToolDomain, ...] = (
             "visual_search",
             "visual_inspect",
             "visual_generate",
-            "outfit_list",
             "visual_play",
         ),
     ),

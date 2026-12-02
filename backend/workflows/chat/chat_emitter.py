@@ -41,6 +41,17 @@ def _tool_receipt(name: str, content: object) -> tuple[ToolReceiptState, str]:
         return state, content
     if payload.get("ok") is False:
         return ToolReceiptState.UNVERIFIED, content
+    if name in ("outfit_create", "outfit_inspect") and "state" in payload:
+        state = payload["state"]
+        if state in ("succeeded", "existing") and payload.get("outfit_id"):
+            return ToolReceiptState.AVAILABLE, content
+        if state in ("queued", "running"):
+            return ToolReceiptState.PENDING, content
+        if state == "unknown":
+            return ToolReceiptState.UNVERIFIED, content
+        if state == "paused":
+            return ToolReceiptState.STATUS_ONLY, content
+        return ToolReceiptState.INCOMPLETE, content
     status = payload.get("status")
     if payload.get("success") is False:
         state = ToolReceiptState.UNVERIFIED if status == "result_unknown" else ToolReceiptState.INCOMPLETE

@@ -15,6 +15,7 @@ _READ_ONLY_TOOLS: frozenset[str] = frozenset(
         "visual_search",
         "visual_inspect",
         "outfit_list",
+        "outfit_inspect",
         "life_inspect",
         "life_recall",
         "diary_recall",

@@ -9,6 +9,8 @@ VISUAL_TOOL_NAMES = frozenset(
         "visual_inspect",
         "visual_generate",
         "outfit_list",
+        "outfit_inspect",
+        "outfit_create",
         "visual_play",
     }
 )

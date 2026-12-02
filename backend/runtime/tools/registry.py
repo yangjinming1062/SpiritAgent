@@ -53,6 +53,7 @@ RESERVED_KEYS = frozenset(
         "llm_config",
         "user_settings",
         "scene_turn",
+        "outfit_turn",
         "media_turn",
         "system_preset_id",
         "scope",

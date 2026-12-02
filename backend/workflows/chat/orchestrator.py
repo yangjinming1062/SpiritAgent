@@ -82,6 +82,7 @@ from workflows.chat.turn_inputs import (
 from workflows.chat.types import LifeContactEvidence, LLMTurnResult, TerminalReplyDelivery, TrackTask
 from workflows.companion_actions import build_action_view
 from workflows.companion_rhythm import open_rhythm_message
+from workflows.outfits_companion import OutfitTurnState
 from workflows.tool_availability import unavailable_action_tool_names
 
 logger = get_logger(__name__)
@@ -502,6 +503,7 @@ async def _prepare_turn(
         headless=headless or call_record_id is not None,
         excluded_tool_names=inputs.excluded_tool_names,
         scene_turn=SceneTurnState(),
+        outfit_turn=OutfitTurnState(),
         proactive_turn=ephemeral,
         user_messages=user_messages,
         goal=req.message.content,
@@ -714,6 +716,8 @@ async def run_chat_turn(
         reply_bubble_sink = reply_delivery.enqueue_partial if reply_delivery is not None else None
         visible_turn = has_viewer and not headless
         while True:
+            # 本批工具结果在下一次模型调用时才成为作决定的依据。
+            dispatch_ctx.outfit_turn.catalog_seen = dispatch_ctx.outfit_turn.catalog_checked
             action_tools_not_ready = await _refresh_turn_material(
                 setup.conv,
                 user_id,
