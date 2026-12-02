@@ -21,9 +21,9 @@ pub(super) struct LaunchRequest {
     app_id: String,
 }
 
-fn valid_namespace(value: &str) -> bool {
+fn valid_namespace_clsid(value: &str) -> bool {
     value
-        .strip_prefix("::{")
+        .strip_prefix('{')
         .and_then(|rest| rest.strip_suffix('}'))
         .is_some_and(|clsid| {
             clsid.split('-').map(str::len).eq([8, 4, 4, 4, 12])
@@ -36,8 +36,8 @@ fn validate_target(target: &str) -> Result<()> {
         return Err("程序目标无效。".into());
     }
     let normalized = normalize_target(target);
-    if let Some(value) = normalized.strip_prefix("shell:::") {
-        if !valid_namespace(value) {
+    if let Some(clsid) = normalized.strip_prefix("shell:::") {
+        if !valid_namespace_clsid(clsid) {
             return Err("Windows 外壳项身份无效。".into());
         }
     } else if let Some(id) = normalized.strip_prefix("shell:appsfolder\\") {
