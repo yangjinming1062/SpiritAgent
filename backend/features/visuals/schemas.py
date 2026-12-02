@@ -616,6 +616,7 @@ class VisualJobProgress(BaseModel):
     aspect_ratio: str = Field(default="16:9", pattern=r"^[1-9]\d*:[1-9]\d*$")
     duration_seconds: int = Field(gt=0)
     regenerate_image: bool = False
+    # 起始图尺寸，转码后的尺寸由候选记录。
     frame_width: int | None = Field(default=None, gt=0)
     frame_height: int | None = Field(default=None, gt=0)
     previous_pose_path: str | None = None

@@ -170,7 +170,7 @@ from .prompts import (
     VISUAL_VIDEO_REVIEW,
     visual_content_prompt,
 )
-from .publication import PublishedVisual, publish_opening_result, publish_visual_result
+from .publication import PublishedVisual, publish_opening_result, publish_visual_result, published_opening_version_id
 from .quality import quality_failure_message, unconfirmed_video_identity
 from .repository import (
     VisualStateError,
@@ -1110,7 +1110,6 @@ async def _process_candidate(user_id: int, job: VisualJob, progress: VisualJobPr
         media = await prepare_actor_asset(source, user_id, directory, preserve_alpha=False)
     else:
         media = await _prepare_desktop_asset(user_id, job, progress, source, directory)
-    progress.frame_width, progress.frame_height = media.width, media.height
     return VisualAsset(
         **media.model_dump(exclude_unset=True),
         input_image_path=progress.pose_path,
@@ -2402,6 +2401,7 @@ async def _prepare_visual_inputs(
             await _save_progress(user_id, job_id, progress, stage="review")
             await _finish_job(user_id, job_id, progress, allow_followup_work=allow_model_steps)
             return True
+        await _check_confirmed_geometry(progress)
         if allow_model_steps and snapshot.kind == "cinematic" and job.result_image_id is None:
             await _describe_frame(user_id, job_id, progress, asset_kind=snapshot.kind)
         progress.image_confirmed = True
@@ -2416,6 +2416,8 @@ async def _prepare_visual_inputs(
                     or saved.generation_id != progress.generation_id
                 ):
                     return True
+                if await published_opening_version_id(db, current_job, progress.pose_path) is not None:
+                    return False
                 opening_asset = _opening_asset(job, progress)
                 opening_progress = progress
                 if isinstance(snapshot.source, CinematicSource) and progress.opening_review is not None:
@@ -2448,8 +2450,6 @@ async def _prepare_video_motion(
 ) -> MediaChainState:
     job_id = job.id
     chain = await _ensure_video_chain(user_id, job_id, clip_kind, progress)
-    if not visual_progress_has_video_work(progress):
-        await _check_confirmed_geometry(progress)
     while not progress.motion_prompt and not visual_progress_has_video_work(progress):
         try:
             if snapshot.source.kind == "scene":
