@@ -54,6 +54,10 @@ class VisualStateError(VisualError):
     pass
 
 
+class VisualCapabilityError(VisualStateError):
+    """当前配置的模型不能完成所选媒体制作。"""
+
+
 def visual_progress(job: VisualJob) -> VisualJobProgress | None:
     if not job.checkpoint:
         return None

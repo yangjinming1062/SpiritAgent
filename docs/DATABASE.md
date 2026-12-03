@@ -120,7 +120,7 @@ flowchart LR
 
 成品/版本成对外键校验版本所属成品，不能仅凭同账户交换引用；循环指针允许分阶段写入，提交时须完整。图片内容去重与请求幂等分别处理，版本按活引用回收，不按年龄直接删除。
 
-`visual_stage_preparations` 保存每个账户的整景制作决定、已读输入修订、复查时间和工作项引用。`visual_stage_preparation_inputs` 随公开输入变更事件在同一事务推进修订；进程内唤醒丢失时，调度按未读修订恢复。工作项受理提交前复核决定与输入修订。`visual_presentations.local_snapshot_json` 冻结客户端实际显示的整景版本或环境图，绑定宿主与呈现代次。呈现代次由持久序列分配，后端重启后不会复用。正式点播的认领和回执仍归播放账本。
+`visual_stage_preparations` 保存每个账户的整景制作决定、已读输入修订、复查时间和工作项引用。`visual_stage_preparation_inputs` 随公开输入变更事件在同一事务推进修订；进程内唤醒丢失时，调度按未读修订恢复。工作项受理提交前复核决定与输入修订。`visual_presentations.outfit_decision_json` 保存情境换装决定，实际采用以开播回执为准。`visual_presentations.local_snapshot_json` 冻结客户端实际显示的整景版本或环境图，绑定宿主与呈现代次。呈现代次由持久序列分配，后端重启后不会复用。正式点播的认领和回执仍归播放账本。
 
 ## 日记
 

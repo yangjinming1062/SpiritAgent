@@ -21,7 +21,10 @@ class VisualAction(ActionInput):
     outfit_id: ResourceId = Field(gt=0, description="outfits 中已有造型的 id")
     scene_id: ResourceId = Field(gt=0, description="scenes 中已有环境的 id")
     action_id: ResourceId = Field(gt=0, description="actions 中已通过评审的动作 id")
-    media_kind: Literal["image", "video"] = Field(default="image", description="本次要制作的成品类型")
+    media_kind: Literal["image", "video"] = Field(
+        default="video",
+        description="从 visual_media_kinds 选择，省略时优先采用其中的视频。明确要照片或作品需要定格时选 image",
+    )
     requirements: str = Field(min_length=1, max_length=4000, description="具体画面与用途，须与所选造型、环境和动作相容")
 
 
@@ -105,7 +108,7 @@ LIFE_CAPABILITIES = {
     ),
     "visual.generate": LifeCapability(
         VisualAction,
-        "优先使用已有合适成品；确有新画面用途时用已就绪的造型、环境和动作制作。一个瞬间用图片，值得观看的连续变化才用视频；检查通过并保存后才可呈现。",
+        "有合适成品时优先复用。需要新画面时用已就绪的造型、环境和动作制作视频。明确要照片或作品需要定格时制作图片。检查通过并保存后才可呈现。",
     ),
     "content.read": LifeCapability(
         ReadingAction, "为当前生活目的读取已有资讯或公开网页，也可搜索一次；读完后再决定是否继续追查。"

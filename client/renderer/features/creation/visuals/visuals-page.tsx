@@ -1,4 +1,5 @@
 import { useStore } from '@nanostores/react'
+import { IconPlayerPlay } from '@tabler/icons-react'
 import type React from 'react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
@@ -56,7 +57,7 @@ import { VisualCreatePanel } from './visual-create-panel'
 import { VisualDetailView } from './visual-detail-view'
 import { VisualJobDetail, VisualJobRow } from './visual-job-row'
 import type { VisualsCopy } from './visual-labels'
-import { visualDisplayTitle, visualJobLabel } from './visual-labels'
+import { formatDuration, visualDisplayTitle, visualJobLabel } from './visual-labels'
 import { PlayBadge } from './visual-play-badge'
 import { $visualsUi, selectVisualsSection, updateStudio, updateVisualsFilters } from './visuals-state'
 
@@ -578,8 +579,7 @@ function SearchSourceField({
 }
 
 /**
- * 库卡片只承载浏览决策：封面 + 标题 + 至多两个状态标记；
- * 媒体类型、资产类型、版本与来源事实都在详情里看。
+ * 封面上标明视频与时长，最多保留两个与当前状态有关的标记。
  */
 function VisualCard({
   item,
@@ -601,6 +601,8 @@ function VisualCard({
 
   const analysisPending = isPendingVisualState(item.analysis_state)
   const title = visualDisplayTitle(item, t)
+  const video = item.media_kind === 'video'
+  const duration = video ? formatDuration(item.duration_ms, t.seconds) : null
   const marks: React.JSX.Element[] = []
 
   if (current) {
@@ -621,7 +623,7 @@ function VisualCard({
 
   return (
     <button
-      aria-label={title}
+      aria-label={video ? [title, t.mediaKindVideo, duration].filter(Boolean).join(' · ') : title}
       className={cn(
         'group flex flex-col gap-2 rounded-2xl border p-2.5 text-left transition',
         'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
@@ -644,6 +646,15 @@ function VisualCard({
             className="h-full w-full object-contain transition duration-200 group-hover:scale-[1.02]"
             src={cover.src}
           />
+        ) : null}
+        {video ? (
+          <span
+            aria-hidden="true"
+            className="absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-md bg-black/75 px-1.5 py-1 text-[11px] text-white"
+          >
+            <IconPlayerPlay size={12} />
+            {duration}
+          </span>
         ) : null}
       </div>
       <div className="flex flex-wrap items-center gap-1">

@@ -23,6 +23,7 @@ from features.media.identity_rendering import render_character_appearance
 from features.memory.contracts import MemoryListItem
 from features.scenes.queries import get_scene_state, scene_environment
 from features.topics.store import ranked_topic_summaries
+from features.visuals.schemas import VisualMediaKind
 from infrastructure.ai.decision import DecisionOption, choose_decision, decision_enabled
 from infrastructure.ai.prompt_engineer import LlmAttemptDiagnostic, LlmJsonValidationError, call_llm_json
 from infrastructure.ai.tasks import AiTaskKey
@@ -38,11 +39,13 @@ from runtime.memory_scope import MemoryScope
 from sqlalchemy import select
 
 from workflows.life_capabilities import (
+    available_visual_media,
     capability_blocks,
     capability_schema,
     fit_life_materials,
     load_life_materials,
-    validate_visual_materials,
+    resolve_visual_action,
+    set_visual_media_options,
 )
 from workflows.life_execution import run_life_execution
 from workflows.nightly.models import NightlyActivityAction, NightlyActivityLog
@@ -169,6 +172,7 @@ class PlanningContext(BaseModel):
     pursuit_evidence: dict[str, Any] = Field(default_factory=dict)
     scene: SceneContext
     materials: dict[str, list[dict[str, str]]]
+    visual_media_kinds: list[VisualMediaKind] = Field(default_factory=list)
     recent_autonomous_actions: list[RecentActionSummary] = Field(default_factory=list)
     available_capabilities: list[NightlyCapability] = Field(default_factory=list)
     blocked_capabilities: list[BlockedCapability] = Field(default_factory=list)
@@ -184,9 +188,11 @@ _NIGHTLY_PHASES = {
 }
 
 
-def _nightly_capability(name: str) -> NightlyCapability:
+def _nightly_capability(name: str, visual_media_kinds: list[VisualMediaKind] | None = None) -> NightlyCapability:
     definition = LIFE_CAPABILITIES[name]
     schema = capability_schema(name, model=OutreachScheduleArgs if name == "outreach.schedule" else None)
+    if name == "visual.generate" and visual_media_kinds:
+        set_visual_media_options(schema, visual_media_kinds)
     schema["properties"]["narrative"] = {
         "type": "string",
         "minLength": 1,
@@ -222,6 +228,7 @@ async def _collect_context(
     blocked = await capability_blocks(user_id, source="nightly", materials=materials)
     async with SESSION_LOCAL() as db:
         scene = await get_scene_state(db, user_id)
+        visual_media = await available_visual_media(db, user_id) if "visual.generate" not in blocked else []
         observation = await load_visual_observation(db, user_id)
         recent_actions = (
             await db.scalars(
@@ -258,6 +265,7 @@ async def _collect_context(
             generation_pending=scene.pending is not None or scene.regenerating is not None,
         ),
         materials=materials,
+        visual_media_kinds=visual_media,
         recent_autonomous_actions=recent_action_summaries,
     )
     for name, capability in _CAPABILITY_BY_NAME.items():
@@ -267,7 +275,9 @@ async def _collect_context(
         if reason:
             context.blocked_capabilities.append(BlockedCapability(name=name, reason=reason))
         else:
-            context.available_capabilities.append(capability)
+            context.available_capabilities.append(
+                _nightly_capability(name, visual_media) if name == "visual.generate" else capability
+            )
     return context
 
 
@@ -289,6 +299,7 @@ def _normalize_plan(parsed: Any, context: PlanningContext) -> NormalizedPlan:
             raise LlmJsonValidationError("unknown_pursuit", fields=("pursuit_id",))
         if capability_name in CREATION_CAPABILITIES and type(action.arguments.get("add_to_user_library")) is not bool:
             raise LlmJsonValidationError("missing_library_choice", fields=("add_to_user_library",))
+        arguments = action.arguments
         if capability_name == "visual.generate":
             visual = VisualAction.model_validate(
                 {
@@ -300,8 +311,8 @@ def _normalize_plan(parsed: Any, context: PlanningContext) -> NormalizedPlan:
                     "capability": capability_name,
                 }
             )
-            validate_visual_materials(visual, context.materials)
-        arguments = action.arguments
+            visual = resolve_visual_action(visual, context.materials, context.visual_media_kinds)
+            arguments = {**arguments, "media_kind": visual.media_kind}
         if capability_name == "outreach.schedule":
             contact = OutreachScheduleArgs.model_validate(arguments)
             due, expiry = contact.bounds(decided_at)
@@ -438,6 +449,8 @@ def _action_input(row: NightlyActivityAction, *, language: str, plan_theme: str,
     arguments = (row.arguments or {}).get("values", {})
     payload = {key: value for key, value in arguments.items() if key not in {"narrative", "add_to_user_library"}}
     payload["capability"] = row.capability
+    if row.capability == "visual.generate":
+        payload.setdefault("media_kind", "image")
     if row.capability == "outreach.schedule":
         payload["prompt"] = OUTREACH_CONTEXT_TEMPLATES[resolve_language(language)].format(
             prompt=arguments["prompt"],

@@ -5,6 +5,7 @@ from typing import Any
 
 from features.visuals.queries import list_jobs, list_visuals, visual_detail, visual_job_detail
 from features.visuals.repository import VisualNotFoundError
+from features.visuals.schemas import VisualMediaKind
 from infrastructure.api_ids import ResourceId
 from runtime.tools.registry import ToolsRegistry
 from workflows.visuals_companion import generate_visual_reference, play_visual_reference
@@ -21,7 +22,8 @@ VISUAL_INSPECT_TOOL_DESCRIPTION = (
 )
 VISUAL_GENERATE_TOOL_DESCRIPTION = (
     "提交一次制作：指定一套造型、一个环境和一段动作，由你决定具体组合并生成图片或视频。"
-    "需要可见运动过程时才选 video，单张画面足够时选 image；制作视频时先产出合格的起始图（独立入库）再生成视频。"
+    "通常省略 media_kind，优先制作有自然动作的视频，条件仅支持图片时制作照片。"
+    "需要连续动作时指定 video，明确要照片或作品需要定格时指定 image。"
     "没有已生成的图片或视频也能开始第一次制作；制作为付费操作，受理后异步执行，用 visual_inspect 查看状态。"
 )
 VISUAL_PLAY_TOOL_DESCRIPTION = (
@@ -72,7 +74,7 @@ async def visual_generate_tool(
     tool_call_id: str,
     parent_session_id: str,
     narrative: str,
-    media_kind: str = "image",
+    media_kind: VisualMediaKind | None = None,
     requirements: str = "",
     feedback: str = "",
     video_feedback: str = "",
@@ -84,7 +86,7 @@ async def visual_generate_tool(
         outfit_id=outfit_id,
         scene_id=scene_id,
         action_id=action_id,
-        media_kind="video" if media_kind == "video" else "image",
+        media_kind=media_kind,
         requirements=requirements,
         feedback=feedback,
         video_feedback=video_feedback,
@@ -166,8 +168,7 @@ def register(registry: ToolsRegistry) -> None:
                 "media_kind": {
                     "type": "string",
                     "enum": ["image", "video"],
-                    "default": "image",
-                    "description": "制作图片或视频；需要可见运动过程时才选 video，视频会先产出合格起始图。",
+                    "description": "省略时按可用能力优先制作视频。指定 video 或 image 时只受理所选类型。",
                 },
                 "requirements": {
                     "type": "string",

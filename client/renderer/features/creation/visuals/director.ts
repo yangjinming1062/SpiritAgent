@@ -20,7 +20,14 @@ import {
   syncPerformance
 } from './performance-scheduler'
 import { contextAllowed, leastRecentlyUsed } from './selection'
-import { ambientCandidates, type AmbientChoice, mediaKey, sceneForStage, type WakePerformance } from './stage-plan'
+import {
+  ambientCandidates,
+  type AmbientChoice,
+  desktopStandbyWallpaper,
+  mediaKey,
+  sceneForStage,
+  type WakePerformance
+} from './stage-plan'
 import type { VisualsPresentation, VisualTargetSurface } from './types'
 
 type CatalogEntry = VisualsPresentation['ambient_catalog'][number]
@@ -67,6 +74,10 @@ export function recordDisplayedCompleteVideo(video: DisplayedCompleteVideo | nul
 
   if (entry && displayedCompleteVideo) {
     rememberLoop(entry, displayedCompleteVideo.startedAt)
+
+    if (!$ambientLoopChoice.get()) {
+      selectAmbient(entry)
+    }
   }
 
   scheduleAmbient()
@@ -240,9 +251,12 @@ function reactionAllowed(entry: CatalogEntry): boolean {
   const plan = presentation.stage_plan
   const sceneHash = displayedCompleteVideo?.sceneHash
 
+  const wallpaper = surface === 'desktop' ? desktopStandbyWallpaper(presentation, $failedStageMedia.get()) : null
+  const wallpaperScene = wallpaper?.composition.scene_material
+
   return Boolean(
     sceneHash &&
-    sceneHash === plan?.scene?.content_hash &&
+    (sceneHash === plan?.scene?.content_hash || sceneHash === wallpaperScene?.content_hash) &&
     entry.scene_content_hash === sceneHash &&
     (entry.day_phase === null || entry.day_phase === plan?.day_phase)
   )

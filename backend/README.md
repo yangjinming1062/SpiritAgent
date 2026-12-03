@@ -55,7 +55,7 @@ ORM 留在数据所有者内部。跨域读取返回 DTO/冻结快照，写入�
 
 [system_settings.py](features/configuration/system_settings.py) 串行合并并校验整批运营参数，数据库提交成功后才更新运行时及相关资源；启动水合覆盖文件中的动态值，非法持久值中止启动，启动专用键不能在管理页修改。用户点键配置统一经 [settings/values.py](features/configuration/settings/values.py) 读写。
 
-启动执行 `alembic upgrade head`，空库从修订 [`001`](alembic/versions/001_initial.py) 初始化，已有 `001` 数据库通过 [`002`](alembic/versions/002_chat_quotes.py) 增量升级并校准可见气泡计数。从早于 `001` 的旧结构切换到空库基线时，先停止原 Backend，再配置空 PostgreSQL 数据库和独立的数据目录，然后构建并启动 Backend。默认 Compose 的数据目录对应宿主机 `backend/data`。启动后检查 `/health`，在 Backend 容器内执行 `uv run alembic current`，确认当前修订为 `002 (head)`。新建空库后设置模型等运营参数并创建账户。
+启动执行 `alembic upgrade head`，空库从修订 [`001`](alembic/versions/001_initial.py) 初始化，已有数据库沿 [`002`](alembic/versions/002_chat_quotes.py) 和 [`003`](alembic/versions/003_stage_video_first.py) 增量升级，保留原影像 ID 与版本。从早于 `001` 的旧结构切换到空库基线时，先停止原 Backend，再配置空 PostgreSQL 数据库和独立的数据目录，然后构建并启动 Backend。默认 Compose 的数据目录对应宿主机 `backend/data`。启动后检查 `/health`，在 Backend 容器内执行 `uv run alembic current`，确认当前修订为 `003 (head)`。新建空库后设置模型等运营参数并创建账户。
 
 换用空库且继续使用同一访问地址时，重新激活桌面端前，从系统托盘的「切换账户 → 移除账户」清除原账户的本机数据。手机端关闭旧页面并清除该地址的站点数据，再重新扫码配对。空库会重新分配账户及会话 ID，原设备缓存中的标识可能与新记录重合。
 

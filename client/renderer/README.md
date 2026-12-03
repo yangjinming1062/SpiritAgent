@@ -162,7 +162,7 @@ speech 持唯一合成与播放队列，自动和点播共用。[conversation-sp
 
 浮动精灵优先播放透明主体视频，命中读取当前帧 alpha，头部与脚底锚点按画幅适配。主窗口生活区经 [life-presentation.ts](app/workflows/life-presentation.ts) 交付独立整帧目标。图片加载或视频首帧显示后，当前可见宿主确认呈现。切换前保留仍可用的旧画面，失败时恢复有效的静态备用素材。
 
-[stage-plan.ts](features/creation/visuals/stage-plan.ts) 按宿主读取对应候选。桌面与生活区消费服务端给出的整景顺序，视频不可用时选择可显示的静图、海报或环境素材，桌面可回到默认壁纸。完整起身需要已显示的对应安睡视频。
+[stage-plan.ts](features/creation/visuals/stage-plan.ts) 按宿主读取对应候选。桌面与生活区先从合格整景循环中选片，缺片时使用仍适用的静图或环境素材。待机静态壁纸使用服务端给出的同场景候选。完整起身需要已显示的对应安睡视频。
 
 [director.ts](features/creation/visuals/director.ts) 在各宿主的合格循环内从实际开播计时。整景优先采用服务端首选，轮换时按最近使用情况从同一情境的候选中选择。只有当前可见、已显示对应休息画面的宿主消费起身过渡，并在结束后按最新舞台计划恢复。时钟到期或收到实时通知时重新读取权威计划。
 

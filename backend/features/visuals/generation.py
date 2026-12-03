@@ -52,6 +52,7 @@ from runtime.paid_work import GenerationWorkPaused, require_new_generation_call
 from runtime.presentation import visual_surface_accepts
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 
 from features.appearance.identity import visual_identity_is_current
@@ -84,7 +85,12 @@ from features.media.identity_review import (
     review_face_sequence,
     review_video_transition,
 )
-from features.media.image_generation import ImageGenerationError, ImageResultDownloadError, ImageReviewUnavailableError
+from features.media.image_generation import (
+    ImageGenerationError,
+    ImageResultDownloadError,
+    ImageReviewUnavailableError,
+    resolve_image_gen_chain,
+)
 from features.media.prompts import PORTRAIT_IDENTITY_REVIEW, VIDEO_FACE_DETAIL_REVIEW, portrait_source_roles
 from features.media.review_contracts import (
     ReviewDecision,
@@ -173,6 +179,7 @@ from .prompts import (
 from .publication import PublishedVisual, publish_opening_result, publish_visual_result, published_opening_version_id
 from .quality import quality_failure_message, unconfirmed_video_identity
 from .repository import (
+    VisualCapabilityError,
     VisualStateError,
     dispatch_play_command,
     notify_visuals_updated,
@@ -391,9 +398,10 @@ def _freeze_video_chain(
     return chain
 
 
-async def restart_video_generation(user_id: int, clip_kind: str, progress: VisualJobProgress) -> None:
+async def restart_video_generation(db: AsyncSession, user_id: int, clip_kind: str, progress: VisualJobProgress) -> None:
     """显式重做已终止的视频，保留起始图和制作目标，重新选择一轮供应商。"""
     seconds, providers = await resolve_visual_video_plan(
+        db,
         user_id,
         clip_kind=clip_kind,
         duration_seconds=progress.duration_seconds,
@@ -654,7 +662,17 @@ async def _prepare_geometry(progress: VisualJobProgress, data: bytes) -> tuple[b
     return normalized, width, height
 
 
+async def cinematic_image_block_reason(db: AsyncSession, user_id: int) -> str | None:
+    if not await resolve_vision_chain(db, user_id, task=AiTaskKey.visuals):
+        return "请先配置视觉模型"
+    images = await resolve_image_gen_chain(
+        db, user_id, task=AiTaskKey.visuals, has_reference=True, multiple_references=True, environment_reference=True
+    )
+    return None if images.providers else images.error or "请先配置支持整景参考图的图片制作模型"
+
+
 async def resolve_visual_video_plan(
+    db: AsyncSession,
     user_id: int,
     *,
     clip_kind: str,
@@ -664,10 +682,11 @@ async def resolve_visual_video_plan(
     target_height: int,
 ) -> tuple[int, list[FrozenMediaProvider]]:
     needs_last_frame = clip_kind == "loop"
-    async with SESSION_LOCAL() as db:
-        chain = await resolve_provider_chain(db, user_id, "video_gen", task=AiTaskKey.visuals)
-        if not await resolve_vision_chain(db, user_id, task=AiTaskKey.visuals):
-            raise VisualStateError("请先配置视觉模型")
+    chain = await resolve_provider_chain(db, user_id, "video_gen", task=AiTaskKey.visuals)
+    if not chain:
+        raise VisualCapabilityError("请先配置视频制作模型")
+    if not await resolve_vision_chain(db, user_id, task=AiTaskKey.visuals):
+        raise VisualCapabilityError("请先配置视觉模型")
 
     plans: list[VisualVideoPlan] = []
     for config in chain:
@@ -700,7 +719,7 @@ async def resolve_visual_video_plan(
     result = freeze_visual_video_plans(plans)
     if result is not None:
         return result
-    raise VisualStateError(
+    raise VisualCapabilityError(
         f"当前视频模型均不支持 {aspect_ratio} 画幅及所需时长、首帧条件；请选择支持该画幅的模型，循环动作还需支持首尾帧"
     )
 
@@ -745,6 +764,25 @@ async def _prepare_pose(
         await _prepare_geometry(progress, frame)
         await _save_progress(user_id, job.id, progress, stage="image")
         return
+
+    if opening := progress.preferred_opening:
+        try:
+            data, _ = await asyncio.to_thread(read_visual_reference_bytes, opening.path, opening.content_hash)
+            normalized, width, height = await asyncio.to_thread(prepare_rgb_frame, data, _delivery_aspect(progress))
+        except (VisualStateError, FrameAspectError):
+            progress.preferred_opening = None
+        else:
+            progress.aspect_ratio = _delivery_aspect(progress)
+            progress.frame_width, progress.frame_height = width, height
+            progress.pose_path = (
+                opening.path
+                if normalized == data
+                else await save_companion_asset_async(
+                    normalized, user_id=user_id, label="visual_pose", ext="png", directory=directory
+                )
+            )
+            await _save_progress(user_id, job.id, progress, stage="image")
+            return
 
     async def before_submit() -> None:
         await require_visual_generation_submission(user_id, job.id, progress.generation_id)
@@ -981,7 +1019,7 @@ async def _prepare_opening(
     directory: str,
 ) -> None:
     async def before_submit() -> None:
-        await _require_active_job(user_id, job.id, progress.generation_id)
+        await require_visual_generation_submission(user_id, job.id, progress.generation_id)
 
     if progress.creation_plan is None:
         await _save_progress(user_id, job.id, progress, stage="prepare")
@@ -1004,6 +1042,7 @@ async def _prepare_opening(
     await _save_opening_progress(user_id, job, progress, stage="checking")
     review = opening.report
     if review.verdict == "pass":
+        progress.preferred_opening = None
         return
     if review.status == "blocked":
         raise VisualCreationError("图片检查未通过服务审核，请调整制作要求或参考形象后重试", "review_blocked")
@@ -1015,6 +1054,13 @@ async def _prepare_opening(
             "画面检查暂未完成，可以稍后继续" if review.status == "unavailable" else "画面检查未完成，可以重新准备画面",
             "review_pending",
         )
+    if progress.preferred_opening is not None:
+        progress.preferred_opening = None
+        progress.pose_path = ""
+        progress.opening_review = None
+        await _save_progress(user_id, job.id, progress, stage="prepare")
+        await _prepare_opening(user_id, job, snapshot, progress, directory)
+        return
     if snapshot.opening_frame is not None:
         raise VisualCreationError(
             quality_failure_message(review) or "安睡首帧无法与起身动作接续", "activity_unsupported"
@@ -1286,6 +1332,7 @@ async def _evaluate_candidate(user_id: int, job: VisualJob, progress: VisualJobP
                 "customization_priority": progress.customization_priority,
                 "action_conditions": {"use_when": source.action.use_when, "avoid_when": source.action.avoid_when},
                 "paired_opening": source.opening_frame is not None,
+                "requires_visible_motion": progress.source == "stage_preparation",
             }
             original_evidence = progress.video_evidence
             if progress.video_evidence is None:
@@ -1640,6 +1687,8 @@ async def _finish_job(
                 and visual_surface_accepts(presence.surface, published.asset_kind)
             ):
                 await dispatch_play_command(db, user_id, published, source="restore")
+        if published.asset_kind == "cinematic" and published.media_kind == "video":
+            emit_ws_event(db, user_id=user_id, event_type="companion.visual.preparation_requested", payload={})
         await notify_visuals_updated(db, user_id)
         await db.commit()
     if published is not None and allow_followup_work and not published.title.strip():
@@ -1932,20 +1981,28 @@ async def _evaluate_scene_candidate(user_id: int, job: VisualJob, progress: Visu
     await _save_progress(user_id, job.id, progress, stage="review")
 
 
+async def initialize_visual_video_chain(
+    db: AsyncSession, user_id: int, clip_kind: str, progress: VisualJobProgress
+) -> MediaChainState:
+    seconds, providers = await resolve_visual_video_plan(
+        db,
+        user_id,
+        clip_kind=clip_kind,
+        duration_seconds=progress.duration_seconds,
+        aspect_ratio=progress.aspect_ratio,
+        target_width=progress.target_width,
+        target_height=progress.target_height,
+    )
+    return _freeze_video_chain(progress, seconds, providers)
+
+
 async def _ensure_video_chain(
     user_id: int, job_id: int, clip_kind: str, progress: VisualJobProgress
 ) -> MediaChainState:
     chain = MediaChainState.model_validate_json(progress.video_chain_json or "{}")
     if not chain.providers:
-        seconds, providers = await resolve_visual_video_plan(
-            user_id,
-            clip_kind=clip_kind,
-            duration_seconds=progress.duration_seconds,
-            aspect_ratio=progress.aspect_ratio,
-            target_width=progress.target_width,
-            target_height=progress.target_height,
-        )
-        chain = _freeze_video_chain(progress, seconds, providers)
+        async with SESSION_LOCAL() as db:
+            chain = await initialize_visual_video_chain(db, user_id, clip_kind, progress)
         await _save_progress(user_id, job_id, progress, stage="video")
     return chain
 
@@ -2387,8 +2444,9 @@ async def _prepare_visual_inputs(
         await _finish_job(user_id, job_id, progress, allow_followup_work=allow_model_steps)
         return True
     if not visual_progress_has_video_work(progress):
-        if snapshot.source.kind == "actor" and job.target_kind == "video":
-            await asyncio.to_thread(require_matting_model)
+        if job.target_kind == "video":
+            if snapshot.source.kind == "actor":
+                await asyncio.to_thread(require_matting_model)
             await _ensure_video_chain(user_id, job_id, clip_kind, progress)
         if snapshot.source.kind == "scene":
             await _prepare_scene_opening(user_id, job, snapshot.source, progress, directory)
@@ -2462,14 +2520,16 @@ async def _prepare_video_motion(
                 if progress.motion_replan_count or minimum is None or not progress.duration_seconds < minimum <= 15:
                     raise VisualCreationError(str(exc), "activity_unsupported") from exc
                 try:
-                    seconds, providers = await resolve_visual_video_plan(
-                        user_id,
-                        clip_kind=clip_kind,
-                        duration_seconds=minimum,
-                        aspect_ratio=progress.aspect_ratio,
-                        target_width=progress.target_width,
-                        target_height=progress.target_height,
-                    )
+                    async with SESSION_LOCAL() as db:
+                        seconds, providers = await resolve_visual_video_plan(
+                            db,
+                            user_id,
+                            clip_kind=clip_kind,
+                            duration_seconds=minimum,
+                            aspect_ratio=progress.aspect_ratio,
+                            target_width=progress.target_width,
+                            target_height=progress.target_height,
+                        )
                 except VisualStateError as planning_error:
                     raise VisualCreationError(str(planning_error), "activity_unsupported") from planning_error
                 progress.motion_replan_count = 1

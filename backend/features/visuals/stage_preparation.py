@@ -16,7 +16,17 @@ from sqlalchemy.orm import Mapped, mapped_column
 from .eligibility import automatic_media_blocks, existing_asset
 from .geometry import visual_aspect_matches
 from .models import VisualItem, VisualJob, VisualPresentation, VisualVersion
-from .schemas import ActorOpeningFrame, CinematicSource, VisualMediaKind, VisualSnapshot
+from .repository import stage_composition
+from .schemas import (
+    ActorOpeningFrame,
+    CinematicSource,
+    SceneMediaRef,
+    StagePresentation,
+    VisualFrameRef,
+    VisualMediaKind,
+    VisualSnapshot,
+)
+from .stage_selection import cinematic_loop_allowed
 
 
 class VisualStagePreparation(ModelBase):
@@ -58,6 +68,7 @@ class PreparationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     key: str = Field(min_length=1, max_length=32, pattern=r"^[a-z0-9_-]+$")
+    outfit_id: ResourceId | None = None
     scene_id: ResourceId
     action_id: ResourceId
     media_kind: VisualMediaKind
@@ -71,7 +82,7 @@ class PreparationChoice(BaseModel):
 
     reason: str = Field(min_length=1, max_length=600)
     reuse_visual_ids: list[ResourceId] = Field(default_factory=list)
-    items: list[PreparationRequest] = Field(default_factory=list)
+    items: list[PreparationRequest] = Field(default_factory=list, max_length=4)
     review_at: AwareDatetime | None = None
 
     @model_validator(mode="after")
@@ -82,8 +93,15 @@ class PreparationChoice(BaseModel):
                 raise ValueError("Preparation item keys must be unique")
             if isinstance(item.opening, PlannedOpening):
                 source = earlier.get(item.opening.item)
-                if source is None or source.scene_id != item.scene_id or source.media_kind != "video":
-                    raise ValueError("A planned opening must refer to an earlier video in the same environment")
+                if (
+                    source is None
+                    or source.scene_id != item.scene_id
+                    or source.outfit_id != item.outfit_id
+                    or source.media_kind != "video"
+                ):
+                    raise ValueError(
+                        "A planned opening must refer to an earlier video with the same setting and outfit"
+                    )
             if item.opening is not None and item.media_kind != "video":
                 raise ValueError("A continuation uses video")
             earlier[item.key] = item
@@ -96,6 +114,13 @@ class PreparationItem(BaseModel):
     job_id: ResourceId | None = None
     skipped: bool = False
     reused_opening: InventoryOpening | None = None
+    request_id: str | None = None
+
+    @model_validator(mode="after")
+    def restore_outfit(self) -> "PreparationItem":
+        if self.request.outfit_id is None and isinstance(self.snapshot.source, CinematicSource):
+            self.request.outfit_id = self.snapshot.source.outfit.material_id
+        return self
 
 
 class PreparationDecision(BaseModel):
@@ -104,6 +129,8 @@ class PreparationDecision(BaseModel):
     reuse_visual_ids: list[ResourceId] = Field(default_factory=list)
     items: list[PreparationItem] = Field(default_factory=list)
     review_at: AwareDatetime | None = None
+    planned: bool = True
+    coverage: PreparationItem | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,6 +228,47 @@ async def active_preparation_job(db: AsyncSession, user_id: int) -> bool:
     ) is not None
 
 
+async def preparation_base_scene(db: AsyncSession, user_id: int) -> SceneMediaRef | None:
+    state = await db.get(VisualPresentation, user_id)
+    if state is None:
+        return None
+    raw = state.pending_static_json or state.current_static_json
+    static = StagePresentation.model_validate(raw) if raw else None
+    composition = stage_composition(state)
+    return (static.scene if static else None) or (composition.scene_material if composition else None)
+
+
+async def pending_idle_work(
+    db: AsyncSession,
+    user_id: int,
+    *,
+    outfit_paths: Collection[str],
+    identity_id: int,
+    identity_revision: int,
+    action_id: int,
+    target: tuple[int, int],
+) -> set[tuple[str, str]]:
+    source = VisualJob.snapshot_json["source"]
+    outfit = source["outfit"]["path"].astext
+    scene = source["scene"]["path"].astext
+    rows = await db.execute(
+        select(outfit, scene)
+        .where(
+            VisualJob.user_id == user_id,
+            VisualJob.asset_kind == "cinematic",
+            VisualJob.target_kind == "video",
+            VisualJob.action_id == action_id,
+            VisualJob.state.in_(("queued", "running", "paused", "unknown")),
+            VisualJob.snapshot_json.contains({"target_width": target[0], "target_height": target[1]}),
+            outfit.in_(outfit_paths),
+            source["identity"]["avatar_id"].astext == str(identity_id),
+            source["identity"]["revision"].astext == str(identity_revision),
+        )
+        .distinct()
+    )
+    return {(outfit_path, scene_path) for outfit_path, scene_path in rows}
+
+
 async def preparation_result_version(db: AsyncSession, user_id: int, job_id: int) -> int | None:
     return await db.scalar(
         select(VisualVersion.number)
@@ -211,12 +279,48 @@ async def preparation_result_version(db: AsyncSession, user_id: int, job_id: int
 
 
 @dataclass(frozen=True, slots=True)
+class PreparationJob:
+    id: int
+    state: str
+    result_visual_id: int | None
+    requirements: str | None
+
+
+async def preparation_job(db: AsyncSession, user_id: int, job_id: int) -> PreparationJob | None:
+    """归档后仍可核对受理状态及成品，制作要求随冻结快照回收。"""
+    row = (
+        await db.execute(
+            select(
+                VisualJob.id,
+                VisualJob.state,
+                VisualJob.result_visual_id,
+                VisualJob.snapshot_json["source"]["requirements"].astext,
+            ).where(VisualJob.user_id == user_id, VisualJob.id == job_id)
+        )
+    ).one_or_none()
+    return PreparationJob(*row) if row is not None else None
+
+
+@dataclass(frozen=True, slots=True)
 class PreparationStock:
     visual_id: int
     version: int
     kind: VisualMediaKind
     description: str
     source: CinematicSource
+    file: VisualFrameRef
+
+    def is_idle_loop(self) -> bool:
+        actual = self.source.media_semantics
+        action = self.source.action
+        return bool(
+            self.kind == "video"
+            and action.clip_kind == "loop"
+            and actual is not None
+            and actual.activity_type == "idle"
+            and "sleeping" not in actual.semantic_tags
+            and cinematic_loop_allowed(actual, action.performance_role, action.allowed_triggers, set())
+        )
 
     def first_frame(self) -> ActorOpeningFrame | None:
         frame = self.source.delivery_first_frame
@@ -236,7 +340,7 @@ async def preparation_stock(
     db: AsyncSession,
     user_id: int,
     *,
-    outfit_path: str,
+    outfit_paths: Collection[str],
     identity_id: int,
     identity_revision: int,
     target: tuple[int, int],
@@ -249,7 +353,7 @@ async def preparation_stock(
         VisualItem.asset_kind == "cinematic",
         VisualItem.status == "ready",
         source["kind"].astext == "cinematic",
-        source["outfit"]["path"].astext == outfit_path,
+        source["outfit"]["path"].astext.in_(outfit_paths),
         source["identity"]["avatar_id"].astext == str(identity_id),
         source["identity"]["revision"].astext == str(identity_revision),
     ]
@@ -267,44 +371,61 @@ async def preparation_stock(
         execution_options={"yield_per": 32},
     )
     stock: list[PreparationStock] = []
-    seen: set[str] = set()
-    async for identifier, media_kind, version in rows:
-        if media_kind not in {"image", "video"} or version.content_hash in seen:
-            continue
-        if not visual_aspect_matches(version.width, version.height, *target):
-            continue
-        snapshot = VisualSnapshot.model_validate(version.snapshot_json)
-        frozen = snapshot.source
-        if not isinstance(frozen, CinematicSource):
-            continue
-        clip = frozen.action.clip_kind if media_kind == "video" else "loop"
-        if automatic_media_blocks(
-            media_kind=media_kind,
-            asset_kind="cinematic",
-            media_path=version.media_path,
-            auto_selectable=frozen.media_semantics and frozen.media_semantics.auto_selectable,
-            clip_kind=clip,
-            body=None,
-            presentation_approved=frozen.presentation_approved,
-            review_result=snapshot.review_result,
-            reference_source=version.snapshot_json["source"],
-            media_content_hash=version.content_hash,
-            scene_reference=frozen.scene.scene_id is not None,
-            action_clip_kind=frozen.action.clip_kind,
-        ):
-            continue
-        seen.add(version.content_hash)
-        stock.append(PreparationStock(identifier, version.number, media_kind, version.description, frozen))
-    await rows.close()
+    seen: set[tuple[str, str, str]] = set()
+    try:
+        async for identifier, media_kind, version in rows:
+            if media_kind not in {"image", "video"} or not visual_aspect_matches(
+                version.width, version.height, *target
+            ):
+                continue
+            snapshot = VisualSnapshot.model_validate(version.snapshot_json)
+            frozen = snapshot.source
+            if not isinstance(frozen, CinematicSource):
+                continue
+            key = (version.content_hash, frozen.outfit.content_hash, frozen.scene.content_hash)
+            if key in seen:
+                continue
+            clip = frozen.action.clip_kind if media_kind == "video" else "loop"
+            if automatic_media_blocks(
+                media_kind=media_kind,
+                asset_kind="cinematic",
+                media_path=version.media_path,
+                auto_selectable=frozen.media_semantics and frozen.media_semantics.auto_selectable,
+                clip_kind=clip,
+                body=None,
+                presentation_approved=frozen.presentation_approved,
+                review_result=snapshot.review_result,
+                reference_source=version.snapshot_json["source"],
+                media_content_hash=version.content_hash,
+                scene_reference=frozen.scene.scene_id is not None,
+                action_clip_kind=frozen.action.clip_kind,
+            ):
+                continue
+            seen.add(key)
+            stock.append(
+                PreparationStock(
+                    identifier,
+                    version.number,
+                    media_kind,
+                    version.description,
+                    frozen,
+                    VisualFrameRef(path=version.media_path, content_hash=version.content_hash),
+                )
+            )
+    finally:
+        await rows.close()
     return stock
 
 
-async def recent_preparation_work(db: AsyncSession, user_id: int, *, outfit_id: int) -> list[dict[str, Any]]:
+async def recent_preparation_work(
+    db: AsyncSession, user_id: int, *, outfit_ids: Collection[int]
+) -> list[dict[str, Any]]:
     source = VisualJob.snapshot_json["source"]
     rows = await db.execute(
         select(
             VisualJob.target_kind,
             VisualJob.state,
+            VisualJob.outfit_id,
             VisualJob.scene_id,
             VisualJob.action_id,
             source["requirements"].astext.label("requirements"),
@@ -312,7 +433,7 @@ async def recent_preparation_work(db: AsyncSession, user_id: int, *, outfit_id: 
         .where(
             VisualJob.user_id == user_id,
             VisualJob.asset_kind == "cinematic",
-            VisualJob.outfit_id == outfit_id,
+            VisualJob.outfit_id.in_(outfit_ids),
             VisualJob.state != "succeeded",
         )
         .order_by(VisualJob.state.in_(("queued", "running", "paused", "unknown")).desc(), VisualJob.id.desc())
@@ -322,6 +443,7 @@ async def recent_preparation_work(db: AsyncSession, user_id: int, *, outfit_id: 
         {
             "media_kind": row.target_kind,
             "state": row.state,
+            "outfit_id": str(row.outfit_id) if row.outfit_id is not None else None,
             "scene_id": str(row.scene_id) if row.scene_id is not None else None,
             "action_id": str(row.action_id) if row.action_id is not None else None,
             "requirements": (row.requirements or "")[:350],

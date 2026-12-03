@@ -1,7 +1,7 @@
 import type React from 'react'
 import { useEffect, useState } from 'react'
 
-import { MediaPreview } from '@/features/media'
+import { InlineMedia, MediaPreview } from '@/features/media'
 import { useResolvedMediaSrc } from '@/features/media'
 import { VideoSurface } from '@/features/media'
 import { ArrowLeft, ZoomIn } from '@/shared/lib/icons'
@@ -149,6 +149,8 @@ function VisualDetailContent({
     source.presentation_approved &&
     detail.clip_kind !== 'once'
 
+  const wallpaperHint = detail.media_kind === 'image' ? t.defaultWallpaperImageHint : t.defaultWallpaperHint
+
   const canCompare = Boolean(detail.original_url && detail.original_url !== detail.media_url)
   const originalSource = showOriginal && detail.original_url ? source : null
   const mediaUrl = showOriginal && detail.original_url ? detail.original_url : detail.media_url
@@ -270,6 +272,12 @@ function VisualDetailContent({
 
       <p className="text-[11px] leading-relaxed text-muted">{meta}</p>
 
+      {detail.input_image_url ? (
+        <Disclosure title={t.openingImage} variant="panel">
+          <InlineMedia alt={t.openingImage} audioUrl={null} mediaType="image" url={detail.input_image_url} />
+        </Disclosure>
+      ) : null}
+
       {detail.description ? (
         <ExpandableText
           action="button"
@@ -287,7 +295,7 @@ function VisualDetailContent({
             <div className="min-w-0">
               <p className="text-xs font-medium text-strong">{t.defaultWallpaperTitle}</p>
               <p className="mt-1 text-[11px] leading-relaxed text-muted">
-                {canSetDefaultWallpaper ? t.defaultWallpaperHint : t.defaultWallpaperUnavailable}
+                {canSetDefaultWallpaper ? wallpaperHint : t.defaultWallpaperUnavailable}
               </p>
             </div>
             <button

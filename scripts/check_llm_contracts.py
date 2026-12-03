@@ -115,7 +115,7 @@ def inspect_file(path: Path, backend: Path) -> tuple[int, list[str]]:
                 elif (
                     path == backend / "workflows/life_decisions.py"
                     and ast.unparse(expression.func) == "_decision_schema"
-                    and len(expression.args) in (4, 5)
+                    and len(expression.args) == 6
                     and not expression.keywords
                 ):
                     from features.life.actions import LIFE_CAPABILITIES
@@ -123,11 +123,14 @@ def inspect_file(path: Path, backend: Path) -> tuple[int, list[str]]:
                     builder = resolve(expression.func, module)
                     names = (*LIFE_CAPABILITIES, "recall", "complete_pursuit")
                     schemas = (
-                        builder(capabilities, evidence_ids, active, paused, selection)
+                        builder(capabilities, evidence_ids, active, paused, selection, media_kinds)
                         for mask in product((False, True), repeat=len(names))
                         for evidence_ids in ([], ["1"])
                         for active, paused in product((False, True), repeat=2)
                         for capabilities in (dict(zip(names, mask, strict=True)),)
+                        for media_kinds in (
+                            (["image"], ["video", "image"]) if capabilities["visual.generate"] else ([],)
+                        )
                         for baseline in (builder(capabilities, evidence_ids, active, paused),)
                         for selection in (None, *baseline["properties"]["choice"]["enum"])
                     )

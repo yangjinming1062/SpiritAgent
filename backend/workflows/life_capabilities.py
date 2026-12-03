@@ -19,8 +19,10 @@ from features.life.schemas import LifeStepView
 from features.media.image_generation import resolve_image_gen_chain
 from features.scenes.queries import count_ready_scenes, scene_planning_materials
 from features.topics.store import ranked_topic_summaries
+from features.visuals.generation import cinematic_image_block_reason
 from features.visuals.material_selection import preferred_materials
 from features.visuals.queries import creation_preferences
+from features.visuals.schemas import VisualMediaKind
 from infrastructure.ai.llm_client import resolve_provider_chain
 from infrastructure.ai.models import ModelModality
 from infrastructure.ai.tasks import AiTaskKey
@@ -34,6 +36,7 @@ from infrastructure.web.extract_provider import resolve_extract_provider, resolv
 from pydantic import BaseModel
 from runtime.memory_scope import MemoryScope
 from runtime.tools.toolsets import disabled_backend_tool_names
+from sqlalchemy.ext.asyncio import AsyncSession
 
 
 @dataclass(frozen=True)
@@ -79,7 +82,13 @@ async def fit_life_materials(
     return selected
 
 
-def validate_visual_materials(action: VisualAction, catalog: dict[str, Any]) -> None:
+def resolve_visual_action(
+    action: VisualAction, catalog: dict[str, Any], media_kinds: list[VisualMediaKind]
+) -> VisualAction:
+    if "media_kind" not in action.model_fields_set and media_kinds:
+        action = action.model_copy(update={"media_kind": media_kinds[0]})
+    if action.media_kind not in media_kinds:
+        raise ValueError("Select an available visual media kind")
     for group, identifier in (
         ("outfits", action.outfit_id),
         ("scenes", action.scene_id),
@@ -87,6 +96,11 @@ def validate_visual_materials(action: VisualAction, catalog: dict[str, Any]) -> 
     ):
         if not any(item["id"] == str(identifier) for item in catalog[group]):
             raise ValueError(f"Select a ready material from {group}")
+    return action
+
+
+def set_visual_media_options(schema: dict[str, Any], media_kinds: list[VisualMediaKind]) -> None:
+    schema["properties"]["media_kind"].update(enum=media_kinds, default=media_kinds[0])
 
 
 async def load_life_materials(user_id: int) -> LifeMaterials:
@@ -96,6 +110,11 @@ async def load_life_materials(user_id: int) -> LifeMaterials:
             "scenes": await scene_planning_materials(db, user_id),
             "actions": await action_planning_materials(db, user_id),
         }
+
+
+async def available_visual_media(db: AsyncSession, user_id: int) -> list[VisualMediaKind]:
+    videos = await resolve_provider_chain(db, user_id, "video_gen", task=AiTaskKey.visuals)
+    return ["video", "image"] if videos else ["image"]
 
 
 def capability_schema(capability: str, *, model: type[BaseModel] | None = None) -> dict[str, Any]:
@@ -152,7 +171,6 @@ async def capability_blocks(
         for capability, task in (
             ("outfit.create", AiTaskKey.outfit),
             ("scene.create", AiTaskKey.scene),
-            ("visual.generate", AiTaskKey.visuals),
         ):
             if capability in targets and capability not in blocked:
                 chain = await resolve_image_gen_chain(
@@ -160,6 +178,12 @@ async def capability_blocks(
                 )
                 if not chain.providers:
                     blocked[capability] = CapabilityBlock("unavailable", "图片制作模型尚未配置")
+        if (
+            "visual.generate" in targets
+            and "visual.generate" not in blocked
+            and (reason := await cinematic_image_block_reason(db, user_id))
+        ):
+            blocked["visual.generate"] = CapabilityBlock("unavailable", reason)
     if "visual.generate" in targets and "visual.generate" not in blocked:
         if materials is None:
             async with SESSION_LOCAL() as db:
@@ -211,6 +235,7 @@ async def life_capability_context(user_id: int, *, query: str, token_budget: int
     blocked = await capability_blocks(user_id, materials=materials)
     async with SESSION_LOCAL() as db:
         disabled = disabled_backend_tool_names(await load_user_settings(db, user_id))
+        visual_media = await available_visual_media(db, user_id) if "visual.generate" not in blocked else []
     url_block = _web_reading_block(disabled, search=False)
     search_block = url_block or _web_reading_block(disabled, search=True)
     execution = {
@@ -220,6 +245,7 @@ async def life_capability_context(user_id: int, *, query: str, token_budget: int
             name: definition.description for name, definition in LIFE_CAPABILITIES.items() if name not in blocked
         },
         "reading_sources": {"public_urls": url_block is None, "web_search": search_block is None},
+        "visual_media_kinds": visual_media,
     }
     catalog = await fit_life_materials(materials, query, token_budget - json_tokens(execution))
     execution.update(catalog)

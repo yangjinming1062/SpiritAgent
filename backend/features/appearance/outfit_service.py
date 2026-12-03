@@ -938,6 +938,8 @@ async def delete_outfit(db: AsyncSession, user_id: int, outfit_id: int) -> None:
         await enqueue_asset_cleanup(db, user_id, paths, expedite=True)
 
         emit_ws_event(db, user_id=user_id, event_type="companion.outfit.updated", payload={"outfit_id": outfit.id})
+        if outfit.status == "ready":
+            emit_ws_event(db, user_id=user_id, event_type="companion.visual.preparation_requested", payload={})
         await db.delete(outfit)
         await commit_appearance(db, user_id)
     # 删除提交后再停止任务和清理文件；提交失败时外观仍完整可用。

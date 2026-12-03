@@ -30,6 +30,7 @@ from features.life.schemas import LifeStepRequest, LifeStepView
 from features.life.use_cases import read_step, require_step_submission, update_business_steps_in_session
 from features.scenes.service import SceneBusyError, SceneLockedError
 from features.scenes.snapshots import schedule_scene_snapshot
+from features.visuals.repository import VisualCapabilityError
 from infrastructure.async_io import KeyedLocks
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.library_visibility import library_work
@@ -193,6 +194,11 @@ async def run_life_execution(user_id: int, *, step_id: int | None = None) -> Non
             try:
                 with library_work(claimed.library_work_id):
                     await _execute(user_id, claimed)
+            except VisualCapabilityError as exc:
+                if claimed.source == "nightly":
+                    await finish_step(user_id, claimed.id, state="cancelled", error=str(exc))
+                else:
+                    await defer_step(user_id, claimed.id, str(exc), disposition="unavailable", unsubmitted=True)
             except (SceneBusyError, SceneLockedError) as exc:
                 await defer_step(
                     user_id,

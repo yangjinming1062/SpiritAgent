@@ -318,7 +318,7 @@ export function VisualCreatePanel({
                     icon: INTENT_ICONS[value]
                   }))}
                   size="sm"
-                  value={studio.intent === 'motion' ? 'photo' : studio.intent}
+                  value={studio.intent === 'motion' ? VISUAL_CREATION_INTENTS.complete[0] : studio.intent}
                   variant="segmented"
                 />
               )}

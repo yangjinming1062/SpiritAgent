@@ -26,6 +26,8 @@ from .creation import begin_opening_repair, can_edit_opening
 from .eligibility import automatic_media_blocks, existing_asset
 from .generation import (
     cancel_visual_job,
+    cinematic_image_block_reason,
+    initialize_visual_video_chain,
     pause_visual_job,
     restart_video_generation,
     resume_known_result,
@@ -37,11 +39,13 @@ from .generation import (
 from .geometry import visual_aspect_ratio
 from .life import RECOVERY_WAITING, RESUME_WAITING, bind_creation_step, restart_visual_steps, settle_visual_steps
 from .models import VisualImportJob, VisualItem, VisualJob, VisualPlayback, VisualPresentation, VisualVersion
+from .outfit_transition import confirm_outfit_decision, outfit_playback_is_current
 from .policy import visual_autonomous_block_reason
 from .ports import request_base_motion_preparation, scene_reference_exists
 from .queries import frozen_stage_reference as _frozen_stage_reference
-from .queries import job_view, presentation_state, scene_reference_usable
+from .queries import job_view, presentation_state, scene_reference_usable, standby_wallpaper
 from .repository import (
+    VisualCapabilityError,
     VisualStateError,
     active_pending_command,
     clear_pending_command,
@@ -85,6 +89,7 @@ from .schemas import (
     StagePresentation,
     VisualCreationPlan,
     VisualCreationSource,
+    VisualFrameRef,
     VisualJobProgress,
     VisualJobView,
     VisualMediaKind,
@@ -204,6 +209,17 @@ def _refresh_stage_composition(
         if item.asset_kind == "cinematic"
         else StageCompositionLayout()
     )
+    if selection == "outfit" and item.asset_kind == "cinematic":
+        state.composition_json = StageComposition(
+            mode="layered",
+            outfit_material=outfit,
+            scene_material=scene,
+            identity_path=identity_path,
+            identity_hash=identity_hash,
+            layout=StageCompositionLayout(),
+            selection_source="base",
+        ).model_dump(mode="json")
+        return
     # 生活上下文只挂在生活驱动且持续播放的整片上；短动作与一次性播放不携带。
     is_life_sustained = (
         selection == "life"
@@ -251,33 +267,69 @@ def _refresh_stage_composition(
     ).model_dump(mode="json")
 
 
+async def _creation_media_kind(
+    db: AsyncSession,
+    user_id: int,
+    snapshot: VisualSnapshot,
+    requested: VisualMediaKind | None,
+    pending: dict[str, VisualJob],
+    progress: VisualJobProgress,
+) -> VisualMediaKind:
+    kind = requested or "video"
+    if kind in pending or snapshot.source.kind != "cinematic":
+        return kind
+    if kind == "video":
+        try:
+            await initialize_visual_video_chain(db, user_id, snapshot.source.action.clip_kind, progress)
+        except VisualCapabilityError:
+            if requested is not None:
+                raise
+            kind = "image"
+        else:
+            if snapshot.source.opening_frame or progress.preferred_opening:
+                return kind
+    if kind not in pending and (reason := await cinematic_image_block_reason(db, user_id)):
+        if requested is None and "image" in pending:
+            return "image"
+        raise VisualCapabilityError(reason)
+    return kind
+
+
 async def create_visual_job(
     user_id: int,
     *,
     snapshot: VisualSnapshot,
-    target_kind: VisualMediaKind,
+    target_kind: VisualMediaKind | None,
     source: VisualCreationSource,
     feedback: str = "",
     video_feedback: str = "",
     request_id: str | None = None,
     life_step: LifeStepRequest | None = None,
     verify_admission: Callable[[AsyncSession], Awaitable[None]] | None = None,
+    preferred_opening: VisualFrameRef | None = None,
 ) -> VisualJobView:
     """受理一次新建制作；request_id 作为受理幂等键，重复提交返回同一工作项。"""
 
-    if target_kind not in ("image", "video"):
+    if target_kind not in (None, "image", "video"):
         raise VisualStateError("不支持的影像类型")
     if snapshot.source.analysis_pending:
         raise VisualStateError("影像内容尚未整理完成，请先完成分析")
-    if snapshot.source.kind == "scene" and target_kind != "video":
+    if snapshot.source.kind == "scene" and target_kind == "image":
         # 环境静态图就是已就绪素材本身，无需再走制作链。
         raise VisualStateError("环境已有静态图片，只有动态环境需要制作")
-    if snapshot.source.kind == "actor" and target_kind != "video":
+    if snapshot.source.kind == "actor" and target_kind == "image":
         raise VisualStateError("透明主体动画须制作视频")
     if life_step is not None and life_step.idempotency_key != request_id:
         raise VisualStateError("生活步骤与制作请求的身份必须一致")
     if source == "stage_preparation" and verify_admission is None:
         raise VisualStateError("整景准备工作项需要核对当前决定")
+    if preferred_opening is not None and (
+        source != "stage_preparation"
+        or target_kind != "video"
+        or snapshot.source.kind != "cinematic"
+        or snapshot.source.opening_frame is not None
+    ):
+        raise VisualStateError("已有起始图仅用于未指定接续画面的整景视频准备")
     snapshot = _with_feedback(snapshot, feedback, video_feedback)
     combo_hash = visual_snapshot_hash(snapshot)
     async with _lock(user_id), SESSION_LOCAL() as db:
@@ -287,7 +339,7 @@ async def create_visual_job(
         if request_id:
             existing = await _requested_job(db, user_id, request_id, combo_hash)
             if existing is not None:
-                if existing.purpose != "create" or existing.target_kind != target_kind:
+                if existing.purpose != "create" or (target_kind is not None and existing.target_kind != target_kind):
                     raise VisualRequestConflictError("这个创建请求已经用于另一次制作")
                 await bind_creation_step(db, user_id, existing, life_step)
                 return await _commit_visual_admission(db, existing, verify_admission)
@@ -298,31 +350,38 @@ async def create_visual_job(
                 VisualJob.library_work_id == current_library_work(),
                 VisualJob.purpose == "create",
                 VisualJob.state.in_(("queued", "running", "paused", "unknown")),
-                VisualJob.target_kind == target_kind,
+                VisualJob.target_kind.in_((target_kind,) if target_kind else ("video", "image")),
                 VisualJob.asset_kind == snapshot.kind,
                 VisualJob.snapshot_json.contains(
                     {"target_width": snapshot.target_width, "target_height": snapshot.target_height}
                 ),
             )
         )
-        for existing in pending:
-            if visual_snapshot(existing) == snapshot:
-                if request_id:
-                    await bind_job_request(db, user_id, existing.id, request_id, combo_hash)
-                await bind_creation_step(db, user_id, existing, life_step)
-                return await _commit_visual_admission(db, existing, verify_admission)
+        matching: dict[str, VisualJob] = {}
+        for job in pending:
+            if visual_snapshot(job) == snapshot:
+                matching[job.target_kind] = job
+                if job.target_kind == (target_kind or "video"):
+                    break
         progress = VisualJobProgress(
             generation_id=uuid4().hex,
             target_width=snapshot.target_width,
             target_height=snapshot.target_height,
             source=source,
             customization_priority=_customization_priority(feedback, video_feedback),
-            image_only=target_kind == "image",
             aspect_ratio=visual_aspect_ratio(snapshot.target_width, snapshot.target_height),
             duration_seconds=_progress_duration(snapshot),
             action_description=_action_description(snapshot),
             creation_plan=_progress_plan(snapshot),
+            preferred_opening=preferred_opening,
         )
+        target_kind = await _creation_media_kind(db, user_id, snapshot, target_kind, matching, progress)
+        if existing := matching.get(target_kind):
+            if request_id:
+                await bind_job_request(db, user_id, existing.id, request_id, combo_hash)
+            await bind_creation_step(db, user_id, existing, life_step)
+            return await _commit_visual_admission(db, existing, verify_admission)
+        progress.image_only = target_kind == "image"
         job = VisualJob(
             user_id=user_id,
             purpose="create",
@@ -338,7 +397,13 @@ async def create_visual_job(
         )
         db.add(job)
         await db.flush()
-        await bind_job_assets(db, user_id, job.id, asset_paths(job.snapshot_json, user_id), "input")
+        await bind_job_assets(
+            db,
+            user_id,
+            job.id,
+            asset_paths([job.snapshot_json, preferred_opening.model_dump() if preferred_opening else None], user_id),
+            "input",
+        )
         if request_id:
             await bind_job_request(db, user_id, job.id, request_id, combo_hash)
         await bind_creation_step(db, user_id, job, life_step)
@@ -469,6 +534,9 @@ async def _life_context_is_current(
 async def _life_playback_is_current(
     db: AsyncSession, user_id: int, state: VisualPresentation, play: VisualPlayback
 ) -> bool:
+    if play.selection == "outfit":
+        item = await presented_version(db, user_id, play.version_id)
+        return item is not None and await outfit_playback_is_current(db, state, item, play.version_id)
     if play.selection != "life":
         return True
     return await _life_context_is_current(db, user_id, state, play.life_revision, play.life_activity_type)
@@ -740,6 +808,10 @@ async def restore_presentation(user_id: int) -> VisualPlayCommand | None:
         if item is None or not visual_surface_accepts(presence.surface, item.asset_kind):
             await db.commit()
             return None
+        if item.asset_kind == "cinematic" and composition is not None and composition.mode == "layered":
+            # 换装的过渡片已完成采用，恢复时按最新活动和所选环境重新选片。
+            await db.commit()
+            return None
         if visual_is_short_action(item):
             version_id = state.loop_version_id or item.input_image_version_id
             if version_id is None:
@@ -830,6 +902,8 @@ async def record_playback(
                     life_revision=play.life_revision,
                     life_activity_type=play.life_activity_type,
                 )
+                if play.selection == "outfit":
+                    confirm_outfit_decision(state)
             state.current_visual_id = item.id
             state.local_snapshot_json = None
             if visual_plays_as_loop(item):
@@ -918,7 +992,7 @@ async def record_local_playback(user_id: int, body: LocalVisualReceipt) -> None:
 async def _local_scene(
     db: AsyncSession, user_id: int, view: VisualPresentationView, body: LocalVisualReceipt
 ) -> SceneMediaRef:
-    wallpaper = view.default_wallpaper if body.target_surface == "desktop" else None
+    wallpaper = standby_wallpaper(view) if body.target_surface == "desktop" else None
     for scene in (
         view.stage_plan.scene if view.stage_plan else None,
         view.static_presentation.scene if view.static_presentation else None,
@@ -951,9 +1025,10 @@ async def _local_visual(
         for entry in (view.composition.media.cinematic, view.composition.media.scene):
             if entry is not None:
                 allowed.add((entry.visual_id, entry.version))
-    if body.target_surface == "desktop" and view.default_wallpaper is not None:
-        visual = view.default_wallpaper.visual
-        allowed.add((visual.id, visual.version))
+    if body.target_surface == "desktop" and (wallpaper := standby_wallpaper(view)) is not None:
+        if wallpaper.can_display_original:
+            allowed.add((wallpaper.visual.id, wallpaper.visual.version))
+        allowed.update((entry.visual_id, entry.version) for entry in wallpaper.cinematic_variants)
     if body.visual_id is None or (body.visual_id, body.visual_version) not in allowed:
         raise VisualStateError("影像已不在当前舞台候选中")
     item = await visual_item(db, user_id, body.visual_id)
@@ -1209,7 +1284,7 @@ async def retry_job(user_id: int, job_id: int, *, user_requested: bool = False) 
             require_new_generation_call(user_id)
             snapshot = visual_snapshot(job)
             clip_kind = "loop" if snapshot.source.kind == "scene" else snapshot.source.action.clip_kind
-            await restart_video_generation(user_id, clip_kind, progress)
+            await restart_video_generation(db, user_id, clip_kind, progress)
             stage = "video"
         elif new_image:
             require_new_generation_call(user_id)
@@ -1270,9 +1345,12 @@ async def update_presentation_preferences(
             if default_visual_id is not None:
                 item = await visual_item(db, user_id, default_visual_id)
                 await _validate_default_wallpaper(db, state, item)
+                if item.opening_only:
+                    item.opening_only = False
+                    changed = True
             if state.default_visual_id != default_visual_id:
                 state.default_visual_id = default_visual_id
-                changed = True
+                changed = creation_changed = True
         if (target_width is None) != (target_height is None):
             raise VisualStateError("目标画幅须同时给出宽和高")
         if (

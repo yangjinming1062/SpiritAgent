@@ -19,7 +19,7 @@ from features.conversation.context_window import load_recent_companion_exchange
 from features.conversation.proactive_messages import append_companion_message
 from features.conversation.replies import CompanionReply, CompanionReplyInput, TextBubble
 from features.conversation.turn_access import turn_conversation
-from features.visuals.queries import actual_presentation_snapshot, presentation_state
+from features.visuals.queries import actual_presentation_snapshot, presentation_scene_hashes, presentation_state
 from features.visuals.schemas import AmbientCatalogEntry
 from features.visuals.stage_selection import compatible_activity, phase_compatible, stage_activity
 from infrastructure.ai.decision import DecisionOption, choose_decision, decision_enabled
@@ -120,13 +120,14 @@ async def _decide(
         scene_tags = set(presentation.intent.scene_tags if presentation.intent else ())
         stage = presentation.stage_plan
         sprite = presence.surface == "sprite"
+        scene_hashes = presentation_scene_hashes(presentation, desktop=presence.surface == "desktop")
         actual_scene_hash = None
         if (
             presence.surface in ("desktop", "life")
             and presentation.presentation_epoch == presence.revision
             and rhythm.state == "awake"
             and stage is not None
-            and stage.scene is not None
+            and scene_hashes
             and stage.wake_cinematic is None
         ):
             actual = await actual_presentation_snapshot(user_id)
@@ -135,7 +136,7 @@ async def _decide(
                 and actual.asset_kind == "cinematic"
                 and actual.media_kind == "video"
                 and not actual.rest_transition
-                and actual.scene_hash == stage.scene.content_hash
+                and actual.scene_hash in scene_hashes
             ):
                 actual_scene_hash = actual.scene_hash
         catalog = {

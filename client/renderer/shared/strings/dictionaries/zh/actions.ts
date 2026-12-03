@@ -186,6 +186,8 @@ export const actions = {
     defaultWallpaperMark: '默认壁纸',
     defaultWallpaperTitle: '默认桌面壁纸',
     defaultWallpaperHint: '待机时优先显示这份影像。伙伴的当前活动或临时演出结束后会回到待机画面。',
+    defaultWallpaperImageHint:
+      '待机时会播放这个环境中与当前造型相符的循环视频，缺少合适的视频时显示同一环境的静态画面。',
     defaultWallpaperUnavailable: '这份影像尚未通过呈现审核，或不是可持续显示的场景。',
     setDefaultWallpaper: '设为默认壁纸',
     clearDefaultWallpaper: '取消默认壁纸',

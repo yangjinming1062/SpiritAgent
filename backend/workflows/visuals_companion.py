@@ -314,7 +314,7 @@ async def generate_visual_reference(
     scene_id: int | None,
     action_id: int,
     asset_kind: VisualAssetKind = "cinematic",
-    media_kind: VisualMediaKind = "image",
+    media_kind: VisualMediaKind | None = None,
     requirements: str = "",
     feedback: str = "",
     video_feedback: str = "",

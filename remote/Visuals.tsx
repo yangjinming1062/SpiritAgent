@@ -1,3 +1,4 @@
+import { IconPlayerPlay } from '@tabler/icons-react'
 import type { ReactElement } from 'react'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
@@ -225,6 +226,18 @@ function VisualDetailPanel({
         {durationText(shownDurationMs) ? ` · ${durationText(shownDurationMs)}` : ''} · 第 {visual.version} 版
         {currentVisualId === visual.id ? ' · 当前呈现' : ''}
       </p>
+      {visual.input_image_url ? (
+        <details className="optional-details">
+          <summary>起始图</summary>
+          <Media
+            refresh={() => {
+              void run(onChanged)
+            }}
+            type="image"
+            url={visual.input_image_url}
+          />
+        </details>
+      ) : null}
       {visual.original_url && visual.original_url !== visual.media_url && (
         <button onClick={() => setShowOriginal(value => !value)} type="button">
           {showOriginal ? '查看可呈现版本' : '查看原始文件'}
@@ -617,8 +630,16 @@ export function Visuals({
               <LibraryCard
                 active={currentVisualId === row.id}
                 cardKey={`visual-${row.id}`}
+                coverMark={
+                  row.media_kind === 'video' ? (
+                    <>
+                      <IconPlayerPlay aria-label="视频" role="img" size={12} />
+                      {durationText(row.duration_ms)}
+                    </>
+                  ) : undefined
+                }
                 imageAlt={row.title || '影像'}
-                imageUrl={row.poster_url || row.media_url}
+                imageUrl={row.poster_url || (row.media_kind === 'image' ? row.media_url : '')}
                 key={row.id}
                 meta={cardMarks(row, currentVisualId).join(' · ') || undefined}
                 onSelect={() => {

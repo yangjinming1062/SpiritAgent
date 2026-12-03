@@ -64,6 +64,7 @@ async def accept_imported_outfit(
     db.add(row)
     await flush_appearance(db, user_id)
     emit_ws_event(db, user_id=user_id, event_type="companion.outfit.updated", payload={"outfit_id": row.id})
+    emit_ws_event(db, user_id=user_id, event_type="companion.visual.preparation_requested", payload={})
     return OutfitSnapshot.model_validate(row)
 
 
@@ -86,4 +87,5 @@ async def undo_imported_outfit(
     await db.delete(row)
     await db.flush()
     emit_ws_event(db, user_id=user_id, event_type="companion.outfit.updated", payload={"outfit_id": material_id})
+    emit_ws_event(db, user_id=user_id, event_type="companion.visual.preparation_requested", payload={})
     return False

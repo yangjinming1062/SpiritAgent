@@ -143,6 +143,7 @@ def _publish_entity(
     references: dict[str, AssetReference],
     *,
     regenerate: bool = False,
+    opening_only: bool = False,
     input_item: CTE | None = None,
     input_version: CTE | None = None,
 ) -> tuple[CTE, CTE, CTE]:
@@ -158,6 +159,7 @@ def _publish_entity(
         "current_version_id": allocation.c.version_id,
         **_summary(asset, snapshot),
         "content_hash": media.content_hash,
+        "opening_only": opening_only,
         **source,
     }
     if isinstance(job, PublicationTarget):
@@ -213,7 +215,10 @@ def _publish_entity(
             item_write = item_write.on_conflict_do_update(
                 index_elements=[items.c.user_id, items.c.content_hash, items.c.library_work_id],
                 index_where=text("media_kind = 'image'"),
-                set_={"content_hash": item_write.excluded.content_hash},
+                set_={
+                    "content_hash": item_write.excluded.content_hash,
+                    "opening_only": items.c.opening_only & item_write.excluded.opening_only,
+                },
             )
     item = item_write.returning(*items.c).cte(f"{prefix}_item")
     input_path = _path(asset.input_image_path)
@@ -341,7 +346,9 @@ async def _publish(
                 visual_description=asset.visual_description,
                 outfit_description=asset.outfit_description,
             )
-            image_item, image_version, image_links = _publish_entity("opening", job, opening, snapshot, references)
+            image_item, image_version, image_links = _publish_entity(
+                "opening", job, opening, snapshot, references, opening_only=True
+            )
     item, version, links = _publish_entity(
         "published",
         job,
@@ -349,6 +356,7 @@ async def _publish(
         snapshot,
         references,
         regenerate=role == "result" and job.purpose == "regenerate",
+        opening_only=role == "opening",
         input_item=image_item,
         input_version=image_version,
     )

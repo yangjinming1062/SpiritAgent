@@ -95,7 +95,11 @@ async def present_static(user_id: int, snapshot: StagePresentation, *, expected_
             default_item = await db.scalar(
                 select(VisualItem).where(VisualItem.id == state.default_visual_id, VisualItem.user_id == user_id)
             )
-            if default_item is not None and default_item.current_version is not None:
+            if (
+                default_item is not None
+                and default_item.media_kind == "video"
+                and default_item.current_version is not None
+            ):
                 default_source = visual_snapshot(default_item).source
                 if default_source.kind == "cinematic" and (
                     snapshot.identity_hash != default_source.identity_hash
@@ -110,21 +114,27 @@ async def present_static(user_id: int, snapshot: StagePresentation, *, expected_
         return True
 
 
-async def drop_pending_static(user_id: int, *, request_id: str | None) -> None:
+async def drop_pending_static(
+    user_id: int, *, request_id: str, expected_state_revision: int, presentation_epoch: int, life_revision: int
+) -> None:
     """丢弃已无人消费的待确认目标；只清待确认快照，已确认画面与播放账本不变。"""
 
     async with SESSION_LOCAL() as db:
         state = await require_presentation_row(db, user_id, lock=True)
         raw = state.pending_static_json
-        if raw is None:
-            return
-        if request_id is not None and StagePresentation.model_validate(raw).request_id != request_id:
-            return
         presence = get_presentation_snapshot(user_id)
-        if presence is None or presence.surface in ("none", "sprite"):
-            # 宿主已切走或不可用时保留目标，避免清掉窗口静态降级正要消费的冻结素材。
+        if (
+            raw is None
+            or StagePresentation.model_validate(raw).request_id != request_id
+            or state.state_revision != expected_state_revision
+            or presence is None
+            or presence.surface in ("none", "sprite")
+            or presence.revision != presentation_epoch
+            or not await presentation_revision_matches(db, user_id, life_revision)
+        ):
             return
         state.pending_static_json = None
+        await notify_visuals_updated(db, user_id)
         await db.commit()
 
 

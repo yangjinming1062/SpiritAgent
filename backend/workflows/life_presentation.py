@@ -17,6 +17,7 @@ from features.life.use_cases import mark_presentation_evaluated, pending_present
 from features.scenes.queries import stage_scene_by_title
 from features.scenes.snapshots import list_scene_snapshots
 from features.visuals.material_selection import preferred_materials
+from features.visuals.outfit_transition import consider_stage_outfit
 from features.visuals.queries import StageRecoveryView, stage_recovery_view
 from features.visuals.schemas import (
     ComboMaterialRef,
@@ -170,16 +171,20 @@ async def _evaluate_life_presentation(user_id: int, *, force: bool = False) -> N
             async with SESSION_LOCAL() as db:
                 projection = await stage_recovery_view(db, user_id)
                 pending = user_id in await pending_presentation_users(db, user_id=user_id)
-            stale_static = (
-                projection.static_presentation is not None
-                and projection.static_presentation.presentation_epoch != presence.revision
+            waiting = projection.static_presentation
+            stale_static = waiting is not None and (
+                waiting.presentation_epoch != presence.revision
+                or (waiting.receipt_kind is None and waiting.state_revision != projection.state_revision)
             )
-            retry_static = (
-                projection.static_presentation is not None
-                and projection.static_presentation.retry_at is not None
-                and projection.static_presentation.retry_at <= utc_now()
+            retry_static = waiting is not None and waiting.retry_at is not None and waiting.retry_at <= utc_now()
+            pending_fallback = (
+                presence.surface != "sprite"
+                and projection.has_adopted_outfit
+                and waiting is not None
+                and waiting.receipt_kind is None
+                and waiting.scene is not None
             )
-            if not force and not pending and not stale_static and not retry_static:
+            if not (force or pending or stale_static or retry_static or pending_fallback):
                 return
             life = await read_state(user_id)
             if (
@@ -190,27 +195,38 @@ async def _evaluate_life_presentation(user_id: int, *, force: bool = False) -> N
             # 静态目标只补充宿主没有可显示画面的情况；角色视频不能替代环境恢复。
             scene_title = life.current_scene.get("title") if life.activity_shared_with_user else ""
             current_scene = None
-            if scene_title.strip():
+            if not projection.has_committed_scene and isinstance(scene_title, str) and scene_title.strip():
                 async with SESSION_LOCAL() as db:
                     current_scene = await read_ready_stage_scene(db, user_id, scene_title)
-            has_scene = bool(
-                (projection.static_presentation is not None and projection.static_presentation.scene is not None)
-                or (projection.composition is not None and projection.composition.scene_material is not None)
-                or current_scene is not None
+            has_scene = projection.has_committed_scene or current_scene is not None
+            needs_static = (
+                not has_scene
+                or not projection.has_adopted_outfit
+                or (presence.surface == "sprite" and not projection.has_idle_actor)
             )
-            needs_static = not has_scene or (presence.surface == "sprite" and not projection.has_idle_actor)
             if needs_static:
                 # 冻结素材沿用，仅缺失或文件已删除时才从库存补齐；新代次换新的请求身份。
-                snapshot = await _fresh_static_snapshot(user_id, presence.revision, life, projection)
-                if not await present_static(user_id, snapshot, expected_state_revision=projection.state_revision):
-                    return
-            elif (
-                presence.surface != "sprite"
-                and projection.static_presentation is not None
-                and projection.static_presentation.receipt_kind is None
-            ):
-                # 桌面与生活区已有可显示画面，客户端不会消费环境兜底；丢弃遗留的待确认目标。
-                await drop_pending_static(user_id, request_id=projection.static_presentation.request_id)
+                if not (
+                    waiting is not None
+                    and waiting.receipt_kind is None
+                    and waiting.life_revision == life.presentation_revision
+                    and waiting.outfit is not None
+                    and waiting.scene is not None
+                    and waiting.identity_path is not None
+                    and not stale_static
+                    and not retry_static
+                ):
+                    snapshot = await _fresh_static_snapshot(user_id, presence.revision, life, projection)
+                    if not await present_static(user_id, snapshot, expected_state_revision=projection.state_revision):
+                        return
+            elif pending_fallback and waiting is not None:
+                await drop_pending_static(
+                    user_id,
+                    request_id=waiting.request_id,
+                    expected_state_revision=projection.state_revision,
+                    presentation_epoch=presence.revision,
+                    life_revision=life.presentation_revision,
+                )
             await record_stage_intent(user_id, life)
             await mark_presentation_evaluated(user_id, life.presentation_revision)
 
@@ -233,6 +249,9 @@ async def evaluate_life_presentation(user_id: int, *, force: bool = False) -> No
         return
     try:
         await _evaluate_life_presentation(user_id, force=force)
+        async with user_request_scope(user_id) as acquired:
+            if acquired:
+                await consider_stage_outfit(user_id)
         _RETRY_AT.pop(user_id, None)
     except Exception:
         _RETRY_AT[user_id] = utc_now() + timedelta(minutes=15)

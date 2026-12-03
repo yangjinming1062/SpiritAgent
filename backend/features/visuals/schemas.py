@@ -620,6 +620,7 @@ class VisualJobProgress(BaseModel):
     frame_width: int | None = Field(default=None, gt=0)
     frame_height: int | None = Field(default=None, gt=0)
     previous_pose_path: str | None = None
+    preferred_opening: VisualFrameRef | None = Field(default=None, exclude_if=lambda value: value is None)
     visual_description: str = Field(default="", max_length=1500)
     outfit_description: str | None = Field(default=None, max_length=1200)
     action_description: str = ""
@@ -772,6 +773,7 @@ class VisualDetailView(VisualItemView):
 
     snapshot: VisualSnapshot
     is_opening_image: bool = False
+    input_image_url: str | None = None
     jobs: list[VisualJobView] = Field(default_factory=list)
     analysis: ImportAnalysisView | None = None
     auto_play_blocks: list[VisualAutoPlayBlock] = Field(default_factory=list)
@@ -902,6 +904,8 @@ class DefaultWallpaperView(BaseModel):
 
     visual: VisualItemView
     composition: StageComposition
+    can_display_original: bool = True
+    cinematic_variants: list["AmbientCatalogEntry"] = Field(default_factory=list)
 
 
 class StageReceipt(BaseModel):
@@ -1001,6 +1005,7 @@ class VisualPresentationView(BaseModel):
     state_revision: int = 0
     pending_play: "VisualPlayCommand | None" = None
     static_presentation: StagePresentation | None = None
+    can_skip_static: bool = False
 
 
 class VisualPlayCommand(BaseModel):

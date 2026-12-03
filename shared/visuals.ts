@@ -5,7 +5,7 @@ export const VISUAL_LIBRARY_SECTIONS = ['complete', 'sprite'] as const
 export type VisualLibrarySection = (typeof VISUAL_LIBRARY_SECTIONS)[number]
 
 export const VISUAL_CREATION_INTENTS = {
-  complete: ['photo', 'video'],
+  complete: ['video', 'photo'],
   sprite: ['motion']
 } as const satisfies Record<VisualLibrarySection, readonly string[]>
 

@@ -14,7 +14,7 @@ from infrastructure.database import SESSION_LOCAL
 from infrastructure.video_processing.desktop import extract_desktop_first_frame
 from infrastructure.video_processing.ffmpeg import VideoProcessError, probe_video
 from PIL import Image, ImageOps, UnidentifiedImageError
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.assets.lifecycle import cleanup_asset_directories_after_task
@@ -48,7 +48,10 @@ async def _existing_import(db: AsyncSession, user_id: int, digest: str) -> int |
     row = (
         await db.execute(
             select(
-                VisualItem.id, VisualVersion.snapshot_json["source"]["original_path"].astext, VisualVersion.media_path
+                VisualItem.id,
+                VisualItem.opening_only,
+                VisualVersion.snapshot_json["source"]["original_path"].astext,
+                VisualVersion.media_path,
             )
             .outerjoin(VisualVersion, VisualVersion.id == VisualItem.current_version_id)
             .where(
@@ -67,9 +70,16 @@ async def _existing_import(db: AsyncSession, user_id: int, digest: str) -> int |
     ).first()
     if row is None:
         return None
-    visual_id, original_path, media_path = row
+    visual_id, opening_only, original_path, media_path = row
     if resolve_asset_reference(original_path or media_path) is None:
         raise VisualStateError("同内容影像的原件已缺失，请先恢复原件")
+    if opening_only:
+        await db.execute(
+            update(VisualItem)
+            .where(VisualItem.user_id == user_id, VisualItem.id == visual_id)
+            .values(opening_only=False)
+        )
+        await notify_visuals_updated(db, user_id)
     return visual_id
 
 
@@ -152,7 +162,7 @@ async def import_visual(user_id: int, data: bytes, *, filename: str, title: str,
                     db.add(job)
                     await db.flush()
                     await bind_job_assets(db, user_id, job.id, {path}, RETAINED_JOB_ASSET_ROLE)
-                await notify_visuals_updated(db, user_id)
+                    await notify_visuals_updated(db, user_id)
                 await db.commit()
         return await visual_detail(user_id, visual_id)
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError, VideoProcessError) as exc:

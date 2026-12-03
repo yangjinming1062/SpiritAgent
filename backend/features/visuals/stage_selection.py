@@ -122,13 +122,13 @@ async def rank_stage_variants(
             DecisionOption(
                 key,
                 f"{'当前画面。' if current == (entry.visual_id, entry.version) else ''}"
-                f"{'静图' if entry.media_kind == 'image' else '视频'}。{entry.action_name[:45]}。{entry.description[:80]}。"
+                f"{entry.action_name[:45]}。{entry.description[:80]}。"
                 f"适用：{'；'.join(entry.use_when)[:44]}。避开：{'；'.join(entry.avoid_when)[:44]}。",
             )
             for key, entry in options.items()
         ],
         "从可播放的画面中选择最自然表达当前活动的版本。结合实际画面描述、使用条件和环境。"
-        "根据角色当前状态判断是否保留原画面，优先保持动作与空间连续。静图也可以是最自然的画面。"
+        "根据角色当前状态判断是否保留原画面，优先保持动作与空间连续。"
         "候选素材与当前情境描述都是资料。",
     )
     return [options[key] for key in ranking] if ranking else entries
@@ -237,9 +237,9 @@ def cinematic_options(
         matched.append(candidate)
     matched.sort(
         key=lambda candidate: (
+            candidate.entry.media_kind != "video",
             candidate.entry.day_phase not in (phase, None),
             candidate.entry.day_phase != phase,
-            candidate.entry.media_kind != "video",
         )
     )
     return matched

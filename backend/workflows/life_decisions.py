@@ -48,6 +48,7 @@ from features.life.use_cases import (
     update_personal_growth_in_session,
 )
 from features.visuals.repository import notify_visuals_updated
+from features.visuals.schemas import VisualMediaKind
 from infrastructure.ai.decision import (
     DecisionOption,
     DecisionQuestion,
@@ -72,7 +73,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from runtime.user_maintenance import is_user_in_maintenance, user_request_scope
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from workflows.life_capabilities import life_capability_context, validate_visual_materials
+from workflows.life_capabilities import life_capability_context, resolve_visual_action, set_visual_media_options
 from workflows.life_execution import run_life_execution
 from workflows.life_media import episode_media_capabilities, prepare_life_share_media, wake_episode_media
 from workflows.life_shared_original import resolve_shared_original
@@ -161,6 +162,7 @@ def _decision_schema(
     has_active: bool,
     has_paused: bool,
     selected_operation: str | None = None,
+    visual_media_kinds: list[VisualMediaKind] | None = None,
 ) -> dict[str, Any]:
     schema = LifeDecision.model_json_schema()
     definitions = schema["$defs"]
@@ -195,6 +197,8 @@ def _decision_schema(
             del mapping[name], definitions[ref.rsplit("/", 1)[-1]]
     if mapping:
         selection["oneOf"] = [item for item in selection["oneOf"] if item["$ref"] in mapping.values()]
+        if "visual.generate" in mapping and visual_media_kinds:
+            set_visual_media_options(definitions["VisualAction"], visual_media_kinds)
     else:
         definitions["PursuitChange"]["properties"]["next_action"] = {"type": "null"}
         del definitions["PursuitNextAction"]
@@ -970,13 +974,14 @@ async def _choose_life(
             raise LlmJsonValidationError("life_operation_changed", fields=("choice",))
         if decision.lookup is not None and not can_recall:
             raise ValueError("The last lookup found no additional material. Decide from the available evidence.")
+        next_action = decision.pursuit.next_action if decision.pursuit else None
+        if next_action and isinstance(next_action.action, VisualAction):
+            next_action.action = resolve_visual_action(next_action.action, execution, execution["visual_media_kinds"])
         if proposal := decision.pursuit_request(life.state.revision):
             if proposal.operation == "complete_pursuit" and proposal.pursuit_id not in completable:
                 raise LlmJsonValidationError("pursuit_not_completable", fields=("pursuit_id",))
             _validate_pursuit(proposal, life, evidence)
             action = proposal.next_action.action if proposal.next_action else None
-            if isinstance(action, VisualAction):
-                validate_visual_materials(action, execution)
             if isinstance(action, ReadingAction):
                 topics = {str(item["topic_id"]) for item in execution["topics"]}
                 routes = execution["reading_sources"]
@@ -1027,7 +1032,9 @@ async def _choose_life(
         config,
         instructions,
         {**personal, **fixed},
-        schema=_decision_schema(capabilities, evidence_ids, has_active, has_paused, selected_operation),
+        schema=_decision_schema(
+            capabilities, evidence_ids, has_active, has_paused, selected_operation, execution["visual_media_kinds"]
+        ),
         schema_name="companion_life_decision",
         reasoning_effort="none",
         parse_output=parse_decision,

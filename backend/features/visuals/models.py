@@ -67,6 +67,7 @@ class VisualItem(LibraryMaterial, ModelBase, TimestampMixin):
     status: Mapped[str] = mapped_column(String(24), default="ready", server_default="ready")
     description: Mapped[str] = mapped_column(Text, default="", server_default="")
     content_hash: Mapped[str] = mapped_column(String(64))
+    opening_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     # actor 继承动作定义的播放方式；scene/cinematic 图片恒为持续画面。
     clip_kind: Mapped[str | None] = mapped_column(String(8), nullable=True)
     allowed_triggers: Mapped[list[str]] = mapped_column(JSONB, default=list, server_default="[]")
@@ -286,7 +287,7 @@ class VisualJob(JobRecord):
     result_visual_id: Mapped[int | None] = mapped_column(
         ForeignKey("visual_items.id", ondelete="NO ACTION", deferrable=True, initially="DEFERRED"), nullable=True
     )
-    # 目标包含视频时，合格起始图也独立入库。
+    # 视频任务的合格起始图可在制作记录中单独查看。
     result_image_id: Mapped[int | None] = mapped_column(
         ForeignKey("visual_items.id", ondelete="NO ACTION", deferrable=True, initially="DEFERRED"), nullable=True
     )
@@ -356,6 +357,7 @@ class VisualPresentation(ModelBase, TimestampMixin):
     composition_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     # 生活情境投影：仅在有意义变化时由生活侧更新。
     intent_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    outfit_decision_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     current_version_id: Mapped[int | None] = mapped_column(BigInteger)
     loop_version_id: Mapped[int | None] = mapped_column(BigInteger)
     current_visual_id: Mapped[int | None] = mapped_column(
@@ -402,7 +404,7 @@ class VisualPlayback(ModelBase, TimestampMixin):
     presentation_epoch: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
     state_revision: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
     source: Mapped[str] = mapped_column(String(24))
-    # 这次播放建立的持续画面选择来源（base/life/user）；恢复与回执据此继承组合来源。
+    # outfit 是生活换装指令，开播后保留采用的造型，并由舞台重新选择持续画面。
     selection: Mapped[str] = mapped_column(String(16), default="base", server_default=text("'base'"))
     # 生活驱动播放在选择时的生活修订与活动类别；用于核对持续画面是否仍与当前生活相符。
     life_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)

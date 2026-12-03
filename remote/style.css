@@ -1452,6 +1452,23 @@ dd {
   object-fit: cover;
   background: var(--surface-sunken);
 }
+.asset-card-cover {
+  position: relative;
+  display: block;
+}
+.asset-cover-mark {
+  position: absolute;
+  right: var(--sp-2);
+  bottom: var(--sp-2);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: var(--sp-1) var(--sp-2);
+  color: #fff;
+  font-size: var(--fs-meta-xs);
+  background: rgb(0 0 0 / 75%);
+  border-radius: var(--radius-sm);
+}
 .asset-placeholder {
   display: grid;
   place-items: center;

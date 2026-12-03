@@ -88,6 +88,7 @@ export function GridSkeleton({ cards = 6 }: { cards?: number }): ReactElement {
 export function LibraryCard({
   active = false,
   cardKey,
+  coverMark,
   imageAlt,
   imageUrl,
   meta,
@@ -97,6 +98,7 @@ export function LibraryCard({
 }: {
   active?: boolean
   cardKey: string
+  coverMark?: ReactNode
   imageAlt: string
   imageUrl: string
   /** 状态标记：没有需要用户知道的状态时省略，不占行。 */
@@ -108,7 +110,14 @@ export function LibraryCard({
   return (
     <article className={`asset-card ${active ? 'active' : ''}`}>
       <button className="asset-card-preview" data-card-key={cardKey} onClick={onSelect} type="button">
-        {imageUrl ? <img alt={imageAlt} loading="lazy" src={imageUrl} /> : <div className="asset-placeholder">✦</div>}
+        <span className="asset-card-cover">
+          {imageUrl ? (
+            <img alt={imageAlt} loading="lazy" src={imageUrl} />
+          ) : (
+            <span className="asset-placeholder">✦</span>
+          )}
+          {coverMark ? <span className="asset-cover-mark">{coverMark}</span> : null}
+        </span>
         <div>
           <strong>{title}</strong>
           {meta ? <small>{meta}</small> : null}

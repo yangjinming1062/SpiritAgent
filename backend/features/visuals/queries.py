@@ -24,7 +24,7 @@ from features.life.queries import active_pursuit_title, get_life_state_view
 from features.media.chain import MediaChainState
 from features.media.video_queue.contracts import VideoQueueInfo
 from features.media.video_queue.service import video_attempt_queue_info
-from features.media.visual_semantics import DayPhase
+from features.media.visual_semantics import ActivityType, DayPhase
 
 from .client_assets import client_body
 from .eligibility import actor_body_ready, automatic_media_blocks, existing_asset
@@ -578,7 +578,7 @@ async def list_visuals(
     """成品分页；制作工作项由 list_jobs 单独读取。"""
 
     async with SESSION_LOCAL() as db:
-        filters = [VisualItem.user_id == user_id]
+        filters = [VisualItem.user_id == user_id, VisualItem.opening_only.is_(False)]
         if section is not None:
             filters.append(VisualItem.asset_kind.in_(_LIBRARY_SECTIONS[section]))
         if query and query.strip():
@@ -732,26 +732,9 @@ async def visual_version(user_id: int, visual_id: int, version_id: int) -> Visua
 
 async def visual_detail(user_id: int, visual_id: int) -> VisualDetailView:
     async with SESSION_LOCAL() as db:
-        opening_job = select(VisualJob.id).where(
-            VisualJob.owner_id == user_id,
-            VisualJob.result_image_id == VisualItem.id,
-            VisualJob.result_image_version_id == VisualItem.current_version_id,
-        )
-        input_to_video = select(VisualVersion.id).where(
-            VisualVersion.user_id == user_id,
-            VisualVersion.input_image_id == VisualItem.id,
-            VisualVersion.input_image_version_id == VisualItem.current_version_id,
-        )
-        row = (
-            await db.execute(
-                select(VisualItem, or_(opening_job.exists(), input_to_video.exists())).where(
-                    VisualItem.id == visual_id, VisualItem.user_id == user_id
-                )
-            )
-        ).one_or_none()
-        if row is None:
+        item = await db.scalar(select(VisualItem).where(VisualItem.id == visual_id, VisualItem.user_id == user_id))
+        if item is None:
             raise VisualNotFoundError("找不到对应的成品")
-        item, is_opening_image = row
         jobs = list(
             await db.scalars(
                 select(VisualJob)
@@ -797,10 +780,12 @@ async def visual_detail(user_id: int, visual_id: int) -> VisualDetailView:
             import_blocks = _import_auto_play_blocks(analysis)
             if import_blocks:
                 auto_play_blocks = _merge_import_auto_play_blocks(auto_play_blocks, import_blocks)
+        input_image = existing_asset(item.input_image_path) if item.media_kind == "video" else None
         return VisualDetailView(
             **view.model_dump(),
             snapshot=snapshot,
-            is_opening_image=is_opening_image,
+            is_opening_image=item.opening_only,
+            input_image_url=client_asset_url(input_image) if input_image else None,
             jobs=await job_views(db, jobs),
             analysis=analysis,
             auto_play_blocks=auto_play_blocks,
@@ -921,19 +906,10 @@ async def _existing_composition(
     return (composition.model_copy(update=update), True) if update else (composition, False)
 
 
-async def _default_wallpaper(
-    db: AsyncSession,
-    user_id: int,
-    state: VisualPresentation,
-    base_composition: StageComposition | None,
-) -> DefaultWallpaperView | None:
-    """装配账户默认壁纸；成品 ID 稳定，版本随当前成品读取。"""
-
-    if state.default_visual_id is None:
+async def _wallpaper_item(db: AsyncSession, user_id: int, visual_id: int | None) -> VisualItem | None:
+    if visual_id is None:
         return None
-    item = await db.scalar(
-        select(VisualItem).where(VisualItem.id == state.default_visual_id, VisualItem.user_id == user_id)
-    )
+    item = await db.scalar(select(VisualItem).where(VisualItem.id == visual_id, VisualItem.user_id == user_id))
     if item is None or item.current_version is None or item.status != "ready" or not visual_playable(item):
         return None
     snapshot = visual_snapshot(item)
@@ -947,6 +923,38 @@ async def _default_wallpaper(
     scene = getattr(source, "scene", None)
     if not await scene_reference_usable(db, user_id, scene):
         return None
+    return item
+
+
+async def read_static_wallpaper_scene(db: AsyncSession, user_id: int) -> SceneMediaRef | None:
+    visual_id = await db.scalar(
+        select(VisualPresentation.default_visual_id).where(VisualPresentation.user_id == user_id)
+    )
+    item = await _wallpaper_item(db, user_id, visual_id)
+    if item is None or item.media_kind != "image":
+        return None
+    source = visual_snapshot(item).source
+    return source.scene if carries_scene(source) else None
+
+
+async def _default_wallpaper(
+    db: AsyncSession,
+    user_id: int,
+    state: VisualPresentation,
+    base_composition: StageComposition | None,
+    plan: StagePlaybackPlan,
+    catalog: list[StageMediaCandidate],
+    rhythm: RhythmView,
+) -> DefaultWallpaperView | None:
+    """稳定成品跟随当前版本，静态壁纸的环境在换装后仍可用于备片和呈现。"""
+    item = await _wallpaper_item(db, user_id, state.default_visual_id)
+    if item is None:
+        return None
+    snapshot = visual_snapshot(item)
+    source = snapshot.source
+    if not carries_scene(source):
+        return None
+    can_display_original = True
     if item.asset_kind == "cinematic":
         outfit, identity_hash = frozen_stage_reference(state)
         source_outfit = getattr(source, "outfit", None)
@@ -954,7 +962,12 @@ async def _default_wallpaper(
         source_identity_path = getattr(source, "identity_path", None)
         if source_outfit is None or source_identity_hash is None or source_identity_path is None:
             return None
-        if outfit is None or identity_hash != source_identity_hash or source_outfit.content_hash != outfit.content_hash:
+        can_display_original = (
+            outfit is not None
+            and identity_hash == source_identity_hash
+            and source_outfit.content_hash == outfit.content_hash
+        )
+        if item.media_kind == "video" and not can_display_original:
             return None
         layout = (
             base_composition.layout
@@ -1000,7 +1013,20 @@ async def _default_wallpaper(
     media = projected.media.cinematic if projected.mode == "cinematic" else projected.media.scene
     if media is None:
         return None
-    return DefaultWallpaperView(visual=item_view(item, snapshot), composition=projected)
+    variants = []
+    if state.autonomous_enabled and item.media_kind == "image" and rhythm.state == "awake":
+        variants = [
+            candidate.entry
+            for candidate in await _awake_cinematics(
+                db, user_id, catalog, "idle", plan.day_phase, None, scene=source.scene
+            )
+        ]
+    return DefaultWallpaperView(
+        visual=item_view(item, snapshot),
+        composition=projected,
+        can_display_original=can_display_original,
+        cinematic_variants=variants,
+    )
 
 
 @dataclass(frozen=True)
@@ -1027,6 +1053,8 @@ class StageRecoveryView:
     static_presentation: StagePresentation | None = None
     composition: StageComposition | None = None
     has_idle_actor: bool = False
+    has_adopted_outfit: bool = False
+    has_committed_scene: bool = False
 
 
 async def _stage_materials(
@@ -1051,6 +1079,21 @@ async def _stage_materials(
     return static, composition
 
 
+def _has_adopted_outfit(row: VisualPresentation) -> bool:
+    outfit = presentation_outfit(row)
+    return bool(outfit and existing_asset(outfit.path))
+
+
+async def _has_committed_scene(
+    db: AsyncSession, row: VisualPresentation, static: StagePresentation | None, composition: StageComposition | None
+) -> bool:
+    if composition and composition.scene_material:
+        return True
+    if row.pending_static_json is not None:
+        static, _ = await _existing_static(db, row.user_id, row.current_static_json)
+    return bool(static and static.receipt_kind and static.scene)
+
+
 async def stage_recovery_view(db: AsyncSession, user_id: int) -> StageRecoveryView:
     row = await db.get(VisualPresentation, user_id)
     if row is None:
@@ -1061,6 +1104,8 @@ async def stage_recovery_view(db: AsyncSession, user_id: int) -> StageRecoveryVi
         static_presentation=static,
         composition=await composition_with_media(db, user_id, composition),
         has_idle_actor=await _has_idle_actor(db, row),
+        has_adopted_outfit=_has_adopted_outfit(row),
+        has_committed_scene=await _has_committed_scene(db, row, static, composition),
     )
 
 
@@ -1096,7 +1141,7 @@ async def presentation_state(user_id: int) -> VisualPresentationView:
             stage_plan=plan,
             current_visual=item_view(shown) if shown is not None else None,
             loop_visual=item_view(loop) if loop is not None and loop.user_id == user_id else None,
-            default_wallpaper=await _default_wallpaper(db, user_id, row, composition),
+            default_wallpaper=await _default_wallpaper(db, user_id, row, composition, plan, catalog, rhythm),
             autonomous_enabled=row.autonomous_enabled,
             target_width=row.target_width,
             target_height=row.target_height,
@@ -1104,9 +1149,16 @@ async def presentation_state(user_id: int) -> VisualPresentationView:
             state_revision=row.state_revision,
             pending_play=pending,
             static_presentation=static,
+            can_skip_static=bool(
+                row.pending_static_json
+                and _has_adopted_outfit(row)
+                and await _has_committed_scene(db, row, static, composition)
+            ),
         )
-    if view.stage_plan is not None and current is not None:
-        view.stage_plan.cinematic_variants.sort(key=lambda entry: (entry.visual_id, entry.version) != current)
+    if current is not None:
+        wallpaper_variants = view.default_wallpaper.cinematic_variants if view.default_wallpaper else []
+        for entries in (plan.cinematic_variants, wallpaper_variants):
+            entries.sort(key=lambda entry: (entry.media_kind != "video", (entry.visual_id, entry.version) != current))
     if view.stage_plan is not None and decision_enabled() and event_loop.time() < preference_deadline:
         preference_window = asyncio.timeout_at(preference_deadline)
         try:
@@ -1125,8 +1177,30 @@ async def presentation_state(user_id: int) -> VisualPresentationView:
         except TimeoutError:
             if not preference_window.expired():
                 raise
-    view.ambient_catalog = _presentation_catalog(catalog, view.stage_plan, intent, rhythm, retained)
+    scene_hashes = presentation_scene_hashes(view, desktop=presence is not None and presence.surface == "desktop")
+    view.ambient_catalog = _presentation_catalog(catalog, view.stage_plan, intent, rhythm, retained, scene_hashes)
     return view
+
+
+def standby_wallpaper(view: VisualPresentationView) -> DefaultWallpaperView | None:
+    wallpaper = view.default_wallpaper
+    stage = view.stage_plan
+    if wallpaper is None or not view.autonomous_enabled:
+        return wallpaper
+    if view.rhythm is not None and view.rhythm.state == "asleep":
+        return None
+    if stage and stage.activity_type != "idle" and view.intent and view.intent.scene_title.strip():
+        wallpaper_scene = wallpaper.composition.scene_material
+        if stage.scene is None or wallpaper_scene is None or stage.scene.content_hash != wallpaper_scene.content_hash:
+            return None
+    return wallpaper
+
+
+def presentation_scene_hashes(view: VisualPresentationView, *, desktop: bool) -> set[str]:
+    wallpaper = standby_wallpaper(view) if desktop else None
+    scene = view.stage_plan.scene if view.stage_plan else None
+    wallpaper_scene = wallpaper.composition.scene_material if wallpaper is not None else None
+    return {reference.content_hash for reference in (scene, wallpaper_scene) if reference is not None}
 
 
 def _presentation_catalog(
@@ -1135,11 +1209,11 @@ def _presentation_catalog(
     intent: StageIntent | None,
     rhythm: RhythmView,
     retained: set[tuple[int, int]],
+    scene_hashes: set[str],
 ) -> list[AmbientCatalogEntry]:
     actors = [candidate.entry for candidate in catalog if candidate.entry.asset_kind == "actor"]
-    if stage is None or stage.scene is None:
+    if stage is None or not scene_hashes:
         return actors
-    scene_hash = stage.scene.content_hash
     asleep = rhythm.state == "asleep"
     scene_tags = set(intent.scene_tags if intent else ())
     reactions = [
@@ -1151,7 +1225,7 @@ def _presentation_catalog(
         and entry.media_semantics is not None
         and not {"sleeping", "waking"}.intersection(entry.media_semantics.semantic_tags)
         and "chat" in entry.allowed_triggers
-        and entry.scene_content_hash == scene_hash
+        and entry.scene_content_hash in scene_hashes
         and phase_compatible(entry.day_phase, stage.day_phase, asleep=asleep)
         and compatible_activity(entry.media_semantics, stage.activity_type, scene_tags, required=False)
     ]
@@ -1624,6 +1698,28 @@ async def _usable_cinematics(
     return approved
 
 
+async def _awake_cinematics(
+    db: AsyncSession,
+    user_id: int,
+    catalog: list[StageMediaCandidate],
+    activity: ActivityType,
+    phase: DayPhase,
+    intent: StageIntent | None,
+    *,
+    scene: SceneMediaRef | None,
+) -> list[StageMediaCandidate]:
+    options = cinematic_options(catalog, activity, phase, intent, asleep=False, match_phase=activity != "idle")
+    if activity == "idle":
+        matching_phase = [
+            candidate for candidate in options if phase_compatible(candidate.entry.day_phase, phase, asleep=False)
+        ]
+        if len(matching_phase) != len(options):
+            candidates = await _usable_cinematics(db, user_id, matching_phase, scene=scene)
+            if any(candidate.entry.media_kind == "video" for candidate in candidates):
+                return candidates
+    return await _usable_cinematics(db, user_id, options, scene=scene)
+
+
 async def _cinematic_scene_options(
     db: AsyncSession, user_id: int, candidates: list[StageMediaCandidate]
 ) -> list[SceneMediaRef]:
@@ -1695,17 +1791,11 @@ async def _stage_playback_plan(
             base if scene_matches(base, scene_title) else await read_stage_scene(db, user_id, scene_title)
         )
         scene = named or base
-        compatible = cinematic_options(catalog, activity, phase, matching_intent, asleep=False)
-        cinematics = await _usable_cinematics(db, user_id, compatible, scene=scene)
-        if not cinematics and activity == "idle":
-            # 待机沿用同一环境的合格整景，直到有符合当前时段的作品。
-            idle = cinematic_options(catalog, activity, phase, matching_intent, asleep=False, match_phase=False)
-            cinematics = await _usable_cinematics(db, user_id, idle, scene=scene)
+        cinematics = await _awake_cinematics(db, user_id, catalog, activity, phase, matching_intent, scene=scene)
         if scene is None and cinematics:
             scene = cinematics[0].scene
     if not cinematics and not asleep and not scene_title and scene is not None and activity != "idle":
-        idle = cinematic_options(catalog, "idle", phase, None, asleep=False)
-        cinematics = await _usable_cinematics(db, user_id, idle, scene=scene)
+        cinematics = await _awake_cinematics(db, user_id, catalog, "idle", phase, None, scene=scene)
     tags = set(intent.scene_tags) if intent is not None and scene_matches(scene, scene_title) else set()
     if asleep and resting_cinematics and resting_cinematics[0].entry.media_semantics is not None:
         tags = set(resting_cinematics[0].entry.media_semantics.scene_tags)
@@ -1817,32 +1907,22 @@ async def _prefer_stage_plan(
                         db, user_id, catalog, base, intent, rhythm, now, scene_alias=alias, shown=shown
                     )
 
-    # 完整影像只在已选择的同一环境内重排，避免下一段活动换到相似但不同的地点。
-    matching_keys = {
-        (candidate.entry.visual_id, candidate.entry.version)
-        for candidate in catalog
-        if candidate.scene is not None
-        and plan.scene is not None
-        and candidate.scene.content_hash == plan.scene.content_hash
-    }
-    matching = [entry for entry in plan.cinematic_variants if (entry.visual_id, entry.version) in matching_keys]
-    if len(matching) > 1:
+    videos = [entry for entry in plan.cinematic_variants if entry.media_kind == "video"]
+    if len(videos) > 1:
         async with SESSION_LOCAL() as db:
             persona = await planning_persona(db, user_id)
-        ranked = iter(
-            await rank_stage_variants(
-                user_id,
-                "cinematic",
-                matching,
-                activity=activity,
-                phase=phase,
-                scene=plan.scene,
-                intent=intent,
-                personality=(persona.definition.get("personality") or "") if persona else "",
-                current=current,
-            )
+        ranked = await rank_stage_variants(
+            user_id,
+            "cinematic",
+            videos,
+            activity=activity,
+            phase=phase,
+            scene=plan.scene,
+            intent=intent,
+            personality=(persona.definition.get("personality") or "") if persona else "",
+            current=current,
         )
-        plan.cinematic_variants = [next(ranked) if entry in matching else entry for entry in plan.cinematic_variants]
+        plan.cinematic_variants = ranked + [entry for entry in plan.cinematic_variants if entry.media_kind == "image"]
     if rhythm.state == "asleep" or plan.wake_actor is not None:
         return plan
     use_fallback = not plan.actor_variants

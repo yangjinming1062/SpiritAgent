@@ -63,7 +63,12 @@ export function deriveFullPresentationTarget({
     failedMedia
   })
 
-  if (staticTarget && !activeCommand) {
+  const hasSameSceneCinematic =
+    projection?.can_skip_static &&
+    plan.cinematic &&
+    (!staticTarget?.scene || staticTarget.scene.content_hash === plan.cinematic.scene_content_hash)
+
+  if (staticTarget && !activeCommand && !hasSameSceneCinematic) {
     return {
       video: null,
       poster: staticTarget.scene?.path ?? null,
@@ -96,21 +101,18 @@ export function deriveFullPresentationTarget({
   const backgroundKind: DesktopBackgroundRequest['backgroundKind'] = fullCommand || cinematic ? 'cinematic' : 'scene'
   const isCinematic = backgroundKind === 'cinematic'
   const selected = fullCommand || sceneCommand ? null : cinematic
-  const displayVideo = activeCommand !== null || !cinematic || plan.cinematicVideoAllowed
 
-  const video = !displayVideo
-    ? null
-    : isCinematic
-      ? fullCommand
-        ? fullCommand.media_kind === 'video'
-          ? fullCommand.media_path
-          : null
-        : cinematic?.media_kind === 'video'
-          ? cinematic.media_url
-          : null
-      : scene?.isVideo
-        ? scene.url
+  const video = isCinematic
+    ? fullCommand
+      ? fullCommand.media_kind === 'video'
+        ? fullCommand.media_path
         : null
+      : cinematic?.media_kind === 'video'
+        ? cinematic.media_url
+        : null
+    : scene?.isVideo
+      ? scene.url
+      : null
 
   const fallbackScene = projection?.static_presentation?.scene ?? projection?.composition?.scene_material
   const scenePoster = scene?.isVideo ? scene.posterUrl : scene?.url
@@ -156,7 +158,7 @@ export function deriveFullPresentationTarget({
     kind: (activeCommand?.loop === false || plan.localPlay?.id.startsWith('render:wake:') ? 'once' : 'loop') as
       | 'loop'
       | 'once',
-    pauseMotion: !displayVideo || paused,
+    pauseMotion: paused,
     transition: activeCommand?.transition ?? 'natural',
     layout: plan.layout,
     inputImageHash: activeCommand?.input_image_hash ?? null

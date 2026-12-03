@@ -85,9 +85,13 @@ def completion_cte(user_id: int, job_id: int, expected_revision: int, checkpoint
     )
 
 
-async def requested_job_id(
-    db: AsyncSession, user_id: int, request_id: str, fingerprint: str | None = None
-) -> int | None:
+@dataclass(frozen=True, slots=True)
+class JobRequestBinding:
+    job_id: int
+    fingerprint: str
+
+
+async def job_request_binding(db: AsyncSession, user_id: int, request_id: str) -> JobRequestBinding | None:
     row = (
         await db.execute(
             select(JobRequest.job_id, JobRequest.fingerprint).where(
@@ -95,11 +99,18 @@ async def requested_job_id(
             )
         )
     ).one_or_none()
-    if row is None:
+    return JobRequestBinding(*row) if row is not None else None
+
+
+async def requested_job_id(
+    db: AsyncSession, user_id: int, request_id: str, fingerprint: str | None = None
+) -> int | None:
+    binding = await job_request_binding(db, user_id, request_id)
+    if binding is None:
         return None
-    if fingerprint is not None and row.fingerprint != fingerprint:
+    if fingerprint is not None and binding.fingerprint != fingerprint:
         raise ValueError("请求标识已用于不同的制作输入")
-    return row.job_id
+    return binding.job_id
 
 
 async def bind_job_request(db: AsyncSession, user_id: int, job_id: int, request_id: str, fingerprint: str) -> None:
