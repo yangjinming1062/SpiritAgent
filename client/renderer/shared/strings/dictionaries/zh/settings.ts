@@ -103,7 +103,9 @@ export const settings = {
     },
     skills: {
       title: '可用技能',
-      intro: '选择伙伴可以使用的能力，修改后立即生效。',
+      intro: '选择伙伴可以使用的技能，修改后立即生效。',
+      toolsetsTitle: '可用工具集',
+      toolsetsIntro: '选择伙伴可以调用的工具集，修改后立即生效。',
       loading: '加载技能中…',
       loadError: '无法从磁盘读取技能列表。',
       saveError: '无法保存技能开关。',
@@ -418,8 +420,6 @@ export const settings = {
     },
 
     application: {
-      title: '应用设置',
-      hint: '设置应用的界面语言。',
       generalTitle: '通用',
       languageLabel: '界面语言',
       languageSaveFailed: '语言未能保存，请重试',
@@ -436,7 +436,6 @@ export const settings = {
         appearance: '外观与显示',
         sources: '资讯来源',
         devices: '手机访问',
-        capabilities: '能力管理',
         advanced: '应用与高级'
       }
     },

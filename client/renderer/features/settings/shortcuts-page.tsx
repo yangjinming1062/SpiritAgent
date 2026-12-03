@@ -70,7 +70,7 @@ export function ShortcutsPage(): React.JSX.Element {
   const isAllDefault = SHORTCUT_ROWS.every(({ id }) => state.config[id] === DEFAULT_SHORTCUTS[id])
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       <SettingsSectionIntro hint={t.intro} title={t.heading} />
       <SettingCard>
         {SHORTCUT_ROWS.map(({ descKey, id, labelKey }) => (

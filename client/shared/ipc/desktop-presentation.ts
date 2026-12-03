@@ -231,19 +231,11 @@ export const CREATION_SECTIONS = ['visuals', 'wardrobe', 'environment', 'actions
 export type CreationSection = (typeof CREATION_SECTIONS)[number]
 export const COMPANION_SECTIONS = ['profile', 'voice', 'memory'] as const
 export type CompanionSection = (typeof COMPANION_SECTIONS)[number]
-export const SETTINGS_SECTIONS = [
-  'companionship',
-  'appearance',
-  'sources',
-  'devices',
-  'capabilities',
-  'advanced'
-] as const
+export const SETTINGS_SECTIONS = ['companionship', 'appearance', 'sources', 'devices', 'advanced'] as const
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number]
 export const SETTINGS_TABS = {
   companionship: ['together', 'voice'],
-  capabilities: ['skills', 'toolsets'],
-  advanced: ['general', 'shortcuts', 'about']
+  advanced: ['general', 'skills', 'toolsets', 'shortcuts', 'about']
 } as const
 export type SettingsTab = (typeof SETTINGS_TABS)[keyof typeof SETTINGS_TABS][number]
 

@@ -39,13 +39,11 @@ const ICONS: Record<SettingsSection, IconComponent> = {
   appearance: Palette,
   sources: Globe,
   devices: IconDeviceMobile,
-  capabilities: Sparkles,
   advanced: Brain
 }
 
 const DEFAULT_TAB: Partial<Record<SettingsSection, SettingsTab>> = {
   companionship: 'together',
-  capabilities: 'skills',
   advanced: 'general'
 }
 
@@ -65,15 +63,11 @@ export function AppSettings(_props: AppPageProps): React.JSX.Element {
           { value: 'voice', label: strings.settings.interaction.voiceHeading, icon: Sparkles }
         ]
 
-      case 'capabilities':
-        return [
-          { value: 'skills', label: strings.skills.tabSkills, icon: Sparkles },
-          { value: 'toolsets', label: strings.skills.tabToolsets, icon: Command }
-        ]
-
       case 'advanced':
         return [
           { value: 'general', label: strings.settings.application.generalTitle, icon: SlidersHorizontal },
+          { value: 'skills', label: strings.skills.tabSkills, icon: Sparkles },
+          { value: 'toolsets', label: strings.skills.tabToolsets, icon: Command },
           { value: 'shortcuts', label: strings.settings.application.shortcutsTitle, icon: Keyboard },
           { value: 'about', label: strings.settings.nav.about, icon: Info }
         ]
@@ -106,17 +100,29 @@ export function AppSettings(_props: AppPageProps): React.JSX.Element {
       case 'devices':
         return <RemotePage />
 
-      case 'capabilities':
-        return activeTab === 'toolsets' ? <ToolsetsPage /> : <SkillsPage />
-
       case 'advanced':
-        return activeTab === 'shortcuts' ? (
-          <ShortcutsPage />
-        ) : activeTab === 'about' ? (
-          <AboutPage />
-        ) : (
+        if (activeTab === 'skills') {
+          return <SkillsPage />
+        }
+
+        if (activeTab === 'toolsets') {
+          return <ToolsetsPage />
+        }
+
+        if (activeTab === 'shortcuts') {
+          return <ShortcutsPage />
+        }
+
+        if (activeTab === 'about') {
+          return <AboutPage />
+        }
+
+        return (
           <div className="space-y-5">
-            <SettingsSectionIntro hint={strings.settings.application.advancedHint} title={labels.advanced} />
+            <SettingsSectionIntro
+              hint={strings.settings.application.advancedHint}
+              title={strings.settings.application.generalTitle}
+            />
             <ApplicationSettings />
             <Disclosure
               hint={strings.settings.application.conversationHint}
@@ -141,6 +147,7 @@ export function AppSettings(_props: AppPageProps): React.JSX.Element {
       ariaLabel={strings.settings.application.categoriesAria}
       entries={SETTINGS_SECTIONS.map(id => ({ id, icon: ICONS[id], label: labels[id] }))}
       onSelect={next => void openSettings(next)}
+      scrollKey={`${section}:${activeTab ?? ''}`}
       tabs={
         options.length > 0 ? (
           <CapsuleTabs<SettingsTab>

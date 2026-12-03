@@ -18,7 +18,7 @@ export function AboutPage(): React.JSX.Element {
   }, [])
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       <SettingsSectionIntro hint={a.intro} title={nav.about} />
       <SettingCard className="px-6 py-8" divided={false}>
         <div className="flex flex-col items-center gap-3 text-center">

@@ -106,6 +106,8 @@ export const settings: Pick<Dictionary, 'settings' | 'skills' | 'toolsets'> = {
     },
     skills: {
       title: 'Skills',
+      toolsetsTitle: 'Toolsets',
+      toolsetsIntro: 'Choose the toolsets your companion can call. Changes take effect immediately.',
       intro:
         'Each entry is a group of installed local skills. Changes apply immediately; the model only sees skills that are enabled and available.',
       loading: 'Loading skills…',
@@ -451,8 +453,6 @@ export const settings: Pick<Dictionary, 'settings' | 'skills' | 'toolsets'> = {
     },
 
     application: {
-      title: 'App settings',
-      hint: 'Choose the interface language.',
       generalTitle: 'General',
       languageLabel: 'Language',
       languageSaveFailed: 'Language could not be saved. Try again.',
@@ -469,7 +469,6 @@ export const settings: Pick<Dictionary, 'settings' | 'skills' | 'toolsets'> = {
         appearance: 'Appearance and display',
         sources: 'News sources',
         devices: 'Mobile access',
-        capabilities: 'Capabilities',
         advanced: 'Application and advanced'
       }
     },

@@ -6,7 +6,7 @@ import { TOOLSET_CATALOG, type ToolsetCatalogEntry } from '@/shared/lib/toolset-
 import { runnerApi } from '@/shared/platform/desktop'
 import { notifyError } from '@/shared/store/notifications'
 import { useStrings } from '@/shared/strings'
-import { EmptyState, LoadingBlock, Pill, SearchField, SettingCard, Toggle } from '@/ui'
+import { EmptyState, LoadingBlock, Pill, SearchField, SettingCard, SettingsSectionIntro, Toggle } from '@/ui'
 import type { ToolsetItem } from '@ipc/contracts'
 
 type ToolsetView = {
@@ -20,6 +20,7 @@ const EMPTY_TOOLSETS: ToolsetItem[] = []
 
 export function ToolsetsPage(): React.JSX.Element {
   const t = useStrings()
+  const s = t.settings.skills
   const sk = t.skills
   const toolsetText = t.toolsets
 
@@ -90,75 +91,81 @@ export function ToolsetsPage(): React.JSX.Element {
     }
   }
 
-  if (loading) {
-    return <LoadingBlock label={sk.loading} />
-  }
-
-  if (loadFailed && toolsets.length === 0) {
-    return <EmptyState description={sk.toolsetsLoadFailedDesc} title={sk.toolsetsLoadFailed} />
-  }
-
   const hasEntries = visibleEntries.length > 0
+  let body: React.ReactNode
+
+  if (loading) {
+    body = <LoadingBlock label={sk.loading} />
+  } else if (loadFailed && toolsets.length === 0) {
+    body = <EmptyState description={sk.toolsetsLoadFailedDesc} title={sk.toolsetsLoadFailed} />
+  } else {
+    body = (
+      <>
+        <div className="space-y-3">
+          {hasEntries && (
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <Pill tone="primary">{sk.toolsetsEnabled(enabledCount, toolsets.length)}</Pill>
+            </div>
+          )}
+          <div>
+            <SearchField
+              ariaLabel={sk.searchToolsets}
+              onChange={search.onQueryChange}
+              placeholder={sk.searchToolsets}
+              value={search.query}
+            />
+          </div>
+        </div>
+
+        {hasEntries ? (
+          <div className="flex flex-col gap-3">
+            {visibleEntries.map(({ catalog, label, description, roster }) => {
+              const Icon = catalog.icon
+              const enabled = roster?.enabled ?? true
+              const toolNames = roster?.toolNames ?? []
+
+              return (
+                <SettingCard className="p-4" divided={false} key={catalog.id}>
+                  <div className="flex items-start gap-3">
+                    <Icon className="mt-0.5 size-5 shrink-0 text-muted" />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[13px] font-medium text-strong">{label || catalog.id}</div>
+                      <div className="mt-1 text-[11px] leading-relaxed text-muted">{description}</div>
+                    </div>
+                    <Toggle
+                      ariaLabel={label || catalog.id}
+                      checked={enabled}
+                      disabled={savingId === catalog.id}
+                      onChange={value => void toggle(catalog.id, value)}
+                    />
+                  </div>
+                  {toolNames.length > 0 && (
+                    <div className="mt-3 flex flex-wrap gap-1.5 pl-8">
+                      {toolNames.map(name => (
+                        <span
+                          className="rounded-md border border-line-standard bg-fill-faint px-1.5 py-0.5 font-mono text-[0.65rem] text-muted"
+                          key={name}
+                        >
+                          {name}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </SettingCard>
+              )
+            })}
+          </div>
+        ) : (
+          <EmptyState description={sk.noToolsetsDesc} title={sk.noToolsetsTitle} />
+        )}
+      </>
+    )
+  }
 
   return (
-    <div className="space-y-6">
-      <div className="space-y-3">
-        {hasEntries && (
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <Pill tone="primary">{sk.toolsetsEnabled(enabledCount, toolsets.length)}</Pill>
-          </div>
-        )}
-        <div>
-          <SearchField
-            ariaLabel={sk.searchToolsets}
-            onChange={search.onQueryChange}
-            placeholder={sk.searchToolsets}
-            value={search.query}
-          />
-        </div>
-      </div>
-
-      {hasEntries ? (
-        <div className="flex flex-col gap-3">
-          {visibleEntries.map(({ catalog, label, description, roster }) => {
-            const Icon = catalog.icon
-            const enabled = roster?.enabled ?? true
-            const toolNames = roster?.toolNames ?? []
-
-            return (
-              <SettingCard className="p-4" divided={false} key={catalog.id}>
-                <div className="flex items-start gap-3">
-                  <Icon className="mt-0.5 size-5 shrink-0 text-muted" />
-                  <div className="min-w-0 flex-1">
-                    <div className="text-[13px] font-medium text-strong">{label || catalog.id}</div>
-                    <div className="mt-1 text-[11px] leading-relaxed text-muted">{description}</div>
-                  </div>
-                  <Toggle
-                    ariaLabel={label || catalog.id}
-                    checked={enabled}
-                    disabled={savingId === catalog.id}
-                    onChange={value => void toggle(catalog.id, value)}
-                  />
-                </div>
-                {toolNames.length > 0 && (
-                  <div className="mt-3 flex flex-wrap gap-1.5 pl-8">
-                    {toolNames.map(name => (
-                      <span
-                        className="rounded-md border border-line-standard bg-fill-faint px-1.5 py-0.5 font-mono text-[0.65rem] text-muted"
-                        key={name}
-                      >
-                        {name}
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </SettingCard>
-            )
-          })}
-        </div>
-      ) : (
-        <EmptyState description={sk.noToolsetsDesc} title={sk.noToolsetsTitle} />
-      )}
+    <div className="space-y-5">
+      <SettingsSectionIntro hint={s.toolsetsIntro} title={s.toolsetsTitle} />
+      {body}
     </div>
   )
 }

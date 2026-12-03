@@ -15,7 +15,7 @@ export interface SectionEntry<T extends string> {
 }
 
 // 一级页面的分区外壳：宽屏左侧分区栏、窄屏顶部按钮；只提供页签时不渲染侧栏。
-// 每个分区各自记住滚动位置；内容自管滚动（bounded）或由壳滚动（默认）由页面决定。
+// 每个位置各自记住滚动位置：默认按分区，可用 scrollKey 细分。内容自管滚动（bounded）或由壳滚动（默认）由页面决定。
 export function SectionShell<T extends string>({
   activeId,
   ariaLabel,
@@ -23,6 +23,7 @@ export function SectionShell<T extends string>({
   children,
   entries,
   onSelect,
+  scrollKey,
   tabs
 }: {
   activeId: T
@@ -31,18 +32,20 @@ export function SectionShell<T extends string>({
   children: React.ReactNode
   entries?: ReadonlyArray<SectionEntry<T>>
   onSelect?: (id: T) => void
+  scrollKey?: string
   tabs?: React.ReactNode
 }): React.JSX.Element {
   const scroller = useRef<HTMLDivElement>(null)
   const directory = useRef<HTMLElement>(null)
-  const positions = useRef<Partial<Record<T, number>>>({})
+  const positions = useRef<Record<string, number>>({})
+  const positionKey = scrollKey ?? activeId
 
   useLayoutEffect(() => {
     const element = scroller.current
     const savedPositions = positions.current
 
     if (element) {
-      element.scrollTop = savedPositions[activeId] ?? 0
+      element.scrollTop = savedPositions[positionKey] ?? 0
     }
 
     const navigation = directory.current
@@ -65,10 +68,10 @@ export function SectionShell<T extends string>({
       observer.disconnect()
 
       if (element) {
-        savedPositions[activeId] = element.scrollTop
+        savedPositions[positionKey] = element.scrollTop
       }
     }
-  }, [activeId])
+  }, [positionKey])
 
   return (
     <div className={styles.layout}>

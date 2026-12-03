@@ -109,10 +109,6 @@ export function SkillsPage(): React.JSX.Element {
 
   const orderedCategories = Array.from(counts.keys()).sort((a, b) => a.localeCompare(b))
 
-  if (loading) {
-    return <LoadingBlock label={s.loading} />
-  }
-
   const noSkillsAtAll = skills.length === 0
   const showLoadFailed = loadFailed && noSkillsAtAll
   const showEmptyInstall = !loadFailed && noSkillsAtAll
@@ -121,7 +117,9 @@ export function SkillsPage(): React.JSX.Element {
 
   let body: React.ReactNode
 
-  if (showLoadFailed) {
+  if (loading) {
+    body = <LoadingBlock label={s.loading} />
+  } else if (showLoadFailed) {
     body = <EmptyState description={sk.loadFailedDesc} title={sk.loadFailedTitle} />
   } else if (showEmptyInstall) {
     body = <EmptyState description={s.emptyDesc(brandName)} title={s.emptyTitle} />
@@ -164,7 +162,7 @@ export function SkillsPage(): React.JSX.Element {
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <SettingsSectionIntro hint={s.intro} title={s.title} />
       {!noSkillsAtAll && (
         <div className="space-y-3">
