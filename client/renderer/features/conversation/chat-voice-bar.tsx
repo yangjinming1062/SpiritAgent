@@ -13,7 +13,7 @@ import { clamp } from '@runtime'
 import { $chatReadThrough, isVoiceUnread } from './chat-read'
 import styles from './chat-voice-bar.module.css'
 import { useConversationView } from './conversation-view'
-import { MessageContextMenu } from './message-context-menu'
+import { isContextMenuKey, MessageContextMenu, type MessageContextMenuItem } from './message-context-menu'
 import {
   $voiceBarFailedIds,
   $voiceBarLoadingId,
@@ -29,6 +29,7 @@ interface ChatVoiceBarProps {
   duration?: number
   messageId: string
   playbackKey?: string
+  quoteItem?: MessageContextMenuItem
   text: string
   backendMessageId?: string
 }
@@ -37,6 +38,7 @@ export function ChatVoiceBar({
   duration,
   messageId,
   playbackKey,
+  quoteItem,
   text,
   backendMessageId
 }: ChatVoiceBarProps): React.JSX.Element {
@@ -135,7 +137,7 @@ export function ChatVoiceBar({
           data-voice-state={state}
           onClick={handleClick}
           onKeyDown={event => {
-            if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+            if (isContextMenuKey(event)) {
               event.preventDefault()
               event.stopPropagation()
 
@@ -215,6 +217,7 @@ export function ChatVoiceBar({
               label: isPlaying || isLoading ? t.pause : unavailable ? t.retryPlayback : isPaused ? t.resume : t.play,
               onSelect: () => control.toggle(messageId)
             },
+            ...(quoteItem ? [quoteItem] : []),
             {
               checked: autoplay,
               icon: Volume2,

@@ -27,7 +27,7 @@ import { $chatSessionId } from './chat-store'
 import { getConversationRuntime, retainConversationRuntime } from './chat-store'
 import { CompanionAvatar } from './companion-avatar'
 import { forgetConversationDraft } from './conversation-view'
-import { MessageContextMenu } from './message-context-menu'
+import { isContextMenuKey, MessageContextMenu } from './message-context-menu'
 import { markAllConversationsRead, pendingMessages } from './pending-messages'
 import { sessionDisplayTitle } from './preset-labels'
 import { presetIcon, PresetPickerModal } from './preset-picker-modal'
@@ -222,7 +222,7 @@ export function SessionSidebar({
   }
 
   const openListMenuFromKeyboard = (event: React.KeyboardEvent<HTMLDivElement>): void => {
-    if ((event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) || isEditableTarget(event.target)) {
+    if (!isContextMenuKey(event) || isEditableTarget(event.target)) {
       return
     }
 

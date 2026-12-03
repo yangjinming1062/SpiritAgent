@@ -48,29 +48,6 @@
   position: relative;
   min-width: 0;
 }
-.sa-quote-action {
-  position: absolute;
-  z-index: 2;
-  inset-inline-end: 0.25rem;
-  top: 0;
-  border-radius: 0.4rem;
-  background: var(--ui-bg-surface, Canvas);
-  color: inherit;
-  border: 1px solid currentColor;
-  padding: 0.12rem 0.4rem;
-  font: inherit;
-  font-size: 0.72rem;
-  cursor: pointer;
-  opacity: 0;
-}
-.sa-quote-unit:hover > .sa-quote-action,
-.sa-quote-unit:focus-within > .sa-quote-action {
-  opacity: 1;
-}
-.sa-quote-unit:has(.sa-quote-unit:hover) > .sa-quote-action {
-  opacity: 0;
-  pointer-events: none;
-}
 .sa-quote-status {
   font-size: 0.78rem;
   opacity: 0.72;

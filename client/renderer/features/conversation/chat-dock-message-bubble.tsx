@@ -24,7 +24,7 @@ import { ChatVoiceBar } from './chat-voice-bar'
 import { CompanionAvatar } from './companion-avatar'
 import { formatConversationTime } from './conversation-time'
 import { useConversationView } from './conversation-view'
-import { MessageContextMenu } from './message-context-menu'
+import { isContextMenuKey, MessageContextMenu, type MessageContextMenuItem } from './message-context-menu'
 import { type ConversationVariant, isMessageVisible, SYSTEM_PILL_SUBTYPES } from './message-presentation'
 import { ChatQuoteStrip, QuoteFrame, rowTarget, selectQuote } from './quoted-message'
 import { ToolChipTimeline } from './tool-chip-timeline'
@@ -42,6 +42,9 @@ interface MessageBubbleProps {
 
 // 异步媒体送达复用此状态行；可见正文由消息投影决定。
 const MEDIA_STATUS_SUBTYPE = 'status_media'
+const MENU_FOCUS_STYLE = 'focus-visible:shadow-[0_0_0_2px_var(--ui-focus-line)]'
+
+type MessageMenuEvent = React.KeyboardEvent<HTMLDivElement> | React.MouseEvent<HTMLDivElement>
 
 function wrapWithTimeDivider(timeDivider: React.ReactNode, node: React.JSX.Element): React.JSX.Element {
   if (!timeDivider) {
@@ -76,6 +79,8 @@ function MessageBubbleInner({
     return <></>
   }
 
+  const quoteTarget = rowTarget(message, body)
+
   return (
     <QuoteFrame
       inboxPosition={
@@ -87,14 +92,14 @@ function MessageBubbleInner({
             ? message.backendMessageId
             : undefined
       }
-      special={Boolean(message.subtype)}
-      target={rowTarget(message, body)}
+      target={quoteTarget}
     >
-      {firstOfMessage && body.replyTo && <ChatQuoteStrip quote={body.replyTo} />}
       <MessageBubbleWithBody
         avatar={avatar}
         body={body}
         message={message}
+        quoteTarget={quoteTarget}
+        showQuote={firstOfMessage}
         showTimeLabel={showTimeLabel}
         turnInFlight={turnInFlight}
         variant={variant}
@@ -107,6 +112,8 @@ function MessageBubbleWithBody({
   avatar,
   body,
   message,
+  quoteTarget,
+  showQuote,
   showTimeLabel,
   turnInFlight,
   variant
@@ -114,6 +121,8 @@ function MessageBubbleWithBody({
   avatar?: 'show' | 'reserve'
   body: ChatMessageBody
   message: ChatMessageListItem
+  quoteTarget: QuoteTarget | null
+  showQuote: boolean
   showTimeLabel?: boolean
   turnInFlight: boolean
   variant: ConversationVariant
@@ -154,13 +163,21 @@ function MessageBubbleWithBody({
   const [menuTarget, setMenuTarget] = useState<QuoteTarget | null>(null)
   const quoteStrings = quoteCopy[useStore($locale)]
   const bubbleRef = useRef<HTMLDivElement>(null)
+  const keyboardMenuTrigger = useRef<HTMLElement>(null)
   const menuId = useId()
+  const canQuote = quoteTarget !== null && !readOnly && !editing
+  const canUseMenu = eligible && panelActive
+  const canFocusQuote = canQuote && canUseMenu
+  const activeMenuPosition = canUseMenu ? menuPosition : null
 
   const closeMenu = useCallback((restoreFocus = false): void => {
     setMenuPosition(null)
+    const trigger = keyboardMenuTrigger.current
+    keyboardMenuTrigger.current = null
 
     if (restoreFocus) {
-      bubbleRef.current?.focus({ preventScroll: true })
+      const focusTarget = trigger?.isConnected ? trigger : bubbleRef.current
+      focusTarget?.focus({ preventScroll: true })
     }
   }, [])
 
@@ -169,6 +186,7 @@ function MessageBubbleWithBody({
   }, [eligible, panelActive, message.id, closeMenu])
 
   const timeLabel = showTimeLabel ? formatConversationTime(message.timestamp) : ''
+  const quotePreview = showQuote && body.replyTo ? <ChatQuoteStrip quote={body.replyTo} /> : null
 
   const timeDivider = timeLabel ? (
     <div className="flex justify-center select-none py-1">
@@ -197,8 +215,89 @@ function MessageBubbleWithBody({
   const attachmentTarget = (index: number): QuoteTarget | null =>
     sourceMessageId ? { message_id: sourceMessageId, part: 'attachment', index } : null
 
-  if (variant === 'companion' && (body.error || body.cancelled)) {
+  function quoteMenuItemFor(target: QuoteTarget | null): MessageContextMenuItem | undefined {
+    if (!target || !canQuote) {
+      return undefined
+    }
+
+    return { icon: ArrowBackUp, label: quoteStrings.quote, onSelect: () => void selectQuote(controller, target) }
+  }
+
+  const menuQuoteItem = quoteMenuItemFor(menuTarget)
+
+  function acceptMenuEvent(event: MessageMenuEvent): boolean {
+    if ('key' in event && !isContextMenuKey(event)) {
+      return false
+    }
+
+    event.preventDefault()
+    event.stopPropagation()
+
+    return canUseMenu
+  }
+
+  function openMenuAt(event: MessageMenuEvent, selection = ''): void {
+    const element = event.target instanceof Element ? event.target : event.currentTarget
+    const attachment = element.closest<HTMLElement>('[data-attachment-index]')
+
+    setMenuTarget(attachment ? attachmentTarget(Number(attachment.dataset.attachmentIndex)) : quoteTarget)
+    setMenuSelection(selection)
+
+    if ('key' in event) {
+      const trigger = element instanceof HTMLElement ? element : event.currentTarget
+      const bounds = trigger.getBoundingClientRect()
+      keyboardMenuTrigger.current = trigger
+      setMenuPosition({ x: bounds.left, y: bounds.bottom })
+    } else {
+      keyboardMenuTrigger.current = null
+      setMenuPosition({ x: event.clientX, y: event.clientY })
+    }
+  }
+
+  function renderMenu(position: { x: number; y: number }, items: MessageContextMenuItem[]): React.JSX.Element {
     return (
+      <MessageContextMenu
+        id={menuId}
+        items={items}
+        label={dict.chat.contextMenu.label}
+        onClose={closeMenu}
+        position={position}
+      />
+    )
+  }
+
+  function handleQuoteOnlyMenu(event: MessageMenuEvent): void {
+    if (acceptMenuEvent(event)) {
+      openMenuAt(event)
+    }
+  }
+
+  function renderQuoteOnlyRow(
+    divider: React.ReactNode,
+    row: React.JSX.Element,
+    quoteAlignment = isUser ? 'self-end' : 'self-start'
+  ): React.JSX.Element {
+    // 菜单资格变化时保留正在播放的媒体节点。
+    return (
+      <div
+        aria-haspopup={canFocusQuote ? 'menu' : undefined}
+        className={cn(Boolean(divider || quotePreview) && 'flex flex-col', canQuote && MENU_FOCUS_STYLE)}
+        onContextMenu={canQuote ? handleQuoteOnlyMenu : undefined}
+        onKeyDown={canQuote ? handleQuoteOnlyMenu : undefined}
+        ref={bubbleRef}
+        tabIndex={canFocusQuote ? 0 : undefined}
+      >
+        {divider}
+        {quotePreview && <div className={cn('min-w-0 max-w-[80%] px-2', quoteAlignment)}>{quotePreview}</div>}
+        {row}
+        {activeMenuPosition && menuQuoteItem ? renderMenu(activeMenuPosition, [menuQuoteItem]) : null}
+      </div>
+    )
+  }
+
+  if (variant === 'companion' && (body.error || body.cancelled)) {
+    return renderQuoteOnlyRow(
+      null,
       <div className="sa-quote-status" role="status">
         {body.error || dict.chat.summary.cancelled}
         {body.error && retryableMessage?.id === message.id && (
@@ -213,7 +312,8 @@ function MessageBubbleWithBody({
   if (variant === 'companion' && body.replyMedia && body.replyMedia.status !== 'ready') {
     const state = body.replyMedia.status
 
-    return (
+    return renderQuoteOnlyRow(
+      null,
       <div className="sa-quote-status">
         <span role="status">{quoteStrings[state === 'result_unknown' ? 'unknown' : state]}</span>
         {replaceAction}
@@ -222,11 +322,12 @@ function MessageBubbleWithBody({
   }
 
   if (subtype === 'realtime_call' && message.backendMessageId && body.callDurationMs !== undefined) {
-    return wrapWithTimeDivider(
+    return renderQuoteOnlyRow(
       timeDivider,
       <div className="my-1 flex justify-center">
         <CallRecordButton duration={body.callDurationMs} id={message.backendMessageId} />
-      </div>
+      </div>,
+      'self-center'
     )
   }
 
@@ -255,7 +356,7 @@ function MessageBubbleWithBody({
 
     const cardId = `summary-card-${message.id}`
 
-    return wrapWithTimeDivider(
+    return renderQuoteOnlyRow(
       timeDivider,
       <div className="relative my-3 flex flex-col items-center gap-2 px-1">
         <div className="flex w-full items-center gap-3">
@@ -287,29 +388,31 @@ function MessageBubbleWithBody({
             </div>
           </div>
         )}
-      </div>
+      </div>,
+      'self-center'
     )
   }
 
   if (SYSTEM_PILL_SUBTYPES.has(subtype)) {
-    return wrapWithTimeDivider(
+    return renderQuoteOnlyRow(
       timeDivider,
       <div className="my-1.5 flex justify-center px-2">
         <div className="max-w-[90%] rounded-full border border-line-standard bg-surface-card/60 px-3 py-1 text-center text-xs leading-relaxed text-muted backdrop-blur-glass shadow-xs">
           {body.text}
         </div>
-      </div>
+      </div>,
+      'self-center'
     )
   }
 
   if (subtype === MEDIA_STATUS_SUBTYPE) {
-    return wrapWithTimeDivider(
+    return renderQuoteOnlyRow(
       timeDivider,
       <div className="my-1 flex justify-start px-2">
         <div className="flex max-w-[80%] flex-col gap-1">
           {body.text ? <p className="whitespace-pre-wrap text-sm text-strong">{body.text}</p> : null}
           {body.media?.map((m, index) => (
-            <QuoteFrame key={index} special target={attachmentTarget(index)}>
+            <QuoteFrame key={index} target={attachmentTarget(index)}>
               <ChatMediaCard item={m} />
             </QuoteFrame>
           ))}
@@ -363,11 +466,8 @@ function MessageBubbleWithBody({
   }
 
   // 右键时刻捕获选区：随后点击菜单项会清掉选区；仅当选区与本气泡相交才提供"复制所选"。
-  const handleContextMenu = (event: React.MouseEvent<HTMLDivElement>): void => {
-    event.preventDefault()
-    event.stopPropagation()
-
-    if (!eligible || !panelActive) {
+  const handleContextMenu = (event: MessageMenuEvent): void => {
+    if (!acceptMenuEvent(event)) {
       return
     }
 
@@ -377,22 +477,11 @@ function MessageBubbleWithBody({
     const selectionText = rawSelection && selection?.containsNode(event.currentTarget, true) ? rawSelection : ''
 
     // 按消息可用性装配菜单项；一项都没有（如纯流式等待）时只拦截原生菜单，不弹菜单。
-    const target = rowTarget(message, body)
-
-    if (!selectionText && !canCopy && !canEdit && !canUndo && !canFork && !(target && !readOnly && !editing)) {
+    if (!selectionText && !canCopy && !canEdit && !canUndo && !canFork && !canQuote) {
       return
     }
 
-    const attachment =
-      event.target instanceof Element ? event.target.closest<HTMLElement>('[data-attachment-index]') : null
-
-    setMenuTarget(
-      target && attachment
-        ? { ...target, part: 'attachment', index: Number(attachment.dataset.attachmentIndex) }
-        : target
-    )
-    setMenuSelection(selectionText)
-    setMenuPosition({ x: event.clientX, y: event.clientY })
+    openMenuAt(event, selectionText)
   }
 
   return wrapWithTimeDivider(
@@ -406,6 +495,7 @@ function MessageBubbleWithBody({
           : undefined
       }
       onContextMenu={handleContextMenu}
+      onKeyDown={handleContextMenu}
       ref={isUser || body.replyLink ? bubbleRef : undefined}
       tabIndex={isUser || body.replyLink ? -1 : undefined}
     >
@@ -413,6 +503,7 @@ function MessageBubbleWithBody({
       {!isUser && avatar === 'reserve' && <span aria-hidden="true" className="w-8 shrink-0" />}
       <div className="relative flex min-w-0 max-w-[80%] overflow-visible">
         <div className={cn('flex min-w-0 flex-col', isUser ? 'items-end' : 'items-start')}>
+          {quotePreview}
           {body.attachments?.length ? (
             <div className="flex flex-col gap-1">
               {body.attachments.map((a, index) => (
@@ -442,13 +533,16 @@ function MessageBubbleWithBody({
                     ? voicePlaybackKey(message.backendMessageId, body.replyIndex)
                     : undefined
                 }
+                quoteItem={quoteMenuItemFor(quoteTarget)}
                 text={displayText}
               />
             )
           ) : !hideTextBubble && (!toolOnly || showCompanionToolWait) ? (
             <div
+              aria-haspopup={canFocusQuote ? 'menu' : undefined}
               className={cn(
                 'relative select-text cursor-text whitespace-pre-wrap break-words rounded-2xl px-4 py-2.5 text-xs leading-relaxed shadow-sm',
+                MENU_FOCUS_STYLE,
                 isUser
                   ? 'border border-accent-line/45 text-strong shadow-[inset_0_1px_0.5px_rgba(255,255,255,0.35)] backdrop-blur-xl backdrop-saturate-180'
                   : 'border border-line-standard bg-surface-card text-strong shadow-xs backdrop-blur-md'
@@ -463,7 +557,7 @@ function MessageBubbleWithBody({
                     }
                   : undefined
               }
-              tabIndex={-1}
+              tabIndex={canFocusQuote ? 0 : -1}
             >
               {body.error ? (
                 <span className="flex flex-wrap items-center gap-x-3 gap-y-2 text-amber-500">
@@ -521,19 +615,9 @@ function MessageBubbleWithBody({
           ) : null}
           {replaceAction}
         </div>
-        {menuPosition && eligible && panelActive ? (
-          <MessageContextMenu
-            id={menuId}
-            items={[
-              ...(menuTarget && !readOnly && !editing
-                ? [
-                    {
-                      icon: ArrowBackUp,
-                      label: quoteStrings.quote,
-                      onSelect: () => void selectQuote(controller, menuTarget)
-                    }
-                  ]
-                : []),
+        {activeMenuPosition
+          ? renderMenu(activeMenuPosition, [
+              ...(menuQuoteItem ? [menuQuoteItem] : []),
               ...(menuSelection
                 ? [
                     {
@@ -575,12 +659,8 @@ function MessageBubbleWithBody({
                     }
                   ]
                 : [])
-            ]}
-            label={dict.chat.contextMenu.label}
-            onClose={closeMenu}
-            position={menuPosition}
-          />
-        ) : null}
+            ])
+          : null}
       </div>
     </div>
   )

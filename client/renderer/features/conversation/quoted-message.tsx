@@ -129,24 +129,15 @@ export function ChatQuoteStrip({ quote, onRemove }: { quote: MessageQuote; onRem
 export function QuoteFrame({
   target,
   children,
-  special = false,
   inboxPosition
 }: {
   target: QuoteTarget | null
   children: ReactNode
-  special?: boolean
   inboxPosition?: string
 }) {
-  const { controller } = useConversationView()
-  const copy = quoteCopy[useStore($locale)]
-  const readOnly = useStore(controller.$chatSessionReadOnly)
-  const editing = useStore(controller.$chatEditDraft)
-
   if (!target) {
     return <>{children}</>
   }
-
-  const allowed = !readOnly && !editing
 
   return (
     <div
@@ -155,22 +146,8 @@ export function QuoteFrame({
       data-inbox-position={inboxPosition}
       data-quote-key={quoteKey(target)}
       data-quote-message={target.message_id}
-      onContextMenu={
-        special && allowed
-          ? event => {
-              event.preventDefault()
-              event.stopPropagation()
-              void selectQuote(controller, target)
-            }
-          : undefined
-      }
     >
       {children}
-      {allowed && (
-        <button className="sa-quote-action" onClick={() => void selectQuote(controller, target)} type="button">
-          {copy.quote}
-        </button>
-      )}
     </div>
   )
 }

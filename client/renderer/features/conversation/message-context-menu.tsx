@@ -7,7 +7,7 @@ import { CaptureWindowIdContext, probeInteractiveRegions, useInteractiveRegion }
 import { cn } from '@/shared/lib/utils'
 import { SURFACE_OVERLAY } from '@/ui/palette'
 
-interface MessageContextMenuItem {
+export interface MessageContextMenuItem {
   checked?: boolean
   disabled?: boolean
   icon: IconComponent
@@ -21,6 +21,10 @@ interface MessageContextMenuProps {
   label: string
   onClose(restoreFocus?: boolean): void
   position: { x: number; y: number }
+}
+
+export function isContextMenuKey(event: React.KeyboardEvent): boolean {
+  return event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')
 }
 
 export function MessageContextMenu({
