@@ -1,7 +1,7 @@
 import type { DockPreviewSelection, SpiritAgentUiPalette } from '@ipc/contracts'
 
 import type { RunningApplicationsState } from './desktop-applications'
-import type { DesktopJumpListTask } from './desktop-jump-list'
+import type { DesktopJumpListTask, DesktopJumpListTaskReference } from './desktop-jump-list'
 
 export interface DesktopHostWindow {
   handle: Buffer
@@ -71,11 +71,12 @@ export interface DesktopHostOperations {
     target: string,
     appId: string,
     eligible: () => boolean,
-    continuation?: () => boolean
+    continuation?: () => boolean,
+    sourceWindowIds?: string[]
   ) => Promise<void>
   closeExternal: (windowIds: string[], eligible: () => boolean) => Promise<void>
   getJumpListTasks: (target: string, eligible: () => boolean) => Promise<DesktopJumpListTask[]>
-  activateJumpListTask: (target: string, taskId: string, eligible: () => boolean) => Promise<void>
+  activateJumpListTask: (target: string, task: DesktopJumpListTaskReference, eligible: () => boolean) => Promise<void>
   stop: () => Promise<void>
   recover: () => Promise<boolean>
 }

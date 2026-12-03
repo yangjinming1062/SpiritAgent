@@ -92,6 +92,7 @@ export function createDesktopBridge(
       setPreview: request(IPC.invoke.dockSetPreview),
       activate: request(IPC.invoke.dockActivate),
       activateCatalog: request(IPC.invoke.dockActivateCatalog),
+      launch: request(IPC.invoke.dockLaunch),
       closeWindows: request(IPC.invoke.dockCloseWindows),
       pin: request(IPC.invoke.dockPin),
       reorder: request(IPC.invoke.dockReorder),

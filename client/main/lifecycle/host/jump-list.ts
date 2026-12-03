@@ -1,4 +1,26 @@
-import type { DesktopJumpListTask } from '../../shared/desktop-jump-list'
+import type { DesktopJumpListTask, DesktopJumpListTaskReference } from '../../shared/desktop-jump-list'
+
+const JUMP_LIST_SUFFIX = '.customdestinations-ms'
+
+export function isValidJumpListTaskReference(value: unknown): value is DesktopJumpListTaskReference {
+  if (!value || typeof value !== 'object') {
+    return false
+  }
+
+  const { id, sourceName } = value as Partial<DesktopJumpListTaskReference>
+
+  return (
+    typeof id === 'string' &&
+    id.length === 16 &&
+    /^[0-9a-f]{16}$/.test(id) &&
+    typeof sourceName === 'string' &&
+    sourceName.length > JUMP_LIST_SUFFIX.length &&
+    sourceName.length <= 255 &&
+    sourceName.toLowerCase().endsWith(JUMP_LIST_SUFFIX) &&
+    !/[\\/:]/.test(sourceName) &&
+    !sourceName.includes('\0')
+  )
+}
 
 export function parseJumpListTasks(value: unknown): DesktopJumpListTask[] {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -16,41 +38,36 @@ export function parseJumpListTasks(value: unknown): DesktopJumpListTask[] {
       throw new Error('Desktop helper returned invalid Jump List task')
     }
 
-    const task = raw as Partial<DesktopJumpListTask>
+    const { title, description, iconPath, iconIndex } = raw as Partial<DesktopJumpListTask>
 
     if (
-      typeof task.id !== 'string' ||
-      task.id.length < 1 ||
-      task.id.length > 512 ||
-      typeof task.title !== 'string' ||
-      task.title.length < 1 ||
-      task.title.length > 255 ||
-      typeof task.description !== 'string' ||
-      task.description.length > 2048 ||
-      typeof task.iconPath !== 'string' ||
-      task.iconPath.length > 32_768 ||
-      typeof task.iconIndex !== 'number' ||
-      !Number.isInteger(task.iconIndex) ||
-      task.iconIndex < -2_147_483_648 ||
-      task.iconIndex > 2_147_483_647
+      !isValidJumpListTaskReference(raw) ||
+      typeof title !== 'string' ||
+      title.length < 1 ||
+      title.length > 255 ||
+      typeof description !== 'string' ||
+      description.length > 2048 ||
+      typeof iconPath !== 'string' ||
+      iconPath.length > 32_768 ||
+      typeof iconIndex !== 'number' ||
+      !Number.isInteger(iconIndex) ||
+      iconIndex < -2_147_483_648 ||
+      iconIndex > 2_147_483_647
     ) {
       throw new Error('Desktop helper returned invalid Jump List task fields')
     }
 
     return {
-      id: task.id,
-      title: task.title,
-      description: task.description,
-      iconPath: task.iconPath,
-      iconIndex: task.iconIndex
+      id: raw.id,
+      sourceName: raw.sourceName,
+      title,
+      description,
+      iconPath,
+      iconIndex
     }
   })
 }
 
 export function isValidJumpListTarget(value: unknown): value is string {
   return typeof value === 'string' && value.length >= 1 && value.length <= 32_768
-}
-
-export function isValidJumpListTaskId(value: unknown): value is string {
-  return typeof value === 'string' && value.length >= 1 && value.length <= 512
 }

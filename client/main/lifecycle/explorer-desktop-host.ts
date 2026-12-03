@@ -7,9 +7,16 @@ import type { DesktopHostOperations, DesktopHostOptions } from '../shared/deskto
 import { createSerialQueue } from '../shared/utils'
 
 import { createExternalActivation } from './host/activation'
-import { isValidJumpListTarget, isValidJumpListTaskId, parseJumpListTasks } from './host/jump-list'
+import { isValidJumpListTarget, isValidJumpListTaskReference, parseJumpListTasks } from './host/jump-list'
 import { createHelperProcesses } from './host/process-monitor'
-import { encodeHandle, encodeWindow, isPhysicalRect, isRunningWindow, type PendingRequest } from './host/protocol'
+import {
+  encodeHandle,
+  encodeHostCommand,
+  encodeWindow,
+  isPhysicalRect,
+  isRunningWindow,
+  type PendingRequest
+} from './host/protocol'
 
 export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopHostOperations {
   if (!path.isAbsolute(options.helperPath) || !path.isAbsolute(options.journalPath)) {
@@ -149,14 +156,19 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
     }
   }
 
-  function request<T = void>(command: Record<string, unknown>, timeoutMs: number): Promise<T> {
+  async function request<T = void>(command: Record<string, unknown>, timeoutMs: number): Promise<T> {
     const process = child
 
     if (!process || processes.exited(process) || process.killed) {
-      return Promise.reject(new Error('Desktop helper is not running'))
+      throw new Error('Desktop helper is not running')
     }
 
     const id = nextId++
+    const line = encodeHostCommand(command, id)
+
+    if (line === null) {
+      throw new Error('桌面请求超过原生宿主的大小限制。')
+    }
 
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -168,7 +180,7 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
 
       timer.unref()
       pending.set(id, { reject, resolve: value => resolve(value as T), timer })
-      process.stdin.write(`${JSON.stringify({ ...command, id })}\n`, error => {
+      process.stdin.write(line, error => {
         if (!error) {
           return
         }
@@ -457,7 +469,7 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
 
       return request({ command: 'cancel_external_interaction' }, 3_000)
     },
-    launchExternal: (target, appId, eligible) => {
+    launchExternal: (target, appId, eligible, _continuation, sourceWindowIds) => {
       const currentGeneration = generation
 
       return serialize(async () => {
@@ -476,7 +488,16 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
           throw new Error('无效程序目标。')
         }
 
-        await request({ command: 'launch_external', target, app_id: appId }, 4_000)
+        if (
+          sourceWindowIds !== undefined &&
+          (!Array.isArray(sourceWindowIds) ||
+            sourceWindowIds.length === 0 ||
+            sourceWindowIds.some(id => typeof id !== 'string' || id.length < 1 || id.length > 256))
+        ) {
+          throw new Error('无效的程序来源窗口。')
+        }
+
+        await request({ command: 'launch_external', target, app_id: appId, source_window_ids: sourceWindowIds }, 4_000)
       })
     },
     closeExternal: (windowIds, eligible) => {
@@ -509,7 +530,7 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
 
       return parseJumpListTasks(result)
     },
-    activateJumpListTask: (target, taskId, eligible) => {
+    activateJumpListTask: (target, task, eligible) => {
       const currentGeneration = generation
 
       return serialize(async () => {
@@ -517,12 +538,18 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
           throw new Error('桌面已改变，请重新执行程序任务。')
         }
 
-        if (!isValidJumpListTarget(target) || !isValidJumpListTaskId(taskId)) {
+        if (!isValidJumpListTarget(target) || !isValidJumpListTaskReference(task)) {
           throw new Error('无效程序任务。')
         }
 
         await request(
-          { command: 'activate_jump_list_task', target, task_id: taskId, expires_at: Date.now() + 5_000 },
+          {
+            command: 'activate_jump_list_task',
+            target,
+            task_id: task.id,
+            source_name: task.sourceName,
+            expires_at: Date.now() + 5_000
+          },
           5_000
         )
       })

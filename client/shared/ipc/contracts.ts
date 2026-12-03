@@ -195,6 +195,7 @@ export interface IpcInvokeContract {
   'spiritagent:dock:set-preview': (request: DockPreviewRequest) => Promise<void>
   'spiritagent:dock:activate': (id: string, windowId?: string, previewRequestId?: number) => Promise<void>
   'spiritagent:dock:activate-catalog': (catalogId: string) => Promise<void>
+  'spiritagent:dock:launch': (id: string) => Promise<void>
   'spiritagent:dock:close-windows': (id: string, windowIds: string[]) => Promise<void>
   'spiritagent:dock:pin': (runningId: string, beforeEntryId?: string) => Promise<DockState>
   'spiritagent:dock:reorder': (ids: string[]) => Promise<DockState>
@@ -436,6 +437,7 @@ export const IPC = {
     dockSetPreview: 'spiritagent:dock:set-preview',
     dockActivate: 'spiritagent:dock:activate',
     dockActivateCatalog: 'spiritagent:dock:activate-catalog',
+    dockLaunch: 'spiritagent:dock:launch',
     dockCloseWindows: 'spiritagent:dock:close-windows',
     dockPin: 'spiritagent:dock:pin',
     dockReorder: 'spiritagent:dock:reorder',

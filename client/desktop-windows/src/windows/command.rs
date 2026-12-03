@@ -47,8 +47,8 @@ pub(crate) fn execute_command(
             active.applications.authorize_focus(&activation_id, granted, &active.workspace)
                 .map(|status| json!({ "status": status.as_str() }))
         }
-        (Command::LaunchExternal { target, app_id, .. }, Some(active)) => active
-            .launch_external(&target, &app_id)
+        (Command::LaunchExternal { target, app_id, source_window_ids, .. }, Some(active)) => active
+            .launch_external(&target, &app_id, source_window_ids.as_deref())
             .map(|_| json!(null)),
         (Command::CloseExternal { window_ids, .. }, Some(active)) => active
             .close_external(&window_ids)
@@ -58,11 +58,9 @@ pub(crate) fn execute_command(
             warn_jump_list(&read.diagnostics);
             Ok(json!({ "tasks": read.tasks }))
         }
-        (Command::ActivateJumpListTask { target, task_id, expires_at, .. }, Some(active)) => {
-            let diagnostics = active.activate_jump_list_task(&target, &task_id, expires_at)?;
-            warn_jump_list(&diagnostics);
-            Ok(json!(null))
-        }
+        (Command::ActivateJumpListTask { target, task_id, source_name, expires_at, .. }, Some(active)) => active
+            .activate_jump_list_task(&target, &task_id, &source_name, expires_at)
+            .map(|_| json!(null)),
     }
 }
 

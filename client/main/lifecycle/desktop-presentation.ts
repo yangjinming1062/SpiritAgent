@@ -26,6 +26,7 @@ import { createUiStateBridge } from '../ipc/ui-state'
 import { isSenderWindow } from '../security/ipc-trust'
 import type { ApplicationEligibility, RunningApplicationsState } from '../shared/desktop-applications'
 import type { DesktopHostSystemTray } from '../shared/desktop-host'
+import type { DesktopJumpListTaskReference } from '../shared/desktop-jump-list'
 import { broadcastToAllWindows, createSerialQueue, sendToWindow } from '../shared/utils'
 
 import { createDesktopBackgroundRuntime } from './desktop-background-runtime'
@@ -1573,11 +1574,14 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       sender: WebContents,
       target: string,
       appId: string,
-      eligible: ApplicationEligibility
+      eligible: ApplicationEligibility,
+      sourceWindowIds?: string[]
     ): Promise<void> => {
       assertDesktop(sender)
 
-      return serial(() => native.launchExternal(target, appId, eligible.current, eligible.continuation))
+      return serial(() =>
+        native.launchExternal(target, appId, eligible.current, eligible.continuation, sourceWindowIds)
+      )
     },
     closeExternal: (sender: WebContents, windowIds: string[], eligible: ApplicationEligibility): Promise<void> => {
       assertDesktop(sender)
@@ -1592,12 +1596,12 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
     activateJumpListTask: (
       sender: WebContents,
       target: string,
-      taskId: string,
+      task: DesktopJumpListTaskReference,
       eligible: ApplicationEligibility
     ): Promise<void> => {
       assertDesktop(sender)
 
-      return serial(() => native.activateJumpListTask(target, taskId, eligible.current))
+      return serial(() => native.activateJumpListTask(target, task, eligible.current))
     },
     getState: snapshot,
     captureUiState: async (): Promise<void> => {

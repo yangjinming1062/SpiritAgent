@@ -4,6 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 
 import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
 import { useInteractiveRegion } from '@/shared/lib/interactive-regions'
+import { log } from '@/shared/lib/log'
 import { desktopPlatform, shellApi } from '@/shared/platform/desktop'
 import { notifyError } from '@/shared/store/notifications'
 import { $presentation } from '@/shared/store/presentation'
@@ -19,7 +20,7 @@ export type DockEntry = DockState['entries'][number]
 export type DockTask = Awaited<ReturnType<DesktopBridge['dock']['tasks']>>[number]
 export type DockMenuTarget = { id: string; pinned: boolean }
 export type DockMenuState = DockMenuTarget & { x: number; bottom: number; focusMenu: boolean }
-export type DockTaskMenuState = { entryId: string; loading: boolean; tasks: DockTask[] }
+export type DockTaskMenuState = { entryId: string; tasks: DockTask[] }
 
 export interface DesktopDockController {
   accessibilityGranted: boolean
@@ -37,9 +38,9 @@ export interface DesktopDockController {
   draggingOver: boolean
   dragStart: (entry: DockEntry, pinned: boolean, event: React.DragEvent) => void
   dropAt: (event: React.DragEvent, beforeId?: string) => void
+  launch: (entryId: string) => void
   menu: DockMenuState | null
   menuEntry: DockEntry | undefined
-  menuIndex: number
   menuTasks: DockTaskMenuState | null
   onDropFiles: (files: File[]) => void
   openMenu: (target: DockMenuTarget, button: HTMLElement, focusMenu?: boolean) => void
@@ -47,7 +48,6 @@ export interface DesktopDockController {
   picker: DockPickerMode | null
   pin: (id: string) => void
   preview: ReturnType<typeof useDesktopDockPreview>
-  reorder: (from: string, to: string) => void
   setDraggingOver: (value: boolean) => void
   state: DockState
   triggerRef: React.RefObject<HTMLElement | null>
@@ -184,7 +184,11 @@ export function DesktopDockProvider({
     }
 
     const frame = window.requestAnimationFrame(() => {
-      menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus()
+      const popup = menuRef.current
+
+      if (popup && !popup.contains(document.activeElement)) {
+        popup.querySelector<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)')?.focus()
+      }
     })
 
     return () => window.cancelAnimationFrame(frame)
@@ -296,6 +300,12 @@ export function DesktopDockProvider({
     void run(() => shellApi().dock.activate(entryId, windowId))
   }
 
+  const launch = (entryId: string): void => {
+    setMenu(null)
+    triggerRef.current?.focus()
+    void run(() => shellApi().dock.launch(entryId), t.appLaunchFailed)
+  }
+
   const pin = (id: string): void => {
     void run(() => shellApi().dock.pin(id))
     setMenu(null)
@@ -324,39 +334,29 @@ export function DesktopDockProvider({
     const requestId = taskRequestRef.current + 1
     taskRequestRef.current = requestId
     triggerRef.current = button
-    setMenuTasks(isMac ? null : { entryId: target.id, loading: true, tasks: [] })
+    setMenuTasks(null)
     setMenu({ ...target, focusMenu, x: center, bottom: window.innerHeight - rect.top + 12 })
 
-    if (isMac) {
+    if (!isWindows) {
       return
     }
 
     void shellApi()
       .dock.tasks(target.id)
       .then(tasks => {
-        if (taskRequestRef.current !== requestId) {
-          return
+        if (taskRequestRef.current === requestId && tasks.length > 0) {
+          setMenuTasks({ entryId: target.id, tasks })
         }
-
-        setMenuTasks(current =>
-          current?.entryId === target.id ? { entryId: target.id, loading: false, tasks } : current
-        )
       })
-      .catch(() => {
+      .catch(error => {
         if (taskRequestRef.current === requestId) {
-          setMenuTasks(current =>
-            current?.entryId === target.id ? { entryId: target.id, loading: false, tasks: [] } : current
-          )
+          log.warn('desktop-dock', error)
         }
       })
   }
 
-  const menuIndex = state.entries.findIndex(entry => entry.id === menu?.id)
-
   const menuEntry = menu
-    ? menu.pinned
-      ? state.entries[menuIndex]
-      : state.runningEntries.find(entry => entry.id === menu.id)
+    ? (menu.pinned ? state.entries : state.runningEntries).find(entry => entry.id === menu.id)
     : undefined
 
   useEffect(() => {
@@ -375,20 +375,6 @@ export function DesktopDockProvider({
   useEffect(() => {
     setMenu(null)
   }, [presentation.workArea?.x, presentation.workArea?.y, presentation.workArea?.width, presentation.workArea?.height])
-
-  const reorder = (from: string, to: string): void => {
-    const ids = state.entries.map(entry => entry.id)
-    const fromIndex = ids.indexOf(from)
-    const toIndex = ids.indexOf(to)
-
-    if (fromIndex < 0 || toIndex < 0 || fromIndex === toIndex) {
-      return
-    }
-
-    ids.splice(fromIndex, 1)
-    ids.splice(toIndex, 0, from)
-    void run(() => shellApi().dock.reorder(ids))
-  }
 
   const dropAt = (event: React.DragEvent, beforeId?: string): void => {
     const dragged = draggedItem.current
@@ -456,9 +442,9 @@ export function DesktopDockProvider({
     draggingOver,
     dragStart,
     dropAt,
+    launch,
     menu,
     menuEntry,
-    menuIndex,
     menuTasks,
     onDropFiles,
     openMenu,
@@ -466,7 +452,6 @@ export function DesktopDockProvider({
     picker,
     pin,
     preview,
-    reorder,
     setDraggingOver,
     state,
     triggerRef,

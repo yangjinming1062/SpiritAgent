@@ -7,13 +7,13 @@ use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{CommandLineToArgvW, IShellLinkW, SHCreateMemStream, ShellLink};
 use windows::core::{GUID, Interface, PCWSTR};
 
-const MAX_FILES: usize = 256;
 const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TASKS: usize = 64;
 const MAX_ENTRIES: usize = 1024;
 const MAX_STRING: usize = 32_768;
 const SCAN_BUDGET: Duration = Duration::from_millis(750);
+const JUMP_LIST_EXTENSION: &str = "customDestinations-ms";
 const LINK_CLASS: [u8; 16] = [1, 0x14, 2, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
 const TITLE: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xf29f85e0_4ff9_1068_ab91_08002b27b3d9),
@@ -28,6 +28,7 @@ const APP_ID: PROPERTYKEY = PROPERTYKEY {
 #[serde(rename_all = "camelCase")]
 pub(super) struct JumpListTask {
     pub id: String,
+    source_name: String,
     title: String,
     description: String,
     icon_path: String,
@@ -144,18 +145,35 @@ fn parse_task(bytes: &[u8], target: &str) -> Result<Option<JumpListTask>> {
     let persist: IPersistStream = link.cast().map_err(|error| error.to_string())?;
     unsafe { persist.Load(&stream) }.map_err(|error| error.to_string())?;
     // 只读取，不调用 Resolve，避免修复快捷方式、网络寻址或打开系统对话框。
-    let store: IPropertyStore = link.cast().map_err(|error| error.to_string())?;
-    let app_id = property_text(&store, &APP_ID);
-    let program =
-        wide_text(|buffer| unsafe { link.GetPath(buffer, null_mut(), 0) }).unwrap_or_default();
     let app_target = target.strip_prefix("shell:appsfolder\\");
-    let matches = if let Some(app_id_target) = app_target {
-        normalize_target(&app_id) == app_id_target || contains_utf16(bytes, app_id_target)
-    } else {
-        normalize_target(&program) == target
-    };
-    if !matches {
-        return Ok(None);
+    let mut program = String::new();
+    if app_target.is_none() {
+        program =
+            wide_text(|buffer| unsafe { link.GetPath(buffer, null_mut(), 0) }).unwrap_or_default();
+        let normalized = normalize_target(&program);
+        if normalized != target
+            || !Path::new(&program).is_absolute()
+            || !normalized.ends_with(".exe")
+        {
+            return Ok(None);
+        }
+        if !Path::new(&program).is_file() {
+            return Err("Jump List 目标程序不存在".into());
+        }
+    }
+
+    let store: IPropertyStore = link.cast().map_err(|error| error.to_string())?;
+    if let Some(app_id_target) = app_target {
+        let app_id = property_text(&store, &APP_ID);
+        if normalize_target(&app_id) != app_id_target && !contains_utf16(bytes, app_id_target) {
+            return Ok(None);
+        }
+        let launch_target = if app_id.is_empty() {
+            app_id_target
+        } else {
+            &app_id
+        };
+        program = format!("shell:AppsFolder\\{launch_target}");
     }
     let description =
         wide_text(|buffer| unsafe { link.GetDescription(buffer) }).unwrap_or_default();
@@ -175,33 +193,18 @@ fn parse_task(bytes: &[u8], target: &str) -> Result<Option<JumpListTask>> {
     let mut icon_path =
         wide_text(|buffer| unsafe { link.GetIconLocation(buffer, &mut icon_index) })
             .unwrap_or_default();
-    let program = if let Some(app_id_target) = app_target {
+    if app_target.is_some() {
         working_directory.clear();
-        let launch_target = if app_id.is_empty() {
-            app_id_target.to_owned()
-        } else {
-            app_id.clone()
-        };
-        let shell_target = format!("shell:AppsFolder\\{launch_target}");
         icon_index = 0;
-        let explorer = explorer_program();
-        icon_path = explorer.clone();
-        shell_target
-    } else {
-        if !Path::new(&program).is_absolute() || !program.to_lowercase().ends_with(".exe") {
-            return Ok(None);
-        }
-        if !Path::new(&program).is_file() {
-            return Err("Jump List 目标程序不存在".into());
-        }
-        program
-    };
+        icon_path = explorer_program();
+    }
     if icon_path.is_empty() {
         icon_index = 0;
         icon_path = program.clone();
     }
     Ok(Some(JumpListTask {
         id: String::new(),
+        source_name: String::new(),
         title: title.chars().take(255).collect(),
         description: description.chars().take(1024).collect(),
         icon_path,
@@ -311,6 +314,99 @@ fn task_key(task: &JumpListTask) -> (Vec<String>, u8) {
     (key, preference)
 }
 
+fn jump_list_directory() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|app_data| {
+        PathBuf::from(app_data).join("Microsoft\\Windows\\Recent\\CustomDestinations")
+    })
+}
+
+fn is_jump_list_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(JUMP_LIST_EXTENSION))
+}
+
+fn is_valid_source_name(name: &str) -> bool {
+    name.encode_utf16().count() <= 255
+        && !name.contains(['/', '\\', ':', '\0'])
+        && is_jump_list_file(Path::new(name))
+}
+
+fn read_task_file(
+    file: &Path,
+    target: &str,
+    started: Instant,
+    total_bytes: &mut usize,
+) -> Result<Vec<JumpListTask>> {
+    let mut bytes = Vec::new();
+    File::open(file)
+        .map_err(|error| error.to_string())?
+        .take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    *total_bytes += bytes.len();
+    if bytes.len() > MAX_FILE_BYTES || *total_bytes > MAX_SCAN_BYTES {
+        return Err("Jump List 文件大小超过限制".into());
+    }
+
+    let mut tasks = parse_file(&bytes, target, started)?;
+    if !tasks.is_empty() {
+        let source_name = file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| is_valid_source_name(name))
+            .ok_or("Jump List 来源文件名无效")?;
+        for task in &mut tasks {
+            source_name.clone_into(&mut task.source_name);
+        }
+    }
+    Ok(tasks)
+}
+
+fn task_scope(target: &str, session: &str) -> DefaultHasher {
+    let mut scope = DefaultHasher::new();
+    session.hash(&mut scope);
+    target.hash(&mut scope);
+    scope
+}
+
+fn task_id(task: &JumpListTask, scope: &DefaultHasher) -> String {
+    let mut revision = scope.clone();
+    task.hash(&mut revision);
+    format!("{:016x}", revision.finish())
+}
+
+pub(super) fn read_task(
+    target: &str,
+    session: &str,
+    id: &str,
+    source_name: &str,
+) -> Result<JumpListTask> {
+    if !is_valid_source_name(source_name)
+        || id.len() != 16
+        || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err("Jump List 任务引用无效".into());
+    }
+    let directory = jump_list_directory().ok_or("Jump List 目录不可用")?;
+    let target = normalize_target(target);
+    let mut read_bytes = 0;
+    let tasks = read_task_file(
+        &directory.join(source_name),
+        &target,
+        Instant::now(),
+        &mut read_bytes,
+    )
+    .map_err(|error| format!("Jump List 任务已失效，请重新打开菜单。{error}"))?;
+    let scope = task_scope(&target, session);
+    tasks
+        .into_iter()
+        .find_map(|mut task| {
+            task.id = task_id(&task, &scope);
+            (task.id == id).then_some(task)
+        })
+        .ok_or_else(|| "Jump List 任务已失效，请重新打开菜单。".into())
+}
+
 pub(super) fn read_tasks(target: &str, session: &str) -> JumpListRead {
     let mut result = JumpListRead::default();
     let target = normalize_target(target);
@@ -318,11 +414,9 @@ pub(super) fn read_tasks(target: &str, session: &str) -> JumpListRead {
         if !target.starts_with("shell:appsfolder\\") && !Path::new(&target).is_file() {
             return Err("Jump List 目标程序不存在".into());
         }
-        let Some(app_data) = std::env::var_os("APPDATA") else {
+        let Some(directory) = jump_list_directory() else {
             return Ok(());
         };
-        let directory =
-            PathBuf::from(app_data).join("Microsoft\\Windows\\Recent\\CustomDestinations");
         let entries = match fs::read_dir(directory) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -331,38 +425,31 @@ pub(super) fn read_tasks(target: &str, session: &str) -> JumpListRead {
         let started = Instant::now();
         let mut files = Vec::new();
         for entry in entries {
-            let path = entry.map_err(|error| error.to_string())?.path();
-            if path
-                .extension()
-                .is_some_and(|extension| extension == "customDestinations-ms")
-            {
-                files.push(path);
+            if started.elapsed() > SCAN_BUDGET {
+                return Err("Jump List 枚举超时".into());
             }
-            if files.len() > MAX_FILES || started.elapsed() > SCAN_BUDGET {
-                return Err("Jump List 扫描超过限制".into());
+            let entry = entry.map_err(|error| error.to_string())?;
+            let path = entry.path();
+            if is_jump_list_file(&path) {
+                let modified = entry
+                    .metadata()
+                    .and_then(|metadata| metadata.modified())
+                    .ok();
+                files.push((modified, path));
             }
         }
-        files.sort();
+        files.sort_unstable_by(|(left_time, left_path), (right_time, right_path)| {
+            right_time
+                .cmp(left_time)
+                .then_with(|| left_path.cmp(right_path))
+        });
         let mut total_bytes = 0;
         let mut positions = HashMap::<Vec<String>, (usize, u8)>::new();
-        for file in files {
+        for (_, file) in files {
             if started.elapsed() > SCAN_BUDGET {
                 return Err("Jump List 读取超时".into());
             }
-            let read = (|| -> Result<Vec<JumpListTask>> {
-                let mut bytes = Vec::new();
-                File::open(&file)
-                    .map_err(|error| error.to_string())?
-                    .take(MAX_FILE_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|error| error.to_string())?;
-                total_bytes += bytes.len();
-                if bytes.len() > MAX_FILE_BYTES || total_bytes > MAX_SCAN_BYTES {
-                    return Err("Jump List 文件大小超过限制".into());
-                }
-                parse_file(&bytes, &target, started)
-            })();
-            match read {
+            match read_task_file(&file, &target, started, &mut total_bytes) {
                 Ok(tasks) => {
                     for task in tasks {
                         let (key, preference) = task_key(&task);
@@ -372,11 +459,11 @@ pub(super) fn read_tasks(target: &str, session: &str) -> JumpListRead {
                                 *previous = preference;
                             }
                         } else {
+                            if result.tasks.len() == MAX_TASKS {
+                                return Err("Jump List 任务数量超过限制".into());
+                            }
                             positions.insert(key, (result.tasks.len(), preference));
                             result.tasks.push(task);
-                        }
-                        if result.tasks.len() > MAX_TASKS {
-                            return Err("Jump List 任务数量超过限制".into());
                         }
                     }
                 }
@@ -394,24 +481,23 @@ pub(super) fn read_tasks(target: &str, session: &str) -> JumpListRead {
                 return Err("Jump List 扫描大小超过限制".into());
             }
         }
-        let mut revision = DefaultHasher::new();
-        session.hash(&mut revision);
-        target.hash(&mut revision);
-        result.tasks.hash(&mut revision);
-        let revision = revision.finish();
-        for (index, task) in result.tasks.iter_mut().enumerate() {
-            task.id = format!("{revision:016x}:{index}");
-        }
-        if serde_json::to_vec(&result.tasks)
-            .map_err(|error| error.to_string())?
-            .len()
-            > 60 * 1024
-        {
-            return Err("Jump List 响应超过限制".into());
-        }
         Ok(())
     })();
     if let Err(error) = scan {
+        result.diagnostics.push(error);
+    }
+
+    let scope = task_scope(&target, session);
+    for task in &mut result.tasks {
+        task.id = task_id(task, &scope);
+    }
+
+    let response_error = match serde_json::to_vec(&result.tasks) {
+        Ok(bytes) if bytes.len() <= 60 * 1024 => None,
+        Ok(_) => Some("Jump List 响应超过限制".into()),
+        Err(error) => Some(error.to_string()),
+    };
+    if let Some(error) = response_error {
         result.tasks.clear();
         result.diagnostics.push(error);
     }

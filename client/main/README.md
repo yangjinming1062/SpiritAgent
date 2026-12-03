@@ -72,7 +72,7 @@ macOS 钥匙串验证须从已登录图形会话启动，SSH 安全会话可能�
 
 [avatar-orbit.ts](lifecycle/desktop/avatar-orbit.ts) 按交互屏 DIP 放置独立头像浮层，首帧完成后无激活显示。浮层 preload 仅接收菜单投影和回传入口操作。主进程复核窗口、账户和呈现代次，展开期间按共享几何采样指针，收起时停止。浮层失败时桌面渲染器接回菜单，沿用同一轮采样判断悬停。模式结束时销毁浮层。
 
-Windows 的 [explorer-desktop-host.ts](lifecycle/explorer-desktop-host.ts) 管理原生准备与提交，消息协议、进程监控、外部激活与任务列表归 [host/](lifecycle/host/)。准备期间来源窗口继续接收输入，helper 持续处理心跳和取消。任务栏准备就绪后，主进程锁定来源输入，捕获最新视图，等目标恢复成功才提交系统接管。准备期间开始录音或上传会取消交接，保留桌面偏好。提交回执成功后转移视图所有权并用 `showInactive()` 校准可见性。renderer 上报托盘槽位及滚动视口，主进程转物理坐标并保留固有尺寸。原生层级、托盘、AppBar 与 journal 由 helper 管理。`platform.ts` 关闭 DirectComposition 视频叠加层以参与页面模糊合成，保持硬件解码，修改须重启。
+Windows 的 [explorer-desktop-host.ts](lifecycle/explorer-desktop-host.ts) 管理原生准备与提交，消息协议、进程监控、外部激活与任务列表归 [host/](lifecycle/host/)。命令编码后按含换行的 UTF-8 字节数核对 helper 的 64 KiB 上限，超限只拒绝本次请求。准备期间来源窗口继续接收输入，helper 持续处理心跳和取消。任务栏准备就绪后，主进程锁定来源输入，捕获最新视图，等目标恢复成功才提交系统接管。准备期间开始录音或上传会取消交接，保留桌面偏好。提交回执成功后转移视图所有权并用 `showInactive()` 校准可见性。renderer 上报托盘槽位及滚动视口，主进程转物理坐标并保留固有尺寸。原生层级、托盘、AppBar 与 journal 由 helper 管理。`platform.ts` 关闭 DirectComposition 视频叠加层以参与页面模糊合成，保持硬件解码，修改须重启。
 
 macOS 的 [desktop-macos-host.ts](lifecycle/desktop-macos-host.ts) 传全局 points，工作区变化只改布局；AX 不可用时仍可呈现，运行窗口投影独立报不可用。进入原生代码前落活动标记，正常退出清除，硬崩溃使下次启动停留窗口模式。失焦交互窗的鼠标位置由 `desktop-windows.ts` 采样转换为本窗 DIP，恢复焦点丢弃迟到采样；不合成点击、不请求焦点。
 
@@ -94,7 +94,7 @@ Windows 启动先处理待恢复记录；guardian 的异常原因与主进程失
 | 运行投影 | 原生快照保留各屏归属，Dock 只投影交互屏；运行查询失败保留最近快照并报告不可用，不能用过期数据完成授权 |
 | 扫描与图标 | 句柄限当前扫描版本，图标按可见项分批；固定标记更新复用同版目录，手动重扫才更新句柄，旧回执不能覆盖新扫描 |
 | Windows 图标及安装校验 | [windows-application-icon.ts](ipc/windows-application-icon.ts) 共用提取链，支持全 PNG 图标资源；打包应用按清单资源的限定名解析图标，精确文件缺失时取存在的清晰度变体，外壳命名空间项按系统外壳解析名取项图标；AppsFolder 安装查询独立缓存，失败不拿过期结果冒充成功，也不替换仍在使用的目录句柄 |
-| Jump List | 按菜单懒读 `CustomDestinations` 的 Task；helper 重新核验不透明任务 ID 后启动原参数，解析失败保留普通菜单，任务 ID 不落盘 |
+| Jump List | 普通菜单立即展开，`CustomDestinations` 的 Task 按需读取。主进程按程序和桌面会话短时缓存任务、图标及来源文件名，并合并同一程序的在途读取。点击后从缓存取得与任务 ID 匹配的来源交给 helper 复核。执行失败只作废这一任务的引用，下次读同一菜单时刷新列表。任务 ID 和来源均不落盘 |
 
 目录扫描各来源独立限时，过滤无效、网页、虚拟及隐藏入口；目录和固定项属于本机，不上云。启动与定位监听归桌面会话，目录启动不修改固定配置。
 

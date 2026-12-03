@@ -760,14 +760,11 @@ impl Session {
         &mut self,
         target: &str,
         task_id: &str,
+        source_name: &str,
         expires_at: u64,
-    ) -> Result<Vec<String>> {
-        let read = self.get_jump_list_tasks(target)?;
-        let task = read
-            .tasks
-            .iter()
-            .find(|task| task.id == task_id)
-            .ok_or("Jump List 任务已失效，请重新打开菜单。")?;
+    ) -> Result<()> {
+        require_session(&self.path, &self.journal.session, &self.restoring)?;
+        let task = jump_lists::read_task(target, &self.journal.session, task_id, source_name)?;
         let _transaction = MutexGuard::restoration()?;
         require_session(&self.path, &self.journal.session, &self.restoring)?;
         self.require_external_interaction()?;
@@ -779,15 +776,22 @@ impl Session {
         {
             return Err("Jump List 任务请求已超时，请重新打开菜单。".into());
         }
-        self.applications.launch_jump_list(task, target, &self.workspace)?;
-        Ok(read.diagnostics)
+        self.applications.launch_jump_list(&task, target, &self.workspace)
     }
 
-    pub(crate) fn launch_external(&mut self, target: &str, app_id: &str) -> Result<()> {
-        self.refresh_applications(false)?;
+    pub(crate) fn launch_external(
+        &mut self,
+        target: &str,
+        app_id: &str,
+        source_window_ids: Option<&[String]>,
+    ) -> Result<()> {
+        self.refresh_applications(source_window_ids.is_some())?;
         let _transaction = MutexGuard::restoration()?;
         require_session(&self.path, &self.journal.session, &self.restoring)?;
         self.require_external_interaction()?;
+        if let Some(ids) = source_window_ids {
+            self.applications.require_local_launch_source(ids, &self.workspace)?;
+        }
         self.applications.launch_external(target, app_id, &self.workspace)
     }
 

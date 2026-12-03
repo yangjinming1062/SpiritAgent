@@ -8,14 +8,14 @@ import { type DockCatalog, type DockEntry, type DockPreviewRequest, type DockSta
 
 import { CLIENT_LIMITS } from '../../shared/constants'
 import type { ApplicationEligibility, RunningApplicationsState } from '../shared/desktop-applications'
-import type { DesktopJumpListTask } from '../shared/desktop-jump-list'
+import type { DesktopJumpListTask, DesktopJumpListTaskReference } from '../shared/desktop-jump-list'
 import { desktopMacos } from '../shared/desktop-macos'
 import { createSerialQueue, sendToWindow } from '../shared/utils'
 
 import { type CatalogApplication, createDesktopAppCatalog } from './desktop-app-catalog'
 import { catalogSnapshot } from './dock/catalog'
 import { applicationIcon } from './dock/icons'
-import { activateRunningApplication, launchApplication, projectTasks } from './dock/launch'
+import { activateRunningApplication, createJumpListTaskReader, launchApplication } from './dock/launch'
 import {
   type DockSelection,
   fileSelection,
@@ -59,14 +59,15 @@ export function registerDesktopDock(options: {
     sender: WebContents,
     target: string,
     appId: string,
-    eligible: ApplicationEligibility
+    eligible: ApplicationEligibility,
+    sourceWindowIds?: string[]
   ) => Promise<void>
   closeExternal: (sender: WebContents, windowIds: string[], eligible: ApplicationEligibility) => Promise<void>
   getJumpListTasks: (sender: WebContents, target: string) => Promise<DesktopJumpListTask[]>
   activateJumpListTask: (
     sender: WebContents,
     target: string,
-    taskId: string,
+    task: DesktopJumpListTaskReference,
     eligible: ApplicationEligibility
   ) => Promise<void>
 }): void {
@@ -74,7 +75,7 @@ export function registerDesktopDock(options: {
   let revision = 0
   let pinnedRevision = 0
   const serial = createSerialQueue()
-  const taskReadSerial = createSerialQueue()
+  const jumpListTasks = createJumpListTaskReader(options.getJumpListTasks)
   const catalog = createDesktopAppCatalog()
   const projections = new Map<string, { identity: string; value: DockProjection | null }>()
   const running = createRunningRegistry()
@@ -97,11 +98,10 @@ export function registerDesktopDock(options: {
       : running.values().find(item => item.id === id)
   }
 
-  function withRunningApplications(
+  function withDockAction(
     sender: WebContents,
     eligible: ApplicationEligibility,
-    action: () => Promise<void>,
-    allowTrustedLaunch = false
+    action: () => Promise<void>
   ): Promise<void> {
     return serial(async () => {
       assertSender(sender)
@@ -110,24 +110,42 @@ export function registerDesktopDock(options: {
         throw new Error('桌面已改变，请重新选择程序。')
       }
 
-      await options.refreshApplications(sender)
+      await action()
+    })
+  }
 
-      if (!eligible.current()) {
-        throw new Error('桌面已改变，请重新选择程序。')
-      }
+  async function refreshRunningApplications(
+    sender: WebContents,
+    eligible: ApplicationEligibility,
+    allowTrustedLaunch = false
+  ): Promise<void> {
+    await options.refreshApplications(sender)
 
-      const state = running.state()
+    if (!eligible.current()) {
+      throw new Error('桌面已改变，请重新选择程序。')
+    }
 
-      const launchWithoutWindows =
-        allowTrustedLaunch &&
-        process.platform === 'darwin' &&
-        state.status === 'unavailable' &&
-        !desktopMacos().accessibilityStatus()
+    const state = running.state()
 
-      if (state.status !== 'ready' && !launchWithoutWindows) {
-        throw new Error(state.error || '运行程序列表暂时不可用，请重试。')
-      }
+    const launchWithoutWindows =
+      allowTrustedLaunch &&
+      process.platform === 'darwin' &&
+      state.status === 'unavailable' &&
+      !desktopMacos().accessibilityStatus()
 
+    if (state.status !== 'ready' && !launchWithoutWindows) {
+      throw new Error(state.error || '运行程序列表暂时不可用，请重试。')
+    }
+  }
+
+  function withRunningApplications(
+    sender: WebContents,
+    eligible: ApplicationEligibility,
+    action: () => Promise<void>,
+    allowTrustedLaunch = false
+  ): Promise<void> {
+    return withDockAction(sender, eligible, async () => {
+      await refreshRunningApplications(sender, eligible, allowTrustedLaunch)
       await action()
     })
   }
@@ -494,6 +512,48 @@ export function registerDesktopDock(options: {
     return entry
   }
 
+  async function launchPinnedEntry(
+    sender: WebContents,
+    entry: SavedDockEntry,
+    eligible: ApplicationEligibility
+  ): Promise<void> {
+    try {
+      await launchApplication({
+        target: entry.target,
+        identity: targetIdentity(entry.target),
+        eligible,
+        validateTarget,
+        launch: (target, appId, eligible) => options.launchExternal(sender, target, appId, eligible)
+      })
+    } catch (error) {
+      // 移动或卸载后刷新状态，保留修复入口。
+      if (isPackagedAppTarget(entry.target)) {
+        await catalog.refresh()
+      }
+
+      projections.delete(entry.target)
+      publish()
+      throw error
+    }
+  }
+
+  function requireRunningTarget(id: string): { application: RunningDockApplication; target: string } {
+    const application = running.values().find(item => item.id === id)
+
+    if (!application?.target || !application.windows.some(window => window.onDesktopDisplay)) {
+      throw new Error('Dock 项目不存在。')
+    }
+
+    return { application, target: application.target }
+  }
+
+  async function runningSelection(key: string, fallback: DockSelection): Promise<DockSelection> {
+    const scan = await catalog.get()
+    const item = scan.items.find(item => sameApplicationTarget(targetIdentity(item.target), key))
+
+    return item ? { target: item.launchTarget, name: item.name } : fallback
+  }
+
   function taskTarget(id: string): { target: string; fallbackIcon: string | null } {
     const entry = entries.find(item => item.id === id)
 
@@ -503,13 +563,9 @@ export function registerDesktopDock(options: {
       return { target: projectionValue?.identity ?? targetIdentity(entry.target), fallbackIcon: projection(entry).icon }
     }
 
-    const application = running.values().find(item => item.id === id)
+    const { application, target } = requireRunningTarget(id)
 
-    if (!application?.target || !application.windows.some(window => window.onDesktopDisplay)) {
-      throw new Error('Dock 项目不存在。')
-    }
-
-    return { target: application.target, fallbackIcon: application.icon }
+    return { target, fallbackIcon: application.icon }
   }
 
   async function repairTo(entry: SavedDockEntry, original: DockSelection): Promise<DockState> {
@@ -660,24 +716,7 @@ export function registerDesktopDock(options: {
           throw new Error('窗口已关闭，请重新选择程序。')
         }
 
-        try {
-          await launchApplication({
-            target: entry.target,
-            identity: targetIdentity(entry.target),
-            eligible,
-            validateTarget,
-            launch: (target, appId, eligible) => options.launchExternal(event.sender, target, appId, eligible)
-          })
-        } catch (error) {
-          // 移动或卸载后刷新状态，保留修复入口。
-          if (isPackagedAppTarget(entry.target)) {
-            await catalog.refresh()
-          }
-
-          projections.delete(entry.target)
-          publish()
-          throw error
-        }
+        await launchPinnedEntry(event.sender, entry, eligible)
       },
       windowId === undefined && entries.some(entry => entry.id === id)
     )
@@ -726,7 +765,58 @@ export function registerDesktopDock(options: {
       true
     )
   })
-  options.ipcMain.handle(IPC.invoke.dockTasks, (event, id: unknown) => {
+  options.ipcMain.handle(IPC.invoke.dockLaunch, (event, id: unknown) => {
+    assertSender(event.sender)
+
+    if (process.platform !== 'win32' || typeof id !== 'string') {
+      throw new Error('无效程序。')
+    }
+
+    const eligible = options.captureEligibility(event.sender)
+
+    return withDockAction(event.sender, eligible, async () => {
+      const entry = entries.find(item => item.id === id)
+
+      if (entry) {
+        await launchPinnedEntry(event.sender, entry, eligible)
+
+        return
+      }
+
+      await refreshRunningApplications(event.sender, eligible)
+
+      const { application, target } = requireRunningTarget(id)
+      const selection = await runningSelection(application.key, { target, name: application.name })
+
+      const launchEligible: ApplicationEligibility = {
+        current: () =>
+          eligible.current() &&
+          running.state().status === 'ready' &&
+          running.getByKey(application.key) === application &&
+          application.target === target &&
+          application.windows.some(window => window.onDesktopDisplay),
+        continuation: eligible.continuation
+      }
+
+      await launchApplication({
+        target: selection.target,
+        identity: application.key,
+        eligible: launchEligible,
+        validateTarget,
+        assertCurrentTarget: () => {
+          if (!sameApplicationTarget(targetIdentity(selection.target), application.key)) {
+            throw new Error('程序已改变，请重新选择。')
+          }
+        },
+        launch: (target, appId, eligible) => {
+          const sourceWindowIds = application.windows.filter(window => window.onDesktopDisplay).map(window => window.id)
+
+          return options.launchExternal(event.sender, target, appId, eligible, sourceWindowIds)
+        }
+      })
+    })
+  })
+  options.ipcMain.handle(IPC.invoke.dockTasks, async (event, id: unknown) => {
     assertSender(event.sender)
     const eligible = options.captureEligibility(event.sender, false)
 
@@ -734,29 +824,26 @@ export function registerDesktopDock(options: {
       throw new Error('无效程序。')
     }
 
-    if (process.platform !== 'win32') {
+    if (process.platform !== 'win32' || !eligible.current()) {
       return []
     }
 
-    return taskReadSerial(async () => {
-      assertSender(event.sender)
+    const { target } = taskTarget(id)
 
-      if (!eligible.current()) {
-        return []
-      }
+    // 外壳命名空间项没有可枚举的任务菜单。
+    if (isShellNamespaceTarget(target)) {
+      return []
+    }
 
-      const { target, fallbackIcon } = taskTarget(id)
+    const tasks = await jumpListTasks.read(event.sender, target, eligible.current)
 
-      // 外壳命名空间项没有可枚举的任务菜单。
-      if (isShellNamespaceTarget(target)) {
-        return []
-      }
+    if (!tasks || !eligible.current()) {
+      return []
+    }
 
-      const tasks = await options.getJumpListTasks(event.sender, target)
-      const projected = await projectTasks(tasks, fallbackIcon)
+    const current = taskTarget(id)
 
-      return eligible.current() && taskTarget(id).target === target ? projected : []
-    })
+    return current.target === target ? tasks.map(task => ({ ...task, icon: task.icon ?? current.fallbackIcon })) : []
   })
   options.ipcMain.handle(IPC.invoke.dockActivateTask, (event, id: unknown, taskId: unknown) => {
     assertSender(event.sender)
@@ -778,7 +865,18 @@ export function registerDesktopDock(options: {
       }
 
       const { target } = taskTarget(id)
-      await options.activateJumpListTask(event.sender, target, taskId, eligible)
+      const selection = jumpListTasks.select(event.sender, target, taskId)
+
+      if (!selection) {
+        throw new Error('Jump List 任务已失效，请重新打开菜单。')
+      }
+
+      try {
+        await options.activateJumpListTask(event.sender, target, selection.task, eligible)
+      } catch (error) {
+        selection.invalidate()
+        throw error
+      }
     })
   })
   options.ipcMain.handle(IPC.invoke.dockCloseWindows, (event, id: unknown, windowIds: unknown) => {
@@ -833,13 +931,7 @@ export function registerDesktopDock(options: {
         return snapshot()
       }
 
-      const scan = await catalog.get()
-      const item = scan.items.find(item => sameApplicationTarget(targetIdentity(item.target), application.key))
-
-      const selection = item
-        ? { target: item.launchTarget, name: item.name }
-        : { target: application.target, name: application.name }
-
+      const selection = await runningSelection(application.key, { target: application.target, name: application.name })
       const validated = await validateSelection(selection)
 
       if (

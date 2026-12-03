@@ -78,13 +78,13 @@ export function registerEntryIpc(services: EntryServices): ReturnType<typeof reg
       presentation?.setDockPreview(sender, request, windowIds) ?? Promise.resolve(),
     activateExternal: (sender, windowId, allowRemote, eligible, previewRequestId) =>
       presentation?.activateExternal(sender, windowId, allowRemote, eligible, previewRequestId) ?? Promise.resolve(),
-    launchExternal: (sender, target, appId, eligible) =>
-      presentation?.launchExternal(sender, target, appId, eligible) ?? Promise.resolve(),
+    launchExternal: (sender, target, appId, eligible, sourceWindowIds) =>
+      presentation?.launchExternal(sender, target, appId, eligible, sourceWindowIds) ?? Promise.resolve(),
     closeExternal: (sender, windowIds, eligible) =>
       presentation?.closeExternal(sender, windowIds, eligible) ?? Promise.resolve(),
     getJumpListTasks: (sender, target) => presentation?.getJumpListTasks(sender, target) ?? Promise.resolve([]),
-    activateJumpListTask: (sender, target, taskId, eligible) =>
-      presentation?.activateJumpListTask(sender, target, taskId, eligible) ?? Promise.resolve()
+    activateJumpListTask: (sender, target, task, eligible) =>
+      presentation?.activateJumpListTask(sender, target, task, eligible) ?? Promise.resolve()
   })
 
   registerShortcutsIpc({ ipcMain, rememberLog, surfaces: surfaces ?? undefined, toggleMainWindow })

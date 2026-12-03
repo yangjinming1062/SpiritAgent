@@ -540,6 +540,39 @@ impl Applications {
         result
     }
 
+    pub(super) fn require_local_launch_source(
+        &self,
+        ids: &[String],
+        workspace: &Workspace,
+    ) -> Result<()> {
+        let (_, error) = self
+            .published
+            .as_ref()
+            .ok_or("运行程序列表暂时不可用，请重试。")?;
+        if let Some(error) = error {
+            return Err(error.clone());
+        }
+
+        let ids: HashSet<_> = ids.iter().map(String::as_str).collect();
+        let mut query_error = None;
+        for tracked in self
+            .windows
+            .values()
+            .filter(|window| ids.contains(window.value.id.as_str()))
+        {
+            let window = tracked.identity.window();
+            if !tracked.identity.valid() || !workspace.on_display(window) {
+                continue;
+            }
+            match self.eligible(window) {
+                Ok(true) => return Ok(()),
+                Ok(false) => (),
+                Err(error) => query_error = Some(error),
+            }
+        }
+        Err(query_error.unwrap_or_else(|| "程序窗口已关闭或移屏，请重新选择。".into()))
+    }
+
     pub(super) fn launch_external(
         &mut self,
         target: &str,

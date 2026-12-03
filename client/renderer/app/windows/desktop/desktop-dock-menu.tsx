@@ -1,6 +1,7 @@
 import type React from 'react'
 
 import { X } from '@/shared/lib/icons'
+import { desktopPlatform } from '@/shared/platform/desktop'
 import { useStrings } from '@/shared/strings'
 
 import type { DesktopDockController } from './desktop-dock-state'
@@ -20,7 +21,7 @@ export function DesktopDockMenu({
     return null
   }
 
-  const visibleMenuTasks = menuTasks?.entryId === menu.id && !menuTasks.loading ? menuTasks.tasks : []
+  const visibleMenuTasks = menuTasks?.entryId === menu.id ? menuTasks.tasks : []
 
   return (
     <div
@@ -30,11 +31,6 @@ export function DesktopDockMenu({
       role="menu"
       style={{ left: menu.x, bottom: `max(${menu.bottom}px, var(--desktop-popup-bottom))` }}
     >
-      {menuTasks?.entryId === menu.id && menuTasks.loading && (
-        <div className={styles.dockMenuHeading} role="presentation">
-          {t.tasksLoading}
-        </div>
-      )}
       {visibleMenuTasks.length > 0 && (
         <>
           <div className={styles.dockMenuHeading} role="presentation">
@@ -49,7 +45,7 @@ export function DesktopDockMenu({
               title={task.description || task.title}
               type="button"
             >
-              <span className={styles.dockTaskItem}>
+              <span className={styles.dockMenuItem}>
                 {task.icon ? <img alt="" draggable={false} src={task.icon} /> : null}
                 <span>{task.title}</span>
               </span>
@@ -57,6 +53,20 @@ export function DesktopDockMenu({
           ))}
           <div className={styles.dockMenuSeparator} role="separator" />
         </>
+      )}
+      {desktopPlatform() === 'win32' && menuEntry.status === 'ready' && (menu.pinned || menuEntry.canPin) && (
+        <button
+          disabled={dock.busy}
+          onClick={() => dock.launch(menuEntry.id)}
+          role="menuitem"
+          title={t.openApp}
+          type="button"
+        >
+          <span className={styles.dockMenuItem}>
+            {menuEntry.icon ? <img alt="" draggable={false} src={menuEntry.icon} /> : null}
+            <span>{menuEntry.name}</span>
+          </span>
+        </button>
       )}
       {menuEntry.windows.map(runningWindow => (
         <div className={styles.dockWindowRow} key={runningWindow.id}>
@@ -118,43 +128,9 @@ export function DesktopDockMenu({
         </button>
       )}
       {menu.pinned ? (
-        <>
-          <button
-            disabled={dock.menuIndex === 0 || dock.busy}
-            onClick={() => {
-              const previous = dock.state.entries[dock.menuIndex - 1]
-
-              if (previous) {
-                dock.reorder(menuEntry.id, previous.id)
-              }
-
-              dock.closeMenu()
-            }}
-            role="menuitem"
-            type="button"
-          >
-            {t.moveLeft}
-          </button>
-          <button
-            disabled={dock.menuIndex === dock.state.entries.length - 1 || dock.busy}
-            onClick={() => {
-              const next = dock.state.entries[dock.menuIndex + 1]
-
-              if (next) {
-                dock.reorder(menuEntry.id, next.id)
-              }
-
-              dock.closeMenu()
-            }}
-            role="menuitem"
-            type="button"
-          >
-            {t.moveRight}
-          </button>
-          <button disabled={dock.busy} onClick={() => dock.unpin(menuEntry.id)} role="menuitem" type="button">
-            {t.unpinApp}
-          </button>
-        </>
+        <button disabled={dock.busy} onClick={() => dock.unpin(menuEntry.id)} role="menuitem" type="button">
+          {t.unpinApp}
+        </button>
       ) : (
         <button
           disabled={dock.busy || !menuEntry.canPin || !dock.accessibilityGranted}

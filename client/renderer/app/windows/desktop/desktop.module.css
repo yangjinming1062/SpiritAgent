@@ -618,6 +618,7 @@
 .dockMenu {
   position: fixed;
   z-index: 70;
+  pointer-events: auto;
   bottom: var(--desktop-bottom-inset);
   left: 50%;
   transform: translateX(-50%);
@@ -654,13 +655,13 @@
   margin: 4px 0;
   background: var(--ui-line-standard);
 }
-.dockTaskItem {
+.dockMenuItem {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
 }
-.dockTaskItem img {
+.dockMenuItem img {
   width: 18px;
   height: 18px;
   flex: 0 0 18px;

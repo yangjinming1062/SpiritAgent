@@ -144,6 +144,7 @@ enum Command {
         id: u32,
         target: String,
         app_id: String,
+        source_window_ids: Option<Vec<String>>,
     },
     CloseExternal {
         id: u32,
@@ -157,6 +158,7 @@ enum Command {
         id: u32,
         target: String,
         task_id: String,
+        source_name: String,
         expires_at: u64,
     },
     Stop {
