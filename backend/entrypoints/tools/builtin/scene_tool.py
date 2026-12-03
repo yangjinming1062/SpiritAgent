@@ -4,7 +4,7 @@ import json
 from typing import Any
 
 from features.scenes.models import SceneOrigin
-from features.scenes.queries import scene_policy, scene_snapshot
+from features.scenes.queries import scene_snapshot
 from features.scenes.query_contracts import SceneSnapshot
 from features.scenes.service import SceneError
 from features.scenes.snapshots import list_scene_snapshots, schedule_scene_snapshot
@@ -41,13 +41,11 @@ async def scene_list_tool(
 ) -> str:
     async with SESSION_LOCAL() as db:
         page = await list_scene_snapshots(db, user_id, query=query, cursor=cursor, limit=limit, ready_only=True)
-        policy = await scene_policy(db, user_id)
     scene_turn.inspected = True
     return _result(
         scenes=[_asset(row) for row in page.scenes],
         has_more=page.has_more,
         next_cursor=page.next_cursor,
-        policy=policy.value,
     )
 
 

@@ -1,4 +1,4 @@
-import { atom } from 'nanostores'
+import { atom, computed } from 'nanostores'
 
 import { apiSucceeded, captureAuthScope } from '@/shared/lib/authed-api'
 import { log } from '@/shared/lib/log'
@@ -9,11 +9,18 @@ import { getStrings } from '@/shared/strings'
 
 import { fetchSceneDetail, loadSceneDetail } from './detail'
 import { loadSceneLibrary } from './library'
-import { $scenePolicy, cacheSceneDetails, resolveScene, type SceneAsset, sceneIO } from './state'
+import { cacheSceneDetails, detailCache, detailReads, resolveScene, type SceneAsset, sceneIO } from './state'
 
-export const $pendingScene = atom<SceneAsset | null>(null)
-export const $sceneRegenerating = atom<SceneAsset | null>(null)
-export const $sceneTaskStatus = atom<'none' | 'pending' | 'waiting_upload'>('none')
+export const $sceneTasks = atom<SceneAsset[]>([])
+export const $pendingScene = computed($sceneTasks, tasks => tasks.find(scene => scene.status === 'pending') ?? null)
+export const $sceneRegenerating = computed(
+  $sceneTasks,
+  tasks => tasks.find(scene => scene.regeneration?.status === 'pending') ?? null
+)
+export const $pausedScene = computed($sceneTasks, tasks => tasks.find(scene => scene.status === 'paused') ?? null)
+export const $sceneTaskStatus = computed($pendingScene, scene =>
+  !scene ? 'none' : scene.stage === 'waiting_upload' ? 'waiting_upload' : 'pending'
+)
 export const $sceneTaskSlow = atom(false)
 
 const POLL_INTERVAL_MS = 3500
@@ -21,9 +28,10 @@ const SLOW_POLL_COUNT = 40
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
 let pollCount = 0
+let taskListRead = 0
 
 /** 轮询只在存在待处理任务或重做时运行，慢速阶段降频但不停止。 */
-export function startPoll(): void {
+function startPoll(): void {
   if (pollTimer !== null) {
     return
   }
@@ -52,19 +60,24 @@ function stopPoll(): void {
   pollCount = 0
 }
 
-function applyTaskState(pending: SceneAsset | null, regenerating: SceneAsset | null): void {
-  $pendingScene.set(pending)
-  $sceneRegenerating.set(regenerating)
+function updateTasks(tasks: SceneAsset[]): void {
+  $sceneTasks.set(tasks)
 
-  const taskStatus = !pending ? 'none' : pending.stage === 'waiting_upload' ? 'waiting_upload' : 'pending'
-  $sceneTaskStatus.set(taskStatus)
-
-  if (taskStatus === 'pending' || regenerating) {
+  if ($sceneTaskStatus.get() === 'pending' || $sceneRegenerating.get()) {
     startPoll()
   } else {
     stopPoll()
     $sceneTaskSlow.set(false)
   }
+}
+
+function isSceneTask(scene: SceneAsset): boolean {
+  return scene.status === 'pending' || scene.status === 'paused' || scene.regeneration?.status === 'pending'
+}
+
+export function updateSceneTask(scene: SceneAsset): void {
+  const others = $sceneTasks.get().filter(task => task.id !== scene.id)
+  updateTasks(isSceneTask(scene) ? [scene, ...others] : others)
 }
 
 export async function hydrateScene(options: { skipLibraryRefresh?: boolean } = {}): Promise<boolean> {
@@ -92,43 +105,54 @@ export async function hydrateScene(options: { skipLibraryRefresh?: boolean } = {
   }
 
   try {
-    const pendingMaterial = state.materials.find(item => item.status === 'pending') ?? null
-    const regeneratingMaterial = state.materials.find(item => item.regeneration?.status === 'pending') ?? null
-    const pending = pendingMaterial ? await resolveScene(pendingMaterial) : null
-    const regenerating = regeneratingMaterial ? await resolveScene(regeneratingMaterial) : null
+    const tasks = await Promise.all(state.materials.map(scene => resolveScene(scene)))
 
     if (stale()) {
       return false
     }
 
-    const oldPending = $pendingScene.get()
-    const oldRegenerating = $sceneRegenerating.get()
-    applyTaskState(pending, regenerating)
-    cacheSceneDetails([...(pending ? [pending] : []), ...(regenerating ? [regenerating] : [])], read)
-    $scenePolicy.set(state.policy)
+    // 较新的单项读取只覆盖对应环境，其他任务仍以本次账户快照为准。
+    const current = new Map(tasks.map(task => [task.id, task]))
 
-    if (oldPending && !pending) {
-      const detail = await loadSceneDetail(oldPending.id)
+    for (const [id, detail] of detailCache) {
+      if ((detailReads.get(id) ?? 0) <= read) {
+        continue
+      }
 
-      if (isCurrent() && detail?.status === 'ready') {
-        notify({ kind: 'success', message: getStrings().living.toasts.sceneReady })
+      if (isSceneTask(detail)) {
+        current.set(id, detail)
+      } else {
+        current.delete(id)
       }
     }
 
-    if (oldRegenerating && (!regenerating || oldRegenerating.id !== regenerating.id)) {
-      const finished = await loadSceneDetail(oldRegenerating.id)
+    const finishedTasks = $sceneTasks.get().filter(task => !current.has(task.id))
+    taskListRead = read
+    updateTasks([...current.values()])
+    cacheSceneDetails(tasks, read)
 
-      if (isCurrent()) {
-        if (finished?.regeneration?.status === 'ready') {
-          notify({ kind: 'success', message: getStrings().living.toasts.sceneImageRegenerated })
-        } else if (finished?.regeneration?.status === 'failed') {
-          notify({
-            kind: 'warning',
-            message: finished.regeneration.error || getStrings().living.toasts.sceneRegenerateFailed
-          })
+    await Promise.all(
+      finishedTasks.map(async task => {
+        const detail = await loadSceneDetail(task.id)
+
+        if (!detail || !isCurrent()) {
+          return
         }
-      }
-    }
+
+        if (task.regeneration?.status === 'pending') {
+          if (detail.regeneration?.status === 'ready') {
+            notify({ kind: 'success', message: getStrings().living.toasts.sceneImageRegenerated })
+          } else if (detail.regeneration?.status === 'failed') {
+            notify({
+              kind: 'warning',
+              message: detail.regeneration.error || getStrings().living.toasts.sceneRegenerateFailed
+            })
+          }
+        } else if (detail.status === 'ready') {
+          notify({ kind: 'success', message: getStrings().living.toasts.sceneReady })
+        }
+      })
+    )
 
     if (isCurrent() && !options.skipLibraryRefresh) {
       await loadSceneLibrary()
@@ -145,34 +169,23 @@ export async function hydrateScene(options: { skipLibraryRefresh?: boolean } = {
 /** 刷新单个场景的最新状态；不等待场景列表或图片字节，业务错误交给页面显示。 */
 export async function refreshSceneStatus(sceneId: string): Promise<SceneAsset | null> {
   const scope = captureAuthScope()
-  const detail = await fetchSceneDetail(sceneId, 'defer')
+  let detail = await fetchSceneDetail(sceneId, 'defer')
 
   if (!scope?.() || !detail) {
     return null
   }
 
-  // 单场景终态立即解除它的忙碌标记；更早的全局读取不能再覆盖本次查询。
-  sceneIO.stateRequest++
-
-  const currentPending = $pendingScene.get()
-  const currentRegenerating = $sceneRegenerating.get()
-
-  if (detail.status === 'pending' || currentPending?.id === sceneId) {
-    $pendingScene.set(detail.status === 'pending' ? detail : null)
+  if ((detailReads.get(sceneId) ?? 0) < taskListRead && isSceneTask(detail)) {
+    // 更新的任务快照已移除此项；重新读取其终态，避免迟到的详情把它恢复为制作中。
+    detail = await fetchSceneDetail(sceneId, 'defer')
   }
 
-  if (detail.regeneration?.status === 'pending' || currentRegenerating?.id === sceneId) {
-    $sceneRegenerating.set(detail.regeneration?.status === 'pending' ? detail : null)
+  if (!scope() || !detail) {
+    return null
   }
 
-  const pendingScene = $pendingScene.get()
-  const taskStatus = !pendingScene ? 'none' : pendingScene.stage === 'waiting_upload' ? 'waiting_upload' : 'pending'
-  $sceneTaskStatus.set(taskStatus)
-  stopPoll()
-  $sceneTaskSlow.set(false)
-
-  if (taskStatus === 'pending' || $sceneRegenerating.get()) {
-    startPoll()
+  if ((detailReads.get(sceneId) ?? 0) > taskListRead) {
+    updateSceneTask(detail)
   }
 
   return detail
@@ -184,9 +197,6 @@ export function onSceneEvent(): void {
 }
 
 registerStorageClearHandler(() => {
-  stopPoll()
-  $pendingScene.set(null)
-  $sceneRegenerating.set(null)
-  $sceneTaskStatus.set('none')
-  $sceneTaskSlow.set(false)
+  taskListRead = 0
+  updateTasks([])
 })

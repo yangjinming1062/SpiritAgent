@@ -28,18 +28,15 @@ interface WardrobeOutfit {
 
 type OutfitResponse = ApiSchemas['OutfitResponse']
 
-type OutfitPolicy = ApiSchemas['OutfitPolicyResponse']['policy']
-
-type WardrobeSnapshot = ApiSchemas['OutfitListResponse']
+type WardrobeSnapshot = Pick<ApiSchemas['OutfitListResponse'], 'outfits'>
 
 const snapshot = definePersistedAtom<WardrobeSnapshot>({
   key: 'da.companion.wardrobe',
-  fallback: { outfits: [], policy: 'llm_may_replace' },
-  isPersistable: (value: unknown): value is WardrobeSnapshot =>
-    isRecord(value) &&
-    Array.isArray(value.outfits) &&
-    value.outfits.every(isOutfitResponse) &&
-    (value.policy === 'locked' || value.policy === 'llm_may_replace')
+  fallback: { outfits: [] },
+  normalize: value => ({
+    outfits:
+      isRecord(value) && Array.isArray(value.outfits) && value.outfits.every(isOutfitResponse) ? value.outfits : []
+  })
 })
 
 function isOutfitResponse(value: unknown): value is OutfitResponse {
@@ -58,7 +55,6 @@ function isOutfitResponse(value: unknown): value is OutfitResponse {
 }
 
 export const $outfits = atom<WardrobeOutfit[]>([])
-export const $outfitPolicy = atom<OutfitPolicy>(snapshot.get().policy)
 /** 当前舞台实际呈现的造型；只用于素材页的默认造型，不参与制作流程。 */
 export const $presentedOutfit = computed(
   [$outfits, $stageOutfit],
@@ -68,13 +64,10 @@ export const $presentedOutfit = computed(
 )
 export const $wardrobeStatus = atom<'idle' | 'loading' | 'loaded' | 'error'>('idle')
 let revision = 0
-let policyRevision = 0
 
 registerStorageClearHandler(() => {
   revision += 1
-  policyRevision += 1
   $outfits.set([])
-  $outfitPolicy.set('llm_may_replace')
   $wardrobeStatus.set('idle')
 })
 
@@ -94,7 +87,6 @@ async function showOutfits(
   }
 
   const previous = new Map($outfits.get().map(outfit => [outfit.id, outfit]))
-  $outfitPolicy.set(state.policy)
   $outfits.set(
     state.outfits.map((o): WardrobeOutfit => {
       const old = previous.get(o.id)
@@ -156,7 +148,6 @@ export async function hydrateWardrobe(options: WardrobeHydrateOptions = {}): Pro
       return
     }
 
-    const policyVersion = policyRevision
     const version = ++revision
     const current = (): boolean => version === revision && scope()
 
@@ -182,12 +173,9 @@ export async function hydrateWardrobe(options: WardrobeHydrateOptions = {}): Pro
       return
     }
 
-    const state = {
-      outfits: result.value.outfits,
-      policy: policyVersion !== policyRevision ? $outfitPolicy.get() : result.value.policy
-    }
+    const state = { outfits: result.value.outfits }
 
-    snapshot.set(state)
+    snapshot.replace(state)
     await showOutfits(state, version, false, revalidateAssets)
 
     if (current()) {
@@ -203,28 +191,6 @@ export async function hydrateWardrobe(options: WardrobeHydrateOptions = {}): Pro
     if (wardrobeRequest === request) {
       wardrobeRequest = null
     }
-  }
-}
-
-export async function setOutfitPolicy(policy: OutfitPolicy): Promise<boolean> {
-  const epoch = currentClearEpoch()
-
-  try {
-    const result = await requestResource('companion.patch_outfit_policy', { body: { policy } })
-
-    if (epoch !== currentClearEpoch() || $auth.get().kind !== 'authenticated') {
-      return false
-    }
-
-    policyRevision += 1
-    $outfitPolicy.set(result.policy)
-    snapshot.set({ policy: result.policy })
-
-    return true
-  } catch (err) {
-    log.warn('wardrobe', 'setOutfitPolicy failed', err)
-
-    return false
   }
 }
 

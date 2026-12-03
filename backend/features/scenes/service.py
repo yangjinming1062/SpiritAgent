@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from uuid import uuid4
 
 from infrastructure.ai.decision import DecisionOption, choose_decision, decision_enabled
@@ -27,22 +28,34 @@ from runtime.user_maintenance import is_user_in_maintenance
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from features.accounts.queries import user_is_active
 from features.assets.lifecycle import cleanup_user_assets, enqueue_asset_cleanup
 from features.companion.persona_service import load_persona_definition
 from features.companion.queries import complete_user_ids
 from features.companion.query_contracts import PersonaSnapshot
-from features.companion.visual_state import change_scene_policy, persona_snapshot
+from features.companion.visual_state import persona_snapshot
 from features.configuration.settings.values import get_user_setting
 from features.jobs.service import bind_job_request, requested_job_id
 from features.life.schemas import LifeStepRequest
-from features.life.use_cases import bind_step_in_session, require_step_submission, update_business_steps_in_session
+from features.life.use_cases import (
+    bind_step_in_session,
+    require_step_submission,
+    resume_business_media_in_session,
+    update_business_steps_in_session,
+    wait_business_media_in_session,
+)
 from features.media.character_images import ImageChainState, ImageProgressWriter, generate_scene_images
-from features.media.image_generation import ImageGenerationError, ImageResultDownloadError, ImageReviewUnavailableError
+from features.media.image_generation import (
+    ImageGenerationError,
+    ImageResultDownloadError,
+    ImageReviewUnavailableError,
+    image_generation_block_reason,
+)
 from features.media.review_contracts import review_passes
 from features.media.review_evidence import asset_file_hash, review_media_intact
 from features.scenes.asset_references import sync_scene_assets
 from features.scenes.generation_state import SceneGenerationState, scene_chain_paths, scene_generation_state
-from features.scenes.models import CompanionScene, SceneJob, SceneOrigin, ScenePolicy, SceneSource, SceneStatus
+from features.scenes.models import CompanionScene, SceneJob, SceneOrigin, SceneSource, SceneStatus
 from features.scenes.prompt_assembly import build_scene_prompt
 from features.scenes.prompts import SCENE_DESCRIBE_SYSTEM
 from features.scenes.queries import account_has_pending_scene_task, can_retry_scene_generation, get_scene, scene_view
@@ -54,7 +67,7 @@ from features.visuals.static_presentation import invalidate_scene_presentation
 logger = get_logger(__name__)
 _SCENE_LOCKS = KeyedLocks[int]()
 _INFLIGHT_TASKS = TaskScope("companion.scene")
-_AUTONOMOUS_ORIGINS = frozenset((SceneOrigin.LLM.value, SceneOrigin.NIGHTLY.value))
+_RESUME_WAIT_REASON = "等待继续制作"
 
 
 class SceneError(RuntimeError):
@@ -73,7 +86,11 @@ class SceneBusyError(SceneStateError):
     pass
 
 
-class SceneLockedError(SceneError):
+class SceneUnavailableError(SceneStateError):
+    pass
+
+
+class SceneAccountUnavailable(GenerationWorkPaused, SceneUnavailableError):
     pass
 
 
@@ -91,6 +108,19 @@ async def _persona(db: AsyncSession, user_id: int) -> PersonaSnapshot:
     return _require_complete(await persona_snapshot(db, user_id))
 
 
+async def _account_unavailable(db: AsyncSession, user_id: int, *, lock: bool = False) -> str | None:
+    if not await user_is_active(db, user_id, share_lock=lock):
+        return "账户已停用"
+    if await db.scalar(complete_user_ids((user_id,))) is None:
+        return "请先完成角色设定"
+    return None
+
+
+async def _require_scene_image_provider(db: AsyncSession, user_id: int, *, has_reference: bool) -> None:
+    if reason := await image_generation_block_reason(db, user_id, task=AiTaskKey.scene, has_reference=has_reference):
+        raise SceneUnavailableError(reason)
+
+
 async def _require_scene(db: AsyncSession, user_id: int, scene_id: int) -> CompanionScene:
     row = await get_scene(db, user_id, scene_id)
     if row is None:
@@ -100,10 +130,14 @@ async def _require_scene(db: AsyncSession, user_id: int, scene_id: int) -> Compa
     return row
 
 
+def _notify_scene(db: AsyncSession, user_id: int, scene_id: int) -> None:
+    emit_ws_event(db, user_id=user_id, event_type="companion.scene.updated", payload={"scene_id": scene_id})
+
+
 async def _scene_updated(db: AsyncSession, user_id: int, scene_id: int) -> None:
     if await db.scalar(complete_user_ids((user_id,))) is None:
         raise SceneStateError("请先完成角色设定")
-    emit_ws_event(db, user_id=user_id, event_type="companion.scene.updated", payload={"scene_id": scene_id})
+    _notify_scene(db, user_id, scene_id)
     scene = await get_scene(db, user_id, scene_id)
     if scene is None or scene.status == "ready":
         emit_ws_event(db, user_id=user_id, event_type="companion.visual.preparation_requested", payload={})
@@ -129,21 +163,6 @@ async def _scene_updated(db: AsyncSession, user_id: int, scene_id: int) -> None:
         emit_ws_event(db, user_id=user_id, event_type="companion.visual.initial_requested", payload={})
 
 
-def _check_policy(persona: PersonaSnapshot, origin: str) -> None:
-    if origin in _AUTONOMOUS_ORIGINS and persona.scene_policy == ScenePolicy.LOCKED.value:
-        raise SceneLockedError("场景已锁定，自主新增已暂停")
-
-
-async def set_scene_policy(db: AsyncSession, user_id: int, policy: str) -> ScenePolicy:
-    async with _scene_lock(user_id):
-        policy_value = ScenePolicy(policy)
-        if not await change_scene_policy(db, user_id, policy_value.value):
-            raise SceneStateError("请先完成角色设定")
-        emit_ws_event(db, user_id=user_id, event_type="companion.scene.updated", payload={"scene_id": None})
-        await db.commit()
-    return policy_value
-
-
 async def _new_scene(
     user_id: int,
     *,
@@ -155,6 +174,7 @@ async def _new_scene(
     request_id: str | None = None,
 ) -> CompanionScene:
     async with _scene_lock(user_id), SESSION_LOCAL() as db:
+        initial = origin == SceneOrigin.ONBOARDING.value
         if life_step is not None:
             request_id = life_step.idempotency_key
         if request_id is not None:
@@ -169,15 +189,21 @@ async def _new_scene(
                 if existing is None:
                     raise SceneStateError("原制作目标已删除，不能重新提交同一请求")
                 return existing
-        await require_step_submission(db, user_id, life_step)
-        persona = await _persona(db, user_id)
-        _check_policy(persona, origin)
-        if await account_has_pending_scene_task(db, user_id):
-            raise SceneBusyError("已有场景正在准备，请等待完成或取消该任务")
-        if origin == SceneOrigin.ONBOARDING.value and await db.scalar(
-            select(CompanionScene.id).where(CompanionScene.user_id == user_id).limit(1)
-        ):
+        if reason := await _account_unavailable(db, user_id, lock=True):
+            raise SceneAccountUnavailable(reason)
+        if initial and await db.scalar(select(CompanionScene.id).where(CompanionScene.user_id == user_id).limit(1)):
             raise SceneStateError("初始场景已准备，不重复创建")
+        busy = await account_has_pending_scene_task(db, user_id)
+        if busy and not initial:
+            raise SceneBusyError("已有场景正在准备，请等待完成或取消该任务")
+        await require_step_submission(db, user_id, life_step)
+        provider_reason = None
+        if source == SceneSource.GENERATED:
+            provider_reason = await image_generation_block_reason(
+                db, user_id, task=AiTaskKey.scene, has_reference=bool(reference_image)
+            )
+            if provider_reason and not initial:
+                raise SceneUnavailableError(provider_reason)
         row = CompanionScene(
             user_id=user_id,
             status=SceneStatus.PENDING.value,
@@ -188,7 +214,12 @@ async def _new_scene(
             target_size_json=SCENE_IMAGE_SIZE.model_dump(mode="json"),
             reference_image=reference_image or "",
         )
-        row.initial_job.stage = "waiting_upload" if source == SceneSource.USER_UPLOAD.value else "prepare"
+        if provider_reason or busy:
+            row.status, row.initial_job.state = "paused", "paused"
+            row.initial_job.stage = "provider_wait" if provider_reason else "resume_waiting"
+            row.initial_job.error = provider_reason or _RESUME_WAIT_REASON
+        elif source == SceneSource.USER_UPLOAD.value:
+            row.initial_job.stage = "waiting_upload"
         generation = SceneGenerationState(prompt=row.prompt, target_size=SCENE_IMAGE_SIZE)
         row.initial_job.checkpoint = generation.model_dump(mode="json")
         db.add(row)
@@ -206,9 +237,9 @@ async def _new_scene(
             await bind_job_request(db, user_id, row.initial_job.id, request_id, fingerprint)
         if life_step is not None:
             await bind_step_in_session(db, user_id, life_step, business_ref={"job_id": row.initial_job.id})
-        await _scene_updated(db, persona.user_id, row.id)
+        await _scene_updated(db, user_id, row.id)
         await db.commit()
-        if source == SceneSource.GENERATED.value:
+        if source == SceneSource.GENERATED.value and row.status == "pending":
             _launch_task(row.id, user_id)
         # 响应出口在会话外读取初始与重做任务，新建行需先取回关系，否则脱离会话后无法补查。
         await db.refresh(row)
@@ -241,6 +272,17 @@ async def schedule_scene_prompt(user_id: int, *, notes: str | None = None) -> Co
     )
 
 
+async def queue_initial_scene_retry(db: AsyncSession, row: CompanionScene, stage: str) -> None:
+    job = row.initial_job
+    if await resume_business_media_in_session(db, row.user_id, "scene.create", job.id):
+        row.status = "pending"
+        job.state, job.stage, job.error = "queued", stage, None
+        await _scene_updated(db, row.user_id, row.id)
+    else:
+        await _set_scene_wait(db, row, job, "resume_waiting", _RESUME_WAIT_REASON)
+        await sync_scene_assets(db, row)
+
+
 async def regenerate_scene(user_id: int, scene_id: int) -> CompanionScene:
     cleanup_paths: set[str] = set()
     regeneration_task_id: str | None = None
@@ -258,17 +300,16 @@ async def regenerate_scene(user_id: int, scene_id: int) -> CompanionScene:
                 if state.pending_urls:
                     state.resume_download()
                     row.initial_job.checkpoint = frozen.model_dump(mode="json")
-                row.initial_job.stage = state.phase
+                stage = state.phase
             else:
+                await _require_scene_image_provider(db, user_id, has_reference=bool(row.reference_image))
                 cleanup_paths = state.stored_paths()
                 row.initial_job.checkpoint = SceneGenerationState(
                     prompt=row.prompt, target_size=SceneImageSize.model_validate(row.target_size_json)
                 ).model_dump(mode="json")
-                row.initial_job.stage = "prepare"
-            row.status = SceneStatus.PENDING.value
-            row.initial_job.state = "queued"
-            row.initial_job.error = None
+                stage = "prepare"
             row.origin = SceneOrigin.USER_REQUEST.value
+            await queue_initial_scene_retry(db, row, stage)
         elif row.status == SceneStatus.READY.value and row.media_path:
             if not row.title.strip() or not row.description.strip():
                 raise SceneStateError("请先补全场景标题和描述")
@@ -282,6 +323,7 @@ async def regenerate_scene(user_id: int, scene_id: int) -> CompanionScene:
                 regeneration = saved
                 regeneration_task_id = row.replacement_job.token
             else:
+                await _require_scene_image_provider(db, user_id, has_reference=False)
                 cleanup_paths = scene_chain_paths(row.replacement_job)
                 regeneration_task_id = str(uuid4())
                 regeneration = SceneGenerationState(
@@ -295,13 +337,14 @@ async def regenerate_scene(user_id: int, scene_id: int) -> CompanionScene:
             row.replacement_job.stage = "prepare"
             row.replacement_job.error = None
             row.replacement_job.checkpoint = regeneration.model_dump(mode="json")
+            await _scene_updated(db, user_id, scene_id)
         else:
             raise SceneStateError("只有失败的生成任务或已保存图片的场景才能重新生成")
-        await _scene_updated(db, user_id, scene_id)
         await enqueue_asset_cleanup(db, user_id, cleanup_paths)
         await db.commit()
     await cleanup_user_assets(user_id)
-    _launch_task(scene_id, user_id, regeneration_task_id=regeneration_task_id)
+    if row.status != "paused":
+        _launch_task(scene_id, user_id, regeneration_task_id=regeneration_task_id)
     return row
 
 
@@ -343,9 +386,10 @@ async def discard_scene(user_id: int, scene_id: int) -> CompanionScene:
             row.replacement_job.stage = "cancelled"
             row.replacement_job.error = None
             row.replacement_job.checkpoint = None
-        elif row.status == "pending":
+        elif row.status in {"pending", "paused"}:
             row.status = SceneStatus.CANCELLED.value
             row.initial_job.state, row.initial_job.stage = "cancelled", "cancelled"
+            row.initial_job.error = None
             cleanup_paths = scene_chain_paths(row.initial_job)
             row.initial_job.checkpoint = None
         else:
@@ -366,7 +410,7 @@ async def delete_scene(user_id: int, scene_id: int) -> None:
         await lock_domain(db, user_id, "scenes")
         row = await _require_scene(db, user_id, scene_id)
         persona = await _persona(db, user_id)
-        if row.status == "pending":
+        if row.status in {"pending", "paused"}:
             raise SceneStateError("请先取消场景任务")
         if row.replacement_job is not None and row.replacement_job.state in {"queued", "running"}:
             raise SceneStateError("请先取消图片重新生成任务")
@@ -376,6 +420,13 @@ async def delete_scene(user_id: int, scene_id: int) -> None:
             )
         paths = {row.media_path, row.upload_source_path} - {""}
         paths |= scene_chain_paths(row.initial_job) | scene_chain_paths(row.replacement_job)
+        for job in (row.initial_job, row.replacement_job):
+            if job is not None and job.state == "paused" and job.stage == "review_pending":
+                job.state, job.stage, job.error, job.checkpoint = "cancelled", "cancelled", None, None
+                if job.purpose == "create":
+                    await update_business_steps_in_session(
+                        db, user_id, kind="scene.create", business_ref={"job_id": job.id}, state="cancelled"
+                    )
         await db.delete(row)
         await db.flush()
         await _scene_updated(db, persona.user_id, scene_id)
@@ -431,28 +482,32 @@ async def retry_scene_description(user_id: int, scene_id: int) -> CompanionScene
         ):
             frozen = scene_generation_state(row.replacement_job)
             regeneration_task_id = row.replacement_job.token
+            frozen.image_chain.resume_download()
+            row.replacement_job.checkpoint = frozen.model_dump(mode="json")
             row.replacement_job.state = "queued"
             row.replacement_job.stage = "analyze" if frozen.wallpaper_path else "evaluating"
             row.replacement_job.error = None
-        elif row.media_path and row.status in {"description_failed", "cancelled"}:
-            row.status = "pending"
-            row.initial_job.state = "queued"
-            row.initial_job.stage = "analyze"
-            row.initial_job.error = None
-        elif (
-            row.status == "failed"
-            and row.initial_job.stage in {"review_failed", "review_pending", "confirmation"}
-            and row.initial_job.checkpoint
-        ):
-            row.status = "pending"
-            row.initial_job.state = "queued"
-            row.initial_job.stage = "evaluating"
-            row.initial_job.error = None
+            await _scene_updated(db, user_id, scene_id)
         else:
-            raise SceneStateError("该场景无需重试分析")
-        await _scene_updated(db, user_id, scene_id)
+            job = row.initial_job
+            frozen = scene_generation_state(job)
+            if row.media_path and row.status in {"description_failed", "cancelled", "paused"}:
+                stage = "analyze"
+            elif (
+                row.status == "failed"
+                and job.stage in {"review_failed", "confirmation"}
+                and frozen.image_chain.candidates
+            ):
+                stage = "evaluating"
+            else:
+                raise SceneStateError("该场景无需重试分析")
+            # 手动续审只处理已有图片，重启后也不能追加候选。
+            frozen.image_chain.resume_download()
+            job.checkpoint = frozen.model_dump(mode="json")
+            await queue_initial_scene_retry(db, row, stage)
         await db.commit()
-    _launch_task(scene_id, user_id, regeneration_task_id=regeneration_task_id)
+    if row.status != "paused":
+        _launch_task(scene_id, user_id, regeneration_task_id=regeneration_task_id)
     return row
 
 
@@ -507,7 +562,9 @@ async def _scene_image_uri(user_id: int, path: str) -> str:
     return uri
 
 
-async def _describe_image(user_id: int, path: str) -> SceneDescriptionRequest:
+async def _describe_image(
+    user_id: int, path: str, *, before_submit: Callable[[], Awaitable[None]]
+) -> SceneDescriptionRequest:
     async with SESSION_LOCAL() as db:
         language = resolve_language(await get_user_setting(db, user_id, "language"))
     data_uri = await _scene_image_uri(user_id, path)
@@ -516,20 +573,20 @@ async def _describe_image(user_id: int, path: str) -> SceneDescriptionRequest:
         SCENE_DESCRIBE_SYSTEM,
         json.dumps({"output_language": language}),
         reference_images=(data_uri,),
-        before_submit=lambda: _scene_paid_boundary(user_id),
+        before_submit=before_submit,
         task=AiTaskKey.scene,
     )
     return SceneDescriptionRequest.model_validate(parse_llm_json(raw))
 
 
-async def _analyze(user_id: int, scene_id: int) -> None:
+async def _analyze(user_id: int, scene_id: int, *, before_submit: Callable[[], Awaitable[None]]) -> None:
     cleanup_paths: set[str] = set()
     async with SESSION_LOCAL() as db:
         row = await get_scene(db, user_id, scene_id)
         if row is None or row.initial_job is None or row.status != "pending" or not row.media_path:
             return
         path = row.media_path
-    description = await _describe_image(user_id, path)
+    description = await _describe_image(user_id, path, before_submit=before_submit)
     async with _scene_lock(user_id), SESSION_LOCAL() as db:
         row = await get_scene(db, user_id, scene_id)
         if row is None or row.initial_job is None or row.status != "pending" or row.media_path != path:
@@ -571,6 +628,7 @@ async def _generate_wallpaper(
     *,
     reference_image: str | None = None,
     scene_id: int,
+    before_submit: Callable[[], Awaitable[None]],
 ) -> WallpaperAsset:
     paths = await generate_scene_images(
         prompt,
@@ -583,7 +641,7 @@ async def _generate_wallpaper(
         save_progress=save_progress,
         store_attempts=SETTINGS.scene_store_max_attempts,
         max_image_bytes=SCENE_DOWNLOAD_MAX_BYTES,
-        before_submit=lambda: _scene_paid_boundary(user_id),
+        before_submit=before_submit,
     )
     best = state.best()
     if best is None:
@@ -673,6 +731,9 @@ async def _run_scene_regeneration(user_id: int, scene_id: int, task_id: str) -> 
     if target is None:
         raise SceneStateError("重新生成任务缺少已冻结的生活空间尺寸")
 
+    async def before_submit() -> None:
+        require_new_generation_call(user_id)
+
     async def save_progress(progress: ImageChainState) -> None:
         async with _scene_lock(user_id), SESSION_LOCAL() as db:
             fresh = await get_scene(db, user_id, scene_id)
@@ -705,10 +766,11 @@ async def _run_scene_regeneration(user_id: int, scene_id: int, task_id: str) -> 
                 frozen.image_chain,
                 save_progress,
                 scene_id=scene_id,
+                before_submit=before_submit,
             )
             frozen.wallpaper_path, frozen.source_size = wallpaper.path, wallpaper.source_size
             await save_progress(frozen.image_chain)
-        description = await _describe_image(user_id, frozen.wallpaper_path)
+        description = await _describe_image(user_id, frozen.wallpaper_path, before_submit=before_submit)
         async with _scene_lock(user_id), SESSION_LOCAL() as db:
             row = await get_scene(db, user_id, scene_id)
             if (
@@ -781,39 +843,68 @@ async def _mark_regeneration_failed(
 async def _run_pipeline(scene_id: int, user_id: int) -> None:
     async with _scene_lock(user_id), SESSION_LOCAL() as db:
         row = await get_scene(db, user_id, scene_id)
-        if row is None or row.initial_job is None or row.status != "pending":
+        if row is None or row.initial_job is None or row.status not in {"pending", "paused"}:
             return
         if row.source == SceneSource.USER_UPLOAD.value and not row.media_path:
+            return
+        if row.initial_job.state not in {"queued", "running", "paused"}:
             return
         frozen = scene_generation_state(row.initial_job)
         needs_image = not row.media_path
         reference_image = row.reference_image or None
-        row.initial_job.state = "running"
+        plan_initial = (
+            row.origin == SceneOrigin.ONBOARDING.value
+            and not row.requirements
+            and needs_image
+            and frozen.image_chain.inputs is None
+        )
+        was_paused = row.initial_job.state == "paused"
+        if was_paused:
+            if not await _resume_scene_step(db, row, row.initial_job, plan_initial=plan_initial):
+                await db.commit()
+                return
+            row.status = "pending"
+            row.initial_job.stage = "analyze" if row.media_path else _scene_generation_stage(frozen)
+            _notify_scene(db, user_id, scene_id)
+        persona = await _persona(db, user_id) if plan_initial else None
+        row.initial_job.state, row.initial_job.error = "running", None
         await db.commit()
 
-    async def save_progress(progress: ImageChainState) -> None:
+    async def before_submit() -> None:
+        require_new_generation_call(user_id)
+        async with SESSION_LOCAL() as db:
+            if reason := await _account_unavailable(db, user_id):
+                raise SceneAccountUnavailable(reason)
+
+    async def save_progress(progress: ImageChainState, *, initial_notes: str | None = None) -> None:
         async with _scene_lock(user_id), SESSION_LOCAL() as db:
             fresh = await get_scene(db, user_id, scene_id)
             if fresh is None or fresh.initial_job is None or fresh.status != "pending":
                 raise asyncio.CancelledError
+            if initial_notes is not None:
+                fresh.requirements, fresh.prompt = initial_notes, frozen.prompt
             previous = scene_generation_state(fresh.initial_job) if fresh.initial_job.checkpoint else None
             if progress.phase == "submitting" and (
                 previous is None
                 or previous.image_chain.phase != "submitting"
                 or previous.image_chain.active_index != progress.active_index
             ):
-                _check_policy(await _persona(db, user_id), fresh.origin)
                 fresh.initial_job.attempt_count += 1
             frozen.image_chain = progress
             fresh.initial_job.checkpoint = frozen.model_dump(mode="json")
-            fresh.initial_job.stage = "analyze" if progress.phase == "complete" else progress.phase
+            fresh.initial_job.stage = _scene_generation_stage(frozen)
             await _scene_updated(db, user_id, scene_id)
             await db.commit()
 
     if needs_image:
         target = frozen.target_size
         if target is None:
-            raise SceneStateError("场景任务缺少已冻结的生活空间尺寸")
+            raise SceneStateError("场景任务缺少冻结的制作输入，请核对原任务后重新创建")
+        if persona is not None:
+            await before_submit()
+            notes = await _initial_scene_notes(persona)
+            frozen.prompt = build_scene_prompt(notes=notes)
+            await save_progress(frozen.image_chain, initial_notes=notes)
         wallpaper = await _generate_wallpaper(
             user_id,
             frozen.prompt,
@@ -822,6 +913,7 @@ async def _run_pipeline(scene_id: int, user_id: int) -> None:
             save_progress,
             scene_id=scene_id,
             reference_image=reference_image,
+            before_submit=before_submit,
         )
         async with _scene_lock(user_id), SESSION_LOCAL() as db:
             fresh = await get_scene(db, user_id, scene_id)
@@ -834,7 +926,46 @@ async def _run_pipeline(scene_id: int, user_id: int) -> None:
             fresh.initial_job.stage = "analyze"
             await _scene_updated(db, user_id, scene_id)
             await db.commit()
-    await _analyze(user_id, scene_id)
+    await _analyze(user_id, scene_id, before_submit=before_submit)
+
+
+def _scene_generation_stage(frozen: SceneGenerationState) -> str:
+    chain = frozen.image_chain
+    return "analyze" if frozen.wallpaper_path or chain.phase == "complete" else chain.phase
+
+
+async def _set_scene_wait(db: AsyncSession, row: CompanionScene, job: SceneJob, stage: str, reason: str) -> None:
+    if row.status == "paused" and job.stage == stage and job.error == reason:
+        return
+    row.status = "paused"
+    job.state, job.stage, job.error = "paused", stage, reason
+    await wait_business_media_in_session(
+        db,
+        row.user_id,
+        "scene.create",
+        job.id,
+        reason,
+        code="media_resume_waiting" if stage == "resume_waiting" else "media_paused",
+    )
+    _notify_scene(db, row.user_id, row.id)
+
+
+async def _resume_scene_step(db: AsyncSession, row: CompanionScene, job: SceneJob, *, plan_initial: bool) -> bool:
+    user_id = row.user_id
+    if reason := await _account_unavailable(db, user_id, lock=True):
+        await _set_scene_wait(db, row, job, "account_wait", reason)
+        return False
+    if plan_initial and (
+        reason := await image_generation_block_reason(db, user_id, task=AiTaskKey.scene, has_reference=False)
+    ):
+        await _set_scene_wait(db, row, job, "provider_wait", reason)
+        return False
+    if not await account_has_pending_scene_task(db, user_id) and await resume_business_media_in_session(
+        db, user_id, "scene.create", job.id
+    ):
+        return True
+    await _set_scene_wait(db, row, job, "resume_waiting", _RESUME_WAIT_REASON)
+    return False
 
 
 async def _mark_failed(
@@ -857,9 +988,21 @@ async def _mark_failed(
             and state.image_chain.optional_candidates()
         ):
             row.initial_job.state, row.initial_job.stage = "paused", "review_pending"
+            await wait_business_media_in_session(
+                db, user_id, "scene.create", row.initial_job.id, "环境候选等待确认", code="review_pending"
+            )
         if reviewing and row.initial_job.state == "failed":
             row.initial_job.stage, row.initial_job.error = "review_failed", "本次环境图未通过检查"
         await _scene_updated(db, user_id, scene_id)
+        await db.commit()
+
+
+async def _pause_scene(user_id: int, scene_id: int, reason: str) -> None:
+    async with _scene_lock(user_id), SESSION_LOCAL() as db:
+        row = await get_scene(db, user_id, scene_id)
+        if row is None or row.status != "pending" or row.initial_job is None:
+            return
+        await _set_scene_wait(db, row, row.initial_job, "account_wait", reason)
         await db.commit()
 
 
@@ -870,6 +1013,8 @@ def _launch_task(scene_id: int, user_id: int, *, regeneration_task_id: str | Non
                 await _run_scene_regeneration(user_id, scene_id, regeneration_task_id)
             else:
                 await _run_pipeline(scene_id, user_id)
+        except SceneAccountUnavailable as exc:
+            await _pause_scene(user_id, scene_id, str(exc))
         except GenerationWorkPaused:
             return
         except asyncio.CancelledError:
@@ -923,60 +1068,36 @@ def _launch_task(scene_id: int, user_id: int, *, regeneration_task_id: str | Non
     )
 
 
-async def resume_scene_generation(user_id: int, scene_id: int) -> bool:
-    if is_user_in_maintenance(user_id):
-        return True
-    if _INFLIGHT_TASKS.running((user_id, scene_id)) is not None:
-        return True
-    async with SESSION_LOCAL() as db:
-        row = await get_scene(db, user_id, scene_id)
-        if row is None or row.initial_job is None or row.status != "pending" or row.initial_job.state == "unknown":
-            return False
-        if row.initial_job.stage == "waiting_upload":
-            return True
-        resumable = bool(row.media_path or row.initial_job.checkpoint or row.initial_job.stage == "prepare")
-    if resumable:
-        _launch_task(scene_id, user_id)
-    else:
-        await _mark_failed(user_id, scene_id, "任务已中断；结果未知的付费请求不会自动重发，请核对后重新创建")
-    return resumable
-
-
-async def _resume_scene_row(row: CompanionScene) -> None:
-    # 同行双 pending 不可达；优先恢复重新生成，缺任务或维护中时回退整单重跑。
-    if (
-        row.replacement_job is not None
-        and row.replacement_job.state in {"queued", "running"}
-        and row.replacement_job.token
-        and not is_user_in_maintenance(row.user_id)
-    ):
-        _launch_task(row.id, row.user_id, regeneration_task_id=row.replacement_job.token)
-    elif row.status == "pending":
-        await resume_scene_generation(row.user_id, row.id)
-
-
-async def resume_scene_jobs(user_id: int | None = None) -> None:
-    """启动恢复未完成的场景任务；带 user_id 时只恢复该账户。"""
+async def resume_scene_jobs(user_id: int | None = None, *, paused_only: bool = False) -> None:
+    """恢复未完成的场景任务，日常核对只重试暂停的新建任务。"""
 
     async with SESSION_LOCAL() as db:
-        conditions = [
-            or_(
-                CompanionScene.status == "pending",
-                CompanionScene.replacement_job.has(SceneJob.state.in_(("queued", "running"))),
-            )
-        ]
+        unfinished = CompanionScene.status.in_(("pending", "paused"))
+        criteria = (
+            unfinished & CompanionScene.initial_job.has(SceneJob.state == "paused")
+            if paused_only
+            else or_(unfinished, CompanionScene.replacement_job.has(SceneJob.state.in_(("queued", "running"))))
+        )
+        conditions = [criteria]
         if user_id is not None:
             conditions.append(CompanionScene.user_id == user_id)
         rows = (
-            await db.scalars(select(CompanionScene).where(*conditions).execution_options(discover_private_works=True))
+            await db.scalars(
+                select(CompanionScene)
+                .where(*conditions)
+                .order_by(CompanionScene.id)
+                .execution_options(discover_private_works=True)
+            )
         ).all()
     for row in rows:
+        if is_user_in_maintenance(row.user_id) or _INFLIGHT_TASKS.running((row.user_id, row.id)) is not None:
+            continue
         with library_work(row.library_work_id):
-            await _resume_scene_row(row)
-
-
-async def _scene_paid_boundary(user_id: int) -> None:
-    require_new_generation_call(user_id)
+            replacement = row.replacement_job
+            if replacement is not None and replacement.state in {"queued", "running"}:
+                _launch_task(row.id, row.user_id, regeneration_task_id=replacement.token)
+            elif row.initial_job and row.initial_job.stage != "waiting_upload":
+                _launch_task(row.id, row.user_id)
 
 
 _INITIAL_SCENE_DEFAULT_NOTES = "整洁宁静的日常起居空间，光线柔和，桌椅、床铺与少量个人物品摆放合理。"
@@ -1035,9 +1156,10 @@ async def schedule_initial_scene(user_id: int) -> SceneSnapshot | None:
             return None
         if await db.scalar(select(CompanionScene.id).where(CompanionScene.user_id == user_id).limit(1)):
             return None
-    notes = await _initial_scene_notes(persona)
     try:
-        row = await schedule_scene_generation(user_id, origin=SceneOrigin.ONBOARDING.value, notes=notes)
+        row = await schedule_scene_generation(
+            user_id, origin=SceneOrigin.ONBOARDING.value, request_id="onboarding:default_scene"
+        )
         return scene_view(row)
     except SceneStateError as exc:
         logger.warning("initial scene not scheduled", extra={"user_id": user_id, "error": str(exc)})

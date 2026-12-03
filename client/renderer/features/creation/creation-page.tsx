@@ -12,6 +12,7 @@ import type { CreationSection } from '@ipc/contracts'
 import { ActionsPage } from './actions/actions-page'
 import { $creationActivity, type CreationActivityItem } from './creation-activity'
 import { ScenePage } from './environment/scene-page'
+import { sceneTaskFeedback } from './environment/scene/task-feedback'
 import { visualJobLabel, visualJobStatus } from './visuals/visual-labels'
 import { VisualsPage } from './visuals/visuals-page'
 import { selectVisualsSection } from './visuals/visuals-state'
@@ -43,7 +44,7 @@ export function CreationPage({ containerRef, mediaViewId }: AppPageProps): React
 
     void openCreation(item.section, {
       ...(item.actionId ? { actionId: item.actionId } : {}),
-      ...(item.sceneId ? { sceneId: item.sceneId } : {}),
+      ...(item.scene ? { sceneId: item.scene.id } : {}),
       ...(item.visualJob ? { visualJobId: item.visualJob.id } : {})
     })
   }
@@ -117,9 +118,7 @@ function activityStateText(item: CreationActivityItem, strings: ReturnType<typeo
       return strings.creation.unknown
     }
 
-    return item.state === 'waiting_upload'
-      ? strings.living.scene.waitingUploadOverlay
-      : strings.living.scene.pendingOverlay
+    return sceneTaskFeedback(item.scene ?? null, strings)?.title ?? strings.living.scene.pendingOverlay
   }
 
   return strings.visuals.jobState[item.state] ?? item.state

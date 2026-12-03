@@ -70,10 +70,10 @@ async def job_command(user_id: int, job_id: int, body: VisualJobCommandRequest) 
     if body.command == "pause":
         return await service.pause_job(user_id, job_id)
     if body.command == "resume":
-        return await service.resume_job(user_id, job_id, user_requested=True)
+        return await service.resume_job(user_id, job_id)
     if body.command == "cancel":
         return await service.cancel_job(user_id, job_id)
-    return await service.retry_job(user_id, job_id, user_requested=True)
+    return await service.retry_job(user_id, job_id)
 
 
 async def regenerate(user_id: int, visual_id: int, body: VisualRegenerateRequest) -> VisualJobView:
@@ -141,7 +141,6 @@ async def play_visual(
 async def update_preferences(user_id: int, body: VisualPreferencesRequest) -> VisualPresentationResponse:
     presentation = await service.update_presentation_preferences(
         user_id,
-        autonomous_enabled=body.autonomous_enabled,
         default_visual_id=body.default_visual_id,
         set_default_visual="default_visual_id" in body.model_fields_set,
         target_width=body.target_width,

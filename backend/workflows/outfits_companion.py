@@ -10,12 +10,7 @@ from features.appearance.outfit_jobs import (
     create_outfit_job,
     read_outfit_creation,
 )
-from features.appearance.outfit_service import (
-    get_outfit_policy,
-    observe_outfit_image,
-    outfit_creation_tool_enabled,
-    outfit_settings_block_reason,
-)
+from features.appearance.outfit_service import observe_outfit_image
 from features.appearance.queries import ready_outfit_snapshot, search_outfit_snapshots
 from features.appearance.query_contracts import OutfitSnapshot
 from features.life.schemas import LifeStepRequest
@@ -69,8 +64,6 @@ async def list_chat_outfits(user_id: int, turn: OutfitTurnState, *, query: str, 
     async with SESSION_LOCAL() as db:
         keywords = [query.strip()] if query.strip() else []
         items, more = await search_outfit_snapshots(db, user_id, keywords, cursor=cursor, limit=_PAGE_SIZE)
-        policy = await get_outfit_policy(db, user_id)
-        image_generation_enabled = await outfit_creation_tool_enabled(db, user_id)
         saved = await _saved_displayed_outfit(db, user_id, displayed) if displayed else None
     next_cursor = items[-1].id if more else None
     if not keywords:
@@ -87,11 +80,6 @@ async def list_chat_outfits(user_id: int, turn: OutfitTurnState, *, query: str, 
         "outfits": [_outfit_summary(item) for item in items],
         "next_cursor": str(next_cursor) if next_cursor is not None else None,
         "filtered": bool(keywords),
-        "policy": policy,
-        "image_generation_enabled": image_generation_enabled,
-        "settings_block_reason": outfit_settings_block_reason(
-            policy, image_generation_enabled=image_generation_enabled
-        ),
         "current": current,
     }
 

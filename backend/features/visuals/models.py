@@ -369,7 +369,6 @@ class VisualPresentation(ModelBase, TimestampMixin):
     )
     # 用户指定的默认壁纸成品；只保存稳定成品 ID，读取时跟随当前版本。
     default_visual_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
-    autonomous_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("TRUE"))
     # 本机呈现上下文的目标画幅（像素），组合制作以此冻结目标。
     target_width: Mapped[int | None] = mapped_column(Integer, nullable=True)
     target_height: Mapped[int | None] = mapped_column(Integer, nullable=True)

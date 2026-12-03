@@ -17,7 +17,7 @@ from infrastructure.logger import get_logger
 from pydantic import BaseModel, ConfigDict, Field
 from runtime.paid_work import GenerationWorkPaused
 
-from features.media.image_generation import ImageReviewUnavailableError
+from features.media.image_generation import ImageGenerationError
 from features.media.prompts import SCENE_IMAGE_REVIEW_SYSTEM
 from features.media.reference_reader import confirmed_media_reference_paths
 from features.media.review_contracts import (
@@ -51,7 +51,7 @@ async def scene_identity_reference(user_id: int) -> str:
         parsed = parse_companion_asset_path(bare)
         if parsed is not None and parsed[0] == user_id and (uri := await asyncio.to_thread(read_asset_data_uri, bare)):
             return uri
-    raise ImageReviewUnavailableError("场景图片已保留，但伙伴的已确认形象无法读取；请修复形象后重试分析")
+    raise ImageGenerationError("无法读取伙伴已确认的形象，请修复形象后重试制作环境")
 
 
 async def review_scene_image(

@@ -6,7 +6,7 @@ import { IPC, type IpcInvokeContract } from '@ipc/contracts'
 
 import * as store from '../shared/lib/runner-config-store'
 import { buildSkillSummaries } from '../shared/lib/skill-index'
-import { buildToolsetRoster } from '../shared/lib/toolset-index'
+import { buildToolsetRoster, isToolsetId } from '../shared/lib/toolset-index'
 
 interface SkillsIpcDeps {
   spiritagentHome: string
@@ -89,6 +89,10 @@ export function registerSkillsIpc({ spiritagentHome, getRunnerBridge, ipcMain }:
   }))
 
   ipcMain.handle(IPC.invoke.toolsetSetEnabled, async (_evt, payload?: ToolsetSetEnabledPayload) => {
+    if (!isToolsetId(payload?.id)) {
+      return { error: 'Unknown toolset.', ok: false }
+    }
+
     const schemas = loadToolsetSchemas()
 
     const result = await toggleDisabled({

@@ -25,6 +25,7 @@ SCENE_JOB_STATUSES = {
 
 class SceneStatus(StrEnum):
     PENDING = "pending"
+    PAUSED = "paused"
     READY = "ready"
     DESCRIPTION_FAILED = "description_failed"
     FAILED = "failed"
@@ -36,11 +37,6 @@ class SceneOrigin(StrEnum):
     LLM = "llm"
     NIGHTLY = "nightly"
     USER_REQUEST = "user_request"
-
-
-class ScenePolicy(StrEnum):
-    LOCKED = "locked"
-    LLM_MAY_REPLACE = "llm_may_replace"
 
 
 class SceneSource(StrEnum):

@@ -267,7 +267,7 @@ async def submit_onboarding_field(
             persona.definition_json = draft
             await db.commit()
             return _state(persona, load_persona_definition(persona), next_step)
-        # 跳过环境步骤即用户决定使用默认初始场景；标记先落库，默认场景创建失败不阻断引导，由启动恢复重试。
+        # 先保存默认环境的选择，制作可在引导结束后继续。
         if field in ("environment_skipped", "environment_complete"):
             draft = dict(persona.definition_json)
             step = await _next_onboarding_step(db, persona)
@@ -275,7 +275,7 @@ async def submit_onboarding_field(
                 return _state(persona, {}, None)
             if step not in ("environment", "user_profile"):
                 raise PersonaValidationError("请先完成声音步骤。", field)
-            schedule_default = field == "environment_skipped" and value == "true" and draft.get(field) != "true"
+            schedule_default = field == "environment_skipped" and value == "true"
             if field == "environment_skipped":
                 if value == "true":
                     draft[field] = value

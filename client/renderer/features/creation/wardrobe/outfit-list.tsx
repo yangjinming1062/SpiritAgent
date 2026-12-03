@@ -11,8 +11,7 @@ import {
   Disclosure,
   LibraryToolbar,
   SettingCard,
-  SettingsContent,
-  StatusToggle
+  SettingsContent
 } from '@/ui'
 
 import { selectAppearanceDraft } from './appearance-ui-state'
@@ -30,9 +29,6 @@ export function OutfitList({ model }: { model: OutfitSectionModel }): React.JSX.
     common,
     dict,
     wardrobeStatus,
-    outfitPolicy,
-    policyBusy,
-    togglePolicy,
     search,
     startDesign,
     visibleOutfits,
@@ -74,15 +70,6 @@ export function OutfitList({ model }: { model: OutfitSectionModel }): React.JSX.
           createLabel={t.startAction}
           onCreate={startDesign}
           onQueryChange={search.onQueryChange}
-          preference={
-            <StatusToggle
-              checked={outfitPolicy !== 'locked'}
-              disabled={policyBusy}
-              label={t.policyShort}
-              onClick={() => void togglePolicy()}
-              title={`${t.policyLabel}\n${t.policyDesc}`}
-            />
-          }
           query={search.query}
           searchLabel={t.search}
         />

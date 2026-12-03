@@ -17,18 +17,6 @@ const TOOLSET_DEFS: ToolsetDef[] = [
   { extraTools: ['skills_list', 'skill_view', 'skill_manage'], id: 'skills_system' },
   { id: 'memory', staticTools: ['memory_retain', 'memory_recall', 'memory_inspect'] },
   { id: 'web_tools', staticTools: ['web_search', 'web_extract'] },
-  {
-    id: 'image_generation',
-    staticTools: [
-      'image_generate',
-      'media_inspect',
-      'image_regenerate',
-      'outfit_create',
-      'scene_list',
-      'scene_get',
-      'scene_create'
-    ]
-  },
   { id: 'messaging', staticTools: ['send_message_tool'] },
   { id: 'scheduled_tasks', staticTools: ['cronjob', 'companion_wait'] },
   { id: 'agent_delegation', staticTools: ['agent_delegate_tool'] },
@@ -51,6 +39,10 @@ const TOOLSET_DEFS: ToolsetDef[] = [
     id: 'system_awareness'
   }
 ]
+
+export function isToolsetId(id: unknown): id is string {
+  return TOOLSET_DEFS.some(def => def.id === id)
+}
 
 // Set 保持首次加入的顺序并去重：静态工具无条件列出，前缀与额外工具只取 Runner 实际提供的。
 function toolNamesForToolset(def: ToolsetDef, availableNames: Set<string>): string[] {

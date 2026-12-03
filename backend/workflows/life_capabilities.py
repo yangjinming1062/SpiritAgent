@@ -8,20 +8,17 @@ from typing import Any, Literal
 from features.accounts.queries import user_is_active
 from features.action_library.queries import action_planning_materials, count_library_actions
 from features.appearance.identity import IDENTITY_NOT_CONFIRMED, load_visual_identity
-from features.appearance.outfit_service import outfit_settings_block_reason
 from features.appearance.queries import count_ready_outfits, outfit_planning_materials
 from features.companion.persona_service import onboarded_user_ids
-from features.companion.visual_state import persona_snapshot
 from features.configuration.settings.values import load_user_settings
 from features.life.actions import LIFE_CAPABILITIES, ReadingAction, VisualAction
 from features.life.execution import checkpoint
 from features.life.schemas import LifeStepView
-from features.media.image_generation import resolve_image_gen_chain
+from features.media.image_generation import image_generation_block_reason
 from features.scenes.queries import count_ready_scenes, scene_planning_materials
 from features.topics.store import ranked_topic_summaries
 from features.visuals.generation import cinematic_image_block_reason
 from features.visuals.material_selection import preferred_materials
-from features.visuals.queries import creation_preferences
 from features.visuals.schemas import VisualMediaKind
 from infrastructure.ai.llm_client import resolve_provider_chain
 from infrastructure.ai.models import ModelModality
@@ -132,16 +129,12 @@ async def capability_blocks(
     capabilities: tuple[str, ...] | None = None,
     materials: LifeMaterials | None = None,
 ) -> dict[str, CapabilityBlock]:
-    """规划目录与执行前复核共用政策、身份、开关和模型资格。"""
+    """规划和执行共用账户、身份和模型资格。"""
     targets = set(LIFE_CAPABILITIES if capabilities is None else capabilities)
     async with SESSION_LOCAL() as db:
         if not await user_is_active(db, user_id) or user_id not in await onboarded_user_ids(db, (user_id,)):
             return dict.fromkeys(targets, CapabilityBlock("unavailable", "账户未激活或伙伴引导尚未完成"))
         identity_ready = await load_visual_identity(db, user_id) is not None
-        persona = await persona_snapshot(db, user_id)
-        disabled = disabled_backend_tool_names(await load_user_settings(db, user_id))
-    if persona is None:
-        return dict.fromkeys(targets, CapabilityBlock("unavailable", "伙伴资料尚未就绪"))
     planning_task = AiTaskKey.nightly if source == "nightly" else AiTaskKey.proactive
     if not (await load_user_llm_config(user_id, planning_task)).is_configured:
         return dict.fromkeys(targets, CapabilityBlock("unavailable", "生活判断模型尚未配置"))
@@ -153,12 +146,6 @@ async def capability_blocks(
                 CapabilityBlock("unavailable", IDENTITY_NOT_CONFIRMED),
             )
         )
-    if reason := outfit_settings_block_reason(
-        persona.outfit_policy, image_generation_enabled="outfit_create" not in disabled
-    ):
-        blocked["outfit.create"] = CapabilityBlock("permission_required", reason)
-    if persona.scene_policy == "locked" or "scene_create" in disabled:
-        blocked["scene.create"] = CapabilityBlock("permission_required", "自主添置环境已关闭")
     if not SETTINGS.action_autocreate_enabled:
         blocked["action.design"] = CapabilityBlock("permission_required", "自主设计动作已关闭")
     if source != "nightly":
@@ -166,18 +153,16 @@ async def capability_blocks(
             "permission_required", "日常联系用经历的 chat 摘选，次日定时安排由夜间规划登记"
         )
     async with SESSION_LOCAL() as db:
-        if "visual.generate" in targets and not (await creation_preferences(db, user_id)).autonomous_enabled:
-            blocked["visual.generate"] = CapabilityBlock("permission_required", "自主影像制作已关闭")
         for capability, task in (
             ("outfit.create", AiTaskKey.outfit),
             ("scene.create", AiTaskKey.scene),
         ):
             if capability in targets and capability not in blocked:
-                chain = await resolve_image_gen_chain(
+                reason = await image_generation_block_reason(
                     db, user_id, task=task, has_reference=capability != "scene.create"
                 )
-                if not chain.providers:
-                    blocked[capability] = CapabilityBlock("unavailable", "图片制作模型尚未配置")
+                if reason:
+                    blocked[capability] = CapabilityBlock("unavailable", reason)
         if (
             "visual.generate" in targets
             and "visual.generate" not in blocked

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from functools import partial
 
+from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.assets.asset_store import resolve_asset_reference
 from infrastructure.assets.paths import parse_companion_asset_path
 from infrastructure.async_io import KeyedLocks
@@ -30,14 +31,20 @@ from features.life.use_cases import (
 )
 from features.media.character_images import ImageChainState
 from features.media.continuations import wait_for_media
-from features.media.image_generation import ImageResultDownloadError
+from features.media.image_generation import ImageResultDownloadError, image_generation_block_reason
 from features.media.review_contracts import review_passes
 from features.media.review_evidence import review_media_intact
 
 from .identity import require_visual_identity
 from .models import AvatarAsset, CompanionOutfit, OutfitCreationJob
 from .outfit_progress import complete_outfit_creation
-from .outfit_service import OutfitContinuationBlocked, confirm_outfit, create_outfit_draft, outfit_creation_block_reason
+from .outfit_service import (
+    OutfitContinuationBlocked,
+    OutfitImageUnavailableError,
+    confirm_outfit,
+    create_outfit_draft,
+    outfit_creation_block_reason,
+)
 
 _LOCKS = KeyedLocks[int]()
 _ADMISSION_LOCKS = KeyedLocks[int]()
@@ -148,6 +155,8 @@ async def create_outfit_job(
                 await db.commit()
                 return _view(pending)
             checkpoint["chat_admitted"] = True
+        if reason := await image_generation_block_reason(db, user_id, task=AiTaskKey.outfit, has_reference=True):
+            raise OutfitImageUnavailableError(reason)
         if reference:
             checkpoint["reference_image_path"] = reference.path
             checkpoint["reference_description"] = reference.description
@@ -226,7 +235,7 @@ async def run_outfit_job(user_id: int, job_id: int, *, recovering: bool = False)
                     await complete_outfit_creation(db, row, outfit.id)
                     await db.commit()
                 return _view(row)
-        except OutfitContinuationBlocked as exc:
+        except (OutfitContinuationBlocked, OutfitImageUnavailableError) as exc:
             async with SESSION_LOCAL() as db:
                 current = await db.get(OutfitCreationJob, job_id, with_for_update=True)
                 if current is not None and current.state not in {"cancelled", "succeeded"}:

@@ -42,6 +42,7 @@ import {
   type SceneMutationIssue,
   updateSceneMutationIssue
 } from './scene'
+import { sceneTaskFeedback } from './scene/task-feedback'
 
 export interface SceneEditDraft {
   title: string
@@ -247,11 +248,10 @@ export function SceneDetailView({
   }
 
   const refreshing = actionKind === 'refresh'
-  const regenerating = detail?.regeneration?.status === 'pending'
-  const generating = detail?.status === 'pending' || regenerating
+  const taskFeedback = sceneTaskFeedback(detail, strings)
+  const unfinished = Boolean(taskFeedback)
   const hasImage = Boolean(detail?.assetUrl)
-  const stage = regenerating ? detail?.regeneration?.stage : detail?.stage
-  const canChangeInfo = hasImage && detail?.status !== 'pending' && !busy && !regenerating && !uncertain
+  const canChangeInfo = hasImage && !unfinished && !busy && !uncertain
 
   const hasDraft = Boolean(
     detail && draft && (draft.title.trim() !== detail.title || draft.description.trim() !== detail.description)
@@ -267,7 +267,8 @@ export function SceneDetailView({
 
   const canRetryAnalysis = Boolean(
     detail &&
-    (((detail.status === 'description_failed' || detail.status === 'cancelled') && hasImage) ||
+    (((detail.status === 'description_failed' || detail.status === 'cancelled' || detail.status === 'paused') &&
+      hasImage) ||
       (detail.status === 'failed' && ['review_failed', 'confirmation'].includes(detail.stage)) ||
       (detail.regeneration?.status === 'failed' &&
         (detail.regeneration.stage === 'analyze' ||
@@ -396,7 +397,7 @@ export function SceneDetailView({
     loadError ||
     uncertain ||
     actionBusy ||
-    generating ||
+    unfinished ||
     detail.error ||
     detail.status !== 'ready' ||
     detail.regeneration?.status === 'failed' ||
@@ -408,17 +409,6 @@ export function SceneDetailView({
     : uncertain
       ? `${uncertain.message} ${uncertain.inspected ? strings.creation.inspectionHint : ''}`
       : null
-
-  const generationTitle =
-    !regenerating && detail.stage === 'waiting_upload'
-      ? t.waitingUploadOverlay
-      : stage === 'analyze'
-        ? t.analyzing
-        : stage === 'evaluating' || stage === 'submitting'
-          ? t.checking
-          : regenerating
-            ? t.imageRegenerating
-            : t.pendingOverlay
 
   const feedbackStatus: { state: CreationFeedbackState; title?: string } = actionError
     ? { state: 'error', title: tToasts.sceneRegenerateFailed }
@@ -450,18 +440,16 @@ export function SceneDetailView({
                 }
               : detail.regeneration?.status === 'failed'
                 ? { state: 'error', title: t.imageRegenerationFailed }
-                : generating
-                  ? { state: detail.stage === 'waiting_upload' ? 'waiting' : 'working', title: generationTitle }
-                  : {
-                      state:
-                        detail.regeneration?.status === 'cancelled' || detail.status === 'cancelled'
-                          ? 'cancelled'
-                          : 'error',
-                      title:
-                        detail.regeneration?.status === 'cancelled'
-                          ? strings.creation.cancelled
-                          : t.statuses[detail.status]
-                    }
+                : (taskFeedback ?? {
+                    state:
+                      detail.regeneration?.status === 'cancelled' || detail.status === 'cancelled'
+                        ? 'cancelled'
+                        : 'error',
+                    title:
+                      detail.regeneration?.status === 'cancelled'
+                        ? strings.creation.cancelled
+                        : t.statuses[detail.status]
+                  })
 
   const feedback = showFeedback && (
     <CreationFeedback
@@ -501,12 +489,8 @@ export function SceneDetailView({
           ? strings.creation.inputLocked
           : detail.regeneration?.status === 'failed'
             ? detail.regeneration.error || t.imageRegenerationFailed
-            : detail.error) ||
-        (generating
-          ? `${detail.stage === 'waiting_upload' ? t.waitingUploadHint : regenerating ? t.imageRegenerating : t.pendingOverlayHint} ${strings.creation.canLeave}`
-          : hasImage && detail.status !== 'ready'
-            ? t.needsDescription
-            : undefined)
+            : taskFeedback?.description || detail.error) ||
+        (hasImage && detail.status !== 'ready' ? t.needsDescription : undefined)
       }
     />
   )
@@ -549,7 +533,7 @@ export function SceneDetailView({
             {t.retryAnalysis}
           </button>
         ) : null}
-        {generating ? (
+        {unfinished ? (
           <>
             <button
               className={BTN_SUBTLE}
@@ -672,7 +656,7 @@ export function SceneDetailView({
           ) : null}
           <button
             className={cn(BTN_SUBTLE, 'text-danger-fg')}
-            disabled={actionBusy || generating || Boolean(uncertain)}
+            disabled={actionBusy || unfinished || Boolean(uncertain)}
             onClick={() => onDelete(detail)}
             type="button"
           >
@@ -720,14 +704,8 @@ export function SceneDetailView({
               }}
             >
               <div className="flex items-center gap-2">
-                {generating ? <Spinner /> : <Sparkles className="size-4" />}
-                {detail.stage === 'waiting_upload'
-                  ? t.waitingUploadOverlay
-                  : generating
-                    ? t.statuses.pending
-                    : hasImage && !detail.imageLoadFailed
-                      ? strings.common.loading
-                      : t.noScene}
+                {taskFeedback?.state === 'working' ? <Spinner /> : <Sparkles className="size-4" />}
+                {taskFeedback?.title ?? (hasImage && !detail.imageLoadFailed ? strings.common.loading : t.noScene)}
               </div>
             </div>
           )}

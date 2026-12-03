@@ -16,7 +16,6 @@ from features.appearance.visual_identity import (
     build_self_video_inputs,
     load_self_visual_context,
 )
-from features.configuration.settings.values import load_user_settings
 from features.life.episode_media import (
     EPISODE_MEDIA_DIRECTORY,
     EpisodeMediaWork,
@@ -56,7 +55,6 @@ from PIL import Image
 from pydantic import BaseModel, ConfigDict
 from runtime.background import TaskScope
 from runtime.paid_work import GenerationWorkPaused, require_new_generation_call
-from runtime.tools.toolsets import disabled_backend_tool_names
 from runtime.user_maintenance import is_user_in_maintenance
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -100,11 +98,6 @@ class _FrozenEpisodeMedia(BaseModel):
     resolution: str | None = None
 
 
-async def _image_enabled(db: AsyncSession, user_id: int) -> bool:
-    settings = await load_user_settings(db, user_id, ("toolsets.disabled",))
-    return "image_generate" not in disabled_backend_tool_names(settings)
-
-
 async def _video_options(db: AsyncSession, user_id: int, reference_count: int) -> dict[int, str]:
     options = await video_output_options(
         db, user_id, task=_TASK, reference_count=reference_count, preferred_resolutions=_VIDEO_RESOLUTIONS
@@ -123,17 +116,16 @@ async def episode_media_capabilities(user_id: int) -> EpisodeMediaCapabilities:
         if not await user_is_active(db, user_id):
             return {"images": images, "video": video}
         self_ready = await load_visual_identity(db, user_id) is not None
-        if await _image_enabled(db, user_id):
-            for mode, references in (("plain", False), ("self", True)):
-                if references and not self_ready:
-                    continue
-                try:
-                    chain = await resolve_image_gen_chain(
-                        db, user_id, task=_TASK, has_reference=references, multiple_references=references
-                    )
-                    images[mode] = bool(chain.providers)
-                except (MissingLlmConfigError, ValueError):
-                    logger.warning("Episode image configuration unavailable", extra={"user_id": user_id, "mode": mode})
+        for mode, references in (("plain", False), ("self", True)):
+            if references and not self_ready:
+                continue
+            try:
+                chain = await resolve_image_gen_chain(
+                    db, user_id, task=_TASK, has_reference=references, multiple_references=references
+                )
+                images[mode] = bool(chain.providers)
+            except (MissingLlmConfigError, ValueError):
+                logger.warning("Episode image configuration unavailable", extra={"user_id": user_id, "mode": mode})
         for mode, reference_count in (("plain", 0), ("self", 2)):
             if reference_count and not self_ready:
                 continue
@@ -178,8 +170,6 @@ async def _prepare_media(user_id: int, media: EpisodeImagesPlan | EpisodeVideoPl
         if not await user_is_active(db, user_id):
             return []
         if isinstance(media, EpisodeImagesPlan):
-            if not await _image_enabled(db, user_id):
-                return []
             plans: list[_FrozenEpisodeMedia] = []
             for item in media.images:
                 if item.depicts_self and appearance is None:
@@ -281,8 +271,6 @@ async def _check_image(
     require_new_generation_call(work.user_id)
     if not await user_is_active(db, work.user_id, share_lock=share_lock):
         raise GenerationWorkPaused
-    if not await _image_enabled(db, work.user_id):
-        raise _MediaPermissionChanged("图片生成已关闭")
     await _check_identity(db, work, plan)
 
 

@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from features.appearance.schemas import ImageAdoptRequest
 from features.media.review_contracts import VisualReview
-from features.scenes.models import SceneOrigin, ScenePolicy, SceneSource, SceneStatus
+from features.scenes.models import SceneOrigin, SceneSource, SceneStatus
 
 
 class SceneReviewSnapshot(BaseModel):
@@ -75,9 +75,8 @@ class SceneListResponse(BaseModel):
 
 
 class SceneStateResponse(BaseModel):
-    """环境素材清单与政策；素材状态含准备中的任务，不表示当前所在环境。"""
+    """环境素材清单及准备中的任务。"""
 
-    policy: ScenePolicy = ScenePolicy.LLM_MAY_REPLACE
     materials: list[SceneResponse] = Field(default_factory=list)
     generation_pending: bool = False
 
@@ -109,16 +108,6 @@ class SceneDescriptionRequest(BaseModel):
         if not value.strip():
             raise ValueError("场景标题和描述不能为空")
         return value.strip()
-
-
-class ScenePolicyRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    policy: ScenePolicy
-
-
-class ScenePolicyResponse(BaseModel):
-    policy: ScenePolicy
 
 
 class SceneImportRequest(ImageAdoptRequest):

@@ -200,11 +200,11 @@ export const actions: Pick<Dictionary, 'actions' | 'visuals'> = {
     defaultWallpaperCleared: 'Default wallpaper cleared',
     defaultWallpaperFailed: "Couldn't save the default wallpaper",
     autoPlayOff: 'Auto-play temporarily unavailable',
-    autoPlayOn: 'Auto-play on',
+    autoPlayOn: 'Eligible for auto-play',
     autoPlayHint:
       'This visual stays in your library and can be previewed, but it is not currently included in ambient rotation or life scenes. Complete the steps below and pass the checks before it can be selected automatically.',
     autoPlayReadyHint:
-      'This visual passed the automatic-use checks. With autonomous presentation on, it can play when the outfit, environment and activity match.',
+      'This visual passed the automatic-use checks. Your companion can choose it when the outfit, environment and activity match.',
     autoPlayMeaningTitle: 'What does this mean?',
     autoPlayMeaning:
       '“Automatic playback” means the system may select this visual during ambient rotation or a life scene; it does not mean it will play every time. Previewing it in the library does not change formal presentation.',
@@ -255,10 +255,6 @@ export const actions: Pick<Dictionary, 'actions' | 'visuals'> = {
     delete: 'Delete this visual',
     deleteTitle: 'Delete this uploaded visual?',
     deleteFailed: "Couldn't delete the visual",
-    autonomousShort: 'Auto present',
-    autonomousLabel: 'Let the companion present visuals on its own',
-    autonomousDesc: 'When enabled, your companion may play or switch visuals at fitting moments.',
-    prefsFailed: "Couldn't save the presentation preference",
     paused: 'Playback paused'
   }
 }

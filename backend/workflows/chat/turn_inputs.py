@@ -64,7 +64,7 @@ from workflows.chat.prompt_blocks import AgentPromptConfig
 from workflows.chat.prompt_presets import COMPANION_MEDIA_TOOL_NAMES, preset_excluded_tool_names
 from workflows.chat.system_prompt import build_system_prompt
 from workflows.chat.tool_dispatch import INTERRUPTED_RUNNING_ERROR
-from workflows.tool_availability import unavailable_action_tool_names
+from workflows.tool_availability import unavailable_action_tool_names, unavailable_image_tool_names
 
 
 @dataclass(frozen=True)
@@ -326,6 +326,7 @@ async def build_turn_inputs(
     )
     if proactive_tier == "normal":
         excluded_tool_names |= {"visual_play", "visual_generate", *COMPANION_MEDIA_TOOL_NAMES, "life_share_work"}
+    excluded_tool_names |= await unavailable_image_tool_names(db, user_id, task, excluded_tool_names)
     action_excluded = await unavailable_action_tool_names(user_id)
     all_schemas = REGISTRY.get_all_schemas(
         user_id, user_settings=user_settings, exclude=excluded_tool_names | action_excluded

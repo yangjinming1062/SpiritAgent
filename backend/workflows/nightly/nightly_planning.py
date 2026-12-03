@@ -262,7 +262,7 @@ async def _collect_context(
         pursuit_evidence=evidence.prompt_payload(),
         scene=SceneContext(
             environment=scene_environment(scene),
-            generation_pending=scene.pending is not None or scene.regenerating is not None,
+            generation_pending=scene.generation_pending,
         ),
         materials=materials,
         visual_media_kinds=visual_media,

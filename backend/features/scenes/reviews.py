@@ -22,8 +22,8 @@ from features.media.review_views import (
 
 from .generation_state import scene_generation_state
 from .models import SceneJob, SceneOrigin
-from .queries import get_scene
-from .service import _launch_task
+from .queries import account_has_pending_scene_task, get_scene
+from .service import _launch_task, queue_initial_scene_retry
 
 
 def _chain(job: SceneJob) -> ImageChainState:
@@ -64,6 +64,9 @@ async def manually_review_scene(
         raise RequestError(status_code=409, message="原环境任务已失效")
     if job.stage != "review_pending" or (job.purpose != "replace" and scene.origin != SceneOrigin.USER_REQUEST.value):
         raise RequestError(status_code=409, message="这次环境制作没有可选候选")
+    # 人工操作已锁住工作项，删除等操作先锁账户再写工作项，避免相互等待。
+    if await account_has_pending_scene_task(db, user_id, wait_for_lock=False):
+        raise RequestError(status_code=409, message="环境正在处理其他操作，请稍后重试")
     chain = _chain(job)
     if request.action == "approve":
         await approve_image_chain(user_id, chain, request, db=db)
@@ -77,9 +80,10 @@ async def manually_review_scene(
         frozen.wallpaper_path = ""
     job.checkpoint = frozen.model_dump(mode="json")
     if job.purpose == "create":
-        scene.status = "pending"
-    job.state, job.stage, job.error = "queued", "evaluating", None
-    return ManualAction(restart_job_id=job_id)
+        await queue_initial_scene_retry(db, scene, "evaluating")
+    else:
+        job.state, job.stage, job.error = "queued", "evaluating", None
+    return ManualAction(restart_job_id=job_id if job.state == "queued" else None)
 
 
 async def run_manual_scene_job(user_id: int, job_id: int) -> None:

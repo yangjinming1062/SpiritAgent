@@ -155,7 +155,7 @@ from .geometry import (
     visual_aspect_ratio,
 )
 from .life import RECOVERY_WAITING, RESUME_WAITING, restart_visual_steps, settle_visual_steps
-from .models import VisualJob, VisualPresentation
+from .models import VisualJob
 from .naming import schedule_visual_title
 from .ports import notify_visual_ready, request_base_motion_preparation
 from .prompt_assembly import video_generation_prompt
@@ -502,19 +502,9 @@ async def _job_inputs(user_id: int, job_id: int, generation_id: str) -> JobInput
         return JobInputs(job=job, snapshot=snapshot, progress=progress)
 
 
-async def _require_active_job(user_id: int, job_id: int, generation_id: str) -> None:
-    require_new_generation_call(user_id)
-    await _job_inputs(user_id, job_id, generation_id)
-
-
 async def require_visual_generation_submission(user_id: int, job_id: int, generation_id: str) -> None:
     require_new_generation_call(user_id)
-    inputs = await _job_inputs(user_id, job_id, generation_id)
-    if inputs.progress.source == "stage_preparation" and not inputs.progress.continued_by_user:
-        async with SESSION_LOCAL() as db:
-            state = await db.get(VisualPresentation, user_id)
-            if state is None or not state.autonomous_enabled:
-                raise GenerationWorkPaused
+    await _job_inputs(user_id, job_id, generation_id)
 
 
 async def _save_progress(
@@ -526,7 +516,6 @@ async def _save_progress(
         if saved is None or saved.generation_id != progress.generation_id or job.state not in {"queued", "running"}:
             raise LlmCallBlockedError("影像制作任务已经失效")
         progress.source = saved.source
-        progress.continued_by_user = saved.continued_by_user
         checkpoint = progress.model_dump(mode="json")
         paths = asset_paths([job.snapshot_json, checkpoint], user_id)
         present = {
@@ -1100,7 +1089,7 @@ async def _prepare_motion(
         raise VisualStateError("已确认的起始画面无法读取")
 
     async def before_submit() -> None:
-        await _require_active_job(user_id, job.id, progress.generation_id)
+        await require_visual_generation_submission(user_id, job.id, progress.generation_id)
 
     script = await vision_chat_json(
         user_id,
@@ -1231,7 +1220,7 @@ async def _evaluate_candidate(user_id: int, job: VisualJob, progress: VisualJobP
         progress.review_result = review
     if source.kind == "scene":
         raise VisualStateError("环境视频须使用环境检查")
-    await _require_active_job(user_id, job.id, progress.generation_id)
+    await require_visual_generation_submission(user_id, job.id, progress.generation_id)
     if (
         progress.identity_evidence
         and (review.identity is None or review.identity.verdict == "review")
@@ -1261,7 +1250,7 @@ async def _evaluate_candidate(user_id: int, job: VisualJob, progress: VisualJobP
         language = resolve_language(await get_user_setting(db, user_id, "language"))
 
     async def before_submit() -> None:
-        await _require_active_job(user_id, job.id, progress.generation_id)
+        await require_visual_generation_submission(user_id, job.id, progress.generation_id)
 
     async def save_identity_evidence(evidence: ReviewEvidence) -> None:
         progress.identity_evidence = evidence
@@ -1508,7 +1497,7 @@ async def _describe_frame(
         return
 
     async def before_submit() -> None:
-        await _require_active_job(user_id, job_id, progress.generation_id)
+        await require_visual_generation_submission(user_id, job_id, progress.generation_id)
 
     try:
         prompt = (
@@ -1596,7 +1585,6 @@ async def _finish_job(
         if saved is None or saved.generation_id != progress.generation_id or job.state not in {"queued", "running"}:
             return
         progress.source = saved.source
-        progress.continued_by_user = saved.continued_by_user
         if progress.candidate is None:
             raise VisualStateError("当前制作还没有可用成品")
         failure = quality_failure_message(progress.review_result)
@@ -1714,7 +1702,6 @@ async def _pause_visual_job(
             return
         progress = latest_progress or saved
         progress.source = saved.source
-        progress.continued_by_user = saved.continued_by_user
         progress.paused_by_user = by_user
         progress.submission_unknown = visual_progress_has_unknown_submission(progress)
         progress.failure_reason = "result_unknown" if progress.submission_unknown else "temporary"
@@ -1832,7 +1819,7 @@ async def _prepare_scene_motion(
         raise VisualStateError("环境起始画面无法读取")
 
     async def before_submit() -> None:
-        await _require_active_job(user_id, job.id, progress.generation_id)
+        await require_visual_generation_submission(user_id, job.id, progress.generation_id)
 
     script = await vision_chat_json(
         user_id,
@@ -1871,7 +1858,7 @@ async def _evaluate_scene_candidate(user_id: int, job: VisualJob, progress: Visu
             reference_basis=visual_reference_basis(visual_snapshot(job).source.model_dump(mode="json")),
         )
         progress.review_result = review
-    await _require_active_job(user_id, job.id, progress.generation_id)
+    await require_visual_generation_submission(user_id, job.id, progress.generation_id)
     resolved = resolve_asset_reference(candidate.media_path)
     reference = await asyncio.to_thread(read_valid_image_data_uri, progress.pose_path)
     if resolved is None or not reference:
@@ -1894,7 +1881,7 @@ async def _evaluate_scene_candidate(user_id: int, job: VisualJob, progress: Visu
             language = resolve_language(await get_user_setting(db, user_id, "language"))
 
         async def before_submit() -> None:
-            await _require_active_job(user_id, job.id, progress.generation_id)
+            await require_visual_generation_submission(user_id, job.id, progress.generation_id)
 
         try:
             payload = {
@@ -2102,7 +2089,7 @@ async def _review_video_candidate(
 
     if unconfirmed_video_identity(progress.review_result):
         # 检查结论可能已落盘而候选尚未切换，恢复时先确认它仍属于这份成片。
-        await _require_active_job(user_id, job.id, progress.generation_id)
+        await require_visual_generation_submission(user_id, job.id, progress.generation_id)
         if not progress.candidate or not await asyncio.to_thread(
             review_media_intact, progress.review_result.evidence, progress.candidate.media_path
         ):

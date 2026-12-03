@@ -520,7 +520,6 @@ export const settings: Pick<Dictionary, 'settings' | 'skills' | 'toolsets'> = {
     skills_system: { label: 'Skill system', description: 'List, view and manage Skill contents.' },
     memory: { label: 'Memory', description: 'Write, retrieve and delete long-term memories.' },
     web_tools: { label: 'Web tools', description: 'Web search and page content extraction.' },
-    image_generation: { label: 'Image generation', description: 'Generate images via cloud models.' },
     messaging: { label: 'Messaging', description: 'Send messages via Webhook.' },
     scheduled_tasks: { label: 'Scheduled tasks', description: 'Cron triggers and periodic scheduling.' },
     agent_delegation: { label: 'Sub-agent delegation', description: 'Spawn sub-sessions and sub-agents.' },

@@ -198,6 +198,24 @@ async def resolve_image_gen_chain(
     return ResolvedImageGenChain(capable, None)
 
 
+async def image_generation_block_reason(
+    db: AsyncSession, user_id: int, *, task: AiTaskKey, has_reference: bool, image_edit: bool = False
+) -> str | None:
+    """新制作的工具目录与受理共用任务供应链，已保存结果可独立读取或续审。"""
+    try:
+        chain = await resolve_image_gen_chain(
+            db,
+            user_id,
+            task=task,
+            has_reference=has_reference,
+            image_edit=image_edit,
+            environment_reference=task == AiTaskKey.scene,
+        )
+    except MissingLlmConfigError as exc:
+        return str(exc)
+    return None if chain.providers else chain.error or "尚未配置可用的图片生成模型"
+
+
 async def _persist_user_asset_async(data: bytes, user_id: int, directory: str) -> str:
     ext = sniff_media_ext(data)
     if ext not in ("png", "jpg", "webp", "gif"):

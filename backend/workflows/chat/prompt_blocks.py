@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from features.action_library.prompts import ACTION_DESIGN_GUIDANCE
+from infrastructure.ai.media_guidance import MEDIA_CHOICE_GUIDANCE
 from infrastructure.constants import DEFAULT_LANGUAGE
 from infrastructure.text import format_local_date_str, resolve_language, resolve_prompt_text, utc_now
 from runtime.client_context import ChatRequestClientContext
@@ -170,7 +171,11 @@ def _companion_media_guidance_block(config: AgentPromptConfig) -> str | None:
     base = _media_guidance_block(config)
     if base is None:
         return None
-    return f"{base}\n{resolve_prompt_text(COMPANION_SELF_MEDIA_GUIDANCES, config.language)}"
+    parts = [base]
+    if {"image_generate", "video_generate"}.issubset(config.valid_tool_names):
+        parts.append(resolve_prompt_text(MEDIA_CHOICE_GUIDANCE, config.language))
+    parts.append(resolve_prompt_text(COMPANION_SELF_MEDIA_GUIDANCES, config.language))
+    return "\n".join(parts)
 
 
 def _attachment_guidance_block(config: AgentPromptConfig) -> str | None:

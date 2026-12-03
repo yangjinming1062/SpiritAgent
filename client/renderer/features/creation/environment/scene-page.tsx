@@ -23,13 +23,13 @@ import { confirmAction, SettingsContent } from '@/ui'
 import type { SceneMotionDraft } from '@ipc/contracts'
 
 import {
+  $pausedScene,
   $pendingScene,
   $sceneDetails,
   $sceneHasMore,
   $sceneLibrary,
   $sceneLibraryStatus,
   $scenePage,
-  $scenePolicy,
   $sceneQuery,
   $sceneRegenerating,
   $sceneTaskSlow,
@@ -48,8 +48,7 @@ import {
   refreshSceneStatus,
   regenerateScene,
   reloadSceneImage,
-  type SceneAsset,
-  setScenePolicy
+  type SceneAsset
 } from './scene'
 import { type SceneCreateDraft, SceneCreateView } from './scene-create-view'
 import { SceneDetailView, type SceneEditDraft } from './scene-detail-view'
@@ -70,13 +69,13 @@ export function ScenePage(): React.JSX.Element {
   const libraryStatus = useStore($sceneLibraryStatus)
   const details = useStore($sceneDetails)
   const pending = useStore($pendingScene)
+  const paused = useStore($pausedScene)
   const regenerating = useStore($sceneRegenerating)
   const slow = useStore($sceneTaskSlow)
   const total = useStore($sceneTotal)
   const hasMore = useStore($sceneHasMore)
   const page = useStore($scenePage)
   const query = useStore($sceneQuery)
-  const policy = useStore($scenePolicy)
   const status = useStore($sceneTaskStatus)
   const sceneUi = useStore($sceneUi)
   const dict = useStrings()
@@ -113,7 +112,7 @@ export function ScenePage(): React.JSX.Element {
   const viewRef = useRef(view)
   viewRef.current = view
   const begin = useAsyncGuard()
-  const { run, busyKey } = usePanelAction()
+  const { run } = usePanelAction()
   const submitGuard = useCreationSubmit()
   const detail = view.kind === 'detail' ? (details[view.sceneId] ?? null) : null
 
@@ -351,19 +350,6 @@ export function ScenePage(): React.JSX.Element {
     )
   }
 
-  const handlePolicy = (): void => {
-    const next = policy === 'locked' ? 'llm_may_replace' : 'locked'
-    triggerHaptic('selection')
-
-    void run(
-      async () => {
-        await setScenePolicy(next)
-        notify({ kind: 'info', message: next === 'locked' ? tToasts.sceneLocked : tToasts.sceneUnlocked })
-      },
-      { failure: tToasts.sceneLockFailed, key: 'policy' }
-    )
-  }
-
   const handleCreatePrompt = (): Promise<{ id: string; prompt: string }> =>
     prepareScenePrompt({ notes: createDraft.notes.trim() || undefined })
 
@@ -388,19 +374,15 @@ export function ScenePage(): React.JSX.Element {
               }}
               onCreate={openCreate}
               onOpen={openDetail}
-              onPolicyChange={handlePolicy}
               onQueryChange={setQueryDraft}
               onRetryLoad={() => void loadSceneLibrary()}
               onSearch={() => void loadSceneLibrary(queryDraft, 0)}
               onSetPage={nextPage => void loadSceneLibrary(undefined, nextPage)}
               page={page}
-              pending={pending}
-              policy={policy}
-              policyBusy={busyKey === 'policy'}
               query={queryDraft}
-              regenerating={regenerating}
               slow={slow}
               status={libraryStatus}
+              task={pending ?? regenerating ?? paused}
               total={total}
             />
           </div>

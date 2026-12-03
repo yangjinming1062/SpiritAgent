@@ -1403,34 +1403,6 @@ dd {
   gap: var(--sp-1);
   white-space: nowrap;
 }
-.policy-toggle {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--sp-3);
-  margin-bottom: var(--sp-5);
-  padding: var(--sp-4);
-  color: var(--text-muted);
-  background: var(--surface-card);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-card);
-  font-size: var(--fs-meta);
-}
-.policy-toggle span {
-  display: block;
-  flex: 1;
-}
-.policy-toggle strong {
-  display: block;
-  color: var(--text-strong);
-  font-size: var(--fs-body-sm);
-}
-.policy-toggle small {
-  display: block;
-  margin-top: var(--sp-1);
-  color: var(--text-muted);
-  font-size: var(--fs-meta);
-  line-height: 1.6;
-}
 .asset-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

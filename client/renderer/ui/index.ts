@@ -1,6 +1,6 @@
 export { ArchiveSearchFeedback, ArchiveSearchForm } from './archive-search'
 export { AssetLibraryCard, AssetLibraryGrid } from './asset-library-card'
-export { LibraryToolbar, StatusToggle } from './asset-library-header'
+export { LibraryToolbar } from './asset-library-header'
 export * from './async-section'
 export * from './badge'
 export { BrandMark } from './brand-mark'

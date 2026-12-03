@@ -111,7 +111,7 @@ def register(registry: ToolsRegistry) -> None:
         {
             "name": "outfit_list",
             "description": (
-                "浏览已入柜造型、当前穿着、衣柜自主添置开关和图片生成工具集状态。保留或添置前浏览未筛选目录，按名称和成品描述判断是否有同款。"
+                "浏览已入柜造型和当前穿着。保留或添置前浏览未筛选目录，按名称和成品描述判断是否有同款。"
                 "关键词只筛选字面，未命中时浏览目录。已有造型的 id 可用于 visual_generate。"
             ),
             "parameters": {
@@ -152,7 +152,7 @@ def register(registry: ToolsRegistry) -> None:
             "description": (
                 "制作一套衣柜造型，检查通过后入柜。先用 outfit_list 核对已有造型，合适时复用。"
                 "返回 catalog_required 时只提供衣柜目录，核对 catalog 的造型并翻完页后再决定制作。"
-                "衣柜允许自主添置时，可保留有明确来源的造型，或用具体设计新增。"
+                "可保留有明确来源的造型，或用具体设计新增。"
                 "此操作可能付费，任务异步执行，用 outfit_inspect 核对进度。"
             ),
             "parameters": OutfitCreateInput.model_json_schema(),

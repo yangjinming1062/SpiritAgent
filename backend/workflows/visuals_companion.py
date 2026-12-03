@@ -326,8 +326,6 @@ async def generate_visual_reference(
     async with user_asset_lock(user_id):
         async with SESSION_LOCAL() as db:
             state = await creation_preferences(db, user_id)
-            if not state.autonomous_enabled:
-                raise ComboAssemblyError("伙伴自主制作已关闭")
             combo = await load_visual_snapshot(
                 db,
                 user_id,

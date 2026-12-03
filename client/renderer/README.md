@@ -30,7 +30,7 @@
 
 生活与日记的历史搜索共用显式提交表单，查询与结果状态由所属模块持有；文本与日期筛选、日记所选日期及滚动位置参与账户快照。日历按账户未读状态标记具体日期。搜索预览保留未读，前台展示正文即可发出阅读回执，即使未读列表仍在加载。
 
-列表页交互走公共件：异步动作用 [use-panel-action.ts](shared/hooks/use-panel-action.ts)（busy + 换号/卸载守卫 + 失败 toast，key 化支持行级 busy）；列表加载/失败重试/内容三态用 `AsyncSection`；分页用 `Pager`（pages/more 两模式）；素材库工具栏用 [asset-library-header.tsx](ui/asset-library-header.tsx)（搜索 live/submit 两语义 + 筛选插槽 + 主创建按钮 + `secondary`/`preference` 插槽）；列表顶部单条状态用 `LibraryStatusBanner`（失败 > 待核对 > 进行中，同屏至多一条），偏好开关用 `StatusToggle` 就地显示状态点与短标签，次级命令收进 `OverflowMenu`；列表→详情流的滚动保存恢复用 [use-detail-flow.ts](app/navigation/use-detail-flow.ts)；创建提交防重入与修订守卫用 [use-creation-submit.ts](shared/hooks/use-creation-submit.ts)。公共件只接数据与回调，查询与分页状态归各模块 store。
+列表页交互复用公共件。异步动作用 [use-panel-action.ts](shared/hooks/use-panel-action.ts)（busy、换号/卸载守卫及失败 toast，key 化支持行级 busy）。列表加载、失败重试和内容用 `AsyncSection`，分页用 `Pager`（pages/more 两模式）。素材库工具栏提供 live/submit 搜索、筛选、主创建按钮和次级命令。列表顶部用 `LibraryStatusBanner` 按失败、待核对、进行中的顺序显示一条状态。列表与详情的滚动保存恢复用 [use-detail-flow.ts](app/navigation/use-detail-flow.ts)。创建提交防重入与修订守卫用 [use-creation-submit.ts](shared/hooks/use-creation-submit.ts)。公共件只接数据与回调，查询与分页状态归各模块 store。
 
 | 基础能力 | 适用场景 |
 |---|---|
@@ -152,9 +152,9 @@ speech 持唯一合成与播放队列，自动和点播共用。[conversation-sp
 
 [资料页](features/companion/persona-page.tsx)共用一份人物草稿；[声音页](features/companion/voice-manager.tsx)在 `CreationWorkspace` 内完成设计与克隆。分区自行滚动，页底操作条只在有未保存修改或进行中制作时出现。记忆的遗忘操作与保存分开；「我的资料」按表单批量提交。
 
-[场景子域](features/creation/environment/scene/state.ts) 按职责分工：state 持原子、缓存与请求原语，library 只做分页读取，detail 只读单场景，[sync.ts](features/creation/environment/scene/sync.ts) 持待处理任务、轮询与刷新入口，commands 持写操作并在写后调用同步服务。详情写入锁随任务而非页面存活，未知结果先回源核对，迟到读取不能覆盖新任务。详情先刷新恢复状态再加载图片，长等待降低轮询频率，查询不重试分析或生图。新图预载成功才换背景，失败保留旧图但更新任务和政策；环境固定画幅，不读取显示器尺寸。
+[场景子域](features/creation/environment/scene/state.ts) 按职责分工：state 持原子、缓存与请求原语，library 只做分页读取，detail 只读单场景，[sync.ts](features/creation/environment/scene/sync.ts) 持待处理任务、轮询与刷新入口，commands 持写操作并在写后调用同步服务。详情写入锁随任务而非页面存活，未知结果先回源核对，迟到读取不能覆盖新任务。详情先刷新恢复状态再加载图片，长等待降低轮询频率，查询不重试分析或生图。新图预载成功才换背景，预载失败时保留旧图并更新任务状态。环境采用固定画幅。
 
-素材库共用 `asset-library-header.tsx` 与 `asset-library-card.tsx`，公共件只接数据和回调。四个素材分区共用「命令栏 → 状态条 → 内容区 → 分页」骨架，制作流程是专注视图并带 `CreationSteps` 步骤条，偏好开关收进命令栏 `OverflowMenu`。衣柜本地筛选（live 搜索），环境服务端提交搜索（submit 语义），两者不能共用隐含的查询状态。
+素材库共用 `asset-library-header.tsx` 与 `asset-library-card.tsx`。四个素材分区沿用「命令栏 → 状态条 → 内容区 → 分页」，制作流程用独立视图和 `CreationSteps` 步骤条。衣柜在本地实时筛选，环境将搜索词提交到服务端，各自保存查询状态。
 
 ## 主体舞台与静态呈现
 

@@ -482,7 +482,6 @@ export const settings = {
     skills_system: { label: '技能系统', description: '列出、查看与管理 Skill 内容。' },
     memory: { label: '记忆', description: '长期记忆的写入、检索与删除。' },
     web_tools: { label: '联网工具', description: '网络搜索与网页内容抽取。' },
-    image_generation: { label: '图片生成', description: '通过云端模型生成图片。' },
     messaging: { label: '消息', description: '通过 Webhook 发送消息。' },
     scheduled_tasks: { label: '定时任务', description: 'Cron 触发与周期调度。' },
     agent_delegation: { label: '子代理委托', description: '派生子会话与子代理。' },

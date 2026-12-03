@@ -6,7 +6,7 @@ import type { VisualJob } from '@protocol'
 import { showVisualJobActivity } from '../../../../shared/visuals'
 
 import { $actionActivity, refreshActionActivity } from './actions'
-import { $pendingScene, $sceneCreationIssue, $sceneRegenerating } from './environment'
+import { $sceneCreationIssue, $sceneTasks, type SceneAsset } from './environment'
 import { $visualsJobs, refreshVisualJobs } from './visuals'
 
 /** 活动条目的用户可读分组：进行中的制作与需要用户处理的事项。 */
@@ -20,7 +20,7 @@ export interface CreationActivityItem {
   section: CreationSection
   visualJob?: VisualJob
   actionId?: string
-  sceneId?: string
+  scene?: SceneAsset
 }
 
 /**
@@ -28,8 +28,8 @@ export interface CreationActivityItem {
  * 进行中的工作和需要处理的失败分组展示。手动制作的可选候选由素材详情呈现。
  */
 export const $creationActivity = computed(
-  [$actionActivity, $visualsJobs, $pendingScene, $sceneRegenerating, $sceneCreationIssue],
-  (unlistedActions, jobs, pendingScene, regeneratingScene, creationIssue) => {
+  [$actionActivity, $visualsJobs, $sceneTasks, $sceneCreationIssue],
+  (unlistedActions, jobs, sceneTasks, creationIssue) => {
     const items: CreationActivityItem[] = []
 
     for (const job of jobs) {
@@ -67,15 +67,13 @@ export const $creationActivity = computed(
       })
     }
 
-    const activeScene = pendingScene ?? regeneratingScene
-
-    if (activeScene) {
+    for (const scene of sceneTasks) {
       items.push({
-        id: `environment:${activeScene.id}`,
-        group: activeScene === pendingScene && activeScene.stage === 'waiting_upload' ? 'attention' : 'working',
-        state: activeScene === pendingScene ? activeScene.stage || 'pending' : 'pending',
+        id: `environment:${scene.id}`,
+        group: scene.stage === 'waiting_upload' ? 'attention' : 'working',
+        state: scene.stage,
         section: 'environment',
-        sceneId: activeScene.id
+        scene
       })
     }
 

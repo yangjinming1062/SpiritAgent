@@ -19,12 +19,11 @@ import {
   sceneError,
   sceneIO,
   type SceneMutationIssue,
-  type ScenePolicy,
   sceneRequest,
   type SceneWire,
   toScene
 } from './state'
-import { $pendingScene, $sceneRegenerating, $sceneTaskSlow, $sceneTaskStatus, hydrateScene, startPoll } from './sync'
+import { $sceneRegenerating, $sceneTaskStatus, hydrateScene, updateSceneTask } from './sync'
 
 // 写操作回包后先登记详情顺序，再由同步服务刷新任务与列表；换号后丢弃迟到结果。
 async function mutateSceneRow(request: () => Promise<SceneWire>): Promise<SceneWire> {
@@ -156,12 +155,9 @@ export async function createScene(body: SceneCreateInput): Promise<SceneCreation
     const row = await sceneRequest('companion_scenes.create_scene', { body })
 
     if (epoch === currentClearEpoch()) {
-      $pendingScene.set(toScene(row, row.url || ''))
-      $sceneTaskStatus.set('pending')
+      updateSceneTask(toScene(row, row.url || ''))
     }
 
-    $sceneTaskSlow.set(false)
-    startPoll()
     await hydrateScene()
 
     if (epoch !== currentClearEpoch()) {
@@ -234,8 +230,4 @@ export async function regenerateScene(sceneId: string): Promise<void> {
 
 export async function analyzeScene(sceneId: string): Promise<SceneWire> {
   return mutateSceneRow(() => sceneRequest('companion_scenes.scene_analyze_route', { path: { scene_id: sceneId } }))
-}
-
-export async function setScenePolicy(policy: ScenePolicy): Promise<void> {
-  await mutate('companion_scenes.patch_scene_policy', { body: { policy } })
 }

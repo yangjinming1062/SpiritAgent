@@ -1,18 +1,9 @@
 from typing import Any
 
-# 工具集 id 权威枚举在 client/main/shared/lib/toolset-index.ts；此处只登记 backend/memory 桶 id，其余由 Runner tools.list 源头过滤。无归属且不受开关影响：search_tools、action_*、video_generate / video_generate_status。
+# 可切换的工具集对应 Client 工具集目录，Runner 工具由 tools.list 源头过滤。
 _TOOLSET_TOOL_NAMES: dict[str, tuple[str, ...]] = {
     "memory": ("memory_retain", "memory_recall", "memory_inspect"),
     "web_tools": ("web_search", "web_extract"),
-    "image_generation": (
-        "image_generate",
-        "media_inspect",
-        "image_regenerate",
-        "outfit_create",
-        "scene_list",
-        "scene_get",
-        "scene_create",
-    ),
     "messaging": ("send_message_tool",),
     "scheduled_tasks": ("cronjob", "companion_wait"),
     "agent_delegation": ("agent_delegate_tool",),

@@ -1,4 +1,4 @@
-"""视觉业务读取伙伴资料及更新政策、确认的事务入口。"""
+"""视觉业务读取伙伴资料及更新确认状态的事务入口。"""
 
 from infrastructure.database import get_or_create_user_row
 from sqlalchemy import select, update
@@ -47,23 +47,3 @@ async def reset_portrait_confirmation(db: AsyncSession, user_id: int) -> None:
         .where(Persona.user_id == user_id)
         .values(is_portrait_confirmed=False, portrait_confirmed_at=None)
     )
-
-
-async def change_outfit_policy(db: AsyncSession, user_id: int, policy: str) -> None:
-    row = await get_or_create_user_row(db, Persona, user_id)
-    row.outfit_policy = policy
-
-
-async def read_scene_policy(db: AsyncSession, user_id: int) -> str | None:
-    """环境读取只需要添置政策，不加载人设正文或生活状态。"""
-    return await db.scalar(select(Persona.scene_policy).where(Persona.user_id == user_id))
-
-
-async def change_scene_policy(db: AsyncSession, user_id: int, policy: str) -> bool:
-    updated = await db.scalar(
-        update(Persona)
-        .where(Persona.user_id == user_id, Persona.is_complete.is_(True))
-        .values(scene_policy=policy)
-        .returning(Persona.user_id)
-    )
-    return updated is not None

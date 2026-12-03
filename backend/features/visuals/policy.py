@@ -34,8 +34,6 @@ async def visual_autonomous_block_reason(
     *,
     excluded_play_id: str | None = None,
 ) -> str | None:
-    if not presentation.autonomous_enabled:
-        return "disabled"
     presence = get_presentation_snapshot(presentation.user_id)
     record = get_user_proactive_record(presentation.user_id)
     if presence is None or not record.available:

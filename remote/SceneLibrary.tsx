@@ -14,7 +14,7 @@ import {
 
 import { ApiError, type RemoteApi } from './api'
 import { AssetResultRecovery, useAssetSubmission } from './asset-submission'
-import { AssetCreator, AssetPolicyToggle } from './AssetCreator'
+import { AssetCreator } from './AssetCreator'
 import { copyText, readImage } from './browser'
 import { useLibraryPages } from './library-pages'
 import { MediaReviewButton } from './MediaReviewButton'
@@ -34,12 +34,26 @@ import {
   RefreshButton
 } from './ui'
 
-function sceneStatusText(status: Scene['status']): string {
-  switch (status) {
+function sceneWaitHint(scene: Scene): string | null {
+  if (scene.status !== 'paused') {
+    return null
+  }
+  if (scene.stage === 'provider_wait') {
+    return '配置好环境使用的图片生成模型后，会自动制作默认环境。'
+  }
+  return scene.stage === 'account_wait'
+    ? '账户启用且伙伴资料就绪后，会继续这项制作。'
+    : '当前任务结束后，会继续这项制作。'
+}
+
+function sceneStatusText(scene: Scene): string {
+  switch (scene.status) {
     case 'ready':
       return '已就绪'
     case 'pending':
       return '正在制作'
+    case 'paused':
+      return '环境制作已暂停'
     case 'description_failed':
     case 'failed':
       return '制作失败'
@@ -70,7 +84,6 @@ export function SceneLibrary({ api, refresh }: { api: RemoteApi; refresh: number
   // 详情与创建视图随组件生命周期，切 tab 或分区即回一级列表。
   const [selected, setSelected] = useState<Scene | null>(null)
   const [creating, setCreating] = useState(false)
-  const [policySaving, setPolicySaving] = useState(false)
   const revision = useRef(0)
   const selectedId = selected?.id
   usePageScroll(`scene.${creating ? 'create' : (selectedId ?? `list.${query}`)}`, loaded)
@@ -110,7 +123,11 @@ export function SceneLibrary({ api, refresh }: { api: RemoteApi; refresh: number
   useEffect(() => {
     void runLatest(load)
   }, [load, refresh, runLatest])
-  const pending = state?.materials.find(item => item.status === 'pending' || item.regeneration?.status === 'pending')
+  const tasks = state?.materials ?? []
+  const pending = selectedId
+    ? tasks.find(item => item.id === selectedId)
+    : (tasks.find(item => item.status !== 'paused') ?? tasks[0])
+  const wait = pending && sceneWaitHint(pending)
 
   useVisiblePolling(Boolean(pending), load, runLatest)
 
@@ -145,36 +162,12 @@ export function SceneLibrary({ api, refresh }: { api: RemoteApi; refresh: number
             </button>
             <RefreshButton busy={busy} label="刷新环境" onClick={() => run(load)} />
           </div>
-          <AssetPolicyToggle
-            checked={state?.policy === 'llm_may_replace'}
-            description="伙伴可以自行制作并收藏新的环境素材。"
-            disabled={!state || busy}
-            loaded={Boolean(state)}
-            onChange={checked => {
-              const policy = checked ? 'llm_may_replace' : 'locked'
-              void run(async () => {
-                setPolicySaving(true)
-                try {
-                  const next = await api.invoke('companion_scenes.patch_scene_policy', { body: { policy } })
-                  if (alive()) {
-                    setState(current => (current ? { ...current, policy: next.policy } : current))
-                  }
-                } finally {
-                  if (alive()) {
-                    setPolicySaving(false)
-                  }
-                }
-              })
-            }}
-            saving={policySaving}
-            title="允许伙伴自主添置素材"
-          />
         </>
       ) : null}
       {pending ? (
         <section className="card">
-          <strong>环境素材正在制作</strong>
-          <p className="muted">AI 正在准备画面，可以先去聊天，稍后回来查看。</p>
+          <strong>{wait ? sceneStatusText(pending) : '环境素材正在制作'}</strong>
+          <p className="muted">{wait ?? 'AI 正在准备画面，可以先去聊天，稍后回来查看。'}</p>
           <button
             disabled={busy}
             onClick={() =>
@@ -192,7 +185,7 @@ export function SceneLibrary({ api, refresh }: { api: RemoteApi; refresh: number
       {creating ? (
         <AssetCreator
           api={api}
-          disabled={Boolean(pending)}
+          disabled={Boolean(state?.generation_pending)}
           kind="scene"
           onCheck={load}
           onClose={() => {
@@ -231,7 +224,7 @@ export function SceneLibrary({ api, refresh }: { api: RemoteApi; refresh: number
                 imageAlt={row.title || '环境'}
                 imageUrl={row.url}
                 key={row.id}
-                meta={sceneStatusText(row.status)}
+                meta={sceneStatusText(row)}
                 onSelect={() => {
                   setSelected(row)
                   setCreating(false)
@@ -293,8 +286,11 @@ function SceneDetail({
   const { check, clearSubmission, reconciled, submit, submitted } = useAssetSubmission(`scene.${scene.id}`, onUpdate)
   const previous = useRef({ title: scene.title, description: scene.description })
   const picker = useRef<HTMLInputElement>(null)
+  const wait = sceneWaitHint(scene)
+  const generationError = (wait ? null : scene.error) || scene.regeneration?.error
   const canRetryAnalysis =
-    ((scene.status === 'description_failed' || scene.status === 'cancelled') && Boolean(scene.url)) ||
+    ((scene.status === 'description_failed' || scene.status === 'cancelled' || scene.status === 'paused') &&
+      Boolean(scene.url)) ||
     (scene.status === 'failed' && ['review_failed', 'confirmation'].includes(scene.stage)) ||
     (scene.regeneration?.status === 'failed' &&
       (scene.regeneration.stage === 'analyze' || ['review_failed', 'confirmation'].includes(scene.regeneration.stage)))
@@ -327,9 +323,9 @@ function SceneDetail({
         />
       ) : null}
       {scene.description ? <p className="muted">{scene.description}</p> : null}
-      {scene.status === 'pending' ? (
+      {scene.status === 'pending' || wait ? (
         <p aria-live="polite" className="creation-status">
-          正在准备环境素材，可以先去聊天，稍后回来查看。
+          {wait ?? '正在准备环境素材，可以先去聊天，稍后回来查看。'}
         </p>
       ) : null}
       <details className="optional-details">
@@ -488,7 +484,7 @@ function SceneDetail({
         </>
       ) : null}
       {scene.review_job_id ? <MediaReviewButton api={api} jobId={scene.review_job_id} onChanged={onUpdate} /> : null}
-      {scene.error || scene.regeneration?.error ? <Notice>{scene.error || scene.regeneration?.error}</Notice> : null}
+      {generationError ? <Notice>{generationError}</Notice> : null}
       {scene.can_retry_generation || (scene.regeneration?.status === 'failed' && !canRetryAnalysis) ? (
         <button disabled={busy || submitted} onClick={regenerate} type="button">
           重试制作环境
@@ -512,7 +508,7 @@ function SceneDetail({
       {submitted && !busy ? (
         <AssetResultRecovery onCheck={() => run(check)} onContinue={clearSubmission} reconciled={reconciled} />
       ) : null}
-      {!scene.url && scene.status !== 'pending' ? (
+      {!scene.url && scene.status !== 'pending' && scene.status !== 'paused' ? (
         <button
           className="primary full"
           disabled={busy || submitted}

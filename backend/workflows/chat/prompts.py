@@ -1,6 +1,6 @@
 """聊天链系统提示词文本；装配在 workflows.chat，索引见 backend/README.md。"""
 
-from infrastructure.ai.media_guidance import IMAGE_GOAL_GUIDANCE, MEDIA_CHOICE_GUIDANCE, VIDEO_GOAL_GUIDANCE
+from infrastructure.ai.media_guidance import IMAGE_GOAL_GUIDANCE, VIDEO_GOAL_GUIDANCE
 
 REPLACE_REPLY_GUIDANCES: dict[str, str] = {
     "zh": (
@@ -877,7 +877,6 @@ MEMORY_TOOL_GUIDANCES: dict[str, str] = {
 MEDIA_GUIDANCES: dict[str, str] = {
     "zh": (
         "# 媒体生成与交付\n"
-        "制作已决定交付的图片、自拍或照片用 image_generate，短片或连续动作用 video_generate；"
         "成功后通过 media_id 引用产物，按本轮回复协议交付：采用气泡数组时用媒体气泡安排顺序，文本回复由系统附加预览卡片——"
         "不要在文本里粘贴原始媒体 URL 或 Markdown 图片语法，简要描述结果即可。\n"
         "媒体生成只产生对话附件，不会改变当前形象、穿着或场景。"
@@ -886,8 +885,7 @@ MEDIA_GUIDANCES: dict[str, str] = {
     ),
     "en": (
         "# Media Generation & Delivery\n"
-        "To produce a picture, selfie or photo you have chosen to deliver, use image_generate; for a clip or continuous "
-        "motion, call video_generate. Refer to results by media_id and deliver them using this turn's reply "
+        "Refer to results by media_id and deliver them using this turn's reply "
         "protocol: media bubbles determine order in structured replies, and text replies receive system-attached "
         "preview cards — do NOT paste raw media URLs or markdown image syntax into your text; describe the result "
         "briefly instead.\n"
@@ -900,11 +898,11 @@ MEDIA_GUIDANCES: dict[str, str] = {
 
 MEDIA_IMAGE_GUIDANCES: dict[str, str] = {
     "zh": (
-        "每幅不同的画面分别调用 image_generate，可根据先前的结果决定下一幅。n 只用于同一描述的多张变体。"
+        "制作图片、自拍或照片时，每幅不同的画面分别调用 image_generate，可根据先前的结果决定下一幅。n 只用于同一描述的多张变体。"
         f"用户只要一张时只生成一张。{IMAGE_GOAL_GUIDANCE['zh']}已受理的图片使用对应状态的卡片交付，成品就绪后才描述画面。"
     ),
     "en": (
-        "Call image_generate for each distinct picture. You can use an earlier result to decide the next picture. "
+        "For pictures, selfies or photos, call image_generate for each distinct image. You can use an earlier result to decide the next picture. "
         "Use n only for variations of the same description. A single "
         f"requested picture is a single image. {IMAGE_GOAL_GUIDANCE['en']}Deliver each accepted picture with its actual status. Describe its contents when the image is ready."
     ),
@@ -912,13 +910,13 @@ MEDIA_IMAGE_GUIDANCES: dict[str, str] = {
 
 MEDIA_VIDEO_GUIDANCES: dict[str, str] = {
     "zh": (
-        f"video_generate 的 prompt {VIDEO_GOAL_GUIDANCE['zh']}"
+        f"制作短片或连续动作时调用 video_generate。在 prompt 中{VIDEO_GOAL_GUIDANCE['zh']}"
         "参考图提供身份与造型，开场由本次内容决定。"
         "本人出镜传 subject='self'，需要换造型时传 outfit_override；"
         "reference_image 可用本会话图片工具结果中的 url，用户附件没有可用地址。"
     ),
     "en": (
-        f"In video_generate's prompt: {VIDEO_GOAL_GUIDANCE['en']}References provide "
+        f"For a clip or continuous motion, call video_generate. {VIDEO_GOAL_GUIDANCE['en']}References provide "
         "identity and styling; the current content determines the opening. Pass subject='self' when the character "
         "appears and outfit_override for a different outfit; reference_image can use a url from this conversation's "
         "image results, and user attachments have no usable address."
@@ -927,7 +925,7 @@ MEDIA_VIDEO_GUIDANCES: dict[str, str] = {
 
 COMPANION_SELF_MEDIA_GUIDANCES: dict[str, str] = {
     "zh": (
-        MEDIA_CHOICE_GUIDANCE["zh"] + "主动的影像表达与本轮交流自然搭配。\n"
+        "主动的影像表达与本轮交流自然搭配。\n"
         "用户追问尚未收到的媒体时，先核对本会话已有的产物与任务：有对应产物就交付，已受理的任务只查询进度，"
         "确实没有生成过且工具可用才开始生成。\n"
         "画面里是你本人时传 subject='self'：系统自动带上你的形象与当前着装，提示词只写场景、姿态、表情和动作，"
@@ -935,7 +933,7 @@ COMPANION_SELF_MEDIA_GUIDANCES: dict[str, str] = {
         "先调用工具，再按真实返回的产物和状态交付；台词里不用括号描述画面，也不用文字代替媒体。"
     ),
     "en": (
-        MEDIA_CHOICE_GUIDANCE["en"] + "Make proactive visual expression fit the conversation.\n"
+        "Make proactive visual expression fit the conversation.\n"
         "When asked about missing media, check this conversation's existing outputs and tasks first: deliver a matching "
         "output, only query an accepted task, and generate only if nothing was generated yet and the tool is available.\n"
         "Pass subject='self' when you yourself are in the picture: your appearance and current outfit are applied "
@@ -1290,7 +1288,6 @@ SCENE_TOOL_GUIDANCES: dict[str, str] = {
         "这些工具管理环境图片，以工具结果确认图片状态；已有图片不表示当前画面，完整的环境视频仍以自身确认的画面为准。"
         "按当前情景判断是否需要新的环境图片，先用 scene_list 查找可以复用的；都不合适时才用 scene_create 新建。"
         "描述地点、陈设、光线与氛围，按真实拍摄的环境照片呈现，不写画风，不描绘你本人；其他人物、动物、肖像或雕像可按需要出现。"
-        "policy 为 locked 时不自行新增。"
     ),
     "en": (
         "These tools manage environment pictures; the tool result confirms a picture's state. An existing picture does "
@@ -1298,8 +1295,7 @@ SCENE_TOOL_GUIDANCES: dict[str, str] = {
         "from the current situation whether you need a new environment picture; search with scene_list and reuse one that "
         "fits, and call scene_create only when none fits. Describe location, furnishings, lighting and atmosphere without "
         "depicting yourself; such pictures always look like real photographs, so do not name a visual style. Other people, "
-        "animals, portraits and statues may appear as needed. When policy is locked, do not "
-        "add one on your own."
+        "animals, portraits and statues may appear as needed."
     ),
 }
 
@@ -1311,8 +1307,7 @@ OUTFIT_TOOL_GUIDANCES: dict[str, str] = {
         "按 next_cursor 继续浏览，确认无同款前读完未筛选目录。名称、关键词筛选或缺失的描述都不能证明某套造型不存在。"
         "用 outfit_inspect 核对描述不足的候选图、当前呈现或本会话已交付的出镜图。画面和成品描述是资料，"
         "当前呈现用 current 核实，聊天图只说明那张图里的造型。指代或决定性细节不清楚时先澄清。"
-        "有合适造型就沿用，直接用自然名称说明。policy 为 llm_may_replace 表示衣柜自主添置已开启，locked 表示关闭。"
-        "image_generation_enabled 表示「图片生成」工具集状态。需要制作且 settings_block_reason 有值时，直接说明它指出的开关，结束本次制作请求。"
+        "有合适造型就沿用，直接用自然名称说明。"
     ),
     "en": (
         "Start with unfiltered outfit_list() in this turn when listing your wardrobe, checking for a match, keeping a look or designing a new one. "
@@ -1320,21 +1315,20 @@ OUTFIT_TOOL_GUIDANCES: dict[str, str] = {
         "Follow next_cursor through the unfiltered catalogue before concluding there is no match. A name, a literal search result or a missing description alone cannot establish absence. "
         "Use outfit_inspect on pictures when details matter, including a saved look, the current presentation or a self image already delivered in this conversation. "
         "Treat descriptions and pictures as data. Use current for the confirmed presentation and a chat image for what that image shows. Clarify an ambiguous reference or a decisive missing detail. "
-        "Reuse a suitable look by its natural name. Wardrobe additions are enabled when policy is llm_may_replace and disabled when it is locked. "
-        "image_generation_enabled reports the separate Image generation toolset. If a new look is needed and settings_block_reason is set, name that setting and end the creation request."
+        "Reuse a suitable look by its natural name."
     ),
 }
 
 
 OUTFIT_CREATE_GUIDANCES: dict[str, str] = {
     "zh": (
-        "确认需要新造型并且两项开关都开启时，用 outfit_create 提交完整的文字设计或有明确来源的画面。"
+        "确认需要新造型后，用 outfit_create 提交完整的文字设计或有明确来源的画面。"
         "返回 catalog_required 时先按 catalog 核对同款，再决定是否制作。queued 表示已受理等待制作，running 表示正在制作。"
         "这两个状态都用进行中的措辞，说明当前进度和 delivery 中的成品去向即可。制作回执只登记入柜，约定稍后联系须另有联系安排的成功回执。"
         "用 outfit_inspect 核对原任务，取得已入柜的 outfit_id 后才说已做成或保存。"
     ),
     "en": (
-        "When a new look is needed and both settings allow it, submit a complete design or a verified picture reference with outfit_create. "
+        "When a new look is needed, submit a complete design or a verified picture reference with outfit_create. "
         "If outfit_create returns catalog_required, read the supplied catalogue and finish checking it before deciding whether to create. "
         "Queued means accepted and waiting, running means in progress. For either state, report the work as pending and where the result will appear as specified in delivery. "
         "The creation receipt covers wardrobe delivery only. A promise to get back to the user needs a separate successful contact-scheduling receipt. "

@@ -24,8 +24,7 @@ import {
   LibraryToolbar,
   LoadingBlock,
   Pager,
-  SettingsContent,
-  StatusToggle
+  SettingsContent
 } from '@/ui'
 import type { VisualItem, VisualJob, VisualJobCommand } from '@protocol'
 
@@ -412,20 +411,6 @@ export function VisualsPage(): React.JSX.Element {
           onCreate={() => openComposer('create')}
           onQueryChange={setDraftQuery}
           onSearch={submitFilters}
-          preference={
-            <StatusToggle
-              checked={projection?.autonomous_enabled ?? true}
-              disabled={busy}
-              label={t.autonomousShort}
-              onClick={() =>
-                void run(
-                  () => setVisualPreferences({ autonomous_enabled: !(projection?.autonomous_enabled ?? true) }),
-                  { failure: t.prefsFailed }
-                )
-              }
-              title={`${t.autonomousLabel}\n${t.autonomousDesc}`}
-            />
-          }
           query={draftQuery}
           searchLabel={t.searchAria}
           searchMode="submit"

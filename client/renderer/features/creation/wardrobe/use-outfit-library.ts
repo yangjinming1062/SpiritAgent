@@ -3,26 +3,17 @@ import { useLayoutEffect, useRef, useState } from 'react'
 
 import { log } from '@/shared/lib/log'
 import { currentClearEpoch } from '@/shared/lib/storage'
-import { notify, notifyError } from '@/shared/store/notifications'
+import { notifyError } from '@/shared/store/notifications'
 import { useStrings } from '@/shared/strings'
 
-import {
-  $outfitPolicy,
-  $outfits,
-  $wardrobeStatus,
-  deleteOutfit,
-  retryOutfitDescription,
-  setOutfitPolicy
-} from './wardrobe-store'
+import { $outfits, $wardrobeStatus, deleteOutfit, retryOutfitDescription } from './wardrobe-store'
 
-/** 衣柜列表与行级操作：读取、分页滚动恢复、删除与描述重试、政策开关。 */
+/** 衣柜列表与行级操作：读取、分页滚动恢复、删除与描述重试。 */
 export function useOutfitLibrary({ restoreKey }: { restoreKey: boolean }) {
   const outfits = useStore($outfits)
   const wardrobeStatus = useStore($wardrobeStatus)
-  const outfitPolicy = useStore($outfitPolicy)
   const t = useStrings().living.outfit
   const [busyId, setBusyId] = useState<string | null>(null)
-  const [policyBusy, setPolicyBusy] = useState(false)
   const libraryRef = useRef<HTMLDivElement>(null)
   const listScrollRef = useRef(0)
 
@@ -96,27 +87,12 @@ export function useOutfitLibrary({ restoreKey }: { restoreKey: boolean }) {
     })
   }
 
-  const togglePolicy = async (): Promise<void> => {
-    setPolicyBusy(true)
-    const epoch = currentClearEpoch()
-    const next = outfitPolicy === 'locked' ? 'llm_may_replace' : 'locked'
-    const saved = await setOutfitPolicy(next)
-    setPolicyBusy(false)
-
-    if (!saved && epoch === currentClearEpoch()) {
-      notify({ kind: 'error', message: t.policyFailed, title: t.policyFailed })
-    }
-  }
-
   return {
     busyId,
     completeDescription,
     libraryRef,
-    outfitPolicy,
     outfits,
-    policyBusy,
     removeOutfit,
-    togglePolicy,
     wardrobeStatus
   }
 }

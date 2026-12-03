@@ -13,7 +13,6 @@ import type { ApiOperation } from '../../../../../../shared/api'
 import type { ApiSchemas } from '../../../../../../shared/api.generated'
 
 type SceneStatus = ApiSchemas['SceneStatus']
-export type ScenePolicy = ApiSchemas['ScenePolicy']
 type SceneImageSize = ApiSchemas['SceneImageDimensions']
 type SceneRegeneration = ApiSchemas['SceneRegenerationResponse']
 export interface SceneAsset {
@@ -55,7 +54,6 @@ export type SceneWire = ApiSchemas['SceneResponse']
 export const $sceneLibrary = atom<SceneAsset[]>([])
 export const $sceneDetails = atom<Record<string, SceneAsset>>({})
 export const $sceneLibraryStatus = atom<'idle' | 'loading' | 'loaded' | 'error'>('idle')
-export const $scenePolicy = atom<ScenePolicy>('llm_may_replace')
 export const $sceneCreationIssue = atom<SceneCreationIssue | null>(null)
 export const $sceneMutationIssues = atom<Record<string, SceneMutationIssue>>({})
 export const $sceneTotal = atom(0)
@@ -192,7 +190,6 @@ registerStorageClearHandler(() => {
   $sceneLibraryStatus.set('idle')
   $sceneCreationIssue.set(null)
   $sceneMutationIssues.set({})
-  $scenePolicy.set('llm_may_replace')
   $sceneTotal.set(0)
   $sceneHasMore.set(false)
   sceneIO.cursors = [undefined]

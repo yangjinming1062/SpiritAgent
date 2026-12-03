@@ -290,8 +290,7 @@ function considerWake(previous: VisualsPresentation | null, next: VisualsPresent
     !stageEligible() ||
     mechanicallyBlocked() ||
     $performance.get().state !== 'idle' ||
-    next.pending_play ||
-    (wake.reason === 'morning' && !next.autonomous_enabled)
+    next.pending_play
   ) {
     return
   }

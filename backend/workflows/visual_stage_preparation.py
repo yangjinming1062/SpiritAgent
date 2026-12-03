@@ -27,12 +27,13 @@ from features.media.identity_contracts import VisualIdentitySnapshot
 from features.media.image_generation import resolve_image_gen_chain
 from features.scenes.queries import ScenePlanningMaterial, ready_scene_planning_materials
 from features.visuals.eligibility import existing_asset
+from features.visuals.generation import schedule_visual_job
 from features.visuals.queries import (
     creation_preferences,
     read_current_outfit_reference,
     read_static_wallpaper_scene,
 )
-from features.visuals.repository import VisualCapabilityError, VisualStateError
+from features.visuals.repository import VisualCapabilityError
 from features.visuals.schemas import (
     ActorOpeningFrame,
     CinematicSource,
@@ -59,6 +60,7 @@ from features.visuals.stage_preparation import (
     preparation_job,
     preparation_result_version,
     preparation_stock,
+    queue_waiting_preparation,
     recent_preparation_work,
     save_preparation,
     saved_preparation,
@@ -180,8 +182,6 @@ async def _context(db: AsyncSession, user_id: int) -> _Context | None:
     if not await user_is_active(db, user_id) or user_id not in await onboarded_user_ids(db, (user_id,)):
         return None
     prefs = await creation_preferences(db, user_id)
-    if not prefs.autonomous_enabled:
-        return None
     intent = project_stage_intent(await get_life_state_view(db, user_id) or empty_state_view(user_id))
     adopted = await read_current_outfit_reference(db, user_id)
     identity = await load_visual_identity(db, user_id)
@@ -473,9 +473,6 @@ async def _decide(
 
     async def before_call() -> None:
         require_new_generation_call(user_id)
-        async with SESSION_LOCAL() as db:
-            if not (await creation_preferences(db, user_id)).autonomous_enabled:
-                raise VisualStateError("伙伴自主制作已关闭")
 
     choice = await call_llm_json(
         config,
@@ -720,6 +717,10 @@ async def _run(user_id: int) -> None:
 
 async def _reconcile(user_id: int) -> None:
     async with SESSION_LOCAL() as db:
+        if (job_id := await queue_waiting_preparation(db, user_id)) is not None:
+            await db.commit()
+            schedule_visual_job(user_id, job_id)
+            return
         saved = await saved_preparation(db, user_id)
         input_revision = await preparation_input_revision(db, user_id)
         context = await _context(db, user_id)

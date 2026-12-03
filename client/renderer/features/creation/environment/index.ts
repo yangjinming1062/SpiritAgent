@@ -1,5 +1,4 @@
 export {
-  $pendingScene,
   $sceneCreationIssue,
   $sceneDetails,
   $sceneHasMore,
@@ -7,11 +6,8 @@ export {
   $sceneLibraryStatus,
   $sceneMutationIssues,
   $scenePage,
-  $scenePolicy,
   $sceneQuery,
-  $sceneRegenerating,
-  $sceneTaskSlow,
-  $sceneTaskStatus,
+  $sceneTasks,
   $sceneTotal,
   adoptSceneImage,
   analyzeScene,
@@ -33,8 +29,6 @@ export {
   type SceneAsset,
   type SceneCreateInput,
   type SceneMutationIssue,
-  type ScenePolicy,
-  setScenePolicy,
   updateSceneMutationIssue
 } from './scene'
 

@@ -1,6 +1,6 @@
 """账户内聚合的事务锁；不同业务不会竞争同一 users 行。"""
 
-from sqlalchemy import func, select
+from sqlalchemy import ColumnElement, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import SessionTransaction
 
@@ -19,7 +19,15 @@ def transaction_owns(current: SessionTransaction | None, owner: SessionTransacti
     return False
 
 
-async def lock_domain(db: AsyncSession, user_id: int, domain: str) -> None:
+def _domain_key(user_id: int, domain: str) -> ColumnElement[int]:
     if user_id <= 0 or not domain:
         raise ValueError("领域锁需要有效账户与领域")
-    await db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(f"spiritagent:{domain}:{user_id}", 0))))
+    return func.hashtextextended(f"spiritagent:{domain}:{user_id}", 0)
+
+
+async def lock_domain(db: AsyncSession, user_id: int, domain: str) -> None:
+    await db.execute(select(func.pg_advisory_xact_lock(_domain_key(user_id, domain))))
+
+
+async def try_lock_domain(db: AsyncSession, user_id: int, domain: str) -> bool:
+    return bool(await db.scalar(select(func.pg_try_advisory_xact_lock(_domain_key(user_id, domain)))))

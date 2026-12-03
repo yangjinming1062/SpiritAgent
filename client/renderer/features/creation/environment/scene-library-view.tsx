@@ -4,37 +4,25 @@ import type React from 'react'
 import { usePanelAction } from '@/shared/hooks/use-panel-action'
 import { RefreshCw, Sparkles } from '@/shared/lib/icons'
 import { useStrings } from '@/shared/strings'
-import {
-  BTN_SUBTLE,
-  HINT_TEXT,
-  LibraryStatusBanner,
-  LibraryToolbar,
-  Pager,
-  SettingCard,
-  Spinner,
-  StatusToggle
-} from '@/ui'
+import { BTN_SUBTLE, HINT_TEXT, LibraryStatusBanner, LibraryToolbar, Pager, SettingCard, Spinner } from '@/ui'
 import { AssetLibraryCard, AssetLibraryGrid } from '@/ui/asset-library-card'
 
-import { $sceneCreationIssue, PAGE_SIZE, type SceneAsset, type ScenePolicy } from './scene'
+import { $sceneCreationIssue, PAGE_SIZE, type SceneAsset } from './scene'
 import { SceneCreationCheckActions } from './scene-creation-check-actions'
+import { sceneTaskFeedback } from './scene/task-feedback'
 
 interface SceneLibraryViewProps {
   entries: SceneAsset[]
   onCreate: () => void
   onCheckStatus: () => Promise<void>
   onOpen: (sceneId: string) => void
-  onPolicyChange: () => void
-  policyBusy: boolean
   onRetryLoad: () => void
   onSearch: () => void
   onSetPage: (page: number) => void
   onQueryChange: (query: string) => void
   page: number
-  pending: SceneAsset | null
-  policy: ScenePolicy
+  task: SceneAsset | null
   query: string
-  regenerating: SceneAsset | null
   slow: boolean
   status: 'idle' | 'loading' | 'loaded' | 'error'
   total: number
@@ -46,17 +34,13 @@ export function SceneLibraryView({
   onCreate,
   onCheckStatus,
   onOpen,
-  onPolicyChange,
-  policyBusy,
   onRetryLoad,
   onSearch,
   onSetPage,
   onQueryChange,
   page,
-  pending,
-  policy,
+  task,
   query,
-  regenerating,
   slow,
   status,
   total,
@@ -66,8 +50,7 @@ export function SceneLibraryView({
   const t = strings.living.scene
   const creationIssue = useStore($sceneCreationIssue)
   const { run, busyKey } = usePanelAction()
-  const task = pending || regenerating
-  const stage = regenerating?.regeneration?.stage || pending?.stage
+  const feedback = sceneTaskFeedback(task, strings, slow)
   const checking = busyKey === 'check'
 
   const checkStatus = (): void => {
@@ -81,21 +64,12 @@ export function SceneLibraryView({
         onCreate={onCreate}
         onQueryChange={onQueryChange}
         onSearch={onSearch}
-        preference={
-          <StatusToggle
-            checked={policy !== 'locked'}
-            disabled={policyBusy}
-            label={t.policyShort}
-            onClick={onPolicyChange}
-            title={`${t.policyLabel}\n${t.policyDesc}`}
-          />
-        }
         query={query}
         searchLabel={t.search}
         searchMode="submit"
       />
 
-      {/* 列表顶部单一状态条：加载失败 > 提交未知 > 进行中任务，同屏至多一条。 */}
+      {/* 列表顶部单一状态条：加载失败 > 提交未知 > 当前任务。 */}
       <LibraryStatusBanner
         candidates={[
           status === 'error'
@@ -118,27 +92,9 @@ export function SceneLibraryView({
                 actions: <SceneCreationCheckActions checking={checking} issue={creationIssue} onCheck={checkStatus} />
               }
             : null,
-          task
+          task && feedback
             ? {
-                state: pending?.stage === 'waiting_upload' ? 'waiting' : 'working',
-                title:
-                  pending?.stage === 'waiting_upload'
-                    ? t.waitingUploadOverlay
-                    : stage === 'analyze'
-                      ? t.analyzing
-                      : stage === 'evaluating' || stage === 'submitting'
-                        ? t.checking
-                        : regenerating
-                          ? t.imageRegenerating
-                          : slow
-                            ? t.slow
-                            : t.pendingOverlay,
-                description:
-                  pending?.stage === 'waiting_upload'
-                    ? t.waitingUploadHint
-                    : regenerating
-                      ? strings.creation.canLeave
-                      : t.pendingOverlayHint,
+                ...feedback,
                 actions: (
                   <button className={BTN_SUBTLE} onClick={() => onOpen(task.id)} type="button">
                     {t.openDetails}
@@ -160,7 +116,7 @@ export function SceneLibraryView({
                 footer={
                   <>
                     <span className={`${HINT_TEXT} min-w-0 flex-1 truncate`}>
-                      {isRegenerating ? t.imageRegenerating : t.statuses[entry.status]}
+                      {sceneTaskFeedback(entry, strings)?.title ?? t.statuses[entry.status]}
                     </span>
                     <span className="shrink-0 text-[10px] text-muted">{t.openDetails}</span>
                   </>

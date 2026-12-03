@@ -169,17 +169,6 @@ class OutfitResponse(BaseModel):
 
 class OutfitListResponse(BaseModel):
     outfits: list[OutfitResponse]
-    policy: Literal["locked", "llm_may_replace"] = "llm_may_replace"
-
-
-class OutfitPolicyRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    policy: Literal["locked", "llm_may_replace"]
-
-
-class OutfitPolicyResponse(BaseModel):
-    policy: Literal["locked", "llm_may_replace"]
 
 
 class OutfitImageImportRequest(ImageAdoptRequest):

@@ -7,7 +7,7 @@ import type { ApiSchemas } from '../shared/api.generated'
 
 import { type RemoteApi } from './api'
 import { AssetResultRecovery, useAssetSubmission } from './asset-submission'
-import { AssetCreator, AssetPolicyToggle } from './AssetCreator'
+import { AssetCreator } from './AssetCreator'
 import { readImage } from './browser'
 import { MediaReviewButton } from './MediaReviewButton'
 import { usePageScroll, usePageState } from './page-state'
@@ -31,8 +31,6 @@ export function Wardrobe({ api, refresh }: { api: RemoteApi; refresh: number }):
   const alive = useAlive()
   const [outfits, setOutfits] = useState<Outfit[]>([])
   const [reviewJobs, setReviewJobs] = useState<ApiSchemas['MediaJobView'][]>([])
-  const [policy, setPolicy] = useState<string | null>(null)
-  const [policySaving, setPolicySaving] = useState(false)
   const [loaded, setLoaded] = useState(false)
   // 详情与创建视图随组件生命周期，切 tab 或分区即回一级列表。
   const [creating, setCreating] = useState(false)
@@ -50,7 +48,6 @@ export function Wardrobe({ api, refresh }: { api: RemoteApi; refresh: number }):
       requireCurrentRead(current, revision.current)
       setOutfits(wardrobe.outfits)
       setReviewJobs(pendingJobs)
-      setPolicy(wardrobe.policy)
       setLoaded(true)
     }
   }, [api, alive])
@@ -96,30 +93,6 @@ export function Wardrobe({ api, refresh }: { api: RemoteApi; refresh: number }):
               <MediaReviewButton api={api} jobId={job.id} onChanged={load} />
             </section>
           ))}
-          <AssetPolicyToggle
-            checked={policy === 'llm_may_replace'}
-            description="伙伴可以自行设计并收藏新的衣服素材。"
-            disabled={busy || !loaded}
-            loaded={loaded}
-            onChange={checked => {
-              const value = checked ? 'llm_may_replace' : 'locked'
-              void run(async () => {
-                setPolicySaving(true)
-                try {
-                  const next = await api.invoke('companion.patch_outfit_policy', { body: { policy: value } })
-                  if (alive()) {
-                    setPolicy(next.policy)
-                  }
-                } finally {
-                  if (alive()) {
-                    setPolicySaving(false)
-                  }
-                }
-              })
-            }}
-            saving={policySaving}
-            title="允许伙伴自主添置素材"
-          />
         </>
       ) : null}
       {creating ? (

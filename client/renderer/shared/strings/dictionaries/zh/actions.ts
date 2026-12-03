@@ -198,7 +198,7 @@ export const actions = {
     autoPlayOn: '可自动演出',
     autoPlayHint:
       '这份成品仍保留在影像库中，可以预览；系统暂时不会把它加入常驻轮换或生活演出。完成下方处理并通过检查后，才会进入自动选择。',
-    autoPlayReadyHint: '这份成品已通过自动使用检查。开启自主呈现后，造型、环境和生活情境匹配时可自动播放。',
+    autoPlayReadyHint: '这份成品已通过自动使用检查。造型、环境和生活情境匹配时，伙伴可以选用它。',
     autoPlayMeaningTitle: '这项资格是什么意思？',
     autoPlayMeaning:
       '“自动演出”指系统可以在常驻轮换或生活情境中自动选择这份成品，不等于每次都会播放。影像库预览不会改变正式呈现。',
@@ -249,10 +249,6 @@ export const actions = {
     delete: '删除这份影像',
     deleteTitle: '删除这份用户上传的影像？',
     deleteFailed: '删除影像失败',
-    autonomousShort: '自主呈现',
-    autonomousLabel: '允许伙伴自主呈现影像',
-    autonomousDesc: '开启后，伙伴可在合适时机自主播放或切换影像。',
-    prefsFailed: '呈现偏好保存失败',
     paused: '已暂停播放'
   }
 }

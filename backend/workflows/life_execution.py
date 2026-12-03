@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 
 from features.action_library.queries import action_detail
 from features.appearance.outfit_jobs import create_outfit_job, run_outfit_job
+from features.appearance.outfit_service import OutfitImageUnavailableError
 from features.automation.cron_jobs import create_job_in_session
 from features.configuration.settings.values import get_user_setting
 from features.life.actions import (
@@ -28,7 +29,7 @@ from features.life.execution import (
 from features.life.reading import reading_excerpt
 from features.life.schemas import LifeStepRequest, LifeStepView
 from features.life.use_cases import read_step, require_step_submission, update_business_steps_in_session
-from features.scenes.service import SceneBusyError, SceneLockedError
+from features.scenes.service import SceneBusyError, SceneUnavailableError
 from features.scenes.snapshots import schedule_scene_snapshot
 from features.visuals.repository import VisualCapabilityError
 from infrastructure.async_io import KeyedLocks
@@ -194,17 +195,17 @@ async def run_life_execution(user_id: int, *, step_id: int | None = None) -> Non
             try:
                 with library_work(claimed.library_work_id):
                     await _execute(user_id, claimed)
-            except VisualCapabilityError as exc:
+            except (OutfitImageUnavailableError, SceneUnavailableError, VisualCapabilityError) as exc:
                 if claimed.source == "nightly":
                     await finish_step(user_id, claimed.id, state="cancelled", error=str(exc))
                 else:
                     await defer_step(user_id, claimed.id, str(exc), disposition="unavailable", unsubmitted=True)
-            except (SceneBusyError, SceneLockedError) as exc:
+            except SceneBusyError as exc:
                 await defer_step(
                     user_id,
                     step.id,
                     str(exc),
-                    disposition="permission_required" if isinstance(exc, SceneLockedError) else "waiting",
+                    disposition="waiting",
                     unsubmitted=True,
                 )
             except asyncio.CancelledError:

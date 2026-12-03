@@ -118,8 +118,16 @@ async def continue_outfit_creation(db: AsyncSession, wait: MediaWait) -> dict | 
         return None
     progress = row.checkpoint or {}
     if progress.get("permission_wait"):
-        if row.request_source == "autonomous" and not await outfit_creation_block_reason(db, wait.user_id, row):
+        if row.request_source != "autonomous":
+            return None
+        reason = await outfit_creation_block_reason(db, wait.user_id, row)
+        if reason is None:
             await _queue_outfit_continuation(db, row)
+        elif row.error != reason:
+            row.error = reason
+            await wait_business_media_in_session(
+                db, wait.user_id, "outfit.create", row.id, reason, code="permission_wait"
+            )
         return None
     chain = ImageChainState.model_validate(progress.get("image_chain", {}))
     candidate = chain.best()

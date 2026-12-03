@@ -1014,7 +1014,7 @@ async def _default_wallpaper(
     if media is None:
         return None
     variants = []
-    if state.autonomous_enabled and item.media_kind == "image" and rhythm.state == "awake":
+    if item.media_kind == "image" and rhythm.state == "awake":
         variants = [
             candidate.entry
             for candidate in await _awake_cinematics(
@@ -1031,7 +1031,6 @@ async def _default_wallpaper(
 
 @dataclass(frozen=True)
 class VisualCreationPreferences:
-    autonomous_enabled: bool = True
     target_width: int | None = None
     target_height: int | None = None
 
@@ -1039,9 +1038,9 @@ class VisualCreationPreferences:
 async def creation_preferences(db: AsyncSession, user_id: int) -> VisualCreationPreferences:
     row = (
         await db.execute(
-            select(
-                VisualPresentation.autonomous_enabled, VisualPresentation.target_width, VisualPresentation.target_height
-            ).where(VisualPresentation.user_id == user_id)
+            select(VisualPresentation.target_width, VisualPresentation.target_height).where(
+                VisualPresentation.user_id == user_id
+            )
         )
     ).one_or_none()
     return VisualCreationPreferences(*row) if row else VisualCreationPreferences()
@@ -1142,7 +1141,6 @@ async def presentation_state(user_id: int) -> VisualPresentationView:
             current_visual=item_view(shown) if shown is not None else None,
             loop_visual=item_view(loop) if loop is not None and loop.user_id == user_id else None,
             default_wallpaper=await _default_wallpaper(db, user_id, row, composition, plan, catalog, rhythm),
-            autonomous_enabled=row.autonomous_enabled,
             target_width=row.target_width,
             target_height=row.target_height,
             presentation_epoch=presence.revision if presence is not None else row.presentation_epoch,
@@ -1185,8 +1183,8 @@ async def presentation_state(user_id: int) -> VisualPresentationView:
 def standby_wallpaper(view: VisualPresentationView) -> DefaultWallpaperView | None:
     wallpaper = view.default_wallpaper
     stage = view.stage_plan
-    if wallpaper is None or not view.autonomous_enabled:
-        return wallpaper
+    if wallpaper is None:
+        return None
     if view.rhythm is not None and view.rhythm.state == "asleep":
         return None
     if stage and stage.activity_type != "idle" and view.intent and view.intent.scene_title.strip():

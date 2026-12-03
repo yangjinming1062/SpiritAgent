@@ -23,7 +23,8 @@ import {
 } from '@/ui'
 import { ReferenceImageField } from '@/ui/reference-image-field'
 
-import { $pendingScene, $sceneCreationIssue, $sceneTaskSlow, $sceneTaskStatus } from './scene'
+import { $pausedScene, $pendingScene, $sceneCreationIssue, $sceneRegenerating, $sceneTaskSlow } from './scene'
+import { sceneTaskFeedback } from './scene/task-feedback'
 
 export interface SceneCreateDraft {
   notes: string
@@ -56,7 +57,8 @@ export function SceneCreateView({
   onUseAi
 }: SceneCreateViewProps): React.JSX.Element {
   const pending = useStore($pendingScene)
-  const taskStatus = useStore($sceneTaskStatus)
+  const regenerating = useStore($sceneRegenerating)
+  const paused = useStore($pausedScene)
   const creationIssue = useStore($sceneCreationIssue)
   const slow = useStore($sceneTaskSlow)
   const strings = useStrings()
@@ -71,8 +73,10 @@ export function SceneCreateView({
   const begin = useAsyncGuard()
   const externalSceneId = useRef<string | undefined>(undefined)
   const externalRevision = useRef(0)
-  const generating = taskStatus === 'pending'
-  const waitingUpload = taskStatus === 'waiting_upload'
+  const task = pending ?? regenerating ?? paused
+  const taskFeedback = sceneTaskFeedback(task, strings, slow)
+  const waitingUpload = pending?.stage === 'waiting_upload'
+  const generating = Boolean((pending && !waitingUpload) || regenerating)
   const formBusy = busy || generating || waitingUpload || selecting || saving || creationIssue?.outcome === 'unknown'
 
   const chooseReference = async (): Promise<void> => {
@@ -143,13 +147,13 @@ export function SceneCreateView({
   }
 
   const cancelWaitingTask = async (): Promise<void> => {
-    if (!pending || saving || selecting) {
+    if (!task || saving || selecting) {
       return
     }
 
     const isLive = begin()
     await runSaving(async () => {
-      await onCancelTask(pending.id)
+      await onCancelTask(task.id)
 
       if (isLive()) {
         setCancelled(true)
@@ -181,43 +185,17 @@ export function SceneCreateView({
           state={creationIssue.outcome === 'unknown' ? 'unknown' : 'error'}
           title={creationIssue.outcome === 'unknown' ? strings.creation.unknown : t.statuses.failed}
         />
-      ) : pending || busy || saving || actionError || cancelled ? (
+      ) : taskFeedback || busy || saving || actionError || cancelled ? (
         <CreationFeedback
           description={
-            actionError ||
-            (pending
-              ? `${waitingUpload ? t.waitingUploadHint : t.pendingOverlayHint} ${strings.creation.canLeave}`
-              : cancelled
-                ? t.savedHint
-                : strings.creation.inputLocked)
+            actionError || taskFeedback?.description || (cancelled ? t.savedHint : strings.creation.inputLocked)
           }
-          state={
-            actionError
-              ? 'error'
-              : pending && waitingUpload
-                ? 'waiting'
-                : busy || saving || pending
-                  ? 'working'
-                  : 'cancelled'
-          }
+          state={actionError ? 'error' : (taskFeedback?.state ?? (busy || saving ? 'working' : 'cancelled'))}
           title={
             actionError
               ? tToasts.sceneRegenerateFailed
-              : waitingUpload
-                ? t.waitingUploadOverlay
-                : pending
-                  ? pending.stage === 'analyze'
-                    ? t.analyzing
-                    : pending.stage === 'evaluating' || pending.stage === 'submitting'
-                      ? t.checking
-                      : slow
-                        ? t.slow
-                        : t.pendingOverlay
-                  : saving
-                    ? strings.common.saving
-                    : busy
-                      ? strings.common.loading
-                      : strings.creation.cancelled
+              : (taskFeedback?.title ??
+                (saving ? strings.common.saving : busy ? strings.common.loading : strings.creation.cancelled))
           }
         />
       ) : null}
@@ -237,8 +215,8 @@ export function SceneCreateView({
   const footer = (
     <div className="space-y-2">
       {feedback}
-      <CreationActionBar description={pending ? undefined : t.savedHint}>
-        {pending ? (
+      <CreationActionBar description={task ? undefined : t.savedHint}>
+        {task ? (
           <>
             {waitingUpload ? (
               <BusyButton
@@ -260,7 +238,8 @@ export function SceneCreateView({
               {t.cancelTask}
             </button>
           </>
-        ) : (
+        ) : null}
+        {!pending && !regenerating ? (
           <>
             <BusyButton
               busy={saving || generating}
@@ -289,7 +268,7 @@ export function SceneCreateView({
               <span>{strings.selfSource.open}</span>
             </button>
           </>
-        )}
+        ) : null}
       </CreationActionBar>
     </div>
   )

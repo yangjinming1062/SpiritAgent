@@ -113,8 +113,7 @@ async def _context(db: AsyncSession, state: VisualPresentation) -> _Context | No
     user_id = state.user_id
     presence = get_presentation_snapshot(user_id)
     if (
-        not state.autonomous_enabled
-        or not state.intent_json
+        not state.intent_json
         or presence is None
         or presence.surface == "none"
         or not get_user_proactive_record(user_id).available

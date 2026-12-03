@@ -17,8 +17,6 @@ class PersonaSnapshot(BaseModel):
     is_complete: bool
     is_portrait_confirmed: bool
     portrait_confirmed_at: datetime | None
-    scene_policy: str
-    outfit_policy: str
     current_mood: str | None
     created_at: datetime
     updated_at: datetime

@@ -6,13 +6,8 @@ from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from features.companion.policy_contracts import OUTFIT_POLICY_DEFAULT
-
 if TYPE_CHECKING:
     from features.accounts.models import User
-
-
-SCENE_POLICY_DEFAULT: str = "llm_may_replace"
 
 
 class Persona(ModelBase, TimestampMixin):
@@ -29,14 +24,6 @@ class Persona(ModelBase, TimestampMixin):
         Boolean, default=False, server_default=text("FALSE"), index=True
     )
     portrait_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    # locked 仅限制自主添置环境素材。
-    scene_policy: Mapped[str] = mapped_column(
-        String(16), default=SCENE_POLICY_DEFAULT, server_default=text(f"'{SCENE_POLICY_DEFAULT}'")
-    )
-    # llm_may_replace=可自主添置造型素材；locked=仅用户可操作。
-    outfit_policy: Mapped[str] = mapped_column(
-        String(16), default=OUTFIT_POLICY_DEFAULT, server_default=text(f"'{OUTFIT_POLICY_DEFAULT}'")
-    )
     user: Mapped["User"] = relationship(back_populates="persona")
 
 

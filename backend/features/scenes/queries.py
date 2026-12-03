@@ -4,25 +4,25 @@ from dataclasses import dataclass
 from typing import Any
 
 from infrastructure.assets import asset_store
-from infrastructure.domain_locks import lock_domain
+from infrastructure.domain_locks import lock_domain, try_lock_domain
 from infrastructure.models import id_in
 from sqlalchemy import ColumnElement, Select, and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from features.companion.visual_state import read_scene_policy
 from features.scenes.generation_state import scene_generation_state
-from features.scenes.models import SCENE_JOB_STATUSES, CompanionScene, SceneJob, ScenePolicy, SceneSource, SceneStatus
+from features.scenes.models import SCENE_JOB_STATUSES, CompanionScene, SceneJob, SceneSource, SceneStatus
 from features.scenes.query_contracts import SceneSnapshot
 from features.scenes.schemas import SceneImageDimensions, SceneImageSize, SceneResponse
 
 
 @dataclass(frozen=True, slots=True)
 class SceneState:
-    policy: ScenePolicy
-    ready: tuple[SceneSnapshot, ...]
-    pending: SceneSnapshot | None
-    regenerating: SceneSnapshot | None
+    materials: tuple[SceneSnapshot, ...]
+
+    @property
+    def generation_pending(self) -> bool:
+        return any(row.status == "pending" or row.regeneration_status == "pending" for row in self.materials)
 
 
 async def get_scene(db: AsyncSession, user_id: int, scene_id: int) -> CompanionScene | None:
@@ -57,15 +57,19 @@ async def ready_scene_paths(db: AsyncSession, user_id: int, scene_ids: set[int])
     return {(identifier, path) for identifier, path in rows}
 
 
-async def account_has_pending_scene_task(db: AsyncSession, user_id: int) -> bool:
-    """在受理事务内串行检查账户的全部场景，调用方只取得忙碌状态。"""
-    await lock_domain(db, user_id, "scenes")
+async def account_has_pending_scene_task(db: AsyncSession, user_id: int, *, wait_for_lock: bool = True) -> bool:
+    """在受理事务内检查账户的场景制作位置。不等待锁的调用遇到竞争时也返回忙碌。"""
+    if wait_for_lock:
+        await lock_domain(db, user_id, "scenes")
+    elif not await try_lock_domain(db, user_id, "scenes"):
+        return True
     pending = await db.scalar(
         select(CompanionScene.id)
         .where(
             CompanionScene.user_id == user_id,
             or_(
-                CompanionScene.status == SceneStatus.PENDING.value,
+                (CompanionScene.status == SceneStatus.PENDING)
+                & CompanionScene.initial_job.has(SceneJob.state.in_(("queued", "running"))),
                 CompanionScene.replacement_job.has(SceneJob.state.in_(("queued", "running"))),
             ),
         )
@@ -73,13 +77,6 @@ async def account_has_pending_scene_task(db: AsyncSession, user_id: int) -> bool
         .execution_options(discover_private_works=True)
     )
     return pending is not None
-
-
-async def scene_policy(db: AsyncSession, user_id: int) -> ScenePolicy:
-    """自主添置政策；未完成资料时按可自主处理。"""
-
-    policy = await read_scene_policy(db, user_id)
-    return ScenePolicy(policy) if policy else ScenePolicy.LLM_MAY_REPLACE
 
 
 def _snapshot_statement(conditions: list[ColumnElement[bool]], *, statuses: tuple[str, ...] = ()) -> Select:
@@ -150,8 +147,7 @@ async def stage_scene_by_title(db: AsyncSession, user_id: int, title: str) -> Sc
 
 
 async def get_scene_state(db: AsyncSession, user_id: int, *, tasks_only: bool = False) -> SceneState:
-    policy = await scene_policy(db, user_id)
-    statuses = ("pending",) if tasks_only else ("ready", "pending")
+    statuses = ("pending", "paused") if tasks_only else ("ready", "pending", "paused")
     rows = (
         await db.execute(
             _snapshot_statement([CompanionScene.user_id == user_id], statuses=statuses).order_by(
@@ -159,13 +155,7 @@ async def get_scene_state(db: AsyncSession, user_id: int, *, tasks_only: bool = 
             )
         )
     ).mappings()
-    items = [SceneSnapshot.model_validate(dict(row)) for row in rows]
-    return SceneState(
-        policy=policy,
-        ready=tuple(row for row in items if row.status == "ready"),
-        pending=next((row for row in items if row.status == "pending"), None),
-        regenerating=next((row for row in items if row.regeneration_status == "pending"), None),
-    )
+    return SceneState(tuple(SceneSnapshot.model_validate(dict(row)) for row in rows))
 
 
 async def count_ready_scenes(db: AsyncSession, user_id: int) -> int:
@@ -304,15 +294,13 @@ def response_for_scene(row: CompanionScene | SceneSnapshot) -> SceneResponse:
 
 
 def scene_environment(state: SceneState) -> dict[str, Any]:
-    """纯素材列表：policy 与素材状态，不表示当前所在环境。"""
-    materials = {row.id: row for row in (*state.ready, state.pending, state.regenerating) if row is not None}
+    """供规划使用的素材与任务状态。"""
     return {
-        "policy": state.policy.value,
         "materials": [
             {"id": row.id, "title": row.title, "description": row.description, "status": row.status}
-            for row in materials.values()
+            for row in state.materials
         ],
-        "generation_pending": state.pending is not None or state.regenerating is not None,
+        "generation_pending": state.generation_pending,
     }
 
 

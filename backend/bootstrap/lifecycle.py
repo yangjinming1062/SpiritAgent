@@ -22,6 +22,7 @@ from features.media.video_jobs import cleanup_user_video_jobs, resume_pending_vi
 from features.media.video_queue.lifecycle import video_queue_lifespan
 from features.media.video_queue.service import cleanup_video_queue
 from features.realtime_voice.session import CALL_MANAGER
+from features.scenes.service import resume_scene_jobs
 from filelock import FileLock, Timeout
 from infrastructure.ai.providers.http import aclose_all
 from infrastructure.async_io import run_blocking, wait_for_task
@@ -88,6 +89,9 @@ async def _cleanup_formal_assets(*, discover: bool) -> None:
             await _best_effort("image jobs", cleanup_user_image_jobs(user_id), level=logging.WARNING)
             await _best_effort("image recovery", recover_image_jobs(user_id), level=logging.WARNING)
             await _best_effort("outfit recovery", recover_chat_outfit_jobs(user_id), level=logging.WARNING)
+            await _best_effort(
+                "scene continuation", resume_scene_jobs(user_id, paused_only=True), level=logging.WARNING
+            )
             await _best_effort("video recovery", resume_pending_video_jobs(user_id), level=logging.WARNING)
             await _best_effort("media continuations", reconcile_media_waits(user_id), level=logging.WARNING)
             await _best_effort("life episode media", recover_episode_media(user_id), level=logging.WARNING)

@@ -25,11 +25,9 @@ from features.appearance.outfit_service import (
     OutfitNotFoundError,
     OutfitStateError,
     delete_outfit,
-    get_outfit_policy,
     list_outfits,
     prepare_outfit_prompt,
     prepare_outfit_regenerate_prompt,
-    set_outfit_policy,
 )
 from features.appearance.schemas import (
     AvatarAssetResponse,
@@ -47,8 +45,6 @@ from features.appearance.schemas import (
     OutfitCreateRequest,
     OutfitImageImportRequest,
     OutfitListResponse,
-    OutfitPolicyRequest,
-    OutfitPolicyResponse,
     OutfitPromptRequest,
     OutfitRegenerateRequest,
     OutfitResponse,
@@ -458,17 +454,7 @@ def _outfit_request_error(exc: OutfitError | VisualReasoningError) -> RequestErr
     "/outfits", response_model=OutfitListResponse, openapi_extra=operation_policy(identities=("desktop", "remote"))
 )
 async def get_outfits(user: CurrentUser, db: DbSession) -> OutfitListResponse:
-    outfits = await list_outfits(db, user.id)
-    return OutfitListResponse(outfits=outfits, policy=await get_outfit_policy(db, user.id))
-
-
-@router.patch(
-    "/outfits/policy",
-    response_model=OutfitPolicyResponse,
-    openapi_extra=operation_policy(identities=("desktop", "remote")),
-)
-async def patch_outfit_policy(body: OutfitPolicyRequest, user: CurrentUser, db: DbSession) -> OutfitPolicyResponse:
-    return OutfitPolicyResponse(policy=await set_outfit_policy(db, user.id, body.policy))
+    return OutfitListResponse(outfits=await list_outfits(db, user.id))
 
 
 @router.post(

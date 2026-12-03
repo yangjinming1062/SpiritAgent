@@ -13,8 +13,11 @@ from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
+from features.accounts.queries import user_is_active
+
 from .eligibility import automatic_media_blocks, existing_asset
 from .geometry import visual_aspect_matches
+from .life import RESUME_WAITING
 from .models import VisualItem, VisualJob, VisualPresentation, VisualVersion
 from .repository import stage_composition
 from .schemas import (
@@ -209,9 +212,7 @@ async def due_preparation_users(db: AsyncSession, users: Collection[int], now: d
             or_(VisualStagePreparation.due_at.is_(None), VisualStagePreparation.due_at > now),
         )
     )
-    disabled = select(VisualPresentation.user_id).where(VisualPresentation.autonomous_enabled.is_(False))
-    blocked = set(await db.scalars(deferred.union(disabled)))
-    return set(users) - blocked
+    return set(users) - set(await db.scalars(deferred))
 
 
 async def active_preparation_job(db: AsyncSession, user_id: int) -> bool:
@@ -226,6 +227,29 @@ async def active_preparation_job(db: AsyncSession, user_id: int) -> bool:
             .limit(1)
         )
     ) is not None
+
+
+async def queue_waiting_preparation(db: AsyncSession, user_id: int) -> int | None:
+    job = await db.scalar(
+        select(VisualJob)
+        .where(
+            VisualJob.user_id == user_id,
+            VisualJob.checkpoint["source"].astext == "stage_preparation",
+            VisualJob.state == "paused",
+            VisualJob.stage == RESUME_WAITING,
+        )
+        .order_by(VisualJob.id)
+        .limit(1)
+        .with_for_update()
+    )
+    if (
+        job is None
+        or await active_preparation_job(db, user_id)
+        or not await user_is_active(db, user_id, share_lock=True)
+    ):
+        return None
+    job.state = "queued"
+    return job.id
 
 
 async def preparation_base_scene(db: AsyncSession, user_id: int) -> SceneMediaRef | None:

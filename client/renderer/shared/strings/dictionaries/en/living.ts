@@ -46,10 +46,6 @@ export const living: Pick<Dictionary, 'living'> = {
       descriptionPending: 'Generating outfit description…',
       openDetails: 'View outfit details',
       zoomOutfit: (name: string) => `View ${name} full size`,
-      policyShort: 'Auto add outfits',
-      policyLabel: 'Let the companion add outfit materials on its own',
-      policyDesc: 'When enabled, your companion may add new outfit materials by itself.',
-      policyFailed: "Couldn't save the outfit material setting",
       deleteFailed: "Couldn't delete the outfit",
       confirmFailed: "Couldn't complete the operation. Try again.",
       retryDescription: 'Complete description',
@@ -149,14 +145,15 @@ export const living: Pick<Dictionary, 'living'> = {
       saveAndRegenerate: 'Save and regenerate',
       imageRegenerating: 'Regenerating the environment image. The current material stays available.',
       imageRegenerationFailed: 'Regeneration failed. The previous image is still saved.',
+      accountWaitHint: 'Creation will resume when the account is active and the companion profile is ready.',
+      providerWaitHint:
+        'Your default environment will be created once an image generation model is configured for environments.',
+      resumeWaitHint: 'Creation will resume after the current task finishes.',
       historyAltFallback: 'Scene image',
       viewOriginal: 'View full image',
       historyDeleteLabel: 'Delete',
       historyDeleteConfirmTitle: 'Delete this scene?',
       historyDeleteConfirmDescription: 'The image and scene information will be permanently removed from your library.',
-      policyShort: 'Auto add scenes',
-      policyLabel: 'Let the companion add environment materials on its own',
-      policyDesc: 'When enabled, your companion may add new environment materials by itself.',
       savedHint: 'Saved first. Use it any time later.',
       slow: 'Still generating. This view will update when it finishes.',
       imageLoadFailed: 'The scene image could not be displayed. Try loading it again.',
@@ -189,6 +186,7 @@ export const living: Pick<Dictionary, 'living'> = {
       untitled: 'Untitled environment',
       needsDescription: 'Description pending.',
       statuses: {
+        paused: 'Environment creation paused',
         pending: 'Preparing',
         ready: 'Saved',
         description_failed: 'Description needed',
@@ -202,10 +200,7 @@ export const living: Pick<Dictionary, 'living'> = {
       sceneRegenerateFailed: 'Scene operation failed. Check the details and retry.',
       sceneStatusRefreshFailed: 'Could not refresh the scene status. Try again.',
       sceneDeleteFailed: 'Delete failed — please retry shortly',
-      sceneDeleteSuccess: 'Scene deleted',
-      sceneLockFailed: "Couldn't update the lock setting",
-      sceneLocked: 'Autonomous material additions disabled',
-      sceneUnlocked: 'Autonomous material additions enabled'
+      sceneDeleteSuccess: 'Scene deleted'
     }
   }
 }

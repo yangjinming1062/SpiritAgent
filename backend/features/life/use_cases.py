@@ -762,7 +762,11 @@ async def wait_business_media_in_session(
     rows = list(
         await db.scalars(
             linked.where(
-                or_(LifeStep.disposition != "waiting", LifeStep.failure_code.is_distinct_from(code))
+                or_(
+                    LifeStep.disposition != "waiting",
+                    LifeStep.failure_code.is_distinct_from(code),
+                    LifeStep.wait_reason != reason,
+                )
             ).with_for_update()
         )
     )

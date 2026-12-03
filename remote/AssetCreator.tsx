@@ -2,8 +2,6 @@ import { IconPhoto } from '@tabler/icons-react'
 import type { ReactElement } from 'react'
 import { useRef } from 'react'
 
-import { uiCopy } from '../shared/ui-copy'
-
 import { type RemoteApi } from './api'
 import { useAssetSubmission } from './asset-submission'
 import { copyText, readImage } from './browser'
@@ -11,37 +9,6 @@ import { usePageState } from './page-state'
 import { useAlive, useTask } from './tasks'
 import type { Outfit, Scene } from './types'
 import { AssetSteps, FileInput, Notice } from './ui'
-
-export function AssetPolicyToggle({
-  checked,
-  description,
-  disabled,
-  loaded,
-  onChange,
-  saving,
-  title
-}: {
-  checked: boolean
-  description: string
-  disabled: boolean
-  loaded: boolean
-  onChange: (checked: boolean) => void
-  saving: boolean
-  title: string
-}): ReactElement {
-  return (
-    <label className="policy-toggle">
-      <input checked={checked} disabled={disabled} onChange={event => onChange(event.target.checked)} type="checkbox" />
-      <span>
-        <strong>{title}</strong>
-        <small>{description}</small>
-        <small aria-live="polite">
-          {saving ? uiCopy.saving : !loaded ? '尚未加载' : checked ? '已开启' : '已关闭'}
-        </small>
-      </span>
-    </label>
-  )
-}
 
 /** 制作完成的素材实体，按类型区分供调用方直接落地，免二次读取。 */
 type CreatedAsset = { kind: 'scene'; value: Scene } | { kind: 'outfit'; value: Outfit }

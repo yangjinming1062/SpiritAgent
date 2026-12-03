@@ -29,7 +29,6 @@ from infrastructure.video_processing.matting import require_matting_model
 from runtime.background import TaskScope
 from runtime.events.emit import emit_ws_event
 from runtime.paid_work import GenerationWorkPaused, require_new_generation_call
-from runtime.tools.toolsets import disabled_backend_tool_names
 from runtime.user_maintenance import is_user_in_maintenance
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -59,13 +58,8 @@ from features.appearance.response_builders import outfit_response
 from features.appearance.schemas import ImageReviseMode, OutfitResponse
 from features.assets.lifecycle import cleanup_asset_directories, cleanup_user_assets, enqueue_asset_cleanup
 from features.companion.persona_service import load_persona_definition
-from features.companion.policy_contracts import OUTFIT_POLICY_DEFAULT
-from features.companion.visual_state import (
-    change_outfit_policy,
-    ensure_persona_snapshot,
-    persona_snapshot,
-)
-from features.configuration.settings.values import get_user_setting, lock_user_setting
+from features.companion.visual_state import ensure_persona_snapshot, persona_snapshot
+from features.configuration.settings.values import get_user_setting
 from features.media.character_images import (
     ImageChainState,
     ImageProgressWriter,
@@ -74,7 +68,11 @@ from features.media.character_images import (
 )
 from features.media.continuations import finish_media_operation, wait_for_media
 from features.media.identity_contracts import VisualIdentitySnapshot
-from features.media.image_generation import ImageGenerationError, generate_with_moderation_retry
+from features.media.image_generation import (
+    ImageGenerationError,
+    generate_with_moderation_retry,
+    image_generation_block_reason,
+)
 from features.media.review_contracts import VisualReview, review_passes
 from features.media.review_evidence import review_media_intact
 
@@ -101,6 +99,10 @@ class OutfitNotFoundError(OutfitError):
 
 class OutfitStateError(OutfitError):
     """状态守卫拒绝（非法状态转换 / 删除保护）。"""
+
+
+class OutfitImageUnavailableError(OutfitStateError):
+    """当前供应链无法制作所需的造型图片。"""
 
 
 class OutfitContinuationBlocked(GenerationWorkPaused, OutfitStateError):
@@ -152,27 +154,6 @@ async def observe_outfit_image(
     return description
 
 
-async def get_outfit_policy(db: AsyncSession, user_id: int) -> str:
-    persona = await persona_snapshot(db, user_id)
-    return persona.outfit_policy if persona and persona.outfit_policy else OUTFIT_POLICY_DEFAULT
-
-
-async def outfit_creation_tool_enabled(db: AsyncSession, user_id: int, *, lock: bool = False) -> bool:
-    setting = "toolsets.disabled"
-    disabled = (
-        await lock_user_setting(db, user_id, setting, []) if lock else await get_user_setting(db, user_id, setting)
-    )
-    return "outfit_create" not in disabled_backend_tool_names({setting: disabled})
-
-
-def outfit_settings_block_reason(policy: str, *, image_generation_enabled: bool) -> str | None:
-    if policy == "locked":
-        return "自主添置造型已关闭"
-    if not image_generation_enabled:
-        return "图片生成工具集已关闭"
-    return None
-
-
 async def outfit_creation_block_reason(
     db: AsyncSession, user_id: int, job: OutfitCreationJob | None = None, *, lock: bool = False
 ) -> str | None:
@@ -182,9 +163,6 @@ async def outfit_creation_block_reason(
     persona = await persona_snapshot(db, user_id, lock=lock)
     if persona is None or not persona.is_complete:
         return "伙伴资料尚未就绪"
-    image_generation_enabled = await outfit_creation_tool_enabled(db, user_id, lock=lock)
-    if reason := outfit_settings_block_reason(persona.outfit_policy, image_generation_enabled=image_generation_enabled):
-        return reason
     if job is not None:
         if job.user_id != user_id or job.cancel_requested or job.cleanup_pending:
             return "原造型任务已取消或正在清理"
@@ -199,6 +177,8 @@ async def outfit_creation_block_reason(
             )
         ):
             return "原任务的确认形象已变化"
+        if job.result_outfit_id is None and not (progress.get("image_chain") or {}).get("inputs"):
+            return await image_generation_block_reason(db, user_id, task=AiTaskKey.outfit, has_reference=True)
     return None
 
 
@@ -210,14 +190,6 @@ async def _check_outfit_submission(user_id: int, job_id: int) -> None:
             raise OutfitContinuationBlocked("原造型任务已停止")
         if reason := await outfit_creation_block_reason(db, user_id, job):
             raise OutfitContinuationBlocked(reason)
-
-
-async def set_outfit_policy(db: AsyncSession, user_id: int, policy: str) -> str:
-    if policy not in ("locked", "llm_may_replace"):
-        raise OutfitStateError(f"unknown outfit policy: {policy}")
-    await change_outfit_policy(db, user_id, policy)
-    await commit_appearance(db, user_id)
-    return policy
 
 
 async def _get_outfit(db: AsyncSession, user_id: int, outfit_id: int, *, lock: bool = False) -> CompanionOutfit | None:
@@ -536,6 +508,11 @@ async def create_outfit_draft(
         if existing is not None:
             return existing
 
+    image_state = ImageChainState.model_validate(progress.get("image_chain", {})) if job_id is not None else None
+    if (image_state is None or image_state.inputs is None) and (
+        reason := await image_generation_block_reason(db, user_id, task=AiTaskKey.outfit, has_reference=True)
+    ):
+        raise OutfitImageUnavailableError(reason)
     context = await _outfit_generation_context(db, user_id)
     avatar, _, identity, _ = context
     identity_uri = await _require_fullbody_seed_readable(avatar)
@@ -563,7 +540,6 @@ async def create_outfit_draft(
         reference_image_path=reference_path,
         reference_description=progress.get("reference_description"),
     )
-    image_state = ImageChainState.model_validate(progress.get("image_chain", {})) if job_id is not None else None
     before_submit = partial(_check_outfit_submission, user_id, job_id) if job_id is not None else None
     if image_state is not None and image_state.inputs is not None:
         prompt = image_state.inputs.prompt
@@ -657,6 +633,10 @@ async def regenerate_outfit_draft(
     effective_feedback = (feedback or "").strip()
     if mode == "edit" and not effective_feedback:
         raise OutfitError("请先描述要微调的内容")
+    if reason := await image_generation_block_reason(
+        db, user_id, task=AiTaskKey.outfit, has_reference=True, image_edit=mode == "edit"
+    ):
+        raise OutfitImageUnavailableError(reason)
 
     context = await _outfit_generation_context(db, user_id)
     avatar, _, identity, _ = context

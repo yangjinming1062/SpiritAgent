@@ -10,8 +10,6 @@ from features.scenes.schemas import (
     SceneGenerateRequest,
     SceneImportRequest,
     SceneListResponse,
-    ScenePolicyRequest,
-    ScenePolicyResponse,
     ScenePromptRequest,
     SceneResponse,
     SceneStateResponse,
@@ -63,11 +61,6 @@ async def delete_scene_route(
     user: CurrentUser, scene_id: Annotated[ResourceId, Path(gt=0, le=POSTGRES_INT8_MAX)]
 ) -> CompanionOperationResponse:
     return await _scenes.delete_scene_route(user_id=user.id, scene_id=scene_id)
-
-
-@router.patch("/scenes/policy", response_model=ScenePolicyResponse)
-async def patch_scene_policy(user: CurrentUser, db: DbSession, body: ScenePolicyRequest) -> ScenePolicyResponse:
-    return await _scenes.patch_scene_policy(user_id=user.id, db=db, body=body)
 
 
 @router.get("/scenes", response_model=SceneListResponse)

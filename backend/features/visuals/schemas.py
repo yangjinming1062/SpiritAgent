@@ -611,7 +611,6 @@ class VisualJobProgress(BaseModel):
     customization_priority: Literal["general", "video"] = "general"
     image_only: bool = False
     paused_by_user: bool = False
-    continued_by_user: bool = False
     image_confirmed: bool = False
     aspect_ratio: str = Field(default="16:9", pattern=r"^[1-9]\d*:[1-9]\d*$")
     duration_seconds: int = Field(gt=0)
@@ -986,7 +985,7 @@ class StagePlaybackPlan(BaseModel):
 
 
 class VisualPresentationView(BaseModel):
-    """呈现状态与偏好：舞台意图、有效组合、待执行指令和自主开关。"""
+    """舞台意图、有效组合、待执行指令与呈现偏好。"""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -998,7 +997,6 @@ class VisualPresentationView(BaseModel):
     current_visual: VisualItemView | None = None
     loop_visual: VisualItemView | None = None
     default_wallpaper: DefaultWallpaperView | None = None
-    autonomous_enabled: bool = True
     target_width: int | None = None
     target_height: int | None = None
     presentation_epoch: int = 0
@@ -1220,11 +1218,10 @@ class VisualReceiptRequest(BaseModel):
 
 
 class VisualPreferencesRequest(BaseModel):
-    """呈现偏好与本机呈现上下文的目标画幅。"""
+    """默认壁纸与本机呈现上下文的目标画幅。"""
 
     model_config = ConfigDict(extra="forbid")
 
-    autonomous_enabled: bool | None = None
     # 字段省略表示保持现值；显式 null 清除默认壁纸。
     default_visual_id: ResourceId | None = None
     target_width: int | None = Field(default=None, gt=0, le=VISUAL_MAX_EDGE, strict=True)

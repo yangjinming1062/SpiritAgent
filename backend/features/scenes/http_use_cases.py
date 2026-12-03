@@ -12,8 +12,6 @@ from features.scenes.schemas import (
     SceneGenerateRequest,
     SceneImportRequest,
     SceneListResponse,
-    ScenePolicyRequest,
-    ScenePolicyResponse,
     ScenePromptRequest,
     SceneResponse,
     SceneStateResponse,
@@ -29,7 +27,6 @@ from features.scenes.service import (
     retry_scene_description,
     schedule_scene_generation,
     schedule_scene_prompt,
-    set_scene_policy,
 )
 
 
@@ -43,11 +40,9 @@ def _decode_image(image_b64: str) -> bytes:
 
 async def read_scene_state(user_id: int, db: AsyncSession, *, tasks_only: bool = False) -> SceneStateResponse:
     state = await get_scene_state(db, user_id, tasks_only=tasks_only)
-    rows = {row.id: row for row in (*state.ready, state.pending, state.regenerating) if row is not None}
     return SceneStateResponse(
-        policy=state.policy,
-        materials=[response_for_scene(row) for row in rows.values()],
-        generation_pending=state.pending is not None or state.regenerating is not None,
+        materials=[response_for_scene(row) for row in state.materials],
+        generation_pending=state.generation_pending,
     )
 
 
@@ -87,11 +82,6 @@ async def post_scene_regenerate(user_id: int, scene_id: int) -> SceneResponse:
 async def delete_scene_route(user_id: int, scene_id: int) -> CompanionOperationResponse:
     await delete_scene(user_id, scene_id)
     return CompanionOperationResponse(ok=True)
-
-
-async def patch_scene_policy(user_id: int, db: AsyncSession, body: ScenePolicyRequest) -> ScenePolicyResponse:
-    policy = await set_scene_policy(db, user_id, body.policy)
-    return ScenePolicyResponse(policy=policy)
 
 
 async def scene_list_route(

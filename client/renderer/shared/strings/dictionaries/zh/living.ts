@@ -37,10 +37,6 @@ export const living = {
       descriptionPending: '着装描述生成中…',
       openDetails: '查看着装详情',
       zoomOutfit: (name: string) => `查看${name}大图`,
-      policyShort: '自主添置造型',
-      policyLabel: '允许伙伴自主添置造型素材',
-      policyDesc: '开启后，伙伴可以自主添置新的造型素材。',
-      policyFailed: '造型素材设置保存失败',
       deleteFailed: '删除着装失败',
       confirmFailed: '操作失败，请重试',
       retryDescription: '补全描述',
@@ -128,14 +124,14 @@ export const living = {
       saveAndRegenerate: '保存并重新生成',
       imageRegenerating: '正在重做环境图片；当前素材仍可使用。',
       imageRegenerationFailed: '重新生成失败，原图片仍然保留。',
+      accountWaitHint: '账户启用且伙伴资料就绪后，会继续这项制作。',
+      providerWaitHint: '配置好环境使用的图片生成模型后，会自动制作默认环境。',
+      resumeWaitHint: '当前任务结束后，会继续这项制作。',
       historyAltFallback: '场景图片',
       viewOriginal: '放大查看',
       historyDeleteLabel: '删除',
       historyDeleteConfirmTitle: '删除这个场景？',
       historyDeleteConfirmDescription: '图片及场景信息会从场景库中删除，此操作不可恢复。',
-      policyShort: '自主添置环境',
-      policyLabel: '允许伙伴自主添置环境素材',
-      policyDesc: '开启后，伙伴可以自主添置新的环境素材。',
       savedHint: '创建完成后先保存，之后可随时使用。',
       slow: '仍在生成，完成后会自动更新。',
       imageLoadFailed: '场景图片暂时无法显示，请重试加载',
@@ -169,6 +165,7 @@ export const living = {
       needsDescription: '描述待补全。',
       statuses: {
         pending: '准备中',
+        paused: '环境制作已暂停',
         ready: '已保存',
         description_failed: '描述待补全',
         failed: '创建失败',
@@ -181,10 +178,7 @@ export const living = {
       sceneRegenerateFailed: '场景操作失败，请查看原因后重试',
       sceneStatusRefreshFailed: '场景状态读取失败，请重试',
       sceneDeleteFailed: '删除失败，请重试',
-      sceneDeleteSuccess: '已删除场景',
-      sceneLockFailed: '锁定设置没改成功',
-      sceneLocked: '已关闭自主添置环境素材',
-      sceneUnlocked: '已允许自主添置环境素材'
+      sceneDeleteSuccess: '已删除场景'
     }
   }
 }

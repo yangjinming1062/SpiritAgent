@@ -333,9 +333,6 @@ async def create_visual_job(
     snapshot = _with_feedback(snapshot, feedback, video_feedback)
     combo_hash = visual_snapshot_hash(snapshot)
     async with _lock(user_id), SESSION_LOCAL() as db:
-        state = await require_presentation_row(db, user_id, lock=True)
-        if source in ("autonomous", "stage_preparation") and not state.autonomous_enabled:
-            raise VisualStateError("伙伴自主制作已关闭")
         if request_id:
             existing = await _requested_job(db, user_id, request_id, combo_hash)
             if existing is not None:
@@ -1021,10 +1018,6 @@ async def _local_visual(
         if plan is not None
         else set()
     )
-    if not view.autonomous_enabled and view.composition is not None and view.composition.media is not None:
-        for entry in (view.composition.media.cinematic, view.composition.media.scene):
-            if entry is not None:
-                allowed.add((entry.visual_id, entry.version))
     if body.target_surface == "desktop" and (wallpaper := standby_wallpaper(view)) is not None:
         if wallpaper.can_display_original:
             allowed.add((wallpaper.visual.id, wallpaper.visual.version))
@@ -1111,7 +1104,7 @@ async def pause_job(user_id: int, job_id: int) -> VisualJobView:
         return view
 
 
-async def resume_job(user_id: int, job_id: int, *, user_requested: bool = False) -> VisualJobView:
+async def resume_job(user_id: int, job_id: int) -> VisualJobView:
     async with _lock(user_id), SESSION_LOCAL() as db:
         job = await visual_job_row(db, user_id, job_id, lock=True)
         progress = visual_progress(job)
@@ -1141,7 +1134,6 @@ async def resume_job(user_id: int, job_id: int, *, user_requested: bool = False)
                 raise
         progress.review_only = False
         progress.paused_by_user = False
-        progress.continued_by_user = progress.source == "stage_preparation" and user_requested
         receiving = progress.failure_reason == "result_download_failed"
         if receiving:
             resume_known_result(progress)
@@ -1258,7 +1250,7 @@ async def delete_visual(user_id: int, visual_id: int) -> None:
         await db.commit()
 
 
-async def retry_job(user_id: int, job_id: int, *, user_requested: bool = False) -> VisualJobView:
+async def retry_job(user_id: int, job_id: int) -> VisualJobView:
     async with _lock(user_id), SESSION_LOCAL() as db:
         job = await visual_job_row(db, user_id, job_id, lock=True)
         progress = visual_progress(job)
@@ -1306,7 +1298,6 @@ async def retry_job(user_id: int, job_id: int, *, user_requested: bool = False) 
         else:
             stage = None
         if stage is not None:
-            progress.continued_by_user = progress.source == "stage_preparation" and user_requested
             job.checkpoint = progress.model_dump(mode="json")
             if await restart_visual_steps(db, user_id, job):
                 job.state, job.stage, job.error = "running", stage, None
@@ -1320,7 +1311,7 @@ async def retry_job(user_id: int, job_id: int, *, user_requested: bool = False) 
         else:
             view = None
     if view is None:
-        return await resume_job(user_id, job_id, user_requested=user_requested)
+        return await resume_job(user_id, job_id)
     schedule_visual_job(user_id, job_id)
     return view
 
@@ -1328,7 +1319,6 @@ async def retry_job(user_id: int, job_id: int, *, user_requested: bool = False) 
 async def update_presentation_preferences(
     user_id: int,
     *,
-    autonomous_enabled: bool | None = None,
     default_visual_id: int | None = None,
     set_default_visual: bool = False,
     target_width: int | None = None,
@@ -1338,9 +1328,6 @@ async def update_presentation_preferences(
         state = await require_presentation_row(db, user_id, lock=True)
         changed = False
         creation_changed = False
-        if autonomous_enabled is not None and state.autonomous_enabled != autonomous_enabled:
-            state.autonomous_enabled = autonomous_enabled
-            changed = creation_changed = True
         if set_default_visual:
             if default_visual_id is not None:
                 item = await visual_item(db, user_id, default_visual_id)
