@@ -1,6 +1,12 @@
 import { type ArchiveSearchState, isArchiveSearchState } from '../../../shared/archive-search'
 import { isRecord } from '../../../shared/is-record'
-import type { ChatAttachment, MemoryListRequest, MessageQuote, PersonaEditableField } from '../../../shared/protocol'
+import type {
+  ActionLibraryGroup,
+  ChatAttachment,
+  MemoryListRequest,
+  MessageQuote,
+  PersonaEditableField
+} from '../../../shared/protocol'
 import { isResourceId } from '../../../shared/resource-id'
 import { VISUAL_CREATION_INTENTS, VISUAL_LIBRARY_SECTIONS } from '../../../shared/visuals'
 import type { MotionPlanInputs, VisualCreationIntent, VisualLibrarySection } from '../../../shared/visuals'
@@ -111,11 +117,11 @@ export function isCompanionEditorUiSnapshot(value: unknown): value is CompanionE
 
 /** 创作草稿：描述、整理结果与待确认计划；只在本机内存与模式交接中保留。 */
 export interface StudioUiSnapshot {
-  mode: 'idle' | 'describe' | 'upload'
   intent: VisualCreationIntent
   description: string
   preview: Record<string, unknown> | null
   refinement: string
+  submissionUncertain?: boolean
 }
 
 interface VisualLibraryUiSnapshot {
@@ -125,6 +131,7 @@ interface VisualLibraryUiSnapshot {
   source: string
   page: number
   cursors: (string | null)[]
+  scrollTop?: number
 }
 
 export interface VisualsUiSnapshot {
@@ -137,10 +144,10 @@ export interface VisualsUiSnapshot {
 export function isStudioUiSnapshot(value: unknown): value is StudioUiSnapshot {
   return (
     isRecord(value) &&
-    (value.mode === 'idle' || value.mode === 'describe' || value.mode === 'upload') &&
     (value.intent === 'photo' || value.intent === 'video' || value.intent === 'motion') &&
     typeof value.description === 'string' &&
     typeof value.refinement === 'string' &&
+    (value.submissionUncertain === undefined || typeof value.submissionUncertain === 'boolean') &&
     (value.preview === null || isRecord(value.preview))
   )
 }
@@ -156,6 +163,8 @@ function isVisualLibraryUiSnapshot(value: unknown, section: VisualLibrarySection
     typeof value.query === 'string' &&
     (value.mediaKind === 'all' || value.mediaKind === 'image' || value.mediaKind === 'video') &&
     typeof value.source === 'string' &&
+    (value.scrollTop === undefined ||
+      (typeof value.scrollTop === 'number' && Number.isFinite(value.scrollTop) && value.scrollTop >= 0)) &&
     typeof value.page === 'number' &&
     Number.isSafeInteger(value.page) &&
     value.page >= 0 &&
@@ -201,6 +210,8 @@ export interface ActionComposerSnapshot {
 
 export interface ActionsUiSnapshot {
   composer: ActionComposerSnapshot | null
+  group?: ActionLibraryGroup
+  query?: string
 }
 
 function isActionComposerPreview(value: unknown): value is ActionComposerPreview {
@@ -218,6 +229,8 @@ function isActionComposerPreview(value: unknown): value is ActionComposerPreview
 export function isActionsUiSnapshot(value: unknown): value is ActionsUiSnapshot {
   return (
     isRecord(value) &&
+    (value.group === undefined || value.group === 'in_library' || value.group === 'not_in_library') &&
+    (value.query === undefined || typeof value.query === 'string') &&
     (value.composer === null ||
       (isRecord(value.composer) &&
         (value.composer.actionId === null || typeof value.composer.actionId === 'string') &&
@@ -233,12 +246,14 @@ export interface AppearanceUiSnapshot {
   text: string
   draftId: string | null
   draftTexts: Record<string, string>
+  libraryQuery?: string
 }
 
 export function isAppearanceUiSnapshot(value: unknown): value is AppearanceUiSnapshot {
   return (
     isRecord(value) &&
     typeof value.text === 'string' &&
+    (value.libraryQuery === undefined || typeof value.libraryQuery === 'string') &&
     (value.draftId === null || typeof value.draftId === 'string') &&
     isRecord(value.draftTexts) &&
     Object.values(value.draftTexts).every(text => typeof text === 'string')

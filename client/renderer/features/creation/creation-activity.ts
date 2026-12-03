@@ -17,7 +17,7 @@ export interface CreationActivityItem {
   group: CreationActivityGroup
   /** 内部状态码原样保留，展示文案由消费方映射。 */
   state: string
-  section: CreationSection
+  section: Exclude<CreationSection, 'home'>
   visualJob?: VisualJob
   actionId?: string
   scene?: SceneAsset

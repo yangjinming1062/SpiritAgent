@@ -1,16 +1,18 @@
 import { useStore } from '@nanostores/react'
 import type React from 'react'
+import { useLayoutEffect, useRef } from 'react'
 
-import { $creationSection, openCreation } from '@/app/navigation/app-navigation'
+import { $appNavigationTarget, $creationSection, openCreation } from '@/app/navigation/app-navigation'
 import { MediaViewerOverlay, MediaViewHost } from '@/features/media'
-import { Activity, Home, Shirt, Video } from '@/shared/lib/icons'
+import { Activity, ArrowLeft, ArrowRight, ChevronDown, Home, LayoutGrid, Shirt, Video } from '@/shared/lib/icons'
 import { useStrings } from '@/shared/strings'
 import type { AppPageProps } from '@/shared/types/app-page'
-import { SectionShell } from '@/ui/section-shell/section-shell'
+import { SettingsContent } from '@/ui'
 import type { CreationSection } from '@ipc/contracts'
 
 import { ActionsPage } from './actions/actions-page'
 import { $creationActivity, type CreationActivityItem } from './creation-activity'
+import styles from './creation-page.module.css'
 import { ScenePage } from './environment/scene-page'
 import { sceneTaskFeedback } from './environment/scene/task-feedback'
 import { visualJobLabel, visualJobStatus } from './visuals/visual-labels'
@@ -18,26 +20,95 @@ import { VisualsPage } from './visuals/visuals-page'
 import { selectVisualsSection } from './visuals/visuals-state'
 import { AppearancePage } from './wardrobe/appearance-page'
 
-const ENTRIES = [
-  { id: 'visuals', icon: Video },
-  { id: 'wardrobe', icon: Shirt },
-  { id: 'environment', icon: Home },
-  { id: 'actions', icon: Activity }
+const MATERIALS = [
+  { id: 'wardrobe', icon: Shirt, hint: 'wardrobeHint', Page: AppearancePage },
+  { id: 'environment', icon: Home, hint: 'environmentHint', Page: ScenePage },
+  { id: 'actions', icon: Activity, hint: 'actionsHint', Page: ActionsPage }
 ] as const
 
-/**
- * 创作页：影像、造型、环境与动作按"一起做什么"组织为四个分区。
- * 外壳只提醒需要用户处理的事项；进行中的制作由各分区自己的状态条承载。
- */
-export function CreationPage({ containerRef, mediaViewId }: AppPageProps): React.JSX.Element {
+type HomeEntry = 'create' | 'visuals' | 'attention' | (typeof MATERIALS)[number]['id']
+
+export function CreationPage({ containerRef, foreground, mediaViewId, visible }: AppPageProps): React.JSX.Element {
   const section = useStore($creationSection)
-  const activity = useStore($creationActivity)
+  const { focus } = useStore($appNavigationTarget)
   const strings = useStrings()
+  const copy = strings.creationHome
+  const material = MATERIALS.find(item => item.id === section)
+  const rootRef = useRef<HTMLDivElement>(null)
+  const homeEntry = useRef<HomeEntry | null>(null)
+  const lastFocused = useRef<CreationSection | null>(null)
+
+  useLayoutEffect(() => {
+    if (!visible || !foreground || lastFocused.current === section) {
+      return
+    }
+
+    lastFocused.current = section
+    const root = rootRef.current
+
+    if (section === 'home') {
+      const entry = homeEntry.current
+      const trigger = entry ? root?.querySelector<HTMLElement>(`[data-creation-entry="${entry}"]`) : null
+      const destination = trigger ?? root?.querySelector<HTMLElement>('[data-creation-heading]')
+      destination?.focus({ preventScroll: true })
+      homeEntry.current = null
+    } else if (section !== 'visuals') {
+      root?.querySelector<HTMLElement>('[data-creation-heading]')?.focus({ preventScroll: true })
+    }
+  }, [foreground, section, visible])
+
+  const editor = focus.page === 'creation' ? focus.visualEditor : undefined
+  const returnToEditor = editor && editor !== 'upload'
+
+  const goBack = (): void => {
+    if (returnToEditor && focus.page === 'creation') {
+      void openCreation('visuals', { visualEditor: editor, visualReturnTo: focus.visualReturnTo })
+    } else {
+      void openCreation()
+    }
+  }
+
+  return (
+    <MediaViewHost viewId={mediaViewId}>
+      <div className={styles.page} ref={rootRef}>
+        {section === 'home' ? (
+          <CreationHome
+            onLeave={entry => {
+              homeEntry.current = entry
+            }}
+          />
+        ) : section === 'visuals' ? (
+          <VisualsPage />
+        ) : material ? (
+          <>
+            <header className={styles.materialHeader}>
+              <button className={styles.back} onClick={goBack} type="button">
+                <ArrowLeft aria-hidden="true" size={16} />
+                {returnToEditor ? copy.backToEditor : copy.back}
+              </button>
+              <h1 data-creation-heading tabIndex={-1}>
+                {strings.settings.persona.sections[material.id]}
+              </h1>
+            </header>
+            <material.Page />
+          </>
+        ) : null}
+      </div>
+      <MediaViewerOverlay containerRef={containerRef} viewId={mediaViewId} windowId={1} />
+    </MediaViewHost>
+  )
+}
+
+function CreationHome({ onLeave }: { onLeave: (entry: HomeEntry) => void }): React.JSX.Element {
+  const strings = useStrings()
+  const copy = strings.creationHome
   const labels = strings.settings.persona.sections
-  const studio = strings.studio
+  const activity = useStore($creationActivity)
   const attention = activity.filter(item => item.group === 'attention')
 
   const openTarget = (item: CreationActivityItem): void => {
+    onLeave('attention')
+
     if (item.visualJob) {
       selectVisualsSection(item.visualJob.asset_kind === 'actor' ? 'sprite' : 'complete')
     }
@@ -49,57 +120,104 @@ export function CreationPage({ containerRef, mediaViewId }: AppPageProps): React
     })
   }
 
-  const chip = (item: CreationActivityItem): React.JSX.Element => (
-    <button
-      className="rounded-full border border-warning/60 px-2 py-0.5 text-[11px] text-warning hover:bg-fill-hover"
-      key={item.id}
-      onClick={() => openTarget(item)}
-      title={item.visualJob?.error ?? undefined}
-      type="button"
-    >
-      {item.visualJob ? visualJobLabel(item.visualJob, strings.visuals) : labels[item.section]} ·{' '}
-      {activityStateText(item, strings)}
-    </button>
-  )
-
-  const content = (value: CreationSection): React.ReactNode => {
-    switch (value) {
-      case 'visuals':
-        return <VisualsPage />
-
-      case 'wardrobe':
-        return <AppearancePage />
-
-      case 'environment':
-        return <ScenePage />
-
-      case 'actions':
-        return <ActionsPage />
-    }
-  }
-
   return (
-    <MediaViewHost viewId={mediaViewId}>
-      <SectionShell
-        activeId={section}
-        ariaLabel={strings.settings.persona.categoriesAria}
-        bounded
-        entries={ENTRIES.map(({ id, icon }) => ({ id, icon, label: labels[id] }))}
-        onSelect={next => void openCreation(next)}
-      >
-        <div className="flex min-h-0 flex-1 flex-col">
-          {attention.length > 0 && (
-            <div className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-warning/60 bg-warning/10 px-3 py-2">
-              <span className="text-[11px] font-medium text-warning">{studio.attentionTitle}</span>
-              {attention.slice(0, 4).map(chip)}
-              {attention.length > 4 && <span className="text-[11px] text-muted">+{attention.length - 4}</span>}
-            </div>
-          )}
-          <div className="flex min-h-0 flex-1 flex-col">{content(section)}</div>
+    <SettingsContent>
+      <div className={styles.home}>
+        <h1 className={styles.title} data-creation-heading tabIndex={-1}>
+          {strings.living.rail.creation}
+        </h1>
+
+        <div className={styles.tasks}>
+          <button
+            className={styles.primary}
+            data-creation-entry="create"
+            onClick={() => {
+              onLeave('create')
+              void openCreation('visuals', { visualEditor: 'create', visualReturnTo: 'home' })
+            }}
+            type="button"
+          >
+            <span aria-hidden="true" className={styles.icon}>
+              <Video size={24} />
+            </span>
+            <span className={styles.cardText}>
+              <strong>{copy.makeVisual}</strong>
+              <span>{copy.makeVisualHint}</span>
+            </span>
+            <ArrowRight aria-hidden="true" className={styles.arrow} size={19} />
+          </button>
+
+          <button
+            className={styles.card}
+            data-creation-entry="visuals"
+            onClick={() => {
+              onLeave('visuals')
+              void openCreation('visuals')
+            }}
+            type="button"
+          >
+            <span aria-hidden="true" className={styles.icon}>
+              <LayoutGrid size={22} />
+            </span>
+            <span className={styles.cardText}>
+              <strong>{copy.viewWorks}</strong>
+            </span>
+            <ArrowRight aria-hidden="true" className={styles.arrow} size={18} />
+          </button>
         </div>
-      </SectionShell>
-      <MediaViewerOverlay containerRef={containerRef} viewId={mediaViewId} windowId={1} />
-    </MediaViewHost>
+
+        <section aria-label={copy.materials} className={styles.materials}>
+          <h2>{copy.materials}</h2>
+          <div className={styles.materialGrid}>
+            {MATERIALS.map(({ id, icon: Icon, hint }) => (
+              <button
+                className={styles.card}
+                data-creation-entry={id}
+                key={id}
+                onClick={() => {
+                  onLeave(id)
+                  void openCreation(id)
+                }}
+                type="button"
+              >
+                <span aria-hidden="true" className={styles.icon}>
+                  <Icon size={20} />
+                </span>
+                <span className={styles.cardText}>
+                  <strong>{labels[id]}</strong>
+                  <span>{copy[hint]}</span>
+                </span>
+                <ArrowRight aria-hidden="true" className={styles.arrow} size={16} />
+              </button>
+            ))}
+          </div>
+        </section>
+
+        {attention.length > 0 && (
+          <details className={styles.attention}>
+            <summary data-creation-entry="attention">
+              <span>{copy.attention(attention.length)}</span>
+              <ChevronDown aria-hidden="true" size={16} />
+            </summary>
+            <ul>
+              {attention.map(item => (
+                <li key={item.id}>
+                  <button onClick={() => openTarget(item)} type="button">
+                    <span>
+                      {item.visualJob
+                        ? visualJobLabel(item.visualJob, strings.visuals)
+                        : item.scene?.title || labels[item.section]}
+                    </span>
+                    <span className={styles.attentionStatus}>{activityStateText(item, strings)}</span>
+                    <ArrowRight aria-hidden="true" size={16} />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
+      </div>
+    </SettingsContent>
   )
 }
 

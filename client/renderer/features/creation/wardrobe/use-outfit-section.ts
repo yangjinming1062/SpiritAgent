@@ -29,9 +29,9 @@ export function useOutfitSection({
   const avatarSeeds = useStore($avatarSeeds)
   const ui = useStore($appearanceUi)
   const { text, draftId } = ui
-  // 制作区与列表滚动位置随组件生命周期，不跨菜单保留。
+  // 制作区随组件生命周期；列表位置与未提交文字另行记忆。
   const [designing, setDesigning] = useState(false)
-  const library = useOutfitLibrary({ restoreKey: designing })
+  const library = useOutfitLibrary()
   const { outfits, wardrobeStatus } = library
   const [zoomUrl, setZoomUrl] = useState<string | null>(null)
   const [failedPreview, setFailedPreview] = useState<string | null>(null)

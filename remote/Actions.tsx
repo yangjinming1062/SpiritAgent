@@ -335,7 +335,7 @@ export function Actions({ api, refresh }: { api: RemoteApi; refresh: number }): 
   const [selected, setSelected] = useState<string | null>(null)
   const [creating, setCreating] = useState(false)
   const [query, setQuery] = usePageState('actions.query', '')
-  const { rows, hasMore, loaded, read, save } = useLibraryPages<ActionDefinition>(query, 50, group)
+  const { rows, hasMore, loaded, read, save } = useLibraryPages<ActionDefinition>('actions', query, 50, group)
   const revision = useRef(0)
   const editingRef = useRef<ActionDefinition | null>(null)
   const [editing, setEditing] = useState<ActionDefinition | null>(null)
@@ -433,7 +433,7 @@ export function Actions({ api, refresh }: { api: RemoteApi; refresh: number }): 
         />
       ) : (
         <>
-          <PageHeader subtitle="已入库动作可用于制作影像；未入库动作可查看评审进度、修改或重试。" title="动作" />
+          <PageHeader plain title="动作" />
           <nav aria-label="动作分组" className="section-tabs">
             {(
               [

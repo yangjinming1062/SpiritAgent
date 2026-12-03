@@ -65,7 +65,7 @@ export const living: Pick<Dictionary, 'living'> = {
       previewPlaceholderDesigning: 'Describe an outfit and the preview will appear here',
       previewHint: 'Swap clothing, hairstyle and accessories; the face and body shape stay the same.',
       generating: 'Generating…',
-      startAction: 'Design an outfit',
+      startAction: 'New outfit',
       designIntro:
         'Describe the outfit you want — e.g. "sailor uniform swapped for an off-white knit cardigan and a brown long skirt, hair tied in a low ponytail". You can also attach a reference image.',
       confirmAction: 'Confirm',

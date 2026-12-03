@@ -2,6 +2,8 @@ import { useCallback, useRef, useState } from 'react'
 
 import { mergePagedRows, pageCursorTracker } from '../shared/paged-rows'
 
+import { usePageState } from './page-state'
+
 interface Page<Row> {
   rows: Row[]
   next_cursor: string | null
@@ -11,9 +13,20 @@ type Library<Row> = Page<Row> & { query: string }
 const EMPTY_ROWS: never[] = []
 
 /** 刷新重新读取已展开的页数，整段成功后再一起替换条目和游标。 */
-export function useLibraryPages<Row extends { id: string }>(query: string, pageSize: number, group = '') {
+export function useLibraryPages<Row extends { id: string }>(
+  library: string,
+  query: string,
+  pageSize: number,
+  group = ''
+) {
   const [groups, setGroups] = useState<Record<string, Library<Row>>>({})
+  const [limits, setLimits] = usePageState<Record<string, { query: string; pages: number }>>(
+    `library.${library}.limits`,
+    {}
+  )
   const latest = useRef(groups)
+  const savedLimits = useRef(limits)
+  savedLimits.current = limits
   const visible = groups[group]?.query === query ? groups[group] : undefined
 
   const read = useCallback(
@@ -27,7 +40,8 @@ export function useLibraryPages<Row extends { id: string }>(query: string, pageS
       const rows: Row[] = []
       let cursor = append ? (previous?.next_cursor ?? null) : null
       const checkCursor = pageCursorTracker(cursor)
-      const pages = append ? 1 : Math.max(1, Math.ceil((previous?.rows.length ?? 0) / pageSize))
+      const savedLimit = savedLimits.current[group]
+      const pages = append ? 1 : savedLimit?.query === query ? savedLimit.pages : 1
       let remaining = pages * pageSize
       do {
         const limit = Math.min(remaining, 100)
@@ -46,8 +60,15 @@ export function useLibraryPages<Row extends { id: string }>(query: string, pageS
     (page: Library<Row>) => {
       latest.current = { ...latest.current, [group]: page }
       setGroups(latest.current)
+      const savedLimit = savedLimits.current[group]
+      const pages = Math.max(1, Math.ceil(page.rows.length / pageSize))
+      if (savedLimit?.query !== page.query || savedLimit.pages !== pages) {
+        const limits = { ...savedLimits.current, [group]: { query: page.query, pages } }
+        savedLimits.current = limits
+        setLimits(limits)
+      }
     },
-    [group]
+    [group, pageSize, setLimits]
   )
 
   return {

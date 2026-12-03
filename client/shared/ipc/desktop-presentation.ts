@@ -228,8 +228,10 @@ export const APP_PAGES = ['chat', 'life', 'creation', 'companion', 'settings'] a
 export type AppPage = (typeof APP_PAGES)[number]
 export const LIFE_SECTIONS = ['now', 'diary'] as const
 export type LifeSection = (typeof LIFE_SECTIONS)[number]
-export const CREATION_SECTIONS = ['visuals', 'wardrobe', 'environment', 'actions'] as const
+export const CREATION_SECTIONS = ['home', 'visuals', 'wardrobe', 'environment', 'actions'] as const
 export type CreationSection = (typeof CREATION_SECTIONS)[number]
+const VISUAL_EDITORS = ['create', 'sprite', 'upload'] as const
+const VISUAL_RETURN_LOCATIONS = ['home', 'visuals'] as const
 export const COMPANION_SECTIONS = ['profile', 'voice', 'memory'] as const
 export type CompanionSection = (typeof COMPANION_SECTIONS)[number]
 export const SETTINGS_SECTIONS = ['companionship', 'appearance', 'sources', 'devices', 'advanced'] as const
@@ -242,7 +244,7 @@ export type SettingsTab = (typeof SETTINGS_TABS)[keyof typeof SETTINGS_TABS][num
 
 export const DEFAULT_SECTION = {
   life: 'now',
-  creation: 'visuals',
+  creation: 'home',
   companion: 'profile',
   settings: 'companionship'
 } as const satisfies {
@@ -271,6 +273,8 @@ export type PageFocus =
       visualId?: string
       visualJobId?: string
       actionId?: string
+      visualEditor?: (typeof VISUAL_EDITORS)[number]
+      visualReturnTo?: (typeof VISUAL_RETURN_LOCATIONS)[number]
     }
   | { page: 'companion' }
   | { page: 'settings' }
@@ -338,16 +342,36 @@ function normalizePageFocus(raw: unknown, location: AppLocation): PageFocus {
 
     case 'life':
       return { page: 'life', pursuitId: isResourceId(value.pursuitId) ? value.pursuitId : undefined }
+    case 'creation': {
+      if (location.section === 'home') {
+        return { page: 'creation' }
+      }
 
-    case 'creation':
+      const visualId = location.section === 'visuals' && isResourceId(value.visualId) ? value.visualId : undefined
+
+      const visualJobId =
+        location.section === 'visuals' && isResourceId(value.visualJobId) ? value.visualJobId : undefined
+
+      const visualEditor =
+        !visualId &&
+        !visualJobId &&
+        matches(VISUAL_EDITORS, value.visualEditor) &&
+        (location.section === 'visuals' || value.visualEditor !== 'upload')
+          ? value.visualEditor
+          : undefined
+
       return {
         page: 'creation',
-        outfitId: isResourceId(value.outfitId) ? value.outfitId : undefined,
-        sceneId: isResourceId(value.sceneId) ? value.sceneId : undefined,
-        visualId: isResourceId(value.visualId) ? value.visualId : undefined,
-        visualJobId: isResourceId(value.visualJobId) ? value.visualJobId : undefined,
-        actionId: isResourceId(value.actionId) ? value.actionId : undefined
+        outfitId: location.section === 'wardrobe' && isResourceId(value.outfitId) ? value.outfitId : undefined,
+        sceneId: location.section === 'environment' && isResourceId(value.sceneId) ? value.sceneId : undefined,
+        visualId,
+        visualJobId,
+        actionId: location.section === 'actions' && isResourceId(value.actionId) ? value.actionId : undefined,
+        visualEditor,
+        visualReturnTo:
+          visualEditor && matches(VISUAL_RETURN_LOCATIONS, value.visualReturnTo) ? value.visualReturnTo : undefined
       }
+    }
 
     default:
       return { page: location.page }
@@ -372,7 +396,7 @@ export function normalizeAppNavigation(raw: unknown): AppNavigationTarget {
 const NAV_QUERY_KEYS = {
   chat: ['sessionId', 'messageKey'],
   life: ['pursuitId'],
-  creation: ['outfitId', 'sceneId', 'visualId', 'visualJobId', 'actionId'],
+  creation: ['outfitId', 'sceneId', 'visualId', 'visualJobId', 'actionId', 'visualEditor', 'visualReturnTo'],
   companion: [],
   settings: []
 } as const satisfies Record<AppPage, readonly string[]>
@@ -413,7 +437,6 @@ export function parseNavigationHash(hash: string): AppNavigationTarget | null {
   }
 
   const params = new URLSearchParams(query)
-  const location = normalizeAppLocation({ page, section, tab: params.get(SETTINGS_TAB_KEY) ?? undefined })
   const focus: Record<string, unknown> = { page }
 
   for (const key of NAV_QUERY_KEYS[page]) {
@@ -423,6 +446,16 @@ export function parseNavigationHash(hash: string): AppNavigationTarget | null {
       focus[key] = value
     }
   }
+
+  // 旧的影像直达允许省略分区。无定位的「创作」入口打开首页。
+  const hasLegacyVisualTarget =
+    page === 'creation' && !section && (isResourceId(focus.visualId) || isResourceId(focus.visualJobId))
+
+  const location = normalizeAppLocation({
+    page,
+    section: hasLegacyVisualTarget ? 'visuals' : section,
+    tab: params.get(SETTINGS_TAB_KEY) ?? undefined
+  })
 
   return { location, focus: normalizePageFocus(focus, location) }
 }

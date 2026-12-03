@@ -1,12 +1,12 @@
 import { useStore } from '@nanostores/react'
 import type React from 'react'
-import { useRef, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 
-import { openCreation } from '@/app/navigation/app-navigation'
+import { $appNavigationRevision, openCreation } from '@/app/navigation/app-navigation'
 import { MediaPreview } from '@/features/media'
 import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
-import { ArrowLeft, ImagePlus, Video } from '@/shared/lib/icons'
-import { failureText, ipcErrorCode } from '@/shared/lib/ipc-error'
+import { ArrowLeft, ImagePlus } from '@/shared/lib/icons'
+import { failureText, ipcErrorCode, isUncertainMutationIpc } from '@/shared/lib/ipc-error'
 import { cn } from '@/shared/lib/utils'
 import { useStrings } from '@/shared/strings'
 import {
@@ -14,12 +14,13 @@ import {
   BTN_PRIMARY,
   BTN_SUBTLE,
   CapsuleTabs,
-  CreationSteps,
+  Disclosure,
   ErrorBanner,
   FIELD_LABEL,
   INPUT_CLASS
 } from '@/ui'
-import type { VisualInterpretation } from '@protocol'
+import type { PageFocus } from '@ipc/contracts'
+import type { VisualDetail, VisualInterpretation, VisualJob } from '@protocol'
 
 import { composeDescribedInput } from '../../../../../shared/described-input'
 import { isStaleDraftError, VISUAL_CREATION_INTENTS } from '../../../../../shared/visuals'
@@ -27,7 +28,7 @@ import { isStaleDraftError, VISUAL_CREATION_INTENTS } from '../../../../../share
 import { visualsApi } from './api'
 import { $visualsUi, beginStudioInterpretation, captureStudioDraft, updateStudio } from './visuals-state'
 
-const INTENT_ICONS = { photo: ImagePlus, video: Video }
+type CreationFocus = Extract<PageFocus, { page: 'creation' }>
 
 const VISUAL_ACCEPT = 'image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm,video/quicktime,.mov'
 
@@ -51,19 +52,26 @@ function acceptedFile(file: File): boolean {
  * 客户端不解析草稿字段，只展示服务端给出的摘要与细节。
  */
 export function VisualCreatePanel({
-  onDone,
+  editor,
+  returnTo,
+  onCreated,
+  onUploaded,
   onExit
 }: {
-  onDone: (visualId?: string) => Promise<void>
+  editor: NonNullable<CreationFocus['visualEditor']>
+  returnTo: NonNullable<CreationFocus['visualReturnTo']>
+  onCreated: (job: VisualJob) => void
+  onUploaded: (detail: VisualDetail) => void
   onExit: () => void
 }): React.JSX.Element {
   const strings = useStrings()
   const t = strings.studio
   const v = strings.visuals
-  const { section, sections } = useStore($visualsUi)
+  const { sections } = useStore($visualsUi)
+  const section = editor === 'sprite' ? 'sprite' : 'complete'
   const studio = sections[section].studio
-  const createLabel = section === 'sprite' ? v.composer.createSprite : v.composer.create
-  const uploadMode = studio.mode === 'upload'
+  const uploadMode = editor === 'upload'
+  const heading = uploadMode ? v.composer.upload : section === 'sprite' ? v.composer.createSprite : v.composer.create
 
   const preview = studio.preview as VisualInterpretation | null
   const [busy, setBusy] = useState<'interpret' | 'create' | 'upload' | null>(null)
@@ -72,7 +80,12 @@ export function VisualCreatePanel({
   const [dragOver, setDragOver] = useState(false)
   const pickedFile = useRef<File | null>(null)
   const fileInput = useRef<HTMLInputElement>(null)
+  const headingRef = useRef<HTMLHeadingElement>(null)
   const begin = useAsyncGuard()
+
+  useLayoutEffect(() => {
+    headingRef.current?.focus({ preventScroll: true })
+  }, [])
 
   const patch = (next: Partial<typeof studio>): void => {
     updateStudio(section, next)
@@ -87,12 +100,8 @@ export function VisualCreatePanel({
     }
 
     const live = begin()
-
-    const currentView = (): boolean => {
-      const state = $visualsUi.get()
-
-      return live() && draft.scope() && state.section === section && state.sections[section].studio.mode === studio.mode
-    }
+    const navigationRevision = $appNavigationRevision.get()
+    const currentView = (): boolean => live() && draft.scope() && navigationRevision === $appNavigationRevision.get()
 
     return { currentDraft: draft.currentDraft, currentView, live }
   }
@@ -111,7 +120,7 @@ export function VisualCreatePanel({
     }
 
     // 结果只在请求代次与草稿修订都未变时落地：改描述、换类型或退出都会作废在途整理。
-    const accept = beginStudioInterpretation()
+    const accept = beginStudioInterpretation(section)
     setBusy('interpret')
     setError('')
 
@@ -122,7 +131,7 @@ export function VisualCreatePanel({
         return
       }
 
-      patch({ preview: result, description, refinement: '' })
+      patch({ preview: result, description, refinement: '', submissionUncertain: false })
     } catch (failure) {
       // 过期失败不替换当前提示，也不清草稿。
       if (request.currentView() && accept()) {
@@ -150,7 +159,7 @@ export function VisualCreatePanel({
     setError('')
 
     try {
-      await visualsApi.create(preview.draft as Record<string, unknown>)
+      const job = await visualsApi.create(preview.draft as Record<string, unknown>)
 
       if (!request.currentDraft()) {
         return
@@ -162,11 +171,11 @@ export function VisualCreatePanel({
         description: '',
         refinement: '',
         intent: VISUAL_CREATION_INTENTS[section][0],
-        ...(visible ? { mode: 'idle' } : {})
+        submissionUncertain: false
       })
 
       if (visible) {
-        await onDone()
+        onCreated(job)
       }
     } catch (failure) {
       if (!request.currentDraft()) {
@@ -176,13 +185,18 @@ export function VisualCreatePanel({
       const visible = request.currentView()
 
       if (isStaleDraftError(ipcErrorCode(failure))) {
-        updateStudio(section, { preview: null })
+        updateStudio(section, { preview: null, submissionUncertain: false })
 
         if (visible) {
           setError(t.invalidated)
         }
-      } else if (visible) {
-        setError(failureText(failure, t.createFailed))
+      } else {
+        const uncertain = isUncertainMutationIpc(failure)
+        updateStudio(section, { submissionUncertain: uncertain })
+
+        if (visible) {
+          setError(uncertain ? t.submissionUncertain : failureText(failure, t.createFailed))
+        }
       }
     } finally {
       if (request.live()) {
@@ -225,8 +239,7 @@ export function VisualCreatePanel({
         fileInput.current.value = ''
       }
 
-      patch({ mode: 'idle' })
-      await onDone(result.id)
+      onUploaded(result)
     } catch (failure) {
       if (current()) {
         setError(failureText(failure, t.createFailed))
@@ -244,6 +257,10 @@ export function VisualCreatePanel({
   }
 
   const acceptFiles = (list: FileList | File[]): void => {
+    if (busy) {
+      return
+    }
+
     const files = Array.from(list)
 
     if (files.length === 0) {
@@ -283,26 +300,23 @@ export function VisualCreatePanel({
   }
 
   const next = step()
-  const stepIndex = uploadMode ? (file ? 2 : 1) : preview ? 2 : 1
+  const canStart = Boolean(preview?.draft && !studio.refinement.trim())
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center gap-2">
+    <div className="mx-auto max-w-xl space-y-5">
+      <header className="space-y-3">
         <button className={BTN_SUBTLE} onClick={onExit} type="button">
           <ArrowLeft aria-hidden="true" className="size-3.5" />
-          <span>{v.backToList}</span>
+          <span>{returnTo === 'home' ? strings.creationHome.back : v.backToList}</span>
         </button>
-        <h2 className="text-[15px] font-semibold text-strong">{uploadMode ? v.composer.upload : createLabel}</h2>
-      </div>
+        <h1 className="text-xl font-semibold text-strong focus:outline-none" ref={headingRef} tabIndex={-1}>
+          {heading}
+        </h1>
+      </header>
 
-      <CreationSteps
-        labels={
-          uploadMode ? [t.steps.pick, t.steps.confirm, t.steps.done] : [t.steps.describe, t.steps.confirm, t.steps.done]
-        }
-        step={stepIndex}
-      />
-
-      {error && <ErrorBanner message={error} />}
+      {(error || (!uploadMode && studio.submissionUncertain)) && (
+        <ErrorBanner message={error || t.submissionUncertain} />
+      )}
 
       {!uploadMode ? (
         <>
@@ -310,12 +324,11 @@ export function VisualCreatePanel({
             <>
               {section === 'complete' && (
                 <CapsuleTabs
-                  ariaLabel={t.descriptionLabel}
+                  ariaLabel={t.intentLabel}
                   onChange={value => patch({ intent: value })}
                   options={VISUAL_CREATION_INTENTS.complete.map(value => ({
                     value,
-                    label: t.intents[value],
-                    icon: INTENT_ICONS[value]
+                    label: t.intents[value]
                   }))}
                   size="sm"
                   value={studio.intent === 'motion' ? VISUAL_CREATION_INTENTS.complete[0] : studio.intent}
@@ -339,9 +352,29 @@ export function VisualCreatePanel({
                   onClick={() => void interpret()}
                   type="button"
                 >
-                  {busy === 'interpret' ? t.describing : t.describe}
+                  {busy === 'interpret' ? t.describing : t.previewPlan}
                 </button>
               </div>
+              {section === 'complete' ? (
+                <Disclosure chevron title={t.otherUses} variant="inline">
+                  <button
+                    className={BTN_SUBTLE}
+                    onClick={() => void openCreation('visuals', { visualEditor: 'sprite', visualReturnTo: returnTo })}
+                    type="button"
+                  >
+                    {v.sections.sprite}
+                  </button>
+                  <p className="mt-1 text-xs text-muted">{t.spriteUse}</p>
+                </Disclosure>
+              ) : (
+                <button
+                  className={BTN_GHOST}
+                  onClick={() => void openCreation('visuals', { visualEditor: 'create', visualReturnTo: returnTo })}
+                  type="button"
+                >
+                  {v.composer.create}
+                </button>
+              )}
             </>
           )}
 
@@ -351,7 +384,12 @@ export function VisualCreatePanel({
                 <span className="text-xs font-medium text-muted">
                   {preview.feasible ? t.previewTitle : t.infeasible}
                 </span>
-                <button className={BTN_GHOST} onClick={() => patch({ preview: null })} type="button">
+                <button
+                  className={BTN_GHOST}
+                  disabled={busy !== null}
+                  onClick={() => patch({ preview: null, submissionUncertain: false })}
+                  type="button"
+                >
                   {t.editDescription}
                 </button>
               </div>
@@ -393,7 +431,13 @@ export function VisualCreatePanel({
                 <div className="space-y-2">
                   <p className="text-xs text-muted">{preview.reason}</p>
                   {next && (
-                    <button className={BTN_SUBTLE} onClick={() => void openCreation(next.section)} type="button">
+                    <button
+                      className={BTN_SUBTLE}
+                      onClick={() =>
+                        void openCreation(next.section, { visualEditor: editor, visualReturnTo: returnTo })
+                      }
+                      type="button"
+                    >
                       {next.label}
                     </button>
                   )}
@@ -403,19 +447,29 @@ export function VisualCreatePanel({
                 <span className={FIELD_LABEL}>{t.refineLabel}</span>
                 <input
                   className={INPUT_CLASS}
+                  disabled={busy === 'create'}
                   onChange={event => patch({ refinement: event.currentTarget.value })}
                   placeholder={t.refinePlaceholder}
                   value={studio.refinement}
                 />
               </label>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 {preview.feasible && (
-                  <button className={BTN_PRIMARY} disabled={busy !== null} onClick={() => void confirm()} type="button">
-                    {busy === 'create' ? v.composer.creating : t.confirm}
+                  <button
+                    className={canStart ? BTN_PRIMARY : BTN_SUBTLE}
+                    disabled={busy !== null || !canStart}
+                    onClick={() => void confirm()}
+                    type="button"
+                  >
+                    {busy === 'create'
+                      ? v.composer.creating
+                      : studio.submissionUncertain
+                        ? t.checkSubmission
+                        : t.confirm}
                   </button>
                 )}
                 <button
-                  className={preview.feasible ? BTN_SUBTLE : BTN_PRIMARY}
+                  className={canStart ? BTN_SUBTLE : BTN_PRIMARY}
                   disabled={busy !== null}
                   onClick={() => void interpret()}
                   type="button"
@@ -450,7 +504,12 @@ export function VisualCreatePanel({
               {dragOver ? v.composer.dropzoneActive : v.composer.dropzoneTitle}
             </p>
             <p className="text-[11px] text-muted">{v.composer.dropzoneHint}</p>
-            <button className={BTN_SUBTLE} onClick={() => fileInput.current?.click()} type="button">
+            <button
+              className={BTN_SUBTLE}
+              disabled={busy !== null}
+              onClick={() => fileInput.current?.click()}
+              type="button"
+            >
               {v.composer.browse}
             </button>
             <p className="text-[10px] text-faint">{v.composer.supportedFormats}</p>
@@ -471,11 +530,17 @@ export function VisualCreatePanel({
                 <button className={BTN_PRIMARY} disabled={busy !== null} onClick={() => void upload()} type="button">
                   {busy === 'upload' ? v.composer.uploading : v.composer.uploadSubmit}
                 </button>
-                <button className={BTN_SUBTLE} onClick={() => fileInput.current?.click()} type="button">
+                <button
+                  className={BTN_SUBTLE}
+                  disabled={busy !== null}
+                  onClick={() => fileInput.current?.click()}
+                  type="button"
+                >
                   {v.composer.replaceFile}
                 </button>
                 <button
                   className={BTN_GHOST}
+                  disabled={busy !== null}
                   onClick={() => {
                     chooseFile(null)
 

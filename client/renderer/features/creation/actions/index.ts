@@ -1,6 +1,5 @@
 export { $actionsUi, beginActionInterpretation, updateActionsComposer } from './actions-state'
 export {
-  $actions,
   actionGroups,
   createAction,
   deleteAction,

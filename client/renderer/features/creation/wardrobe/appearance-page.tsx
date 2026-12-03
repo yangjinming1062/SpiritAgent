@@ -4,9 +4,10 @@ import { useEffect, useState } from 'react'
 
 import { useNavigationDetail } from '@/app/navigation/navigation-detail'
 import { hydrateAvatarSeeds } from '@/features/character'
-import { useLocalSearch } from '@/shared/hooks/use-local-search'
+import { localSearch } from '@/shared/hooks/use-local-search'
 import { $auth } from '@/shared/store/auth'
 
+import { $appearanceUi, updateAppearanceUi } from './appearance-ui-state'
 import { OutfitDetail } from './outfit-detail'
 import { OutfitSection } from './outfit-section'
 import { $outfits, hydrateWardrobe } from './wardrobe-store'
@@ -27,7 +28,8 @@ export function AppearancePage(): React.JSX.Element {
   )
 
   const [loaded, setLoaded] = useState(false)
-  const librarySearch = useLocalSearch()
+  const { libraryQuery } = useStore($appearanceUi)
+  const librarySearch = localSearch(libraryQuery ?? '', query => updateAppearanceUi({ libraryQuery: query }))
 
   // 冷启动须等待鉴权，否则水合会跳过读取。
   useEffect(() => {

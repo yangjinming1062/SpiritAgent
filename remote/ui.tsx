@@ -204,17 +204,19 @@ export function SectionNav<Id extends string>({
 export function PageHeader({
   title,
   subtitle,
-  action
+  action,
+  plain = false
 }: {
   title: string
   subtitle?: string
   action?: ReactNode
+  plain?: boolean
 }): ReactElement {
   return (
     <header className="page-header">
       <div>
-        <p className="eyebrow">SPIRITAGENT</p>
-        <h1>{title}</h1>
+        {plain ? null : <p className="eyebrow">SPIRITAGENT</p>}
+        <h1 tabIndex={plain ? -1 : undefined}>{title}</h1>
         {subtitle ? <p className="subtitle">{subtitle}</p> : null}
       </div>
       {action}

@@ -199,8 +199,8 @@ export function DesktopRoot(): React.JSX.Element {
 
   // 窗口内每次指针按下都会激活所在页；同一页重复激活不重放导航，否则会按切页语义清空详情等瞬态状态。
   const activatePanel = useCallback(
-    (id: AppPage): void => {
-      if (appPage !== id) {
+    (id: AppPage, fromLauncher = false): void => {
+      if (appPage !== id || (fromLauncher && id === 'creation')) {
         setAppPage(id)
       }
 
@@ -405,7 +405,7 @@ export function DesktopRoot(): React.JSX.Element {
             iconSize={rail.iconSize}
             lifeUnread={diaryUnread}
             menuEnabled={desktopVisible}
-            onActivate={activatePanel}
+            onActivate={id => activatePanel(id, true)}
             onClose={close}
             onDismissPopups={() => setOverlay(current => (current === 'dock' ? null : current))}
             onOpenCompanion={openCompanionChat}

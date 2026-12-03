@@ -14,7 +14,7 @@ import { Life } from './Life'
 import { usePageState } from './page-state'
 import { Settings } from './Settings'
 import type { RemoteSession } from './types'
-import { Notice, pauseMedia } from './ui'
+import { focusAfterRender, Notice, pauseMedia } from './ui'
 
 const TABS = [
   { id: 'messages', label: '聊天', icon: IconMessageCircle },
@@ -271,6 +271,10 @@ export function Workspace({
 
   const selectTab = (next: Tab) => {
     setTab(next)
+    if (next === 'creation') {
+      setSection('home')
+      focusAfterRender('.creation-page h1[tabindex="-1"]')
+    }
     if (next === 'messages') {
       setUnread(previous => ({ ...previous, messages: false }))
     }

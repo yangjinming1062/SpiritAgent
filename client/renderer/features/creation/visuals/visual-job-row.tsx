@@ -32,11 +32,13 @@ export function VisualJobRow({
   busy,
   job,
   onCommand,
+  onOpen,
   t
 }: {
   busy: boolean
   job: VisualJob
   onCommand: (command: VisualJobCommand) => void
+  onOpen?: () => void
   t: VisualsCopy
 }): React.JSX.Element {
   const queueText = useStrings().common.videoQueue
@@ -67,6 +69,11 @@ export function VisualJobRow({
     <CreationFeedback
       actions={
         <div className="flex flex-wrap gap-2">
+          {onOpen && (
+            <button className={BTN_SUBTLE} onClick={onOpen} type="button">
+              {t.jobOpen}
+            </button>
+          )}
           {job.stage === 'review_pending' ? <MediaReviewButton jobId={job.id} /> : null}
           {visualJobCommands(job.state, job.failure_reason)
             .filter(command => job.stage !== 'review_pending' || command === 'cancel')

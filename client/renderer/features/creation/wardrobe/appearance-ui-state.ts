@@ -8,6 +8,7 @@ interface AppearanceUiState {
   text: string
   draftId: string | null
   draftTexts?: Record<string, string>
+  libraryQuery?: string
 }
 
 const FALLBACK: AppearanceUiState = { text: '', draftId: null }
@@ -20,18 +21,18 @@ export const updateAppearanceUi = (patch: Partial<AppearanceUiState>): void => s
 export function selectAppearanceDraft(id: string | null): void {
   const current = state.get()
   const draftTexts = { ...current.draftTexts, [current.draftId ?? 'new']: current.text }
-  state.set({ draftId: id, text: draftTexts[id ?? 'new'] ?? '', draftTexts })
+  state.set({ ...current, draftId: id, text: draftTexts[id ?? 'new'] ?? '', draftTexts })
 }
 
 export function exportAppearanceUiSnapshot(): AppearanceUiSnapshot {
-  const { text, draftId, draftTexts } = state.get()
+  const { text, draftId, draftTexts, libraryQuery } = state.get()
 
-  return { text, draftId, draftTexts: { ...draftTexts } }
+  return { text, draftId, draftTexts: { ...draftTexts }, libraryQuery }
 }
 
 export function importAppearanceUiSnapshot(snapshot: AppearanceUiSnapshot): void {
   if (isAppearanceUiSnapshot(snapshot)) {
-    state.set({ text: snapshot.text, draftId: snapshot.draftId, draftTexts: { ...snapshot.draftTexts } })
+    state.set({ ...snapshot, draftTexts: { ...snapshot.draftTexts } })
   }
 }
 

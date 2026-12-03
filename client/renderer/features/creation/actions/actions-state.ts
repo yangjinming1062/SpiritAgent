@@ -14,6 +14,10 @@ const interpretation = new InterpretationGuard()
 
 export const $actionsUi = ui
 
+export function updateActionsLibrary(patch: Pick<ActionsUiSnapshot, 'group' | 'query'>): void {
+  ui.set({ ...ui.get(), ...patch })
+}
+
 /** 草稿唯一写入口：任何变化都推进整理修订，在途整理的响应不落地。 */
 export function updateActionsComposer(
   next: ActionComposerSnapshot | null | ((current: ActionComposerSnapshot | null) => ActionComposerSnapshot | null)

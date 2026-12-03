@@ -69,11 +69,9 @@ export function Wardrobe({ api, refresh }: { api: RemoteApi; refresh: number }):
     <>
       {!creating && !selected ? (
         <>
-          <PageHeader subtitle="描述喜欢的颜色和风格，AI 帮你制作" title="衣柜" />
+          <PageHeader plain title="造型" />
           <div className="library-toolbar">
-            <h3>伙伴的衣柜</h3>
             <button
-              aria-label="制作新外观"
               className="primary"
               data-create-asset="outfit"
               onClick={() => {
@@ -83,7 +81,7 @@ export function Wardrobe({ api, refresh }: { api: RemoteApi; refresh: number }):
               type="button"
             >
               <IconPlus aria-hidden size={17} />
-              设计新衣服
+              新建造型
             </button>
             <RefreshButton busy={busy} label="刷新衣柜" onClick={() => run(load)} />
           </div>

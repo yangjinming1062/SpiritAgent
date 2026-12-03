@@ -1,4 +1,4 @@
-import { IconPlayerPlay } from '@tabler/icons-react'
+import { IconArrowLeft, IconPlayerPlay } from '@tabler/icons-react'
 import type { ReactElement } from 'react'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
@@ -29,6 +29,7 @@ import { requireCurrentRead, useAlive, useTask, useVisiblePolling } from './task
 import {
   Empty,
   focusAfterRender,
+  GridSkeleton,
   LibraryCard,
   Media,
   Notice,
@@ -38,7 +39,7 @@ import {
   videoQueueText
 } from './ui'
 import { VisualAnalysis } from './VisualAnalysis'
-import { VisualCreate } from './VisualCreate'
+import type { VisualEditor } from './VisualCreate'
 
 const JOB_STATE_TEXT: Record<ReturnType<typeof visualJobStatusKey>, string> = {
   review_incomplete: '检查待重试',
@@ -63,7 +64,7 @@ const JOB_COMMAND_TEXT: Record<VisualJobCommand, string> = {
   retry: '重试'
 }
 
-const SECTION_LABELS: Record<VisualLibrarySection, string> = { complete: '完整影像', sprite: '精灵视频' }
+const SECTION_LABELS: Record<VisualLibrarySection, string> = { complete: '照片与视频', sprite: '精灵视频' }
 
 interface VisualFilters {
   query: string
@@ -98,7 +99,7 @@ function visualJobLabel(job: VisualJob, visualTitle?: string): string {
     return visualTitle
   }
   const mediaKind = job.target_kind === 'video' ? '视频' : '图片'
-  return job.action_name ? `${job.action_name} · ${mediaKind}` : `影像${mediaKind}`
+  return job.action_name ? `${job.action_name} · ${mediaKind}` : `${mediaKind}制作`
 }
 
 function VisualJobRow({
@@ -114,7 +115,7 @@ function VisualJobRow({
 }): ReactElement {
   const { run, busy, error } = useTask()
   const retryLabels = { recheck: '重新检查', continue_video: '继续制作视频', regenerate_video: '重新制作视频' }
-  const status = JOB_STATE_TEXT[visualJobStatusKey(job)]
+  const status = job.stage === 'review_pending' ? '等待确认' : JOB_STATE_TEXT[visualJobStatusKey(job)]
   const commandLabels = {
     ...JOB_COMMAND_TEXT,
     resume: job.failure_reason === 'result_download_failed' ? '继续接收原成品' : JOB_COMMAND_TEXT.resume,
@@ -128,9 +129,7 @@ function VisualJobRow({
         <span aria-live="polite" className="pill">
           {job.video_queue ? videoQueueText(job.video_queue) : status}
         </span>
-        <span className="muted">
-          {job.stage} · {timestamp(job.updated_at)}
-        </span>
+        <span className="muted">{timestamp(job.updated_at)}</span>
         {job.error ? <small>{job.error}</small> : null}
         {job.result_visual_id && job.result_version_id ? (
           <VisualVersionPreview
@@ -244,7 +243,7 @@ function VisualDetailPanel({
         ← 返回
       </button>
       <div className="card-title">
-        <h1>{visual.title || '未命名影像'}</h1>
+        <h1 tabIndex={-1}>{visual.title || '未命名影像'}</h1>
       </div>
       <Media
         fallbackImageUrl={upgraded ? visual.input_image_url : null}
@@ -474,21 +473,70 @@ function VisualDetailPanel({
   )
 }
 
-export function Visuals({
+export function VisualJobProgress({
   api,
-  refresh,
-  onOpenSection
+  initialJob,
+  onBack,
+  refresh
 }: {
   api: RemoteApi
+  initialJob: VisualJob
+  onBack: () => void
   refresh: number
-  onOpenSection: (section: 'action' | 'outfit' | 'scene') => void
+}): ReactElement {
+  const alive = useAlive()
+  const { run, runLatest, busy, error } = useTask()
+  const [job, setJob] = useState(initialJob)
+  usePageScroll(`visuals.job.${initialJob.id}`, true)
+  const load = useCallback(async () => {
+    const current = await api.invoke('companion_visuals.get_visual_job', { path: { job_id: initialJob.id } })
+    if (alive()) {
+      setJob(current)
+    }
+  }, [alive, api, initialJob.id])
+
+  useEffect(() => {
+    void runLatest(load)
+  }, [load, refresh, runLatest])
+  useVisiblePolling(isAdvancingVisualState(job.state), load, runLatest)
+
+  return (
+    <>
+      <button className="creation-back" onClick={onBack} type="button">
+        <IconArrowLeft aria-hidden="true" size={16} />
+        返回作品库
+      </button>
+      <PageHeader plain title="制作进度" />
+      {error ? <Notice>{error}</Notice> : null}
+      <ul className="visual-list">
+        <VisualJobRow api={api} job={job} onChanged={() => runLatest(load)} />
+      </ul>
+      <RefreshButton busy={busy} label="刷新制作进度" onClick={() => run(load)} />
+    </>
+  )
+}
+
+export function Visuals({
+  api,
+  initialVisual,
+  onBack,
+  onDetailClosed,
+  onOpenEditor,
+  refresh
+}: {
+  api: RemoteApi
+  initialVisual?: VisualDetail
+  onBack: () => void
+  onDetailClosed: () => void
+  onOpenEditor: (mode: VisualEditor) => void
+  refresh: number
 }): ReactElement {
   const alive = useAlive()
   const { run, runLatest, busy, error } = useTask()
   const [jobPage, setJobPage] = useState<{ section: VisualLibrarySection; jobs: VisualJob[] } | null>(null)
   const [currentVisualId, setCurrentVisualId] = useState<string | null>(null)
   // 详情随组件生命周期，切 tab 即回列表；筛选与会话级草稿保留在 usePageState。
-  const [selected, setSelected] = useState<VisualDetail | null>(null)
+  const [selected, setSelected] = useState<VisualDetail | null>(initialVisual ?? null)
   const [section, setSection] = usePageState<VisualLibrarySection>('visuals.section', 'complete')
   const [filters, setFilters] = usePageState<Record<VisualLibrarySection, VisualFilters>>('visuals.filters', {
     complete: EMPTY_FILTERS,
@@ -496,7 +544,9 @@ export function Visuals({
   })
   const { query, mediaKind, source } = filters[section]
   const filterKey = JSON.stringify([query, mediaKind, source])
-  const { rows, hasMore, loaded, read, save } = useLibraryPages<VisualItem>(filterKey, 30, section)
+  const extraFilters = Number(Boolean(source)) + Number(section === 'complete' && mediaKind !== 'all')
+  const createMode = section === 'sprite' ? 'sprite' : 'create'
+  const { rows, hasMore, loaded, read, save } = useLibraryPages<VisualItem>('visuals', filterKey, 30, section)
   const jobs = jobPage?.section === section ? jobPage.jobs : []
   const revision = useRef(0)
   const activeRead = useRef<{
@@ -614,60 +664,72 @@ export function Visuals({
     <>
       {!selected ? (
         <>
-          <PageHeader subtitle="创建、上传与收藏你和伙伴的影像" title="影像" />
-          <nav aria-label="影像分区" className="section-tabs">
-            {VISUAL_LIBRARY_SECTIONS.map(item => (
-              <button
-                aria-current={section === item ? 'page' : undefined}
-                className={section === item ? 'selected' : ''}
-                key={item}
-                onClick={() => {
-                  if (item !== section) {
-                    invalidateRead()
-                    setSection(item)
-                  }
-                }}
-                type="button"
-              >
-                {SECTION_LABELS[item]}
-              </button>
-            ))}
-          </nav>
-          <VisualCreate
-            api={api}
-            key={section}
-            onDone={async created => {
-              const current = activeRead.current
-              if (created && current?.api === api && current.section === section && !current.selectedId) {
-                selectDetail(created)
-              }
-              await refreshCurrent()
-            }}
-            onOpenSection={onOpenSection}
-            section={section}
-          />
+          <button className="creation-back" onClick={onBack} type="button">
+            <IconArrowLeft aria-hidden="true" size={16} />
+            返回创作
+          </button>
+          <PageHeader plain title="作品库" />
+          <div className="button-row visual-library-actions">
+            <button
+              className="primary"
+              data-visual-editor="create"
+              onClick={() => onOpenEditor(createMode)}
+              type="button"
+            >
+              {section === 'sprite' ? '制作精灵视频' : '制作影像'}
+            </button>
+            <button data-visual-editor="upload" onClick={() => onOpenEditor('upload')} type="button">
+              上传照片或视频
+            </button>
+          </div>
           <div className="library-toolbar">
             <input
-              aria-label="按名称筛选影像"
+              aria-label="搜索作品"
               onChange={event => patchFilters({ query: event.target.value })}
-              placeholder="按名称筛选"
+              placeholder="搜索作品"
               type="search"
               value={query}
             />
-            <RefreshButton busy={busy} label="刷新影像" onClick={() => run(load)} />
           </div>
           <details className="filter-details">
-            <summary>更多筛选</summary>
-            <div className="date-filter">
+            <summary>
+              筛选{section === 'sprite' ? ` · ${SECTION_LABELS.sprite}` : ''}
+              {extraFilters > 0 ? `（${extraFilters}）` : ''}
+            </summary>
+            <div className="visual-filter-fields">
+              <label>
+                作品分类
+                <select
+                  onChange={event => {
+                    const next = VISUAL_LIBRARY_SECTIONS.find(item => item === event.currentTarget.value)
+                    if (next && next !== section) {
+                      invalidateRead()
+                      setSection(next)
+                    }
+                  }}
+                  value={section}
+                >
+                  {VISUAL_LIBRARY_SECTIONS.map(item => (
+                    <option key={item} value={item}>
+                      {SECTION_LABELS[item]}
+                    </option>
+                  ))}
+                </select>
+              </label>
               {section === 'complete' && (
                 <label>
                   媒体类型
                   <select
-                    onChange={event => patchFilters({ mediaKind: event.target.value as VisualFilters['mediaKind'] })}
+                    onChange={event => {
+                      const value = event.currentTarget.value
+                      if (value === 'all' || value === 'image' || value === 'video') {
+                        patchFilters({ mediaKind: value })
+                      }
+                    }}
                     value={mediaKind}
                   >
                     <option value="all">全部</option>
-                    <option value="image">图片</option>
+                    <option value="image">照片</option>
                     <option value="video">视频</option>
                   </select>
                 </label>
@@ -676,7 +738,7 @@ export function Visuals({
                 来源素材
                 <input
                   onChange={event => patchFilters({ source: event.target.value })}
-                  placeholder={section === 'sprite' ? '衣柜或动作名称' : '衣柜、环境或动作名称'}
+                  placeholder={section === 'sprite' ? '造型或动作名称' : '造型、环境或动作名称'}
                   type="search"
                   value={source}
                 />
@@ -685,7 +747,7 @@ export function Visuals({
           </details>
           {jobs.length ? (
             <details className="optional-details">
-              <summary>制作队列 · {jobs.length} 项</summary>
+              <summary>制作进度 · {jobs.length} 项</summary>
               <ul className="visual-list">
                 {jobs.map(job => (
                   <VisualJobRow
@@ -699,7 +761,14 @@ export function Visuals({
               </ul>
             </details>
           ) : null}
-          {error ? <Notice>{error}</Notice> : null}
+          {error ? (
+            <Notice error={error}>
+              <button disabled={busy} onClick={() => run(load)} type="button">
+                重试
+              </button>
+            </Notice>
+          ) : null}
+          {!loaded && !error ? <GridSkeleton /> : null}
           <div className="asset-grid">
             {rows.map(row => (
               <LibraryCard
@@ -725,6 +794,7 @@ export function Visuals({
                     })
                     if (alive() && revision.current === version) {
                       selectDetail(detail)
+                      focusAfterRender('.creation-page h1[tabindex="-1"]')
                     }
                   })
                 }}
@@ -734,11 +804,15 @@ export function Visuals({
           </div>
           {loaded && rows.length === 0 && !busy ? (
             query || source || mediaKind !== 'all' ? (
-              <Empty title="没有找到匹配的影像" />
+              <Empty title="没有找到匹配的作品">
+                <button onClick={() => patchFilters(EMPTY_FILTERS)} type="button">
+                  清除筛选
+                </button>
+              </Empty>
             ) : section === 'sprite' ? (
               <Empty title="还没有精灵视频">使用已有造型和动作制作，或上传透明视频供浮动精灵使用。</Empty>
             ) : (
-              <Empty title="还没有完整影像">选择已有素材创建影像，或上传喜欢的图片与视频。</Empty>
+              <Empty title="还没有照片或视频">描述想做的画面，或上传已有的照片和视频。</Empty>
             )
           ) : null}
           {hasMore ? (
@@ -756,7 +830,12 @@ export function Visuals({
           onClose={() => {
             if (activeRead.current?.load === load) {
               selectDetail(null)
-              focusAfterRender(`[data-card-key="visual-${selected.id}"]`)
+              onDetailClosed()
+              focusAfterRender(
+                rows.some(row => row.id === selected.id)
+                  ? `[data-card-key="visual-${selected.id}"]`
+                  : '.creation-page h1[tabindex="-1"]'
+              )
             }
           }}
           onRefresh={refreshCurrent}

@@ -56,7 +56,7 @@ export const living = {
       previewPlaceholderDesigning: '描述想要的着装，生成后在这里预览',
       previewHint: '服装、发型、配饰都可以换；五官与体型保持不变',
       generating: '生成中…',
-      startAction: '设计新着装',
+      startAction: '新建造型',
       designIntro: '描述想要的着装，例如「水手服换成米白色针织毛衣和棕色长裙，发型改为低马尾」；也可以附一张参考图。',
       confirmAction: '确认入柜',
       processing: '处理中…',

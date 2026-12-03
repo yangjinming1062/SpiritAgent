@@ -1,4 +1,4 @@
-import { atom } from 'nanostores'
+import { atom, computed } from 'nanostores'
 
 import { captureAuthScope } from '@/shared/lib/authed-api'
 import { registerStorageClearHandler } from '@/shared/lib/storage'
@@ -8,6 +8,8 @@ import { InterpretationGuard } from '../../../../../shared/interpretation-guard'
 import { VISUAL_CREATION_INTENTS, type VisualLibrarySection } from '../../../../../shared/visuals'
 
 type SectionSnapshot = VisualsUiSnapshot['sections'][VisualLibrarySection]
+type ScrollPositions = Record<VisualLibrarySection, number>
+const initialScroll: ScrollPositions = { complete: 0, sprite: 0 }
 
 function initialSection(section: VisualLibrarySection): SectionSnapshot {
   return {
@@ -17,7 +19,6 @@ function initialSection(section: VisualLibrarySection): SectionSnapshot {
     page: 0,
     cursors: [null],
     studio: {
-      mode: 'idle',
       intent: VISUAL_CREATION_INTENTS[section][0],
       description: '',
       preview: null,
@@ -33,11 +34,13 @@ const FALLBACK: VisualsUiSnapshot = {
 
 // 影像筛选与制作草稿是会话级状态：跨切页保留、换号清空，不落盘；详情随组件生命周期。
 const ui = atom<VisualsUiSnapshot>(FALLBACK)
+const scrollPositions = atom<ScrollPositions>(initialScroll)
 
-const interpretation = new InterpretationGuard()
+const interpretations = { complete: new InterpretationGuard(), sprite: new InterpretationGuard() }
 const studioDraftRevisions: Record<VisualLibrarySection, number> = { complete: 0, sprite: 0 }
 
 export const $visualsUi = ui
+export const $visualsUiRevision = computed([ui, scrollPositions], (snapshot, positions) => ({ snapshot, positions }))
 
 export function updateVisualsUi(patch: Pick<VisualsUiSnapshot, 'analysisNotes' | 'analysisSelections'>): void {
   ui.set({ ...ui.get(), ...patch })
@@ -47,19 +50,41 @@ export function selectVisualsSection(section: VisualLibrarySection): void {
   const state = ui.get()
 
   if (section !== state.section) {
-    interpretation.revise()
     ui.set({ ...state, section })
   }
 }
 
 /** 同一分区内的筛选与分页不影响在途整理。 */
-export function updateVisualsFilters(patch: Partial<Omit<SectionSnapshot, 'studio'>>): void {
+export function updateVisualsFilters(patch: Partial<Omit<SectionSnapshot, 'studio' | 'scrollTop'>>): void {
   const next = patch.page === 0 ? { ...patch, cursors: [null] } : patch
   const state = ui.get()
+  const previous = state.sections[state.section]
+
+  if (
+    (patch.page !== undefined && patch.page !== previous.page) ||
+    (patch.query !== undefined && patch.query !== previous.query) ||
+    (patch.source !== undefined && patch.source !== previous.source) ||
+    (patch.mediaKind !== undefined && patch.mediaKind !== previous.mediaKind)
+  ) {
+    rememberVisualsScroll(state.section, 0)
+  }
+
   ui.set({
     ...state,
-    sections: { ...state.sections, [state.section]: { ...state.sections[state.section], ...next } }
+    sections: { ...state.sections, [state.section]: { ...previous, ...next } }
   })
+}
+
+export function readVisualsScroll(section: VisualLibrarySection): number {
+  return scrollPositions.get()[section]
+}
+
+export function rememberVisualsScroll(section: VisualLibrarySection, scrollTop: number): void {
+  const positions = scrollPositions.get()
+
+  if (positions[section] !== scrollTop) {
+    scrollPositions.set({ ...positions, [section]: scrollTop })
+  }
 }
 
 /** 制作草稿唯一写入口：任何变化都推进整理修订，在途整理的响应不落地。 */
@@ -67,13 +92,8 @@ export function updateStudio(section: VisualLibrarySection, next: Partial<Studio
   const state = ui.get()
   const current = state.sections[section]
 
-  if (section === state.section) {
-    interpretation.revise()
-  }
-
-  if (Object.keys(next).some(key => key !== 'mode')) {
-    studioDraftRevisions[section] += 1
-  }
+  interpretations[section].revise()
+  studioDraftRevisions[section] += 1
 
   ui.set({
     ...state,
@@ -89,7 +109,7 @@ export function captureStudioDraft(
   const scope = captureAuthScope()
   const state = ui.get()
 
-  if (!scope || state.section !== section || state.sections[section].studio !== studio) {
+  if (!scope || state.sections[section].studio !== studio) {
     return null
   }
 
@@ -99,24 +119,40 @@ export function captureStudioDraft(
 }
 
 /** 发起一次影像描述整理，返回响应回来时的落地校验。 */
-export function beginStudioInterpretation(): () => boolean {
-  return interpretation.begin()
+export function beginStudioInterpretation(section: VisualLibrarySection): () => boolean {
+  return interpretations[section].begin()
 }
 
 export function exportVisualsUiSnapshot(): VisualsUiSnapshot {
-  return structuredClone(ui.get())
+  const state = ui.get()
+  const positions = scrollPositions.get()
+
+  return structuredClone({
+    ...state,
+    sections: {
+      complete: { ...state.sections.complete, scrollTop: positions.complete },
+      sprite: { ...state.sections.sprite, scrollTop: positions.sprite }
+    }
+  })
 }
 
 export function importVisualsUiSnapshot(snapshot: VisualsUiSnapshot): void {
   if (isVisualsUiSnapshot(snapshot)) {
-    interpretation.revise()
+    interpretations.complete.revise()
+    interpretations.sprite.revise()
     studioDraftRevisions.complete += 1
     studioDraftRevisions.sprite += 1
+    scrollPositions.set({
+      complete: snapshot.sections.complete.scrollTop ?? 0,
+      sprite: snapshot.sections.sprite.scrollTop ?? 0
+    })
     ui.set(structuredClone(snapshot))
   }
 }
 
 registerStorageClearHandler(() => {
-  interpretation.revise()
+  interpretations.complete.revise()
+  interpretations.sprite.revise()
+  scrollPositions.set(initialScroll)
   ui.set(FALLBACK)
 })

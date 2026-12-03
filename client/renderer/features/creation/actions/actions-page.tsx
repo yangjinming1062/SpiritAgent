@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from 'react'
 import { $appNavigationRevision, $appNavigationTarget } from '@/app/navigation/app-navigation'
 import { RENDERER_TIMINGS } from '@/shared/constants'
 import { usePanelAction } from '@/shared/hooks/use-panel-action'
+import { useRememberedScroll } from '@/shared/hooks/use-remembered-scroll'
 import { captureAuthScope } from '@/shared/lib/authed-api'
 import { failureText } from '@/shared/lib/ipc-error'
 import { requestResource } from '@/shared/lib/resource-request'
@@ -29,8 +30,7 @@ import {
   OverflowMenuAction,
   Pager,
   SettingCard,
-  SettingsContent,
-  SettingsSectionIntro
+  SettingsContent
 } from '@/ui'
 import { LibraryToolbar } from '@/ui/asset-library-header'
 import type { ActionComposerSnapshot } from '@ipc/contracts'
@@ -40,7 +40,7 @@ import { composeDescribedInput } from '../../../../../shared/described-input'
 import { $visualsPresentation, visualsApi } from '../visuals'
 import { $presentedOutfit, hydrateWardrobe } from '../wardrobe'
 
-import { $actionsUi, beginActionInterpretation, updateActionsComposer } from './actions-state'
+import { $actionsUi, beginActionInterpretation, updateActionsComposer, updateActionsLibrary } from './actions-state'
 import {
   actionGroups,
   createAction,
@@ -124,7 +124,9 @@ function ActionsPageContent(): React.JSX.Element {
   const navigationTarget = useStore($appNavigationTarget)
   const navigationRevision = useStore($appNavigationRevision)
   const focusActionId = navigationTarget.focus.page === 'creation' ? navigationTarget.focus.actionId : undefined
-  const [group, setGroup] = useState<ActionLibraryGroup>(focusActionId ? 'not_in_library' : 'in_library')
+  const { composer, group = 'in_library', query = '' } = useStore($actionsUi)
+  const setGroup = (next: ActionLibraryGroup): void => updateActionsLibrary({ group: next })
+  const setQuery = (next: string): void => updateActionsLibrary({ query: next })
   const [focusTarget, setFocusTarget] = useState<ActionDefinition | null>(null)
   const [focusError, setFocusError] = useState<string | null>(null)
   const focusConsumedRef = useRef(-1)
@@ -135,8 +137,7 @@ function ActionsPageContent(): React.JSX.Element {
   const loaded = useStore(actionGroups[group].loaded)
   const error = useStore(actionGroups[group].error)
   const nextCursor = useStore(actionGroups[group].nextCursor)
-  const [query, setQuery] = useState('')
-  const composer = useStore($actionsUi).composer
+  const scrollRef = useRememberedScroll(`creation.actions.${group}`, loaded && !focusActionId)
   const [interpreting, setInterpreting] = useState(false)
   const [composerError, setComposerError] = useState('')
 
@@ -159,13 +160,13 @@ function ActionsPageContent(): React.JSX.Element {
       return
     }
 
-    setQuery('')
+    updateActionsLibrary({ query: '' })
     const scope = captureAuthScope()
     void requestResource('companion_actions.get_action', { path: { action_id: actionId } })
       .then(action => {
         if (scope?.() && focusConsumedRef.current === navigationRevision) {
           setFocusTarget(action)
-          setGroup(action.status === 'approved' ? 'in_library' : 'not_in_library')
+          updateActionsLibrary({ group: action.status === 'approved' ? 'in_library' : 'not_in_library' })
         }
       })
       .catch(error => {
@@ -402,8 +403,7 @@ function ActionsPageContent(): React.JSX.Element {
   }
 
   return (
-    <SettingsContent>
-      <SettingsSectionIntro hint={t.intro} title={t.title} />
+    <SettingsContent scrollRef={scrollRef}>
       {focusError && <ErrorBanner message={focusError} />}
       <div className="mb-3">
         <CapsuleTabs

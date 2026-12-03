@@ -2,11 +2,12 @@ import { useStore } from '@nanostores/react'
 import type React from 'react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 
-import { useDetailFlow } from '@/app/navigation/use-detail-flow'
+import { useNavigationDetail } from '@/app/navigation/navigation-detail'
 import type { PickedImage } from '@/features/character'
 import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
 import { useCreationSubmit } from '@/shared/hooks/use-creation-submit'
 import { usePanelAction } from '@/shared/hooks/use-panel-action'
+import { useRememberedScroll } from '@/shared/hooks/use-remembered-scroll'
 import {
   loadCreationDraftImage,
   saveCreationDraftImage,
@@ -82,20 +83,17 @@ export function ScenePage(): React.JSX.Element {
   const tToasts = dict.living.toasts
 
   // 视图随组件生命周期；导航指向环境分区时才消费 sceneId 直达，离开的导航不回退视图。
-  const {
-    detail: view,
-    setDetail: setView,
-    scrollRef
-  } = useDetailFlow<ScenePageView>({
-    select: target =>
+  const [view, setView] = useNavigationDetail<ScenePageView>(
+    target =>
       target.location.page === 'creation' && target.location.section === 'environment'
         ? target.focus.page === 'creation' && target.focus.sceneId
           ? { kind: 'detail', sceneId: target.focus.sceneId }
           : { kind: 'library' }
         : undefined,
-    fallback: { kind: 'library' },
-    isDetailOpen: value => value.kind !== 'library'
-  })
+    { kind: 'library' }
+  )
+
+  const scrollRef = useRememberedScroll('creation.environment', library.length > 0)
 
   const [queryDraft, setQueryDraft] = useState(query)
   const [reference, setReference] = useState<PickedImage | null>(null)

@@ -3,12 +3,13 @@ import { IconPlayerPlay } from '@tabler/icons-react'
 import type React from 'react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
-import { getAppNavigation, openCreation } from '@/app/navigation/app-navigation'
+import { $appNavigationTarget, getAppNavigation, openCreation } from '@/app/navigation/app-navigation'
 import { useDetailFlow } from '@/app/navigation/use-detail-flow'
 import { useResolvedMediaSrc } from '@/features/media'
 import { usePanelAction } from '@/shared/hooks/use-panel-action'
-import { ImagePlus, Sparkles } from '@/shared/lib/icons'
+import { ArrowLeft, ChevronDown, ImagePlus, Plus, SlidersHorizontal } from '@/shared/lib/icons'
 import { log } from '@/shared/lib/log'
+import { currentClearEpoch } from '@/shared/lib/storage'
 import { cn } from '@/shared/lib/utils'
 import { $auth } from '@/shared/store/auth'
 import { useStrings } from '@/shared/strings'
@@ -20,18 +21,18 @@ import {
   CapsuleTabs,
   confirmAction,
   EmptyState,
-  LibraryStatusBanner,
-  LibraryToolbar,
+  ErrorBanner,
+  FIELD_LABEL,
+  INPUT_CLASS,
   LoadingBlock,
   Pager,
+  SearchField,
   SettingsContent
 } from '@/ui'
+import type { PageFocus } from '@ipc/contracts'
 import type { VisualItem, VisualJob, VisualJobCommand } from '@protocol'
 
 import { isPendingVisualState, showVisualJobActivity, VISUAL_LIBRARY_SECTIONS } from '../../../../../shared/visuals'
-import { $actions, refreshActions } from '../actions'
-import { $sceneLibrary, loadSceneLibrary } from '../environment'
-import { $outfits, hydrateWardrobe } from '../wardrobe'
 
 import { visualsApi } from './api'
 import {
@@ -49,6 +50,7 @@ import {
   $visualsDetail,
   $visualsDetailError,
   $visualsError,
+  $visualsJobs,
   $visualsLibraryPage,
   $visualsLoading,
   $visualsPresentation
@@ -59,10 +61,17 @@ import { VisualJobDetail, VisualJobRow } from './visual-job-row'
 import type { VisualsCopy } from './visual-labels'
 import { formatDuration, visualDisplayTitle, visualJobLabel } from './visual-labels'
 import { PlayBadge } from './visual-play-badge'
-import { $visualsUi, selectVisualsSection, updateStudio, updateVisualsFilters } from './visuals-state'
+import {
+  $visualsUi,
+  readVisualsScroll,
+  rememberVisualsScroll,
+  selectVisualsSection,
+  updateVisualsFilters
+} from './visuals-state'
 
 const PAGE_SIZE = 12
 type DetailTarget = { kind: 'visual' | 'job'; id: string } | null
+type CreationFocus = Extract<PageFocus, { page: 'creation' }>
 
 /**
  * 影像页：库视图是页面主体（命令栏 → 状态条 → 网格 → 分页），制作与上传是专注视图，
@@ -72,12 +81,13 @@ export function VisualsPage(): React.JSX.Element {
   const dict = useStrings()
   const t = dict.visuals
   const auth = useStore($auth)
+  const { focus } = useStore($appNavigationTarget)
   const { section, sections } = useStore($visualsUi)
   const ui = sections[section]
   const loadedPage = useStore($visualsLibraryPage)
   const page = loadedPage?.section === section ? loadedPage : null
   const items = page?.visuals ?? []
-  const jobs = page?.jobs ?? []
+  const recentJobs = useStore($visualsJobs)
   const total = page?.total ?? null
   const nextCursor = page?.next_cursor ?? null
   const loading = useStore($visualsLoading)
@@ -85,12 +95,11 @@ export function VisualsPage(): React.JSX.Element {
   const detailState = useStore($visualsDetail)
   const detailError = useStore($visualsDetailError)
   const projection = useStore($visualsPresentation)
-  const outfits = useStore($outfits)
-  const scenes = useStore($sceneLibrary)
-  const actions = useStore($actions)
   const [draftQuery, setDraftQuery] = useState(ui.query)
   const [draftSource, setDraftSource] = useState(ui.source)
   const [queueOpen, setQueueOpen] = useState(false)
+  const [filtersOpen, setFiltersOpen] = useState(false)
+  const focusReturn = useRef<string | null>(null)
   const { run, busy } = usePanelAction()
 
   // 详情随组件生命周期；提醒定位到工作项，成品链接定位到预览。
@@ -117,11 +126,13 @@ export function VisualsPage(): React.JSX.Element {
 
   const authenticated = auth.kind === 'authenticated'
   const selectedId = target?.kind === 'visual' ? target.id : null
-  const detailVisible = target !== null
-  const composerOpen = ui.studio.mode !== 'idle'
+  const editor = focus.page === 'creation' && !focus.visualId && !focus.visualJobId ? focus.visualEditor : undefined
+  const returnTo = focus.page === 'creation' ? (focus.visualReturnTo ?? 'visuals') : 'visuals'
+  const libraryVisible = !editor && target === null
+  const listReady = page !== null
 
   useEffect(() => {
-    if (!authenticated) {
+    if (!authenticated || !libraryVisible) {
       return
     }
 
@@ -134,77 +145,104 @@ export function VisualsPage(): React.JSX.Element {
       include_total: true,
       limit: PAGE_SIZE
     })
-  }, [authenticated, section, ui.query, ui.mediaKind, ui.source, ui.page, ui.cursors])
+  }, [authenticated, libraryVisible, section, ui.query, ui.mediaKind, ui.source, ui.page, ui.cursors])
 
   useLayoutEffect(() => {
     setDraftQuery(ui.query)
     setDraftSource(ui.source)
   }, [section, ui.query, ui.source])
 
-  // 素材统计只为就绪提示服务：仅挂载时拉一次，且不覆盖环境页的搜索与页码。
   useEffect(() => {
-    if (!authenticated) {
+    if (!authenticated || editor) {
       return
     }
 
     void refreshVisualPresentation()
-    void refreshActions('')
-    void hydrateWardrobe()
-
-    if ($sceneLibrary.get().length === 0) {
-      void loadSceneLibrary()
-    }
-  }, [authenticated])
+    void refreshVisualJobs()
+  }, [authenticated, editor])
 
   useEffect(() => {
-    if (detailVisible && selectedId !== null) {
+    if (selectedId !== null) {
       void loadVisualDetail(selectedId).catch(error_ => log.warn('visuals', 'Detail load failed', error_))
     }
-  }, [detailVisible, selectedId])
-
-  // 库视图与制作视图共用同一个滚动容器：进制作前记住列表位置，退出制作回库时恢复。
-  const libraryScroll = useRef(0)
-  const previousComposerOpen = useRef(false)
+  }, [selectedId])
 
   useLayoutEffect(() => {
-    if (composerOpen === previousComposerOpen.current) {
-      return
-    }
-
-    previousComposerOpen.current = composerOpen
-
-    if (composerOpen) {
-      libraryScroll.current = scrollRef.current?.scrollTop ?? 0
+    if (!libraryVisible) {
       scrollRef.current?.scrollTo({ top: 0 })
 
       return
     }
 
-    // 制作完成会直接进详情，此时滚动位置归详情视图管，不回退列表位置。
-    if (!detailVisible) {
-      scrollRef.current?.scrollTo({ top: libraryScroll.current })
+    const scroller = scrollRef.current
+
+    if (!scroller || !listReady) {
+      return
     }
-  }, [composerOpen, detailVisible, scrollRef])
+
+    const epoch = currentClearEpoch()
+    scroller.scrollTo({ top: readVisualsScroll(section) })
+
+    const saveScroll = (): void => {
+      if (currentClearEpoch() === epoch) {
+        rememberVisualsScroll(section, scroller.scrollTop)
+      }
+    }
+
+    scroller.addEventListener('scroll', saveScroll, { passive: true })
+
+    return () => scroller.removeEventListener('scroll', saveScroll)
+  }, [libraryVisible, listReady, scrollRef, section, ui.mediaKind, ui.page, ui.query, ui.source])
+
+  useLayoutEffect(() => {
+    const scroller = scrollRef.current
+
+    if (!scroller || editor) {
+      return
+    }
+
+    if (libraryVisible) {
+      const destination = focusReturn.current
+
+      const trigger =
+        destination && scroller.querySelector<HTMLElement>(`[data-visual-return="${CSS.escape(destination)}"]`)
+
+      const destinationControl = trigger || scroller.querySelector('h1')
+      destinationControl?.focus({ preventScroll: true })
+      focusReturn.current = null
+
+      return
+    }
+
+    scroller.querySelector('button')?.focus({ preventScroll: true })
+  }, [editor, libraryVisible, scrollRef, target])
 
   const detail = detailState?.id === selectedId ? detailState.detail : null
   const currentVisualId = projection?.current_visual?.id ?? null
   const defaultVisualId = projection?.default_wallpaper?.visual.id ?? null
-  const activeJobs = jobs.filter(showVisualJobActivity)
+  const jobs = new Map(recentJobs.map(job => [job.id, job]))
 
-  const attentionJobs = activeJobs.filter(job => job.state === 'failed' || job.state === 'unknown')
-  const workingJobs = activeJobs.filter(job => job.stage !== 'review_pending' && !attentionJobs.includes(job))
+  for (const job of page?.jobs ?? []) {
+    const recent = jobs.get(job.id)
+
+    if (!recent || Date.parse(job.updated_at) > Date.parse(recent.updated_at)) {
+      jobs.set(job.id, job)
+    }
+  }
+
+  const activeJobs = [...jobs.values()].filter(showVisualJobActivity)
 
   const submitFilters = (): void => {
-    updateVisualsFilters({ query: draftQuery.trim(), source: draftSource.trim(), page: 0 })
+    updateVisualsFilters({ query: draftQuery.trim(), page: 0 })
   }
 
   const closeDetail = (): void => {
     clearVisualDetail()
     closeFlow()
 
-    const focus = getAppNavigation().focus
+    const currentFocus = getAppNavigation().focus
 
-    if (focus.page === 'creation' && (focus.visualJobId || focus.visualId)) {
+    if (currentFocus.page === 'creation' && (currentFocus.visualJobId || currentFocus.visualId)) {
       void openCreation('visuals')
     }
   }
@@ -294,7 +332,7 @@ export function VisualsPage(): React.JSX.Element {
           await visualsApi.delete(detail.id)
           clearVisualDetail()
           // 列表随后由筛选与页码变化重新拉取，不在这里再发一次不同筛选的读取。
-          closeFlow()
+          closeDetail()
           updateVisualsFilters({ page: 0 })
         },
         { failure: t.deleteFailed }
@@ -315,12 +353,8 @@ export function VisualsPage(): React.JSX.Element {
     })
   }
 
-  const readiness =
-    section === 'complete'
-      ? t.materialReady(outfits.filter(item => item.status === 'ready').length, scenes.length, actions.length)
-      : null
-
-  const hasFilters = Boolean(ui.query || ui.source || (section === 'complete' && ui.mediaKind !== 'all'))
+  const filterCount = Number(Boolean(ui.source)) + Number(section === 'complete' && ui.mediaKind !== 'all')
+  const hasFilters = Boolean(ui.query || filterCount)
   const createLabel = section === 'sprite' ? t.composer.createSprite : t.composer.create
 
   const clearFilters = (): void => {
@@ -329,8 +363,8 @@ export function VisualsPage(): React.JSX.Element {
     updateVisualsFilters({ query: '', source: '', mediaKind: 'all', page: 0 })
   }
 
-  const openComposer = (mode: 'create' | 'upload'): void => {
-    updateStudio(section, { mode: mode === 'upload' ? 'upload' : 'describe' })
+  const openComposer = (visualEditor: NonNullable<CreationFocus['visualEditor']>): void => {
+    void openCreation('visuals', { visualEditor, visualReturnTo: 'visuals' })
   }
 
   if (target?.kind === 'job') {
@@ -368,19 +402,29 @@ export function VisualsPage(): React.JSX.Element {
     )
   }
 
-  if (composerOpen) {
+  if (editor) {
     return (
       <SettingsContent scrollRef={scrollRef}>
         <VisualCreatePanel
-          key={`${section}:${ui.studio.mode}`}
-          onDone={async visualId => {
-            if (visualId) {
-              openDetail({ kind: 'visual', id: visualId })
-            }
-
-            await Promise.all([refreshVisuals(), refreshVisualJobs()])
+          editor={editor}
+          key={`${editor}:${returnTo}`}
+          onCreated={job => {
+            selectVisualsSection(job.asset_kind === 'actor' ? 'sprite' : 'complete')
+            setQueueOpen(true)
+            focusReturn.current = 'progress'
+            void openCreation('visuals', { visualJobId: job.id })
+            void refreshVisualJobs()
           }}
-          onExit={() => updateStudio(section, { mode: 'idle' })}
+          onExit={() => {
+            focusReturn.current = editor === 'upload' ? 'upload' : 'create'
+            void openCreation(returnTo)
+          }}
+          onUploaded={result => {
+            selectVisualsSection(result.asset_kind === 'actor' ? 'sprite' : 'complete')
+            focusReturn.current = 'upload'
+            void openCreation('visuals', { visualId: result.id })
+          }}
+          returnTo={returnTo}
         />
       </SettingsContent>
     )
@@ -388,23 +432,95 @@ export function VisualsPage(): React.JSX.Element {
 
   return (
     <SettingsContent scrollRef={scrollRef}>
-      <div className="space-y-3">
-        <CapsuleTabs
-          ariaLabel={t.sectionLabel}
-          onChange={value => {
-            selectVisualsSection(value)
-            setQueueOpen(false)
-          }}
-          options={VISUAL_LIBRARY_SECTIONS.map(value => ({ value, label: t.sections[value] }))}
-          size="sm"
-          value={section}
-          variant="segmented"
-        />
-        <LibraryToolbar
-          createLabel={createLabel}
-          filters={
-            <>
-              {section === 'complete' && (
+      <div className="space-y-4">
+        <header className="space-y-3">
+          <button className={BTN_SUBTLE} onClick={() => void openCreation('home')} type="button">
+            <ArrowLeft aria-hidden="true" className="size-3.5" />
+            {dict.creationHome.back}
+          </button>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h1 className="text-xl font-semibold text-strong focus:outline-none" tabIndex={-1}>
+              {t.libraryTitle}
+            </h1>
+            <div className="flex flex-wrap gap-2">
+              <button
+                className={BTN_PRIMARY}
+                data-visual-return="create"
+                onClick={() => openComposer(section === 'sprite' ? 'sprite' : 'create')}
+                type="button"
+              >
+                <Plus aria-hidden="true" className="size-3.5" />
+                {createLabel}
+              </button>
+              <button
+                className={BTN_SUBTLE}
+                data-visual-return="upload"
+                onClick={() => openComposer('upload')}
+                type="button"
+              >
+                <ImagePlus aria-hidden="true" className="size-3.5" />
+                {t.composer.upload}
+              </button>
+            </div>
+          </div>
+        </header>
+
+        <div className="flex flex-wrap gap-2">
+          <form
+            className="flex min-w-48 flex-1 items-center gap-2"
+            onSubmit={event => {
+              event.preventDefault()
+              submitFilters()
+            }}
+          >
+            <SearchField
+              ariaLabel={t.searchAria}
+              className="w-full"
+              onChange={value => {
+                setDraftQuery(value)
+
+                if (!value.trim() && ui.query) {
+                  updateVisualsFilters({ query: '', page: 0 })
+                }
+              }}
+              placeholder={t.searchAria}
+              type="search"
+              value={draftQuery}
+            />
+            <button className={BTN_SUBTLE} type="submit">
+              {t.search}
+            </button>
+          </form>
+          <button
+            aria-controls="visual-library-filters"
+            aria-expanded={filtersOpen}
+            className={BTN_SUBTLE}
+            onClick={() => setFiltersOpen(value => !value)}
+            type="button"
+          >
+            <SlidersHorizontal aria-hidden="true" className="size-3.5" />
+            {t.filters}
+            {section === 'sprite' && <span>· {t.sections.sprite}</span>}
+            {filterCount > 0 && <span>({filterCount})</span>}
+          </button>
+        </div>
+
+        <div hidden={!filtersOpen} id="visual-library-filters">
+          <div className="flex flex-wrap items-end gap-3 rounded-xl border border-line-hairline bg-surface-card p-3">
+            <div>
+              <span className={FIELD_LABEL}>{t.sectionLabel}</span>
+              <CapsuleTabs
+                ariaLabel={t.sectionLabel}
+                onChange={selectVisualsSection}
+                options={VISUAL_LIBRARY_SECTIONS.map(value => ({ value, label: t.sections[value] }))}
+                size="sm"
+                value={section}
+                variant="segmented"
+              />
+            </div>
+            {section === 'complete' && (
+              <div>
+                <span className={FIELD_LABEL}>{t.mediaKindLabel}</span>
                 <CapsuleTabs
                   ariaLabel={t.mediaKindLabel}
                   onChange={value => updateVisualsFilters({ mediaKind: value, page: 0 })}
@@ -417,82 +533,73 @@ export function VisualsPage(): React.JSX.Element {
                   value={ui.mediaKind}
                   variant="segmented"
                 />
-              )}
-              <SearchSourceField
-                label={t.sourceLabel}
-                onChange={setDraftSource}
-                onSubmit={submitFilters}
-                placeholder={section === 'sprite' ? t.spriteSourcePlaceholder : t.sourcePlaceholder}
-                value={draftSource}
-              />
-            </>
-          }
-          onCreate={() => openComposer('create')}
-          onQueryChange={setDraftQuery}
-          onSearch={submitFilters}
-          query={draftQuery}
-          searchLabel={t.searchAria}
-          searchMode="submit"
-          secondary={
-            <>
-              <button className={BTN_SUBTLE} onClick={() => openComposer('upload')} type="button">
-                <ImagePlus aria-hidden="true" className="size-3.5" />
-                {t.composer.upload}
+              </div>
+            )}
+            <form
+              className="flex min-w-52 flex-1 items-end gap-2"
+              onSubmit={event => {
+                event.preventDefault()
+                updateVisualsFilters({ source: draftSource.trim(), page: 0 })
+              }}
+            >
+              <label className="min-w-0 flex-1">
+                <span className={FIELD_LABEL}>{t.sourceLabel}</span>
+                <input
+                  className={INPUT_CLASS}
+                  onChange={event => setDraftSource(event.currentTarget.value)}
+                  placeholder={section === 'sprite' ? t.spriteSourcePlaceholder : t.sourcePlaceholder}
+                  type="search"
+                  value={draftSource}
+                />
+              </label>
+              <button className={BTN_SUBTLE} disabled={draftSource.trim() === ui.source} type="submit">
+                {t.applyFilters}
               </button>
-              {activeJobs.length > 0 ? (
-                <button
-                  aria-expanded={queueOpen}
-                  className={BTN_GHOST}
-                  onClick={() => setQueueOpen(value => !value)}
-                  type="button"
-                >
-                  {queueOpen ? t.jobsHide : t.jobsShow}
-                </button>
-              ) : null}
-              {hasFilters ? (
-                <button className={BTN_GHOST} onClick={clearFilters} type="button">
-                  {t.clearFilters}
-                </button>
-              ) : null}
-            </>
-          }
-        />
+            </form>
+            {hasFilters && (
+              <button className={BTN_GHOST} onClick={clearFilters} type="button">
+                {t.clearFilters}
+              </button>
+            )}
+          </div>
+        </div>
 
-        <LibraryStatusBanner
-          candidates={[
-            error
-              ? {
-                  state: 'error',
-                  title: t.loadFailed,
-                  actions: (
-                    <button className={BTN_SUBTLE} onClick={() => void refreshVisuals()} type="button">
-                      {dict.common.retry}
-                    </button>
-                  )
-                }
-              : null,
-            attentionJobs.length > 0
-              ? {
-                  state: 'error',
-                  title: t.jobsTitle,
-                  description: attentionJobs.map(job => visualJobLabel(job, t)).join(' · ')
-                }
-              : null,
-            workingJobs.length > 0
-              ? {
-                  state: workingJobs.some(job => job.state === 'paused') ? 'paused' : 'working',
-                  title: t.jobsTitle,
-                  description: workingJobs.map(job => visualJobLabel(job, t)).join(' · ')
-                }
-              : null
-          ]}
-        />
+        {error && (
+          <ErrorBanner message={t.loadFailed} onRetry={() => void refreshVisuals()} retryLabel={dict.common.retry} />
+        )}
 
-        {queueOpen && activeJobs.length > 0 && (
-          <section className="rounded-xl border border-line-hairline bg-fill-faint/40">
-            {activeJobs.map(job => (
-              <VisualJobRow busy={busy} job={job} key={job.id} onCommand={command => jobCommand(job, command)} t={t} />
-            ))}
+        {activeJobs.length > 0 && (
+          <section className="rounded-xl border border-line-hairline bg-surface-card">
+            <button
+              aria-controls="visual-library-progress"
+              aria-expanded={queueOpen}
+              className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left text-xs font-semibold text-strong hover:bg-fill-hover focus-visible:outline-2 focus-visible:outline-accent"
+              data-visual-return="progress"
+              onClick={() => setQueueOpen(value => !value)}
+              type="button"
+            >
+              {t.jobProgress(activeJobs.length)}
+              <ChevronDown aria-hidden="true" className={cn('size-3.5', queueOpen && 'rotate-180')} />
+            </button>
+            <div hidden={!queueOpen} id="visual-library-progress">
+              {queueOpen && (
+                <div className="space-y-2 border-t border-line-hairline p-2">
+                  {activeJobs.map(job => (
+                    <VisualJobRow
+                      busy={busy}
+                      job={job}
+                      key={job.id}
+                      onCommand={command => jobCommand(job, command)}
+                      onOpen={() => {
+                        focusReturn.current = 'progress'
+                        openDetail({ kind: 'job', id: job.id })
+                      }}
+                      t={t}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
           </section>
         )}
 
@@ -500,19 +607,7 @@ export function VisualsPage(): React.JSX.Element {
           <LoadingBlock label={t.loading} />
         ) : items.length === 0 ? (
           <EmptyState
-            action={
-              <div className="flex flex-wrap justify-center gap-2">
-                <button className={BTN_PRIMARY} onClick={() => openComposer('create')} type="button">
-                  <Sparkles aria-hidden="true" className="size-3.5" />
-                  {createLabel}
-                </button>
-                <button className={BTN_SUBTLE} onClick={() => openComposer('upload')} type="button">
-                  <ImagePlus aria-hidden="true" className="size-3.5" />
-                  {t.composer.upload}
-                </button>
-              </div>
-            }
-            description={section === 'sprite' ? t.spriteEmptyHint : `${t.emptyHint}${readiness ? ` ${readiness}` : ''}`}
+            description={!hasFilters ? (section === 'sprite' ? t.spriteEmptyHint : t.emptyHint) : undefined}
             title={hasFilters ? t.emptySearch : section === 'sprite' ? t.spriteEmptyTitle : t.emptyTitle}
           />
         ) : (
@@ -524,7 +619,10 @@ export function VisualsPage(): React.JSX.Element {
                   defaultWallpaper={defaultVisualId === item.id}
                   item={item}
                   key={item.id}
-                  onSelect={() => openDetail({ kind: 'visual', id: item.id })}
+                  onSelect={() => {
+                    focusReturn.current = item.id
+                    openDetail({ kind: 'visual', id: item.id })
+                  }}
                   t={t}
                 />
               ))}
@@ -547,38 +645,6 @@ export function VisualsPage(): React.JSX.Element {
         )}
       </div>
     </SettingsContent>
-  )
-}
-
-/** 来源筛选是提交式的次级条件，用小输入框呈现，不与主搜索争宽度。 */
-function SearchSourceField({
-  label,
-  placeholder,
-  value,
-  onChange,
-  onSubmit
-}: {
-  label: string
-  placeholder?: string
-  value: string
-  onChange: (next: string) => void
-  onSubmit: () => void
-}): React.JSX.Element {
-  return (
-    <input
-      aria-label={label}
-      className="h-8 w-36 rounded-lg border border-line-standard bg-fill-faint px-3 text-xs text-strong transition placeholder:text-faint hover:bg-fill-hover focus-visible:outline-2 focus-visible:outline-accent"
-      onBlur={onSubmit}
-      onChange={event => onChange(event.currentTarget.value)}
-      onKeyDown={event => {
-        if (event.key === 'Enter') {
-          onSubmit()
-        }
-      }}
-      placeholder={placeholder}
-      type="search"
-      value={value}
-    />
   )
 }
 
@@ -635,6 +701,7 @@ function VisualCard({
           ? 'border-accent-line bg-accent-soft/15 shadow-sm'
           : 'border-line-hairline bg-fill-faint/50 hover:border-line-strong hover:bg-fill-hover'
       )}
+      data-visual-return={item.id}
       onClick={onSelect}
       type="button"
     >

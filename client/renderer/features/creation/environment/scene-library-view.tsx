@@ -60,7 +60,7 @@ export function SceneLibraryView({
   return (
     <>
       <LibraryToolbar
-        createLabel={t.generateButton}
+        createLabel={strings.creationHome.newEnvironment}
         onCreate={onCreate}
         onQueryChange={onQueryChange}
         onSearch={onSearch}
@@ -156,11 +156,6 @@ export function SceneLibraryView({
           <div className="space-y-3 p-6 text-center">
             <Sparkles className="mx-auto size-6 text-accent" />
             <p className="text-xs text-muted">{query.trim() ? t.emptySearch : t.emptyLibrary}</p>
-            {total === 0 && !query.trim() ? (
-              <button className={BTN_SUBTLE} onClick={onCreate} type="button">
-                {t.generateButton}
-              </button>
-            ) : null}
           </div>
         </SettingCard>
       )}

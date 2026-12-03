@@ -80,7 +80,7 @@ export function SceneLibrary({ api, refresh }: { api: RemoteApi; refresh: number
   const { run, runLatest, busy, error } = useTask()
   const [state, setState] = useState<SceneState | null>(null)
   const [query, setQuery] = usePageState('scene.query', '')
-  const { rows, hasMore, loaded, read, save } = useLibraryPages<Scene>(query, 30)
+  const { rows, hasMore, loaded, read, save } = useLibraryPages<Scene>('scene', query, 30)
   // 详情与创建视图随组件生命周期，切 tab 或分区即回一级列表。
   const [selected, setSelected] = useState<Scene | null>(null)
   const [creating, setCreating] = useState(false)
@@ -135,7 +135,7 @@ export function SceneLibrary({ api, refresh }: { api: RemoteApi; refresh: number
     <>
       {!creating && !selected ? (
         <>
-          <PageHeader subtitle="描述一个喜欢的地方，制作成环境素材" title="环境" />
+          <PageHeader plain title="环境" />
           <div className="library-toolbar">
             <input
               aria-label="搜索环境"
@@ -148,7 +148,6 @@ export function SceneLibrary({ api, refresh }: { api: RemoteApi; refresh: number
               value={query}
             />
             <button
-              aria-label="创建环境"
               className="primary"
               data-create-asset="scene"
               onClick={() => {
@@ -158,7 +157,7 @@ export function SceneLibrary({ api, refresh }: { api: RemoteApi; refresh: number
               type="button"
             >
               <IconPlus aria-hidden size={17} />
-              创建环境
+              新建环境
             </button>
             <RefreshButton busy={busy} label="刷新环境" onClick={() => run(load)} />
           </div>

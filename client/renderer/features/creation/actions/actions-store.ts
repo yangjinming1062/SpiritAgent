@@ -6,7 +6,7 @@ import { registerStorageClearHandler } from '@/shared/lib/storage'
 import type { ActionDefinition, ActionLibraryGroup } from '@protocol'
 
 import type { ApiSchemas } from '../../../../../shared/api.generated'
-import { mergePagedRows } from '../../../../../shared/paged-rows'
+import { mergePagedRows, pageCursorTracker } from '../../../../../shared/paged-rows'
 import { creationSubmitter } from '../creation-request'
 
 import { refreshActionActivity } from './activity-store'
@@ -20,6 +20,7 @@ function createGroupState() {
     loaded: atom(false),
     error: atom<string | null>(null),
     nextCursor: atom<string | null>(null),
+    pages: 0,
     query: '',
     revision: 0
   }
@@ -30,8 +31,6 @@ export const actionGroups = {
   not_in_library: createGroupState()
 }
 
-// 影像页的素材统计始终消费已入库动作。
-export const $actions = actionGroups.in_library.rows
 let epoch = 0
 
 export async function refreshActions(
@@ -69,27 +68,43 @@ export async function refreshActions(
     state.rows.set([])
     state.nextCursor.set(null)
     state.loaded.set(false)
+    state.pages = 0
   }
 
   state.query = search
   const revision = ++state.revision
   const currentEpoch = epoch
+  const current = (): boolean => scope() && currentEpoch === epoch && revision === state.revision
+  const requestedPages = append ? 1 : Math.max(1, state.pages)
   state.loading.set(true)
 
   try {
-    const list = await requestResource('companion_actions.list_actions', {
-      query: { group, query: search || undefined, cursor: cursor ?? undefined, limit: 50 }
-    })
+    let nextCursor = cursor
+    let rows = append ? state.rows.get() : []
+    let pages = 0
+    const checkCursor = pageCursorTracker(cursor)
 
-    if (!scope() || currentEpoch !== epoch || revision !== state.revision) {
-      return
-    }
+    do {
+      const list = await requestResource('companion_actions.list_actions', {
+        query: { group, query: search || undefined, cursor: nextCursor ?? undefined, limit: 50 }
+      })
 
-    state.rows.set(append ? mergePagedRows(state.rows.get(), list.actions) : list.actions)
-    state.nextCursor.set(list.next_cursor)
+      if (!current()) {
+        return
+      }
+
+      checkCursor(list.next_cursor, list.actions.length)
+      rows = mergePagedRows(rows, list.actions)
+      nextCursor = list.next_cursor
+      pages += 1
+    } while (nextCursor && pages < requestedPages)
+
+    state.rows.set(rows)
+    state.nextCursor.set(nextCursor)
+    state.pages = append ? state.pages + pages : pages
     state.error.set(null)
   } catch (error) {
-    if (scope() && currentEpoch === epoch && revision === state.revision) {
+    if (current()) {
       if (!append && sameQuery) {
         state.nextCursor.set(previousCursor)
       }
@@ -97,7 +112,7 @@ export async function refreshActions(
       state.error.set(String(error))
     }
   } finally {
-    if (scope() && currentEpoch === epoch && revision === state.revision) {
+    if (current()) {
       state.loading.set(false)
       state.loaded.set(true)
     }
@@ -190,6 +205,7 @@ function resetActionsForAccount(): void {
   for (const state of Object.values(actionGroups)) {
     state.revision += 1
     state.query = ''
+    state.pages = 0
     state.nextCursor.set(null)
     state.rows.set([])
     state.loading.set(false)
