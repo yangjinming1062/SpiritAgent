@@ -43,6 +43,7 @@ export default defineConfig([
     ...baseOptions,
     entry: {
       preload: 'main/preload.ts',
+      'preload-avatar-orbit': 'main/preload-avatar-orbit.ts',
       'preload-background': 'main/preload-background.ts'
     },
     outDir: 'dist-electron',

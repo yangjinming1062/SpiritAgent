@@ -31,7 +31,12 @@ export interface DesktopHostOptions {
   journalPath: string
   log: (message: string) => void
   onFailure: (reason: string) => void
-  onForegroundChanged?: (state: { active: boolean; stageAvailable: boolean; fullscreen: boolean }) => void
+  onForegroundChanged?: (state: {
+    active: boolean
+    stageAvailable: boolean
+    fullscreen: boolean
+    spaceRevision?: number
+  }) => void
   onWarning?: (reason: string) => void
   onApplicationsChanged?: (state: RunningApplicationsState) => void
   onWorkAreaChanged?: (bounds: DesktopHostWindow['bounds']) => void

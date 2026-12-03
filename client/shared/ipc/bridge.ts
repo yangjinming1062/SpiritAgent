@@ -78,6 +78,10 @@ export function createDesktopBridge(
       onPointerPosition: subscribe(IPC.event.presentationPointerPosition),
       onBackgroundPlayback: subscribe(IPC.event.backgroundPlayback)
     },
+    avatarOrbit: {
+      set: request(IPC.invoke.avatarOrbitSet),
+      onNotice: subscribe(IPC.event.avatarOrbitNotice)
+    },
     dock: {
       getState: request(IPC.invoke.dockGetState),
       catalog: request(IPC.invoke.dockCatalog),
@@ -221,5 +225,17 @@ export function createBackgroundBridge(ipc: PreloadIpc) {
   }
 }
 
+export function createAvatarOrbitBridge(ipc: PreloadIpc) {
+  const { request, subscribe } = channelBindings(ipc)
+
+  return {
+    ready: request(IPC.invoke.avatarOrbitReady),
+    painted: request(IPC.invoke.avatarOrbitPainted),
+    action: request(IPC.invoke.avatarOrbitAction),
+    onFrame: subscribe(IPC.event.avatarOrbitFrame)
+  }
+}
+
 export type DesktopBridge = ReturnType<typeof createDesktopBridge>
 export type DesktopBackgroundBridge = ReturnType<typeof createBackgroundBridge>
+export type DesktopAvatarOrbitBridge = ReturnType<typeof createAvatarOrbitBridge>

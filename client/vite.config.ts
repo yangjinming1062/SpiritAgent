@@ -18,6 +18,7 @@ export default defineConfig({
       input: {
         sprite: path.resolve(__dirname, 'sprite.html'),
         desktop: path.resolve(__dirname, 'desktop.html'),
+        'desktop-avatar-orbit': path.resolve(__dirname, 'desktop-avatar-orbit.html'),
         'desktop-background': path.resolve(__dirname, 'desktop-background.html'),
         main: path.resolve(__dirname, 'main.html')
       },

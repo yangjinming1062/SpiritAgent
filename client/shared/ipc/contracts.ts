@@ -1,4 +1,11 @@
 import type {
+  AvatarOrbitAction,
+  AvatarOrbitFrame,
+  AvatarOrbitNotice,
+  AvatarOrbitRequest
+} from '../desktop-avatar-orbit'
+
+import type {
   AppNavigationTarget,
   DesktopAccount,
   DesktopBackground,
@@ -175,6 +182,10 @@ export interface IpcInvokeContract {
   'spiritagent:presentation:set-background': (background: DesktopBackgroundRequest) => Promise<void>
   'spiritagent:presentation:set-tray-layout': (payload: DesktopTrayLayout) => Promise<void>
   'spiritagent:presentation:stage-activity': (activity: StageActivity) => void
+  'spiritagent:avatar-orbit:set': (request: AvatarOrbitRequest) => void
+  'spiritagent:avatar-orbit:ready': () => void
+  'spiritagent:avatar-orbit:painted': (id: number) => void
+  'spiritagent:avatar-orbit:action': (id: number, action: AvatarOrbitAction) => void
   'spiritagent:dock:get-state': () => Promise<DockState>
   'spiritagent:dock:catalog': (force?: boolean, revision?: number) => Promise<DockCatalog>
   'spiritagent:dock:catalog-icons': (ids: string[]) => Promise<Record<string, string | null>>
@@ -359,6 +370,8 @@ export interface IpcInvokeContract {
 export interface IpcEventContract {
   'spiritagent:presentation:changed': [payload: PresentationState]
   'spiritagent:presentation:pointer-position': [payload: { x: number; y: number }]
+  'spiritagent:avatar-orbit:frame': [payload: AvatarOrbitFrame | null]
+  'spiritagent:avatar-orbit:notice': [payload: AvatarOrbitNotice]
   'spiritagent:dock:changed': [payload: DockState]
   'spiritagent:dock:preview-selected': [payload: DockPreviewSelection]
   'spiritagent:desktop:navigate': [payload: AppNavigationTarget]
@@ -410,6 +423,10 @@ export const IPC = {
     presentationHostReady: 'spiritagent:presentation:host-ready',
     presentationSetBackground: 'spiritagent:presentation:set-background',
     presentationSetTrayLayout: 'spiritagent:presentation:set-tray-layout',
+    avatarOrbitSet: 'spiritagent:avatar-orbit:set',
+    avatarOrbitReady: 'spiritagent:avatar-orbit:ready',
+    avatarOrbitPainted: 'spiritagent:avatar-orbit:painted',
+    avatarOrbitAction: 'spiritagent:avatar-orbit:action',
     dockGetState: 'spiritagent:dock:get-state',
     dockCatalog: 'spiritagent:dock:catalog',
     dockCatalogIcons: 'spiritagent:dock:catalog-icons',
@@ -505,6 +522,8 @@ export const IPC = {
   event: {
     presentationChanged: 'spiritagent:presentation:changed',
     presentationPointerPosition: 'spiritagent:presentation:pointer-position',
+    avatarOrbitFrame: 'spiritagent:avatar-orbit:frame',
+    avatarOrbitNotice: 'spiritagent:avatar-orbit:notice',
     dockChanged: 'spiritagent:dock:changed',
     dockPreviewSelected: 'spiritagent:dock:preview-selected',
     desktopNavigate: 'spiritagent:desktop:navigate',

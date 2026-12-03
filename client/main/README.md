@@ -70,6 +70,8 @@ macOS 钥匙串验证须从已登录图形会话启动，SSH 安全会话可能�
 
 交互桌面使用完整 preload，背景仅接收已认证的媒体字节和播放状态。静态环境与透明造型分别传入背景窗口合成，所有回执复核已派发请求、账户与呈现代次。显示器逻辑坐标只管布局；Windows 目标像素经 `desktop-display-resolutions.ts` 的只读原生查询取得，不从取整 DIP 反推。桌面窗口固定缩放，退出恢复窗口模式缩放；桌面表面不进入原生全屏，媒体放大由渲染层查看器承担，透明无边框窗全屏会露出系统栏且失去播放控制。
 
+[avatar-orbit.ts](lifecycle/desktop/avatar-orbit.ts) 按交互屏 DIP 放置独立头像浮层，首帧完成后无激活显示。浮层 preload 仅接收菜单投影和回传入口操作。主进程复核窗口、账户和呈现代次，展开期间按共享几何采样指针，收起时停止。浮层失败时桌面渲染器接回菜单，沿用同一轮采样判断悬停。模式结束时销毁浮层。
+
 Windows 的 [explorer-desktop-host.ts](lifecycle/explorer-desktop-host.ts) 管理原生准备与提交，消息协议、进程监控、外部激活与任务列表归 [host/](lifecycle/host/)。准备期间来源窗口继续接收输入，helper 持续处理心跳和取消。任务栏准备就绪后，主进程锁定来源输入，捕获最新视图，等目标恢复成功才提交系统接管。准备期间开始录音或上传会取消交接，保留桌面偏好。提交回执成功后转移视图所有权并用 `showInactive()` 校准可见性。renderer 上报托盘槽位及滚动视口，主进程转物理坐标并保留固有尺寸。原生层级、托盘、AppBar 与 journal 由 helper 管理。`platform.ts` 关闭 DirectComposition 视频叠加层以参与页面模糊合成，保持硬件解码，修改须重启。
 
 macOS 的 [desktop-macos-host.ts](lifecycle/desktop-macos-host.ts) 传全局 points，工作区变化只改布局；AX 不可用时仍可呈现，运行窗口投影独立报不可用。进入原生代码前落活动标记，正常退出清除，硬崩溃使下次启动停留窗口模式。失焦交互窗的鼠标位置由 `desktop-windows.ts` 采样转换为本窗 DIP，恢复焦点丢弃迟到采样；不合成点击、不请求焦点。

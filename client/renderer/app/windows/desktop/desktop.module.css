@@ -90,65 +90,43 @@
   height: var(--desktop-avatar-size);
   pointer-events: auto;
 }
-.orbitFan {
-  position: absolute;
-  bottom: calc(50% + var(--orbit-item) / 2);
-  left: 50%;
-  z-index: 0;
-  width: var(--orbit-width);
-  height: calc(var(--orbit-height) - var(--orbit-item) / 2);
-  transform: translateX(-50%);
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-  transition:
-    opacity 120ms ease,
-    visibility 0s linear 120ms;
-}
-.orbitFan[data-open='true'] {
-  opacity: 1;
-  visibility: visible;
-  pointer-events: auto;
-  transition:
-    opacity 140ms ease,
-    visibility 0s;
-}
-.orbitNav {
-  position: absolute;
+.orbitEntries {
+  position: fixed;
   inset: 0;
+  color: var(--ui-text-strong);
+  pointer-events: none;
+}
+.orbitEntries[data-surface='keyboard'] {
+  opacity: 0;
+}
+.orbitEntries[data-surface='keyboard'] :is(.orbitItem, .productMenu) {
+  pointer-events: none;
 }
 .orbitItem {
   position: absolute;
   display: flex;
   align-items: center;
   justify-content: center;
-  width: var(--orbit-item);
-  height: var(--orbit-item);
   padding: 0;
   border: 0;
   border-radius: 12px;
   background: transparent;
   color: var(--ui-text-strong);
-  opacity: 0;
-  transform: translate(-50%, 50%) scale(0.84);
-  pointer-events: none;
-  transition:
-    opacity 100ms ease,
-    transform 140ms cubic-bezier(0.2, 0.75, 0.25, 1);
-}
-.orbitFan[data-open='true'] .orbitItem {
-  opacity: 1;
-  transform: translate(-50%, 50%) scale(1);
+  cursor: pointer;
   pointer-events: auto;
+  animation: orbitItemIn 140ms cubic-bezier(0.2, 0.75, 0.25, 1) both;
 }
 .orbitItem:hover .dockGlyph,
-.orbitItem:focus-visible .dockGlyph {
+.orbitItem[data-hovered='true'] .dockGlyph,
+.orbitItem:focus-visible .dockGlyph,
+.orbitItem[data-focused='true'] .dockGlyph {
   background: var(--ui-accent-soft);
 }
 .orbitItem:active .dockGlyph {
   opacity: 0.72;
 }
-.orbitItem:focus-visible {
+.orbitItem:focus-visible,
+.orbitItem[data-focused='true'] {
   outline: 2px solid var(--ui-accent);
   outline-offset: 2px;
 }
@@ -162,6 +140,16 @@
 .orbitItem[data-minimized='true'] .runningDot {
   background: var(--ui-app-bg);
   box-shadow: inset 0 0 0 1px var(--ui-text-muted);
+}
+@keyframes orbitItemIn {
+  from {
+    opacity: 0;
+    scale: 0.84;
+  }
+  to {
+    opacity: 1;
+    scale: 1;
+  }
 }
 .avatarCircle {
   position: relative;
@@ -576,7 +564,10 @@
 .productTooltip {
   position: fixed;
   z-index: 80;
-  transform: translateX(-50%);
+  transform: translate(-50%, -100%);
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   padding: 5px 9px;
   border: 1px solid var(--ui-line-hairline);
   border-radius: 7px;
@@ -676,9 +667,19 @@
   object-fit: contain;
 }
 .productMenu {
-  width: 200px;
+  bottom: auto;
+  max-width: none;
+  max-height: none;
   transform: none;
   pointer-events: auto;
+}
+.productMenu button {
+  height: 100%;
+  cursor: pointer;
+}
+.productMenu button[data-focused='true'] {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 2px;
 }
 .waiting {
   width: 100vw;

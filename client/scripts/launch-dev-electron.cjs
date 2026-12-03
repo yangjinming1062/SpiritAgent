@@ -223,7 +223,7 @@ async function startDevelopment() {
   fs.mkdirSync(distElectronDir, { recursive: true })
   watcher = fs.watch(distElectronDir, (_eventType, filename) => {
     if (exitIntent === 'shutdown') return
-    if (['entry.js', 'preload.cjs', 'preload-background.cjs'].includes(filename)) {
+    if (['entry.js', 'preload.cjs', 'preload-avatar-orbit.cjs', 'preload-background.cjs'].includes(filename)) {
       clearTimeout(debounceTimer)
       debounceTimer = setTimeout(requestRestart, 300)
     }

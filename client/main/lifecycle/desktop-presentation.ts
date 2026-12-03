@@ -33,6 +33,7 @@ import { readNativeDisplayBounds } from './desktop-display-resolutions'
 import { createDesktopHealth } from './desktop-health'
 import { createDesktopHost } from './desktop-host'
 import { createDesktopWindows } from './desktop-windows'
+import { createDesktopAvatarOrbit } from './desktop/avatar-orbit'
 import {
   assertNativeWorkArea,
   buildDisplays,
@@ -59,9 +60,10 @@ interface DesktopPresentationOptions {
   userData: string
   preloadPath: string
   backgroundPreloadPath: string
+  avatarOrbitPreloadPath: string
   helperPath: string
   developmentPreparationError?: string
-  rendererUrlFor: (role: 'desktop' | 'desktop-background', theme?: string) => string
+  rendererUrlFor: (role: 'desktop' | 'desktop-background' | 'desktop-avatar-orbit', theme?: string) => string
   seedTheme: () => string | undefined
   getSpriteWindow: () => BrowserWindow | null
   getMainWindow: () => BrowserWindow | null
@@ -89,6 +91,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
   let foreground = false
   let stageAvailable = false
   let fullscreen = false
+  let spaceRevision: number | undefined
   let compatibilityWarning: string | null = null
 
   let effectiveMode: PresentationMode = 'window'
@@ -128,13 +131,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
     seedTheme: options.seedTheme,
     lockZoom: options.lockZoom,
     installWindowHandlers: options.installWindowHandlers,
-    onInteraction: () => {
-      if (!disposed && status === 'active') {
-        void native
-          .cancelExternalInteraction()
-          .catch(error => options.log(`[desktop] cancelling external interaction: ${errorMessage(error)}`))
-      }
-    },
+    onInteraction: cancelExternalInteraction,
     onFailure: reason => {
       if (status === 'starting' || status === 'active') {
         scheduleRecovery(reason)
@@ -143,6 +140,20 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
   })
 
   const isDesktopSender = windows.isDesktopSender
+
+  const avatarOrbit = createDesktopAvatarOrbit({
+    preloadPath: options.avatarOrbitPreloadPath,
+    url: () => options.rendererUrlFor('desktop-avatar-orbit'),
+    displayBounds: () => activeDisplay?.bounds,
+    captureEligibility: (sender, epoch) => {
+      const eligible = captureDesktopEligibility(sender, epoch)
+
+      return () => !fullscreen && eligible()
+    },
+    activate: activateDesktopWindow,
+    onInteraction: cancelExternalInteraction,
+    log: options.log
+  })
 
   const uiState = createUiStateBridge({
     accountId: options.authAccountId,
@@ -173,6 +184,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
     onDisplaysChanged,
     onLock: () => {
       clearDockPreview()
+      avatarOrbit.interrupt()
       foreground = false
       publish()
     },
@@ -220,6 +232,12 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       if (state.fullscreen) {
         clearDockPreview()
       }
+
+      if (state.fullscreen || (spaceRevision !== undefined && spaceRevision !== state.spaceRevision)) {
+        avatarOrbit.interrupt()
+      }
+
+      spaceRevision = state.spaceRevision
 
       if (
         process.platform !== 'darwin' &&
@@ -433,6 +451,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
     }
 
     nativeWorkArea = area
+    avatarOrbit.interrupt()
     publish()
   }
 
@@ -508,6 +527,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
 
   function destroyWindows(): void {
     desktopRendererHealthy = false
+    avatarOrbit.destroy()
     windows.destroy()
     activeDisplay = null
     nativeWorkArea = null
@@ -516,6 +536,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
     nativeSystemTrayReceived = false
     stageAvailable = false
     fullscreen = false
+    spaceRevision = undefined
     background.reset()
   }
 
@@ -552,6 +573,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
   }
 
   function invalidateStartup(reason: string, cancelled = false): void {
+    avatarOrbit.interrupt()
     startupGeneration += 1
     windowsStartup?.abort(cancelled ? new DOMException(reason, 'AbortError') : new Error(reason))
 
@@ -585,6 +607,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
     prepareDesktopMedia &&= preservePreparation
     health.stopMode()
     clearDockPreview()
+    avatarOrbit.interrupt()
     status = 'recovering'
     nativeWorkArea = null
     nativeWorkAreaEpoch = null
@@ -748,6 +771,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       activeDisplay = { ...selected, bounds: { ...selected.bounds } }
 
       const main = windows.createInteractive(selected)
+      avatarOrbit.prewarm(main)
       main.webContents.once('render-process-gone', () => {
         desktopRendererHealthy = false
       })
@@ -956,6 +980,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
 
   function onDisplaysChanged(): void {
     clearDockPreview()
+    avatarOrbit.interrupt()
     void refreshDisplayResolutions()
     const activeDisplayId = activeDisplay?.id
     const displays = screen.getAllDisplays()
@@ -1020,6 +1045,28 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
 
   function captureDesktopEligibility(sender: WebContents, epoch = stageEpoch): () => boolean {
     return captureEligibility(eligibilitySnapshot, sender, epoch)
+  }
+
+  function cancelExternalInteraction(): void {
+    if (!disposed && status === 'active') {
+      void native
+        .cancelExternalInteraction()
+        .catch(error => options.log(`[desktop] cancelling external interaction: ${errorMessage(error)}`))
+    }
+  }
+
+  function activateDesktopWindow(win: BrowserWindow, eligible: () => boolean): void {
+    const current = () => !fullscreen && eligible() && !win.isDestroyed()
+
+    void serial(async () => {
+      if (!current()) {
+        return
+      }
+
+      win.focus()
+      win.moveTop()
+      await native.focus(win.getNativeWindowHandle(), current)
+    }).catch(error => options.log(`[desktop] navigation activation: ${errorMessage(error)}`))
   }
 
   async function setTrayLayout(sender: WebContents, raw: unknown): Promise<void> {
@@ -1427,6 +1474,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
     disposeIpc = registerDesktopIpc(ipcMain, {
       windows,
       background,
+      avatarOrbit,
       health,
       native,
       authenticated: options.authenticated,
@@ -1444,6 +1492,11 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       publish,
       setStageActivity: activity => {
         lastActivity = activity
+
+        if (activity.locked) {
+          avatarOrbit.interrupt()
+        }
+
         background.publish()
       }
     })
@@ -1586,19 +1639,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       }
 
       sendToWindow(interactive, IPC.event.desktopNavigate, payload)
-
-      const win = interactive
-      const eligible = captureDesktopEligibility(win.webContents)
-
-      void serial(async () => {
-        if (!eligible() || fullscreen) {
-          return
-        }
-
-        win.focus()
-        win.moveTop()
-        await native.focus(win.getNativeWindowHandle(), () => eligible() && !fullscreen)
-      }).catch(error => options.log(`[desktop] navigation activation: ${errorMessage(error)}`))
+      activateDesktopWindow(interactive, captureDesktopEligibility(interactive.webContents))
 
       return true
     }

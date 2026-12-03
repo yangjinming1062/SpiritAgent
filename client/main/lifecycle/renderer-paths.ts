@@ -24,7 +24,10 @@ export function createAppIconResolver(appRoot: string): () => null | string {
 
 // app.getAppPath() 在开发版与 asar 包内都指向应用根，构建产物统一位于 dist。
 export function createRendererUrl(appRoot: string, devServer?: string | null) {
-  return function rendererUrlFor(role: 'main' | 'sprite' | 'desktop' | 'desktop-background', theme?: string): string {
+  return function rendererUrlFor(
+    role: 'main' | 'sprite' | 'desktop' | 'desktop-background' | 'desktop-avatar-orbit',
+    theme?: string
+  ): string {
     const htmlFile = `${role}.html`
     const url = devServer ? new URL(`${devServer}/${htmlFile}`) : pathToFileURL(path.join(appRoot, 'dist', htmlFile))
 

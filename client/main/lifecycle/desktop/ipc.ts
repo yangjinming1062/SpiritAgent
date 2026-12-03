@@ -9,9 +9,12 @@ import type { createDesktopHealth } from '../desktop-health'
 import type { createDesktopHost } from '../desktop-host'
 import type { createDesktopWindows } from '../desktop-windows'
 
+import type { createDesktopAvatarOrbit } from './avatar-orbit'
+
 interface DesktopIpcRuntime {
   windows: ReturnType<typeof createDesktopWindows>
   background: ReturnType<typeof createDesktopBackgroundRuntime>
+  avatarOrbit: ReturnType<typeof createDesktopAvatarOrbit>
   health: ReturnType<typeof createDesktopHealth>
   native: ReturnType<typeof createDesktopHost>
   authenticated: () => boolean
@@ -34,7 +37,7 @@ interface DesktopIpcRuntime {
 export function registerDesktopIpc(ipcMain: IpcMain, runtime: DesktopIpcRuntime): () => void {
   const { windows, background, health, native } = runtime
 
-  return registerDesktopPresentationIpc(
+  const disposePresentation = registerDesktopPresentationIpc(
     ipcMain,
     {
       isDesktopSender: windows.isDesktopSender,
@@ -92,4 +95,11 @@ export function registerDesktopIpc(ipcMain: IpcMain, runtime: DesktopIpcRuntime)
       }
     }
   )
+
+  const disposeOrbit = runtime.avatarOrbit.register(ipcMain)
+
+  return () => {
+    disposeOrbit()
+    disposePresentation()
+  }
 }

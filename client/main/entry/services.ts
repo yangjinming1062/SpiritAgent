@@ -289,6 +289,7 @@ export function createEntryServices(): EntryServices {
     userData: spiritagentHome,
     preloadPath,
     backgroundPreloadPath: path.join(import.meta.dirname, 'preload-background.cjs'),
+    avatarOrbitPreloadPath: path.join(import.meta.dirname, 'preload-avatar-orbit.cjs'),
     helperPath: isPackaged
       ? path.join(process.resourcesPath, 'desktop-host.exe')
       : path.join(appRoot, 'build', process.arch, 'desktop-host.exe'),

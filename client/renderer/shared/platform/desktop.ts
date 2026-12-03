@@ -52,6 +52,7 @@ type ShellPort = Pick<
   DesktopBridge,
   | 'uiState'
   | 'presentation'
+  | 'avatarOrbit'
   | 'dock'
   | 'desktop'
   | 'surface'

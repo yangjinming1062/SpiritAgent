@@ -9,7 +9,13 @@ function checkDistBuilt(distDir) {
     return { ok: false, error: `no dist directory at ${distDir}` }
   }
 
-  const requiredHtmlFiles = ['sprite.html', 'main.html', 'desktop.html', 'desktop-background.html']
+  const requiredHtmlFiles = [
+    'sprite.html',
+    'main.html',
+    'desktop.html',
+    'desktop-avatar-orbit.html',
+    'desktop-background.html'
+  ]
   for (const file of requiredHtmlFiles) {
     const htmlPath = path.join(distDir, file)
     const htmlStat = fs.statSync(htmlPath, { throwIfNoEntry: false })
@@ -60,6 +66,12 @@ function checkDistBuilt(distDir) {
     if (!hasLocalScript) return { ok: false, error: `dist/${file} has no local built JS script` }
   }
 
+  for (const file of ['preload.cjs', 'preload-avatar-orbit.cjs', 'preload-background.cjs']) {
+    const preloadPath = path.join(path.dirname(distDir), 'dist-electron', file)
+    const stat = fs.statSync(preloadPath, { throwIfNoEntry: false })
+    if (!stat?.isFile() || stat.size === 0) return { ok: false, error: `missing or empty preload at ${preloadPath}` }
+  }
+
   return { ok: true }
 }
 
@@ -70,7 +82,7 @@ function main() {
 
   if (!result.ok) {
     console.error(`\n✗ assert-dist-built: ${result.error}`)
-    console.error('  The renderer bundle is missing or incomplete, so packaging')
+    console.error('  The desktop bundle is missing or incomplete, so packaging')
     console.error('  would produce an app that launches to a blank page.')
     console.error('  Re-run the build and check the tsc/vite output above for the')
     console.error('  real failure, then package again:')
@@ -78,9 +90,7 @@ function main() {
     process.exit(1)
   }
 
-  console.log(
-    '✓ assert-dist-built: renderer HTML entries and their local JS, stylesheet and modulepreload resources are complete'
-  )
+  console.log('✓ assert-dist-built: renderer entries, referenced resources and Electron preloads are complete')
 }
 
 module.exports = { checkDistBuilt }
