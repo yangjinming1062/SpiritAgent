@@ -223,7 +223,9 @@ export function createDesktopAvatarOrbit(options: OrbitOptions) {
       thickFrame: false,
       transparent: true,
       backgroundColor: '#00000000',
-      focusable: false,
+      // Windows：不可激活窗口在 WM_MOUSEACTIVATE 回 MA_NOACTIVATEANDEAT，鼠标按键被系统丢弃；
+      // macOS：面板保持不可激活，由 acceptFirstMouse 承接首次点击。
+      focusable: process.platform !== 'darwin',
       skipTaskbar: true,
       resizable: false,
       fullscreenable: false,
@@ -251,6 +253,7 @@ export function createDesktopAvatarOrbit(options: OrbitOptions) {
       }
     }
 
+    ignoreMouse = true
     win.setIgnoreMouseEvents(true)
     win.setAlwaysOnTop(true, 'pop-up-menu')
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
@@ -273,7 +276,14 @@ export function createDesktopAvatarOrbit(options: OrbitOptions) {
   function prewarm(win: BrowserWindow): void {
     owner = win
     latestId = 0
-    win.on('blur', interrupt)
+    win.on('blur', () => {
+      // 点击浮层会让桌面失焦；指针在入口/菜单内或浮层自身已激活时保留，交给指针离开或 Esc 收起。
+      if (open?.notice?.inside || popup?.win.isFocused()) {
+        return
+      }
+
+      interrupt()
+    })
     win.on('hide', interrupt)
     win.once('closed', () => {
       if (owner === win) {
@@ -507,9 +517,12 @@ export function createDesktopAvatarOrbit(options: OrbitOptions) {
       if (action.kind === 'activate') {
         dismiss()
         options.activate(target, session.eligible)
-      } else if (action.kind === 'context-menu' && !target.isFocused()) {
-        options.activate(target, () => open === session && session.eligible())
+
+        return
       }
+
+      // 浮层按下时会短暂成为激活窗口；动作后把焦点交还桌面窗口，Esc 与键盘路径继续有效。
+      options.activate(target, () => open === session && session.eligible())
     })
 
     return () => {

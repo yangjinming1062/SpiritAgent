@@ -344,14 +344,13 @@ export function DesktopAvatarOrbit({
       }
     }
 
-    window.addEventListener('blur', close)
+    // 点击浮层会让本窗失焦；收起交给主进程的守卫与指针离开，避免按下瞬间关掉菜单。
     window.addEventListener('resize', close)
     window.addEventListener('scroll', close, true)
     window.addEventListener('keydown', onKey)
     window.addEventListener('pointerdown', onPointerDown)
 
     return () => {
-      window.removeEventListener('blur', close)
       window.removeEventListener('resize', close)
       window.removeEventListener('scroll', close, true)
       window.removeEventListener('keydown', onKey)

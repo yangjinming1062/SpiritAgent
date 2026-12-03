@@ -102,6 +102,10 @@
 .orbitEntries[data-surface='keyboard'] :is(.orbitItem, .productMenu) {
   pointer-events: none;
 }
+/* Windows 分层窗口按像素 alpha 命中，近透明底色让整个按钮可点而肉眼不可见。 */
+.orbitEntries[data-surface='popup'] .orbitItem {
+  background: rgb(255 255 255 / 0.01);
+}
 .orbitItem {
   position: absolute;
   display: flex;
