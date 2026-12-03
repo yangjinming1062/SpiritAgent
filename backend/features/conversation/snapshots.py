@@ -39,3 +39,4 @@ class MessageSnapshot:
     summary_through_message_id: int | None
     created_at: datetime
     call_record_id: int | None = None
+    reply_to_json: dict[str, Any] | None = None

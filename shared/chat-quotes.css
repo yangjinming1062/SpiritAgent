@@ -1,0 +1,94 @@
+.sa-quote-strip {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  max-width: 100%;
+  min-width: 0;
+  border-inline-start: 2px solid currentColor;
+  padding: 0.2rem 0.55rem;
+  margin-block: 0.25rem;
+  font-size: 0.78em;
+  opacity: 0.82;
+}
+.sa-quote-strip > button:first-child,
+.sa-quote-strip > span {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-width: 0;
+  flex: 1;
+}
+.sa-quote-strip button {
+  background: transparent;
+  border: 0;
+  color: inherit;
+  padding: 0.2rem;
+  text-align: start;
+  cursor: pointer;
+}
+.sa-quote-strip img {
+  width: 2.4rem;
+  height: 2.4rem;
+  border-radius: 0.3rem;
+  object-fit: cover;
+}
+.sa-quote-strip strong {
+  display: block;
+  font-weight: 600;
+}
+.sa-quote-strip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sa-quote-strip .sa-quote-remove {
+  font-size: 1.25rem;
+}
+.sa-quote-unit {
+  position: relative;
+  min-width: 0;
+}
+.sa-quote-action {
+  position: absolute;
+  z-index: 2;
+  inset-inline-end: 0.25rem;
+  top: 0;
+  border-radius: 0.4rem;
+  background: var(--ui-bg-surface, Canvas);
+  color: inherit;
+  border: 1px solid currentColor;
+  padding: 0.12rem 0.4rem;
+  font: inherit;
+  font-size: 0.72rem;
+  cursor: pointer;
+  opacity: 0;
+}
+.sa-quote-unit:hover > .sa-quote-action,
+.sa-quote-unit:focus-within > .sa-quote-action {
+  opacity: 1;
+}
+.sa-quote-unit:has(.sa-quote-unit:hover) > .sa-quote-action {
+  opacity: 0;
+  pointer-events: none;
+}
+.sa-quote-status {
+  font-size: 0.78rem;
+  opacity: 0.72;
+  padding: 0.2rem 0.5rem;
+}
+.sa-inbox-jump {
+  display: block;
+  position: sticky;
+  top: 0.3rem;
+  z-index: 3;
+  width: max-content;
+  max-width: 100%;
+  margin-inline: auto;
+  padding: 0.35rem 0.85rem;
+  border: 1px solid currentColor;
+  border-radius: 1rem;
+  background: var(--surface-raised, var(--ui-bg-surface, Canvas));
+  color: inherit;
+  font-size: 0.8rem;
+  cursor: pointer;
+}

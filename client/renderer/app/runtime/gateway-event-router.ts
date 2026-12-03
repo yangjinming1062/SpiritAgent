@@ -163,6 +163,15 @@ export function handleGatewayEvent(event: GatewayEvent): void {
 
       break
 
+    case 'message.media_delivery':
+      if (typeof sessionId === 'string') {
+        invalidateSessionHistory(sessionId)
+      }
+
+      handleDeliveryEvent(event)
+
+      break
+
     case 'message.audio':
 
     case 'message.voice':

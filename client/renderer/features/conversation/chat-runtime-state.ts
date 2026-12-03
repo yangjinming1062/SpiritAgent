@@ -12,6 +12,7 @@ import type {
   SessionContextUsage,
   SessionSettings
 } from './chat-runtime-types'
+import { visibleMessageRows } from './message-presentation'
 
 interface PromptSubmissionState {
   submissionGeneration: number
@@ -26,6 +27,7 @@ interface PromptSubmissionState {
 // 每个会话只有这一份状态；控制器持有同一对象，不复制消息或在途提交。
 export function createConversationState(sessionId: string | null) {
   const $historyHydrated = atom(false)
+  const $olderCursor = atom<string | null | undefined>(undefined)
 
   const $runtimeRevision = atom(0)
 
@@ -58,9 +60,10 @@ export function createConversationState(sessionId: string | null) {
       $chatTurnInFlight,
       $pendingPromptBatch,
       $chatSessionReadOnly,
-      $stoppingRequestId
+      $stoppingRequestId,
+      $chatSessionPresetId
     ],
-    (list, bodies, inFlight, pending, readOnly, stopping): ChatMessageListItem | null => {
+    (list, bodies, inFlight, pending, readOnly, stopping, preset): ChatMessageListItem | null => {
       if (readOnly || inFlight || stopping !== null || pending.length > 0) {
         return null
       }
@@ -71,7 +74,13 @@ export function createConversationState(sessionId: string | null) {
           (!item.subtype && !bodies[item.id]?.error && !bodies[item.id]?.cancelled)
       )
 
-      return last?.role === 'assistant' && last.backendMessageId && bodies[last.id]?.canReplaceReply ? last : null
+      if (last?.role !== 'assistant' || !last.backendMessageId || !bodies[last.id]?.canReplaceReply) {
+        return null
+      }
+
+      const group = list.filter(row => row.backendMessageId === last.backendMessageId)
+
+      return visibleMessageRows(group, bodies, preset === 'companion' ? 'companion' : 'assistant').at(-1) ?? null
     }
   )
 
@@ -203,6 +212,7 @@ export function createConversationState(sessionId: string | null) {
   return {
     stores: {
       $historyHydrated,
+      $olderCursor,
       $runtimeRevision,
       $chatMessageList,
       $chatMessageBodies,

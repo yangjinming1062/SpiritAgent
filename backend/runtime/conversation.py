@@ -47,6 +47,7 @@ class ActiveTurnSnapshot:
     is_realtime_call: bool = False
     message_ids: list[ResourceId] = field(default_factory=list)
     assistant_message_id: ResourceId | None = None
+    reply_to: dict[str, Any] | None = None
     messages: list[dict[str, Any]] = field(default_factory=list)
     text: str = ""
     reasoning: str = ""

@@ -11,6 +11,8 @@ from features.conversation.history import build_session_messages
 from features.conversation.http_contracts import SessionUndoResult
 from features.conversation.main_conversation import SPECIAL_KIND
 from features.conversation.models import Conversation, Message
+from features.conversation.quote_contracts import QuoteTarget
+from features.conversation.quotes import resolve_quotes
 from features.conversation.reply_audio import cancel_reply_audio
 from features.conversation.schemas import UndoAnchor, UndoAttachment
 
@@ -71,14 +73,18 @@ async def undo_conversation_to_message(
     """硬删 ``id >= source_message_id`` 的行并 hydrate；调用方必须已 resolve 且已 prune。"""
     anchor_row = (
         await db.execute(
-            select(Message.content, Message.content_type).where(
+            select(Message.content, Message.content_type, Message.reply_to_json).where(
                 Message.id == source_message_id, Message.conversation_id == conv.id
             )
         )
     ).first()
     if anchor_row is None:
         raise SourceNotFoundError(f"锚点消息不在会话内: message_id={source_message_id} conversation_id={conv.id}")
-    anchor_content, anchor_content_type = anchor_row
+    anchor_content, anchor_content_type, reference = anchor_row
+    anchor = _undo_anchor(anchor_content, anchor_content_type)
+    if reference:
+        target = QuoteTarget.model_validate(reference)
+        anchor.reply_to = (await resolve_quotes(db, conv.id, [target], thumbnails=True))[target].preview
 
     async with user_asset_lock(conv.user_id):
         removed = await collect_message_asset_releases(db, conv.user_id, [conv.id], from_message_id=source_message_id)
@@ -86,6 +92,7 @@ async def undo_conversation_to_message(
             delete(Message).where(Message.conversation_id == conv.id, Message.id >= source_message_id)
         )
         deleted_count = int(result.rowcount)
+        conv.history_revision += 1
         await db.commit()
     await cancel_reply_audio(conv.user_id, removed)
 
@@ -94,6 +101,6 @@ async def undo_conversation_to_message(
     return SessionUndoResult(
         session_id=str(conv.id),
         deleted_count=deleted_count,
-        anchor=_undo_anchor(anchor_content, anchor_content_type),
+        anchor=anchor,
         messages=delivered,
     )

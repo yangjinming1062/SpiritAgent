@@ -1,6 +1,6 @@
 import { type ArchiveSearchState, isArchiveSearchState } from '../../../shared/archive-search'
 import { isRecord } from '../../../shared/is-record'
-import type { ChatAttachment, MemoryListRequest, PersonaEditableField } from '../../../shared/protocol'
+import type { ChatAttachment, MemoryListRequest, MessageQuote, PersonaEditableField } from '../../../shared/protocol'
 import { isResourceId } from '../../../shared/resource-id'
 import { VISUAL_CREATION_INTENTS, VISUAL_LIBRARY_SECTIONS } from '../../../shared/visuals'
 import type { MotionPlanInputs, VisualCreationIntent, VisualLibrarySection } from '../../../shared/visuals'
@@ -370,6 +370,7 @@ export interface MainConversationDraftSnapshot {
   drafts: {
     sessionId: string | null
     text: string
+    quote?: MessageQuote | null
     pending: MainConversationPendingAttachment | null
     externalPaths: string[]
     editing: {

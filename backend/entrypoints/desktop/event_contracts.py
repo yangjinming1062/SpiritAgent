@@ -10,6 +10,7 @@ from features.conversation.client_contracts import (
     SessionMessageView,
 )
 from features.conversation.http_contracts import CommandDispatchResult
+from features.conversation.quote_contracts import MessageQuote
 from features.conversation.replies import VoiceBubbleView
 from features.conversation.schemas import UndoAnchor
 from features.journal.schemas import DiaryEntryResponse
@@ -44,6 +45,7 @@ class MessagePersistedEvent(TurnEvent):
 
 
 class MessageBubbleEvent(TurnEvent):
+    reply_to: MessageQuote | None = None
     message_id: ResourceId
     bubble_index: int
     bubble: ReplyBubbleView
@@ -88,6 +90,7 @@ class CacheUsage(BaseModel):
 
 
 class MessageCompleteEvent(TurnEvent):
+    reply_to: MessageQuote | None = None
     decision: Literal["silent", "deferred"] | None = None
     text: str | None = None
     bubbles: list[ReplyBubbleView] | None = None
@@ -104,6 +107,12 @@ class MessageReplacedEvent(TurnEvent):
     replaced_message_id: ResourceId
     message: SessionMessageView
     history_revision: int
+
+
+class MediaDeliveryEvent(BaseModel):
+    session_id: str
+    message_id: ResourceId
+    inbox_position: ResourceId
 
 
 class MessageEditedEvent(BaseModel):
@@ -177,6 +186,7 @@ class SystemNotificationEvent(BaseModel):
 
 
 class CompanionMessageEvent(BaseModel):
+    reply_to: MessageQuote | None = None
     read_aloud: bool = False
     timestamp: int
     notify_desktop: bool
@@ -289,6 +299,7 @@ EVENT_CONTRACTS: dict[str, EventContract] = {
     "message.deleted": EventContract(MessageDeletedEvent, "all", "session"),
     "message.audio": EventContract(MessageAudioEvent, "all", "session"),
     "message.voice": EventContract(MessageVoiceEvent, "all", "session"),
+    "message.media_delivery": EventContract(MediaDeliveryEvent, "all", "session"),
     "message.media": EventContract(MessageMediaEvent, "all", "session"),
     "tool.start": EventContract(ToolProgressEvent, "all", "session", baseline=True),
     "tool.complete": EventContract(ToolProgressEvent, "all", "session", baseline=True),

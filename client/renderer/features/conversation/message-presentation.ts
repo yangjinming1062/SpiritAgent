@@ -1,5 +1,7 @@
 import { computed, type ReadableAtom } from 'nanostores'
 
+import { companionMediaSummary } from '../../../../shared/chat-quotes'
+
 import type { ChatMessageBody, ChatMessageListItem } from './chat-runtime-types'
 
 export type ConversationVariant = 'companion' | 'assistant'
@@ -20,6 +22,13 @@ export function isMessageVisible(
   variant: ConversationVariant
 ): boolean {
   if (!body) {
+    return false
+  }
+
+  if (
+    variant === 'companion' &&
+    (item.subtype === 'compress_summary' || (body.replyMedia?.followup && body.replyMedia.status === 'ready'))
+  ) {
     return false
   }
 
@@ -48,6 +57,57 @@ export function isMessageVisible(
   )
 }
 
+export function visibleMessageRows(
+  list: ChatMessageListItem[],
+  bodies: Record<string, ChatMessageBody>,
+  variant: ConversationVariant
+): ChatMessageListItem[] {
+  const groups = new Map<string, ChatMessageListItem[]>()
+
+  if (variant === 'companion') {
+    for (const item of list) {
+      if (!item.backendMessageId || item.role !== 'assistant') {
+        continue
+      }
+
+      const group = groups.get(item.backendMessageId)
+
+      if (group) {
+        group.push(item)
+      } else {
+        groups.set(item.backendMessageId, [item])
+      }
+    }
+  }
+
+  const statusRows = new Set<string>()
+
+  for (const group of groups.values()) {
+    const media = group.map(item => bodies[item.id]?.replyMedia)
+
+    if (!media.some(Boolean)) {
+      continue
+    }
+
+    const visibleContent = group.some(item => Boolean(bodies[item.id]?.text || bodies[item.id]?.replyLink))
+    const summary = companionMediaSummary(media, visibleContent)
+
+    if (summary) {
+      statusRows.add(group[summary.index].id)
+    }
+  }
+
+  return list.filter(item => {
+    const body = bodies[item.id]
+
+    if (variant === 'companion' && body?.replyMedia && body.replyMedia.status !== 'ready') {
+      return statusRows.has(item.id)
+    }
+
+    return isMessageVisible(item, body, variant)
+  })
+}
+
 // 仅可见行的身份或顺序变化才通知列表；token 和播放进度仍只刷新对应气泡。
 export function createVisibleMessageList(
   $list: ReadableAtom<ChatMessageListItem[]>,
@@ -57,7 +117,7 @@ export function createVisibleMessageList(
   let previous: ChatMessageListItem[] = []
 
   return computed([$list, $bodies], (list, bodies) => {
-    const next = list.filter(item => isMessageVisible(item, bodies[item.id], variant))
+    const next = visibleMessageRows(list, bodies, variant)
 
     if (next.length !== previous.length || next.some((item, index) => item !== previous[index])) {
       previous = next

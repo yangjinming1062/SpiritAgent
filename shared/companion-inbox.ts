@@ -1,8 +1,44 @@
 import type { ApiSchemas } from './api.generated'
-import { compareResourceIds, isResourceId } from './resource-id'
+import type { SessionMessage } from './protocol'
+import { compareResourceIds, isResourceId, isResourceIdAtLeast } from './resource-id'
 
 export type InboxEntry = ApiSchemas['CompanionInboxEntry']
 type InboxPage = ApiSchemas['CompanionInboxPage']
+export type MediaDeliveryPosition = Pick<InboxEntry, 'session_id' | 'message_id' | 'inbox_position'>
+
+export function focusMediaDelivery(root: HTMLElement | null, messageId: string, position: string): boolean {
+  const target = root?.querySelector<HTMLElement>(
+    `[data-quote-message="${CSS.escape(messageId)}"][data-inbox-position]`
+  )
+  if (!target || !isResourceIdAtLeast(target.dataset.inboxPosition, position)) {
+    return false
+  }
+  target.scrollIntoView({ block: 'center' })
+  target.tabIndex = -1
+  target.focus({ preventScroll: true })
+  return true
+}
+
+/** 回报事件只携带定位。历史改写与读取交错时重新取一次，删除或离开当前作用域即结束。 */
+export async function readMediaDelivery(
+  position: string,
+  read: () => Promise<SessionMessage | null>,
+  historyRevision: () => number | undefined
+): Promise<SessionMessage | null> {
+  let revision = historyRevision()
+  while (revision !== undefined) {
+    const message = await read()
+    const current = historyRevision()
+    if (!message || current === undefined || !isResourceIdAtLeast(message.inbox_position, position)) {
+      return null
+    }
+    if (current === revision) {
+      return message
+    }
+    revision = current
+  }
+  return null
+}
 
 export async function loadCompanionInbox(
   readPage: (cursor: string | null) => Promise<InboxPage>
@@ -70,7 +106,7 @@ export function observeProactiveMessages(root: HTMLElement, onRead: (id: string)
         if (!(target instanceof HTMLElement) || !root.contains(target)) {
           continue
         }
-        const id = target.dataset.proactiveId
+        const id = target.dataset.inboxPosition
         if (isIntersecting && intersectionRect.height > 0 && isResourceId(id) && isNewMessage(id, newest)) {
           newest = id
         }
@@ -84,7 +120,7 @@ export function observeProactiveMessages(root: HTMLElement, onRead: (id: string)
   const observe = (): void => {
     observer.disconnect()
     if (document.visibilityState === 'visible') {
-      root.querySelectorAll('[data-proactive-id]').forEach(row => observer.observe(row))
+      root.querySelectorAll('[data-inbox-position]').forEach(row => observer.observe(row))
     }
   }
   observe()

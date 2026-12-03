@@ -35,6 +35,7 @@ class MediaArtifact:
     media_revision: int = 0
     parent_media_id: str | None = None
     image_plan: ImagePlan | None = None
+    source_user_message_id: int | None = None
 
     def tool_view(self) -> dict:
         return {
@@ -73,6 +74,7 @@ class MediaTurnState:
     inspections: dict[str, MediaInspection] = field(default_factory=dict)
     current_versions: dict[str, str] = field(default_factory=dict)
     required_goals: set[str] = field(default_factory=set)
+    requested_sources: set[int] = field(default_factory=set)
     image_requests: dict[str, list[str]] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 

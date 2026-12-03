@@ -5,6 +5,8 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.conversation.models import CALL_RECORD_SUBTYPE, PRIVATE_CHECKPOINT_SUBTYPE, Conversation, Message
+from features.conversation.quote_contracts import QuoteTarget
+from features.conversation.quotes import resolve_quotes
 from features.conversation.replacement import replaceable_reply_expression
 from features.conversation.replies import CompanionReply, MediaBubble
 from features.conversation.reply_audio import client_reply_bubbles
@@ -78,10 +80,20 @@ async def build_session_messages(
     if pending_video_ids:
         video_jobs = await get_video_jobs(db, messages[0].user_id, pending_video_ids)
 
+    targets = {
+        msg.id: QuoteTarget.model_validate(msg.reply_to_json)
+        for msg in messages
+        if msg.reply_to_json and msg.role != "tool"
+    }
+    quotes = await resolve_quotes(db, conv_id, targets.values(), thumbnails=True)
     tool_name_by_call_id: dict[str, str] = {}
     result: list[dict] = []
     for msg in messages:
         item: dict = {"role": msg.role, "content": msg.content, "content_type": msg.content_type}
+        if msg.inbox_delivery and msg.media_followup_key:
+            item["inbox_position"] = msg.inbox_position or msg.id
+        if msg.id in targets:
+            item["reply_to"] = quotes[targets[msg.id]].preview.model_dump(mode="json")
         if msg.subtype:
             item["subtype"] = msg.subtype
         if msg.call_duration_ms is not None:

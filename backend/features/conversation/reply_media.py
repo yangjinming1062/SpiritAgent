@@ -7,7 +7,7 @@ from copy import deepcopy
 from infrastructure.assets.asset_store import client_asset_url, resolve_companion_asset_path
 from infrastructure.assets.asset_store import normalize_asset_reference as asset_store_path
 from infrastructure.assets.paths import parse_companion_asset_path
-from runtime.events.emit import emit_ws_event
+from runtime.events.contracts import CHAT_MEDIA_FOLLOWUP, emit_ws_event
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -57,7 +57,8 @@ def _read_tool_artifact(data: dict) -> MediaArtifact | None:
         return None
     verdict = data.get("identity_verdict")
     return MediaArtifact(
-        **bubble.model_dump(), identity_verdict=verdict if verdict in ("pass", "review", "fail") else None
+        **bubble.model_dump(exclude={"followup_source_id"}),
+        identity_verdict=verdict if verdict in ("pass", "review", "fail") else None,
     )
 
 
@@ -95,6 +96,7 @@ def _restore_image_artifacts(
                 else None,
                 media_revision=slot.media_revision,
                 parent_media_id=frozen.parent_media_id,
+                source_user_message_id=image_job.source_message_id,
             )
             state.artifacts[artifact.media_id] = artifact
             if current_request:
@@ -117,7 +119,7 @@ def _restore_image_artifacts(
                 else:
                     bound_goals.add(goal_id)
         if current_request and frozen.parent_media_id is None:
-            state.image_requests[frozen.request] = frozen.media_ids
+            state.image_requests[f"{image_job.source_message_id}:{frozen.request}"] = frozen.media_ids
     state.required_goals.difference_update(bound_goals)
 
 
@@ -147,7 +149,9 @@ async def load_media_turn(
             reply = CompanionReply.from_saved_snapshot(message.reply_json, message.content or "")
             for bubble in reply.bubbles:
                 if isinstance(bubble, MediaBubble):
-                    state.artifacts[bubble.media_id] = MediaArtifact(**bubble.model_dump())
+                    state.artifacts[bubble.media_id] = MediaArtifact(
+                        **bubble.model_dump(exclude={"followup_source_id"})
+                    )
         if message.role == "assistant" and message.tool_calls:
             for call in deepcopy(message.tool_calls):
                 if call.get("name") in {
@@ -218,8 +222,11 @@ def apply_video_status(artifact: MediaArtifact, job: VideoJobSnapshot) -> None:
         "succeeded": "ready",
         "failed": "failed",
         "discarded": "failed",
+        "cancelled": "failed",
+        "unknown": "result_unknown",
         "result_unknown": "result_unknown",
     }.get(job.status, "pending")
+    artifact.source_user_message_id = job.source_message_id
     artifact.bound_message_id = job.reply_message_id
     artifact.media_revision = job.revision
     artifact.url = job.video_url if artifact.status == "ready" else None
@@ -268,6 +275,18 @@ def resolve_reply_media(state: MediaTurnState, media_id: str, media_type: str) -
     )
 
 
+async def _mark_followup(db: AsyncSession, message: Message, bubble: MediaBubble, source_id: int | None) -> None:
+    if not source_id or bubble.followup_source_id or bubble.status not in {"pending", "result_unknown"}:
+        return
+    if message.call_record_id is not None or message.media_followup_key is not None:
+        return
+    if (
+        await db.scalar(select(Conversation.system_preset_id).where(Conversation.id == message.conversation_id))
+        == "companion"
+    ):
+        bubble.followup_source_id = source_id
+
+
 async def bind_reply_videos(db: AsyncSession, message: Message, reply: CompanionReply, user_id: int) -> None:
     for bubble in sorted(
         (b for b in reply.bubbles if isinstance(b, MediaBubble) and b.job_id is not None), key=lambda b: b.job_id or 0
@@ -279,6 +298,7 @@ async def bind_reply_videos(db: AsyncSession, message: Message, reply: Companion
                 db, user_id, str(message.conversation_id), bubble.job_id, bubble.media_id, message.id
             )
             slot = next(entry for entry in result.slots if entry.media_id == bubble.media_id)
+            await _mark_followup(db, message, bubble, result.source_message_id)
             bubble.status, bubble.url, bubble.error, bubble.media_revision = (
                 slot.status,
                 asset_store_path(slot.url) or None,
@@ -294,13 +314,33 @@ async def bind_reply_videos(db: AsyncSession, message: Message, reply: Companion
             media_id=bubble.media_id,
             message_id=message.id,
         )
+        await _mark_followup(db, message, bubble, job.source_message_id)
         if job.status == "succeeded" and not await accept_checked_video(db, user_id, job.id):
             job = job.model_copy(update={"status": "failed", "video_url": None, "error_message": "本次视频未完成"})
         artifact = MediaArtifact(bubble.media_id, "video", bubble.goal_id, bubble.status, job_id=job.id)
         apply_video_status(artifact, job)
         _sync_bubble(bubble, artifact.status, artifact.url, artifact.error, artifact.media_revision)
     message.reply_json = reply.model_dump(mode="json")
+    for bubble in reply.bubbles:
+        if isinstance(bubble, MediaBubble):
+            _request_media_followup(db, message, bubble)
     await sync_message_assets(db)
+
+
+def _request_media_followup(db: AsyncSession, message: Message, bubble: MediaBubble) -> None:
+    if not bubble.followup_source_id or bubble.status not in {"ready", "failed"}:
+        return
+    emit_ws_event(
+        db,
+        user_id=message.user_id,
+        event_type=CHAT_MEDIA_FOLLOWUP,
+        payload={
+            "session_id": str(message.conversation_id),
+            "message_id": str(message.id),
+            "source_id": str(bubble.followup_source_id),
+            "media_id": bubble.media_id,
+        },
+    )
 
 
 async def update_video_reply(db: AsyncSession, job: VideoJobSnapshot) -> None:
@@ -324,11 +364,13 @@ async def update_video_reply(db: AsyncSession, job: VideoJobSnapshot) -> None:
             or bubble.status not in {"pending", "result_unknown"}
         ):
             continue
+        await _mark_followup(db, message, bubble, job.source_message_id)
         artifact = MediaArtifact(bubble.media_id, "video", bubble.goal_id, "pending", job_id=job.id)
         apply_video_status(artifact, job)
         _sync_bubble(bubble, artifact.status, artifact.url, artifact.error, artifact.media_revision)
         message.reply_json = reply.model_dump(mode="json")
         await sync_message_assets(db)
+        _request_media_followup(db, message, bubble)
         if message.call_record_id is not None:
             return
         emit_ws_event(
@@ -459,6 +501,7 @@ async def deliver_image_job_result(db: AsyncSession, job: MediaJobView) -> None:
                 or bubble.media_revision >= slot.media_revision
             ):
                 continue
+            await _mark_followup(db, message, bubble, job.source_message_id)
             revision = (
                 await record_image_delivery(db, job.user_id, job.id, slot.media_id)
                 if slot.status == "ready"
@@ -467,6 +510,7 @@ async def deliver_image_job_result(db: AsyncSession, job: MediaJobView) -> None:
             _sync_bubble(bubble, slot.status, asset_store_path(slot.url) or None, slot.error, revision)
             message.reply_json = reply.model_dump(mode="json")
             await sync_message_assets(db)
+            _request_media_followup(db, message, bubble)
             if message.call_record_id is not None:
                 continue
             emit_ws_event(

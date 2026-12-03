@@ -8,7 +8,7 @@ from infrastructure.text import utc_now
 from runtime.events.emit import emit_ws_event
 from runtime.memory_scope import MemoryScope
 from runtime.presets import COMPANION_PRESET_ID
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.topics.store import record_topic_usage
@@ -16,6 +16,7 @@ from features.topics.store import record_topic_usage
 from .asset_bindings import flush_conversation
 from .main_conversation import get_or_create_main_conversation
 from .models import Conversation, Message
+from .quotes import resolve_quotes
 from .replies import CompanionReply
 from .reply_audio import client_reply_bubbles
 from .reply_media import bind_reply_videos
@@ -24,10 +25,12 @@ from .schemas import CompanionInboxEntry, CompanionInboxPage
 
 async def companion_inbox(db: AsyncSession, user_id: int, cursor: int | None) -> CompanionInboxPage:
     """按会话分页，只回源每个会话最近一次实际送达的位置。"""
+    position = func.coalesce(Message.inbox_position, Message.id)
     query = (
         select(
             Message.conversation_id,
             Message.id,
+            position,
             Message.created_at,
             Conversation.kind,
             Conversation.title,
@@ -36,7 +39,7 @@ async def companion_inbox(db: AsyncSession, user_id: int, cursor: int | None) ->
         .join(Conversation)
         .where(Message.user_id == user_id, Message.inbox_delivery, Message.id > Conversation.context_after_message_id)
         .distinct(Message.conversation_id)
-        .order_by(Message.conversation_id, Message.id.desc())
+        .order_by(Message.conversation_id, position.desc())
     )
     if cursor is not None:
         query = query.where(Message.conversation_id > cursor)
@@ -45,12 +48,13 @@ async def companion_inbox(db: AsyncSession, user_id: int, cursor: int | None) ->
         CompanionInboxEntry(
             session_id=sid,
             message_id=mid,
+            inbox_position=inbox_position,
             timestamp=int(at.timestamp() * 1000),
             is_main=kind == "special",
             title=title if kind != "special" else None,
             archived=archived_at is not None,
         )
-        for sid, mid, at, kind, title, archived_at in rows[:100]
+        for sid, mid, inbox_position, at, kind, title, archived_at in rows[:100]
     ]
     return CompanionInboxPage(entries=entries, next_cursor=entries[-1].session_id if len(rows) > 100 else None)
 
@@ -94,6 +98,7 @@ async def append_companion_message(
         content=content,
         content_type="companion_reply",
         reply_json=reply.model_dump(mode="json"),
+        reply_to_json=reply.reply_to.model_dump(mode="json") if reply.reply_to else None,
         subtype="status_proactive",
         inbox_delivery=True,
         created_at=utc_now(),
@@ -112,6 +117,11 @@ async def append_companion_message(
         event_type="companion.message",
         payload={
             "bubbles": client_reply_bubbles(reply),
+            "reply_to": (await resolve_quotes(db, conversation.id, [reply.reply_to], thumbnails=True))[
+                reply.reply_to
+            ].preview.model_dump(mode="json")
+            if reply.reply_to
+            else None,
             **({"gesture_at": gesture_at.isoformat(), "read_aloud": read_aloud} if gesture_at is not None else {}),
             "session_id": str(conversation.id),
             "message_id": message.id,

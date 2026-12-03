@@ -1,9 +1,12 @@
 import type { ReactElement } from 'react'
 import { useRef } from 'react'
 
+import { companionMediaSummary, quoteCopy, QuoteStrip } from '../shared/chat-quotes'
 import { multimodalParts } from '../shared/message-content'
+import type { QuoteTarget } from '../shared/protocol'
 
 import type { RemoteApi } from './api'
+import { QuoteUnit } from './QuoteUnit'
 import { useTask } from './tasks'
 import { TopicLink } from './TopicLink'
 import type { CompanionBubble, SessionMessage } from './types'
@@ -18,7 +21,11 @@ export function Message({
   onReplaceBubble,
   replace,
   replacing,
-  replaceDisabled
+  replaceDisabled,
+  companion,
+  assistantName,
+  selectQuote,
+  openQuote
 }: {
   message: SessionMessage
   api: RemoteApi
@@ -29,58 +36,139 @@ export function Message({
   replace?: () => void
   replacing?: boolean
   replaceDisabled?: boolean
+  companion: boolean
+  assistantName?: string
+  selectQuote?: (target: QuoteTarget) => void
+  openQuote: (target: QuoteTarget) => void
 }): ReactElement {
   const content = typeof message.content === 'string' ? message.content : ''
   const parts = message.content_type === 'multimodal_v1' ? multimodalParts(content) : null
 
+  const firstText = parts?.findIndex(part => part.type === 'text')
+  const combinedText = parts
+    ?.filter(part => part.type === 'text')
+    .map(part => part.text)
+    .join('\n')
+  const whole: QuoteTarget = { message_id: message.id, part: 'message', index: 0 }
+  const readPosition = message.inbox_position ?? (message.subtype === 'status_proactive' ? message.id : undefined)
+  const summary =
+    companion && message.content_type === 'companion_reply' ? companionMediaSummary(message.bubbles) : null
+  const lastVisibleBubble =
+    message.content_type === 'companion_reply'
+      ? message.bubbles.findLastIndex(
+          (bubble, index) =>
+            !companion ||
+            (bubble.type !== 'image' && bubble.type !== 'video') ||
+            (bubble.status === 'ready' && !bubble.followup) ||
+            summary?.index === index
+        )
+      : -1
+  const unit = (part: QuoteTarget['part'], index: number, child: ReactElement) => (
+    <QuoteUnit
+      inboxPosition={part === 'bubble' && index === lastVisibleBubble ? readPosition : undefined}
+      key={part + index}
+      select={selectQuote}
+      target={{ ...whole, part, index }}
+    >
+      {child}
+    </QuoteUnit>
+  )
+  const textUnits = (value: string) =>
+    companion && message.role === 'user' && !message.subtype
+      ? value
+          .split(/\r?\n(?:[ \t]*\r?\n)+/)
+          .map(part => part.trim())
+          .filter(Boolean)
+          .map((part, index) => unit('text', index, <p>{part}</p>))
+      : unit('message', 0, <p>{value}</p>)
+  if (
+    companion &&
+    (message.subtype === 'compress_summary' || (message.role === 'assistant' && !!message.tool_calls && !content))
+  ) {
+    return <></>
+  }
+  if (companion && message.content_type === 'companion_reply' && lastVisibleBubble < 0) {
+    return <></>
+  }
   return (
     <div
       className={`message ${message.role}`}
-      data-proactive-id={message.subtype === 'status_proactive' ? message.id : undefined}
+      data-inbox-position={message.content_type === 'companion_reply' ? undefined : readPosition}
+      data-quote-message={message.id}
     >
       <div className="bubble">
+        {message.reply_to && (
+          <QuoteStrip
+            assistantName={assistantName}
+            copy={quoteCopy.zh}
+            onOpen={() => openQuote(message.reply_to!.target)}
+            quote={message.reply_to}
+            thumbnail={message.reply_to.image_url && <img alt="" src={message.reply_to.image_url} />}
+          />
+        )}
         {message.subtype === 'status_proactive' && message.timestamp > 0 && (
           <time className="message-time" dateTime={new Date(message.timestamp).toISOString()}>
             {timestamp(new Date(message.timestamp).toISOString())}
           </time>
         )}
         {message.content_type === 'companion_reply' ? (
-          message.bubbles.map((bubble, index) => (
-            <Bubble
-              bubble={bubble}
-              key={index}
-              refresh={refresh}
-              voice={{
-                progressKey: `remote:${userId}:${device}:voice:${message.id}:${index}`,
-                regenerate: async () => {
-                  const next = await api.invoke('sessions.retry_voice_bubble', {
-                    path: { message_id: message.id, bubble_index: index }
-                  })
-                  onReplaceBubble(index, next)
-                }
-              }}
-            />
-          ))
+          message.bubbles.map((bubble, index) => {
+            if (
+              companion &&
+              (bubble.type === 'image' || bubble.type === 'video') &&
+              (bubble.status !== 'ready' || bubble.followup)
+            ) {
+              return summary?.index === index
+                ? unit(
+                    'bubble',
+                    index,
+                    <span className="sa-quote-status" role="status">
+                      {quoteCopy.zh[summary.state]}
+                    </span>
+                  )
+                : null
+            }
+            return unit(
+              'bubble',
+              index,
+              <Bubble
+                bubble={bubble}
+                key={index}
+                refresh={refresh}
+                voice={{
+                  progressKey: `remote:${userId}:${device}:voice:${message.id}:${index}`,
+                  regenerate: async () => {
+                    const next = await api.invoke('sessions.retry_voice_bubble', {
+                      path: { message_id: message.id, bubble_index: index }
+                    })
+                    onReplaceBubble(index, next)
+                  }
+                }}
+              />
+            )
+          })
         ) : (
           <>
             {parts
               ? parts.map((part, index) =>
-                  part.type === 'text' ? (
-                    <p key={index}>{part.text}</p>
-                  ) : (
-                    <div key={index}>
-                      <Media refresh={refresh} type={part.type} url={part.url} />
-                      {part.transcript && <p>{part.transcript}</p>}
-                    </div>
-                  )
+                  part.type === 'text'
+                    ? index === firstText && combinedText && textUnits(combinedText)
+                    : unit(
+                        'attachment',
+                        part.sourceIndex ?? index,
+                        <div>
+                          <Media refresh={refresh} type={part.type} url={part.url} />
+                          {part.transcript && <p>{part.transcript}</p>}
+                        </div>
+                      )
                 )
-              : content && <p>{content}</p>}
-            {message.media?.map((media, index) => (
-              <Media key={index} refresh={refresh} type={media.type} url={media.url} />
-            ))}
+              : content && message.subtype !== 'status_media' && textUnits(content)}
+            {message.media?.map((media, index) =>
+              unit('attachment', index, <Media refresh={refresh} type={media.type} url={media.url} />)
+            )}
           </>
         )}
-        {message.reasoning ? (
+        {!companion && message.reasoning ? (
           <details className="reasoning">
             <summary>思考过程</summary>
             {message.reasoning}

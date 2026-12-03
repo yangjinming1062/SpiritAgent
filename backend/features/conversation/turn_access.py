@@ -47,6 +47,7 @@ def message_snapshot(row: Message) -> MessageSnapshot:
         row.summary_through_message_id,
         row.created_at,
         row.call_record_id,
+        row.reply_to_json,
     )
 
 
@@ -65,8 +66,10 @@ async def turn_message(db: AsyncSession, message_id: int) -> MessageSnapshot | N
     return message_snapshot(row) if row is not None else None
 
 
-async def context_messages(db: AsyncSession, conv: ConversationSnapshot) -> list[MessageSnapshot]:
-    return [message_snapshot(row) for row in await load_context_messages(db, conv)]
+async def context_messages(
+    db: AsyncSession, conv: ConversationSnapshot, *, retain_from: int | None = None
+) -> list[MessageSnapshot]:
+    return [message_snapshot(row) for row in await load_context_messages(db, conv, retain_from=retain_from)]
 
 
 async def conversation_topic_ids(db: AsyncSession, conv: ConversationSnapshot) -> tuple[int, ...]:

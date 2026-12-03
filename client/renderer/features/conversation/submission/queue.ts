@@ -24,16 +24,11 @@ export function createPendingQueue(base: SubmissionBase, peers: SubmissionPeers)
   } = base.state.stores
 
   const { markAssistantTerminal } = base.messages.api
-  const { splitUserBubblesEnabled } = base.messages.internal
 
   let flushTimer: ReturnType<typeof setTimeout> | null = null
 
   function pushPendingPrompt(item: PendingPromptItem): void {
-    const last = $chatMessageList.get().at(-1)
-    $pendingPromptBatch.set([
-      ...$pendingPromptBatch.get(),
-      { ...item, messageId: last?.role === 'user' ? last.id : undefined }
-    ])
+    $pendingPromptBatch.set([...$pendingPromptBatch.get(), item])
   }
 
   function drainPendingPrompts(): PendingPromptItem[] {
@@ -91,53 +86,20 @@ export function createPendingQueue(base: SubmissionBase, peers: SubmissionPeers)
     const pendingIds = new Set(pendingBatch.map(p => p.messageId).filter((id): id is string => Boolean(id)))
     const list = $chatMessageList.get()
     const pendingRows = list.filter(item => pendingIds.has(item.id))
-    const first = pendingRows[0]
-
-    // 专业对话连发合回首条再提交；陪伴会话每条连发保留独立气泡（DB 仍合并为一行）。
-    if (first && !splitUserBubblesEnabled()) {
-      const bodies = $chatMessageBodies.get()
-      const displayAttachments = pendingRows.flatMap(item => bodies[item.id]?.attachments ?? [])
-      $chatMessageBodies.setKey(first.id, {
-        ...bodies[first.id],
-        text: pendingRows
-          .map(item => bodies[item.id]?.text ?? '')
-          .filter(Boolean)
-          .join('\n\n'),
-        attachments: displayAttachments.length ? displayAttachments : undefined
-      })
-      $chatMessageList.set([...list.filter(item => !pendingIds.has(item.id)), first])
-
-      for (const item of pendingRows.slice(1)) {
-        $chatMessageBodies.setKey(item.id, undefined)
-      }
-    }
-
-    // 记录本批对应的存活气泡 id（合并路径只剩首条），persisted 据此精确绑定。
-    base.state.submission.submittedBubbleIds = new Set(pendingRows.map(item => item.id))
-
-    const attachments = pendingBatch.flatMap(p => p.attachments ?? [])
-    const promptText = pendingBatch.map(p => p.text).join('\n\n')
-
-    for (const id of base.state.submission.submittedBubbleIds) {
-      const body = $chatMessageBodies.get()[id]
-
-      if (body) {
-        $chatMessageBodies.setKey(id, { ...body, editableText: promptText })
-      }
-    }
 
     const batchPayload = peers.preparePromptSubmission(
       {
         session_id: sessionId,
         response_preference: presentationPorts().getResponsePreference(),
-        batch: [
-          {
-            text: promptText,
-            ...(attachments.length ? { attachments: attachments.map(a => ({ file_url: a.url, type: a.type })) } : {})
-          }
-        ]
+        batch: pendingBatch.map(item => ({
+          text: item.text,
+          ...(item.replyTo ? { reply_to: item.replyTo } : {}),
+          ...(item.attachments?.length
+            ? { attachments: item.attachments.map(a => ({ file_url: a.url, type: a.type })) }
+            : {})
+        }))
       },
-      [...base.state.submission.submittedBubbleIds]
+      pendingRows.map(row => row.id)
     )
 
     const submittedRevision = base.state.historyEditRevision
@@ -182,9 +144,8 @@ export function createPendingQueue(base: SubmissionBase, peers: SubmissionPeers)
 
         if (
           err instanceof ApiError &&
-          turnBusy &&
-          isRecord(err.business.details) &&
-          err.business.details.realtime_call === true &&
+          (err.code === 'quote_unavailable' ||
+            (turnBusy && isRecord(err.business.details) && err.business.details.realtime_call === true)) &&
           base.isCurrent() &&
           epoch === currentClearEpoch() &&
           submittedGeneration === base.state.submission.submissionGeneration
@@ -205,18 +166,21 @@ export function createPendingQueue(base: SubmissionBase, peers: SubmissionPeers)
             .filter(Boolean)
             .join('\n\n')
 
-          const draftAttachments = pendingRows
-            .flatMap(row => bodies[row.id]?.attachments ?? [])
-            .filter(attachment => attachment.type === 'image')
+          const draftAttachments = pendingRows.flatMap(row => bodies[row.id]?.attachments ?? [])
 
-          if (!draftText && draftAttachments.length === 0) {
-            // 语音等无法回到输入框的批次仍按发送失败收尾，保留真实错误。
-            failSubmit(err)
+          const canRestore =
+            draftAttachments.length <= 1 && draftAttachments.every(attachment => attachment.type === 'image')
+
+          const wouldMergeQuote = pendingRows.length > 1 && pendingBatch.some(item => item.replyTo)
+
+          if (!canRestore || wouldMergeQuote || (!draftText && draftAttachments.length === 0)) {
+            // 单个草稿装不下原批次时保留消息与附件，并向用户说明未能发送。
+            markAssistantTerminal({ error: errorMessage(err, getStrings().chat.sendFailed) })
 
             return
           }
 
-          // 通话占用的会话不受理提交：撤掉未落库气泡，把内容送回输入框等挂断后重发。
+          // 已确认服务器拒绝这批输入，撤掉本地气泡并归还可编辑的草稿。
           const bubbleIds = base.state.submission.submittedBubbleIds
           $chatMessageList.set($chatMessageList.get().filter(item => !bubbleIds.has(item.id)))
 
@@ -228,9 +192,17 @@ export function createPendingQueue(base: SubmissionBase, peers: SubmissionPeers)
             session_id: sessionId,
             text: draftText,
             attachments: draftAttachments,
+            replyTo:
+              err.code !== 'quote_unavailable' && pendingRows.length === 1 ? bodies[pendingRows[0].id]?.replyTo : null,
             merge: true
           })
-          notify({ kind: 'info', message: getStrings().chat.callBusyRetry })
+          notify({
+            kind: 'info',
+            message:
+              err.code === 'quote_unavailable'
+                ? errorMessage(err, getStrings().chat.sendFailed)
+                : getStrings().chat.callBusyRetry
+          })
 
           return
         }

@@ -1,6 +1,6 @@
-import type { ChatAttachment, ChatMediaItem } from '@protocol'
+import type { ChatMediaItem } from '@protocol'
 
-import type { ChatMessageListItem } from '../chat-runtime-types'
+import type { ChatMessageBody, ChatMessageListItem } from '../chat-runtime-types'
 
 import type { ProjectionShared, RowWriter, UserMessageProjection } from './context'
 
@@ -16,11 +16,8 @@ export function createUserMessageProjection(shared: ProjectionShared, rows: RowW
     )
   }
 
-  function pushUserMessage(text: string, attachments?: ChatAttachment[]): string {
-    return rows.appendMessage(
-      { role: 'user' },
-      { text, attachments: attachments?.length ? attachments : undefined, streaming: false, toolName: null }
-    )
+  function pushUserMessage(body: Pick<ChatMessageBody, 'text' | 'editableText' | 'attachments' | 'replyTo'>): string {
+    return rows.appendMessage({ role: 'user' }, { ...body, streaming: false, toolName: null })
   }
 
   // 陪伴会话连发用户消息保留独立气泡（与 bubble.break 助手拆分对称），专业对话整段阅读不拆，避免误拆粘贴的多段内容。

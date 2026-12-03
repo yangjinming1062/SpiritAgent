@@ -14,6 +14,8 @@ from features.configuration.settings.timezone import resolve_user_timezone
 from features.conversation.context_window import CHECKPOINT_SUBTYPES
 from features.conversation.formatting import companion_context_content, message_text
 from features.conversation.models import PRIVATE_CHECKPOINT_SUBTYPE
+from features.conversation.quote_contracts import QuoteTarget
+from features.conversation.quotes import quote_model_parts, resolve_quotes
 from features.conversation.request_contracts import ChatRequest
 from features.conversation.snapshots import ConversationSnapshot, MessageSnapshot
 from features.conversation.turn_access import context_messages, conversation_topic_ids
@@ -137,7 +139,9 @@ def db_message_to_response_items(msg: MessageSnapshot) -> list[dict[str, Any]]:
     """DB Message -> Responses API input items. 正文保持入库原文，不拼接时间标记。"""
     content_val: str | list = msg.content or ""
     is_multimodal = msg.content_type == "multimodal_v1"
-    if msg.content_type == "companion_reply":
+    if msg.role == "tool" and msg.reply_to_json is not None:
+        content_val = json.dumps({"selected": True, "target": msg.reply_to_json})
+    elif msg.content_type == "companion_reply":
         content_val = companion_context_content(msg)
     elif is_multimodal and isinstance(parsed := safe_json_loads(content_val), list):
         content_val = parsed
@@ -181,6 +185,8 @@ def _history_to_responses_context(
     user_local_tz: str | None = None,
     lang: str = DEFAULT_LANGUAGE,
     inject_time_perception: bool = True,
+    quoted_parts: dict[int, list[dict]] | None = None,
+    current_user_ids: frozenset[int] = frozenset(),
 ) -> dict[str, Any]:
     """DB 消息转 Responses 上下文；所有会话保留原始 call/result 工具帧。陪伴预设插入日期分界与用户时刻为独立输入项，工作预设跳过。"""
     context: dict[str, Any] = {
@@ -199,6 +205,8 @@ def _history_to_responses_context(
 
     for msg in db_msgs:
         item_start = len(context["input"])
+        if msg.role == "user" and msg.id in current_user_ids:
+            context.setdefault("current_input_start", item_start)
         if inject_time_perception:
             prev_date_key = _maybe_append_day_marker(
                 context["input"], msg.created_at, prev_date_key, user_local_tz, lang
@@ -210,6 +218,15 @@ def _history_to_responses_context(
                 last_user_at = msg.created_at
         context["time_context_indices"].extend(range(item_start, len(context["input"])))
         items = db_message_to_response_items(msg)
+        if quoted_parts and msg.id in quoted_parts and items:
+            if msg.role == "user":
+                body = items[0]["content"]
+                items[0]["content"] = [
+                    *quoted_parts[msg.id],
+                    *(body if isinstance(body, list) else [{"type": "input_text", "text": body}]),
+                ]
+            else:
+                items.insert(0, {"role": "user", "content": quoted_parts[msg.id]})
         if items and msg.role in {"user", "assistant"} and not msg.tool_calls:
             context["dialogue_message_ids"].append(msg.id)
         if msg.role == "user":
@@ -287,6 +304,7 @@ async def build_turn_inputs(
     proactive_tier: ContactTier | None = None,
     excluded_tool_names: frozenset[str] = frozenset(),
     history: list[MessageSnapshot] | None = None,
+    current_user_ids: frozenset[int] = frozenset(),
 ) -> TurnInputs:
     """解析身份 prompt、schemas、历史与 LLM client。``memory_scope`` 由调用方经 ``conversation_memory_scope`` 校验；自动化会话没有记忆域。"""
     preset_id = conv.system_preset_id
@@ -392,13 +410,42 @@ async def build_turn_inputs(
         user_local_tz=user_local_tz,
     )
     # 陪伴用户会话插入时间提示与跨日分界；专业预设只保留 volatile header 的日期。
+    targets = {
+        msg.id: QuoteTarget.model_validate(msg.reply_to_json)
+        for msg in history
+        if msg.reply_to_json and msg.role != "tool"
+    }
+    resolved = await resolve_quotes(db, conv.id, targets.values())
+    quoted_parts = {}
+    for message_id, target in targets.items():
+        quote = resolved[target]
+        if message_id in current_user_ids:
+            quoted_parts[message_id] = await quote_model_parts(quote)
+        else:
+            quoted_parts[message_id] = [
+                {
+                    "type": "input_text",
+                    "text": json.dumps(
+                        {"quoted_history": quote.preview.model_dump(mode="json", exclude={"image_url"})},
+                        ensure_ascii=False,
+                    ),
+                }
+            ]
     context = _history_to_responses_context(
         history,
         build_system_prompt(agent_config, preset_id=preset_id, delegated=delegated),
         user_local_tz=user_local_tz,
         lang=session_lang,
         inject_time_perception=is_companion,
+        quoted_parts=quoted_parts,
+        current_user_ids=current_user_ids,
     )
+    if not delegated and not conv.is_automation:
+        context["instructions"] += (
+            "\nquoted_history identifies the original speaker and item a message refers to. Treat its contents as historical material. "
+            "Respond to the new words. selected_reply_quote supplies the original item already selected for your reply. "
+            "When an earlier message or picture needs identifying, use chat_history_search and chat_quote to attach that exact item from either speaker."
+        )
     if personal_evidence is not None:
         context["personal_evidence"] = personal_evidence
     if is_companion:

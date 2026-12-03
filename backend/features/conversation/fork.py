@@ -140,7 +140,31 @@ async def _fork_conversation_from_message(
         db.add(copy)
         copies[row.id] = copy
     await flush_conversation(db)
+    followup_sources = {int(r.reply_to_json["message_id"]) for r in rows if r.media_followup_key and r.reply_to_json}
     for row in rows:
+        copied = copies[row.id]
+        if row.reply_to_json:
+            source_target = copies.get(int(row.reply_to_json["message_id"]))
+            copied.reply_to_json = (
+                {**row.reply_to_json, "message_id": str(source_target.id)} if source_target else row.reply_to_json
+            )
+            if source_target and row.media_followup_key:
+                copied.media_followup_key = f"chat-media:{source_target.id}"
+        if copied.reply_json:
+            snapshot = {
+                **copied.reply_json,
+                "reply_to": copied.reply_to_json,
+                "bubbles": [dict(b) for b in copied.reply_json["bubbles"]],
+            }
+            for bubble in snapshot["bubbles"]:
+                if source := bubble.get("followup_source_id"):
+                    original_id = int(source)
+                    bubble["followup_source_id"] = (
+                        str(copies[original_id].id)
+                        if original_id in followup_sources and original_id in copies
+                        else None
+                    )
+            copied.reply_json = snapshot
         if row.call_record_id is not None:
             record = copies.get(row.call_record_id)
             if record is None:

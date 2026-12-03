@@ -13,8 +13,9 @@ from features.configuration.settings.timezone import resolve_user_timezone
 from features.configuration.settings.values import get_user_setting, load_user_settings
 from features.conversation.ai_routing import conversation_ai_task
 from features.conversation.attachments import inline_video_parts
-from features.conversation.formatting import message_text
 from features.conversation.memory_scope import conversation_memory_scope
+from features.conversation.quote_contracts import QuoteTarget
+from features.conversation.quotes import QuoteSelection, last_selected_quote, quote_model_parts, resolve_quotes
 from features.conversation.replacement import ReplyReplacement, reply_replacement_target
 from features.conversation.replies import CompanionReply, MediaBubble
 from features.conversation.reply_media import load_media_turn, refresh_video_media
@@ -168,12 +169,13 @@ class _TurnSetup:
     effective_settings: dict[str, Any]
     replacement: ReplyReplacement | None
     user_message_id: int | None
+    user_messages: dict[int, str]
     final_reply_only: bool
     memory_query: str
     related_context_query: str
     direct_call_reply: bool
     stay_silent: bool
-    history: list[MessageSnapshot] | None
+    history: list[MessageSnapshot]
 
 
 @dataclass(frozen=True)
@@ -247,27 +249,23 @@ async def _load_turn_setup(
         )
         # 主动回合在此一次加载历史：既取最近用户发言，也传给 build_turn_inputs 免二次读取。
         judge_turn = decision_enabled() and (memory_scope is not None or call_can_reply_directly)
-        history = (
-            await context_messages(db, conv)
-            if replacement is not None or (ephemeral and memory_scope is not None) or judge_turn
-            else None
-        )
-        if replacement is not None and history is not None:
+        current: dict[int, str] = {}
+        if user_message_id is not None:
+            if submission_request_id is not None:
+                current = await submission_user_messages(db, user_id, conv.id, user_message_id)
+            if not current:
+                current = {user_message_id: req.message.content}
+        history = await context_messages(db, conv, retain_from=min(current, default=None))
+        if replacement is not None:
             history = [m for m in history if m.id != replacement.previous.id]
         memory_query = ""
         if memory_scope is not None:
-            memory_query = memory_query_text(req, history or [], use_request=not ephemeral)
-        current: dict[int, str] = {}
-        if judge_turn and not ephemeral and user_message_id is not None:
-            if submission_request_id is not None:
-                current = await submission_user_messages(db, user_id, conv.id, submission_request_id)
-            if not current:
-                current = {user_message_id: req.message.content}
+            memory_query = memory_query_text(req, history, use_request=not ephemeral)
     decision = (
         await choose_turn_decision(
             memory_query,
             current,
-            history or (),
+            history,
             trigger=req.message.content if ephemeral else "",
             memory_available=memory_scope is not None,
             call_can_reply_directly=call_can_reply_directly and not final_reply_only,
@@ -288,6 +286,7 @@ async def _load_turn_setup(
         effective_settings=effective_settings,
         replacement=replacement,
         user_message_id=user_message_id,
+        user_messages=current,
         final_reply_only=final_reply_only,
         memory_query=decision.memory_query,
         related_context_query=decision.memory_query or memory_query,
@@ -335,6 +334,7 @@ async def _prepare_turn(
                 proactive_tier=proactive_tier,
                 excluded_tool_names=excluded_tool_names,
                 history=setup.history,
+                current_user_ids=frozenset(setup.user_messages),
             )
         except MissingLlmConfigError as exc:
             # 用户行已落库：配置补齐后可按 retry_message_id 重试，不能以没有重试入口的异常收尾；主动回合没有用户行，异常交由调用方记录。
@@ -347,6 +347,22 @@ async def _prepare_turn(
             return
         # 本轮尾部资料没有持久化来源，不进入持久摘要。
         runtime_item_start = len(inputs.context["input"])
+        selection = QuoteSelection()
+        if setup.final_reply_only and setup.user_message_id is not None:
+            previous = setup.replacement.previous.reply_to_json if setup.replacement is not None else None
+            selection.target = (
+                QuoteTarget.model_validate(previous)
+                if previous
+                else last_selected_quote(setup.history, setup.user_message_id, call_record_id)
+            )
+            if selection.target is not None:
+                original = (await resolve_quotes(db, setup.conv.id, [selection.target]))[selection.target]
+                inputs.context["input"].append(
+                    {
+                        "role": "user",
+                        "content": await quote_model_parts(original, for_reply=True),
+                    }
+                )
         if setup.replacement is not None:
             inputs.context["instructions"] += resolve_prompt_text(REPLACE_REPLY_GUIDANCES, inputs.language)
             inputs.context["input"].append(
@@ -412,10 +428,7 @@ async def _prepare_turn(
                         "message_id": checkpoint.id,
                     }
                 )
-    current_context = truncate_responses_context(
-        compressed_context,
-        current_message_id=persisted_message_id if setup.final_reply_only else None,
-    )
+    current_context = truncate_responses_context(compressed_context)
     if "personal_evidence" in inputs.context:
         current_context["personal_evidence"] = inputs.context["personal_evidence"]
     # 视频内联在截断之后，只处理幸存者（每请求上限 2 个）；expected_session_id 防 stale 行/跨会话 URL 串台，非法形态降级为 [video]。
@@ -466,13 +479,6 @@ async def _prepare_turn(
                 media_turn.required_goals.add(bubble.goal_id)
                 media_turn.current_versions[bubble.goal_id] = bubble.media_id
         source = await turn_message(db, setup.user_message_id) if setup.user_message_id is not None else None
-        user_messages: dict[int, str] = {}
-        if source is not None and not ephemeral and companion_reply:
-            user_messages = (
-                await submission_user_messages(db, user_id, setup.conv.id, submission_request_id)
-                if submission_request_id is not None
-                else {source.id: message_text(source)}
-            )
         media_turn.asset_directory = dated_asset_directory(
             source.created_at if source is not None else utc_now(),
             await resolve_user_timezone(db, user_id) or "UTC",
@@ -499,7 +505,8 @@ async def _prepare_turn(
         scene_turn=SceneTurnState(),
         outfit_turn=OutfitTurnState(),
         proactive_turn=ephemeral,
-        user_messages=user_messages,
+        user_messages=setup.user_messages if companion_reply else {},
+        quote_selection=selection,
         goal=req.message.content,
         media_turn=media_turn,
     )
@@ -737,6 +744,7 @@ async def run_chat_turn(
                 available_media_tool_schemas(
                     [schema for name, schema in schemas_by_name.items() if name not in action_tools_not_ready],
                     media_turn,
+                    dispatch_ctx.user_messages,
                 )
             )
             available_by_name = {schema_name(schema): schema for schema in available_schemas}
@@ -792,9 +800,9 @@ async def run_chat_turn(
                     {
                         "type": "error",
                         "retry_message_id": setup.user_message_id,
-                        "message": "本次回复的格式不正确，请重试。"
+                        "message": "这条回复未能送达，请重试。"
                         if inputs.language == "zh"
-                        else "The reply could not be generated in the required format. Please try again.",
+                        else "The reply could not be delivered. Please try again.",
                     }
                 )
                 break
@@ -807,6 +815,7 @@ async def run_chat_turn(
                 turn_reasoning_parts.append(llm_result.reasoning)
 
             if not llm_result.tool_calls_list:
+                llm_result.reply_to = dispatch_ctx.quote_selection.target
                 await _persist_assistant_no_tool_turn(
                     setup.conv,
                     user_id,

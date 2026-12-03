@@ -33,7 +33,17 @@ LIFE_SPACE_TOOL_NAMES = VISUAL_TOOL_NAMES | frozenset(
     }
 )
 AUTOMATION_EXCLUDED_TOOL_NAMES = LIFE_SPACE_TOOL_NAMES | frozenset(
-    {"memory_inspect", "memory_recall", "memory_retain", "cronjob", "skills_list", "skill_view", "skill_manage"}
+    {
+        "chat_history_search",
+        "chat_quote",
+        "memory_inspect",
+        "memory_recall",
+        "memory_retain",
+        "cronjob",
+        "skills_list",
+        "skill_view",
+        "skill_manage",
+    }
 )
 
 

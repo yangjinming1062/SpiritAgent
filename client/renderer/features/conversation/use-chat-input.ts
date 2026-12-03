@@ -90,6 +90,11 @@ export function useChatInput({ isReadOnlySession }: UseChatInputOptions): UseCha
     }
 
     submit.setText(current => (draft.merge ? [draft.text, current].filter(Boolean).join('\n\n') : draft.text))
+
+    if (!draft.merge || !controller.$quote.get()) {
+      controller.$quote.set(draft.replyTo ?? null)
+    }
+
     const [image] = draft.attachments ?? []
 
     // 待发送附件是单槽，多张图片只回填第一张；已有附件时不覆盖。

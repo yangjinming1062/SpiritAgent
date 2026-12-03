@@ -10,6 +10,7 @@ from entrypoints.tools.builtin.companion_wait_tool import register as register_c
 from entrypoints.tools.builtin.image_generation_tool import register as register_image_generation
 from entrypoints.tools.builtin.life_tool import register as register_life_tools
 from entrypoints.tools.builtin.outfit_tool import register as register_outfits
+from entrypoints.tools.builtin.quote_tool import register as register_quote_tools
 from entrypoints.tools.builtin.scene_tool import register as register_scene
 from entrypoints.tools.builtin.send_message_tool import register as register_send_message
 from entrypoints.tools.builtin.video_generation_tool import register as register_video_generation
@@ -96,10 +97,11 @@ from infrastructure.ai.providers.registry import register as register_provider
 from runtime.channels import ChannelLifecycle, register_channel_lifecycle
 from runtime.desktop.connection import configure_event_audience
 from runtime.desktop.jsonrpc import configure_event_serializer
-from runtime.events.contracts import COMPANION_TURN_EVENTS
-from runtime.events.loop import register_internal_event_handler
+from runtime.events.contracts import CHAT_MEDIA_FOLLOWUP, COMPANION_TURN_EVENTS
+from runtime.events.loop import register_durable_event_handler, register_internal_event_handler
 from runtime.tools.registry import REGISTRY
 from workflows.automation.companion_turns import execute_companion_turn
+from workflows.chat.media_followup import deliver_followup
 from workflows.life_media import VIDEO_CONTINUATION_KIND, continue_episode_video
 from workflows.life_presentation import read_ready_stage_scene
 from workflows.visual_events import (
@@ -160,6 +162,7 @@ def register_tools() -> None:
     register_companion_wait(REGISTRY)
     register_life_tools(REGISTRY)
     register_archive_tools(REGISTRY)
+    register_quote_tools(REGISTRY)
     register_image_generation(REGISTRY)
     register_scene(REGISTRY)
     register_send_message(REGISTRY)
@@ -171,6 +174,7 @@ def register_tools() -> None:
 
 def register_internal_event_handlers() -> None:
     register_internal_event_handler("media.review.updated", media_review_updated)
+    register_durable_event_handler(CHAT_MEDIA_FOLLOWUP, deliver_followup)
     register_internal_event_handler(MEDIA_CONTINUATION_REQUESTED, media_review_updated)
     register_internal_event_handler("visual.preparation.continue", preparation_continue_requested)
     register_internal_event_handler("outfit.creation.continue", outfit_creation_continue_requested)

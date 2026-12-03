@@ -101,7 +101,18 @@ async def history_snapshot(conversation_id: int) -> tuple[list[dict[str, Any]], 
         return messages, truncated, next_cursor, await count_conversation_bubbles(db, conversation_id)
 
 
-async def history_page(user_id: int, session_id: str, before_id: int | None, limit: int) -> dict[str, Any]:
+async def session_message(db: AsyncSession, user_id: int, session_id: int, message_id: int) -> dict[str, Any] | None:
+    if not await db.scalar(
+        select(Conversation.id).where(Conversation.id == session_id, Conversation.user_id == user_id)
+    ):
+        return None
+    rows = await build_session_messages(session_id, db, only_ids=[message_id])
+    return rows[0] if rows else None
+
+
+async def history_page(
+    user_id: int, session_id: str, before_id: int | None, limit: int, *, around_id: int | None = None
+) -> dict[str, Any]:
     async with SESSION_LOCAL() as db:
         cursor_exists = (
             exists(
@@ -122,6 +133,19 @@ async def history_page(user_id: int, session_id: str, before_id: int | None, lim
         if not owned.valid_cursor:
             raise ValueError("History cursor is unavailable")
         conv = owned.Conversation
+        if around_id is not None:
+            if before_id is not None:
+                raise ValueError("Choose one history anchor")
+            if not await build_session_messages(conv.id, db, only_ids=[around_id]):
+                raise ValueError("原消息已不可用")
+            start = await db.scalar(
+                select(Message.id)
+                .where(Message.conversation_id == conv.id, Message.id > around_id, Message.call_record_id.is_(None))
+                .order_by(Message.id)
+                .offset(limit // 2)
+                .limit(1)
+            )
+            before_id = start
         rows = await build_session_messages(conv.id, db, before_id=before_id, latest=limit + 1)
     has_more = len(rows) > limit
     messages = rows[-limit:]
@@ -220,6 +244,7 @@ async def _clear_history_in_session(db: AsyncSession, conv: Conversation) -> dic
     async with user_asset_lock(conv.user_id):
         removed = await collect_message_asset_releases(db, conv.user_id, [conv.id])
         await db.execute(delete(Message).where(Message.conversation_id == conv.id))
+        conv.history_revision += 1
         emit_ws_event(db, user_id=conv.user_id, event_type="session.list_changed", payload={"session_id": str(conv.id)})
         await db.commit()
     await cancel_reply_audio(conv.user_id, removed)

@@ -3,6 +3,8 @@ from typing import Literal
 from pydantic import BaseModel, Field
 from runtime.client_context import ChatRequestClientContext
 
+from .quote_contracts import QuoteTarget
+
 
 class ChatAttachment(BaseModel):
     type: Literal["image", "video", "audio"]
@@ -10,6 +12,7 @@ class ChatAttachment(BaseModel):
 
 
 class ChatMessageRequest(BaseModel):
+    reply_to: QuoteTarget | None = None
     content: str
     attachments: list[ChatAttachment] | None = None
 

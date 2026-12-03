@@ -102,7 +102,9 @@ export function Workspace({
   const readIds = useMemo(() => createInboxReadPositions(() => readKey), [readKey])
   const [, setReadRevision] = useState(0)
   const unreadSessions = new Set(
-    inbox.filter(entry => isNewMessage(entry.message_id, readIds.get(entry.session_id))).map(entry => entry.session_id)
+    inbox
+      .filter(entry => isNewMessage(entry.inbox_position ?? entry.message_id, readIds.get(entry.session_id)))
+      .map(entry => entry.session_id)
   )
   const markNoteRead = useCallback(
     (sessionId: string, messageId: string) => {
@@ -112,6 +114,13 @@ export function Workspace({
     },
     [readIds]
   )
+  const forgetMissingDelivery = useCallback((sessionId: string, messageId: string, position: string) => {
+    setInbox(notes =>
+      notes.filter(
+        note => note.session_id !== sessionId || note.message_id !== messageId || note.inbox_position !== position
+      )
+    )
+  }, [])
   useEffect(() => {
     const sync = (event: StorageEvent) => {
       if (event.key?.startsWith(readKey + ':')) {
@@ -158,6 +167,7 @@ export function Workspace({
         event.type === 'companion.diary.created' ||
         event.type === 'companion.diary.read' ||
         event.type === 'companion.message' ||
+        event.type === 'message.media_delivery' ||
         event.type === 'session.list_changed' ||
         event.type === 'message.replaced' ||
         event.type === 'message.deleted' ||
@@ -277,10 +287,11 @@ export function Workspace({
         {tab === 'messages' ? (
           <Chat
             api={api}
-            archivedNotes={inbox.filter(entry => entry.archived)}
             connected={connected}
             device={session.device.id}
             gateway={gateway}
+            inbox={inbox}
+            onMissingDelivery={forgetMissingDelivery}
             onNoteRead={markNoteRead}
             refresh={refresh}
             unreadSessions={unreadSessions}

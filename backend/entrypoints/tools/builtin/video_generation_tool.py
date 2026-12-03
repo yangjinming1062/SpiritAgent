@@ -43,7 +43,7 @@ _RESOLUTIONS = frozenset({"512P", "768P", "1080P", "2K"})
 _ASPECT_RATIOS = ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9")
 _SUBMIT_UNKNOWN_ERROR = "视频提交结果未核实，请勿重复提交"
 _STRUCTURED_DELIVERY_HINT = (
-    "Deliver each requested clip in its own video bubble. A pending card updates automatically when ready."
+    "Include each requested clip in its own video bubble. Pending work will be delivered when ready."
 )
 
 
@@ -175,6 +175,7 @@ async def video_generation_tool(
                 media_turn.user_id,
                 media_turn.session_id,
                 media_turn.request_scope,
+                media_turn.source_message_id,
                 prompt,
                 duration,
                 resolution,
@@ -224,7 +225,9 @@ async def video_generation_tool(
         )
     except MissingLlmConfigError as e:
         return tool_error(str(e))
-    artifact = MediaArtifact(media_id, "video", media_id, "pending")
+    artifact = MediaArtifact(
+        media_id, "video", media_id, "pending", source_user_message_id=media_turn.source_message_id
+    )
     try:
         job, created = await _submit_video(
             prompt,

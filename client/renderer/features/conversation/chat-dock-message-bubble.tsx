@@ -6,9 +6,13 @@ import { usePanelActivity } from '@/shared/context/panel-activity'
 import { useClipboard } from '@/shared/hooks/use-clipboard'
 import { ArrowBackUp, ChevronDown, Copy, GitFork, Pencil, RefreshCw, Search } from '@/shared/lib/icons'
 import { cn } from '@/shared/lib/utils'
+import { $locale } from '@/shared/store/locale'
 import { notifyError } from '@/shared/store/notifications'
 import { useStrings } from '@/shared/strings'
 import { voicePlaybackKey } from '@ipc/contracts'
+import type { QuoteTarget } from '@protocol'
+
+import { quoteCopy } from '../../../../shared/chat-quotes'
 
 import { CallRecordButton } from './call-surface'
 import { stripAttachmentDirectives } from './chat-display-text'
@@ -22,11 +26,14 @@ import { formatConversationTime } from './conversation-time'
 import { useConversationView } from './conversation-view'
 import { MessageContextMenu } from './message-context-menu'
 import { type ConversationVariant, isMessageVisible, SYSTEM_PILL_SUBTYPES } from './message-presentation'
+import { ChatQuoteStrip, QuoteFrame, rowTarget, selectQuote } from './quoted-message'
 import { ToolChipTimeline } from './tool-chip-timeline'
 
 export type { ConversationVariant } from './message-presentation'
 
 interface MessageBubbleProps {
+  firstOfMessage?: boolean
+  lastOfMessage?: boolean
   avatar?: 'show' | 'reserve'
   message: ChatMessageListItem
   showTimeLabel?: boolean
@@ -50,6 +57,8 @@ function wrapWithTimeDivider(timeDivider: React.ReactNode, node: React.JSX.Eleme
 }
 
 function MessageBubbleInner({
+  firstOfMessage = true,
+  lastOfMessage = true,
   avatar,
   message,
   showTimeLabel,
@@ -68,14 +77,29 @@ function MessageBubbleInner({
   }
 
   return (
-    <MessageBubbleWithBody
-      avatar={avatar}
-      body={body}
-      message={message}
-      showTimeLabel={showTimeLabel}
-      turnInFlight={turnInFlight}
-      variant={variant}
-    />
+    <QuoteFrame
+      inboxPosition={
+        message.inboxPosition
+          ? lastOfMessage
+            ? message.inboxPosition
+            : undefined
+          : message.subtype === 'status_proactive'
+            ? message.backendMessageId
+            : undefined
+      }
+      special={Boolean(message.subtype)}
+      target={rowTarget(message, body)}
+    >
+      {firstOfMessage && body.replyTo && <ChatQuoteStrip quote={body.replyTo} />}
+      <MessageBubbleWithBody
+        avatar={avatar}
+        body={body}
+        message={message}
+        showTimeLabel={showTimeLabel}
+        turnInFlight={turnInFlight}
+        variant={variant}
+      />
+    </QuoteFrame>
   )
 }
 
@@ -127,6 +151,8 @@ function MessageBubbleWithBody({
   const [summaryExpanded, setSummaryExpanded] = useState(false)
   const [menuPosition, setMenuPosition] = useState<{ x: number; y: number } | null>(null)
   const [menuSelection, setMenuSelection] = useState('')
+  const [menuTarget, setMenuTarget] = useState<QuoteTarget | null>(null)
+  const quoteStrings = quoteCopy[useStore($locale)]
   const bubbleRef = useRef<HTMLDivElement>(null)
   const menuId = useId()
 
@@ -149,6 +175,51 @@ function MessageBubbleWithBody({
       <span className="text-[11px] text-faint">{timeLabel}</span>
     </div>
   ) : null
+
+  const replaceAction =
+    replaceableMessage?.id === message.id ? (
+      <button
+        className="inline-flex items-center gap-1 self-start rounded-md px-2 py-1 text-xs text-muted transition hover:bg-fill-hover hover:text-strong disabled:opacity-50"
+        onClick={() => void replaceAssistantReply(message.id)}
+        type="button"
+      >
+        <RefreshCw className="size-3.5" />
+        {dict.chat.replaceReply}
+      </button>
+    ) : replacingReplyId === message.backendMessageId && body.canReplaceReply ? (
+      <span className="text-xs text-muted" role="status">
+        {dict.chat.replacingReply}
+      </span>
+    ) : null
+
+  const sourceMessageId = message.backendMessageId
+
+  const attachmentTarget = (index: number): QuoteTarget | null =>
+    sourceMessageId ? { message_id: sourceMessageId, part: 'attachment', index } : null
+
+  if (variant === 'companion' && (body.error || body.cancelled)) {
+    return (
+      <div className="sa-quote-status" role="status">
+        {body.error || dict.chat.summary.cancelled}
+        {body.error && retryableMessage?.id === message.id && (
+          <button className="ml-2 underline" onClick={() => void retryAssistantReply(message.id)} type="button">
+            {dict.common.retry}
+          </button>
+        )}
+      </div>
+    )
+  }
+
+  if (variant === 'companion' && body.replyMedia && body.replyMedia.status !== 'ready') {
+    const state = body.replyMedia.status
+
+    return (
+      <div className="sa-quote-status">
+        <span role="status">{quoteStrings[state === 'result_unknown' ? 'unknown' : state]}</span>
+        {replaceAction}
+      </div>
+    )
+  }
 
   if (subtype === 'realtime_call' && message.backendMessageId && body.callDurationMs !== undefined) {
     return wrapWithTimeDivider(
@@ -237,8 +308,10 @@ function MessageBubbleWithBody({
       <div className="my-1 flex justify-start px-2">
         <div className="flex max-w-[80%] flex-col gap-1">
           {body.text ? <p className="whitespace-pre-wrap text-sm text-strong">{body.text}</p> : null}
-          {body.media?.map(m => (
-            <ChatMediaCard item={m} key={m.url} />
+          {body.media?.map((m, index) => (
+            <QuoteFrame key={index} special target={attachmentTarget(index)}>
+              <ChatMediaCard item={m} />
+            </QuoteFrame>
           ))}
         </div>
       </div>
@@ -280,7 +353,6 @@ function MessageBubbleWithBody({
 
   // 只要消息具有非空可见正文且非流式传输中，即允许一键复制
   const canCopy = Boolean(displayText) && !body.streaming && !isVoicePendingOrStreaming
-  const sourceMessageId = message.backendMessageId
 
   const copyToClipboard = async (text: string): Promise<void> => {
     try {
@@ -305,10 +377,20 @@ function MessageBubbleWithBody({
     const selectionText = rawSelection && selection?.containsNode(event.currentTarget, true) ? rawSelection : ''
 
     // 按消息可用性装配菜单项；一项都没有（如纯流式等待）时只拦截原生菜单，不弹菜单。
-    if (!selectionText && !canCopy && !canEdit && !canUndo && !canFork) {
+    const target = rowTarget(message, body)
+
+    if (!selectionText && !canCopy && !canEdit && !canUndo && !canFork && !(target && !readOnly && !editing)) {
       return
     }
 
+    const attachment =
+      event.target instanceof Element ? event.target.closest<HTMLElement>('[data-attachment-index]') : null
+
+    setMenuTarget(
+      target && attachment
+        ? { ...target, part: 'attachment', index: Number(attachment.dataset.attachmentIndex) }
+        : target
+    )
     setMenuSelection(selectionText)
     setMenuPosition({ x: event.clientX, y: event.clientY })
   }
@@ -323,8 +405,7 @@ function MessageBubbleWithBody({
           ? voicePlaybackKey(message.backendMessageId, body.replyIndex)
           : undefined
       }
-      data-proactive-id={message.subtype === 'status_proactive' ? message.backendMessageId : undefined}
-      onContextMenu={isUser || body.replyLink ? handleContextMenu : undefined}
+      onContextMenu={handleContextMenu}
       ref={isUser || body.replyLink ? bubbleRef : undefined}
       tabIndex={isUser || body.replyLink ? -1 : undefined}
     >
@@ -334,11 +415,11 @@ function MessageBubbleWithBody({
         <div className={cn('flex min-w-0 flex-col', isUser ? 'items-end' : 'items-start')}>
           {body.attachments?.length ? (
             <div className="flex flex-col gap-1">
-              {body.attachments.map(a => (
-                <div key={a.url}>
+              {body.attachments.map((a, index) => (
+                <QuoteFrame key={index} target={attachmentTarget(a.sourceIndex ?? index)}>
                   <ChatMediaCard item={{ type: a.type, url: a.url }} />
                   {a.transcript ? <p className="text-xs text-muted whitespace-pre-wrap">{a.transcript}</p> : null}
-                </div>
+                </QuoteFrame>
               ))}
             </div>
           ) : null}
@@ -431,30 +512,28 @@ function MessageBubbleWithBody({
           ) : null}
           {body.media?.length ? (
             <div className="mt-1 flex flex-col gap-1">
-              {body.media.map(m => (
-                <ChatMediaCard item={m} key={m.url} />
+              {body.media.map((m, index) => (
+                <QuoteFrame key={index} target={body.replyMedia ? null : attachmentTarget(index)}>
+                  <ChatMediaCard item={m} />
+                </QuoteFrame>
               ))}
             </div>
           ) : null}
-          {replaceableMessage?.id === message.id ? (
-            <button
-              className="inline-flex items-center gap-1 self-start rounded-md px-2 py-1 text-xs text-muted transition hover:bg-fill-hover hover:text-strong disabled:opacity-50"
-              onClick={() => void replaceAssistantReply(message.id)}
-              type="button"
-            >
-              <RefreshCw className="size-3.5" />
-              {dict.chat.replaceReply}
-            </button>
-          ) : replacingReplyId === message.backendMessageId && body.canReplaceReply ? (
-            <span className="text-xs text-muted" role="status">
-              {dict.chat.replacingReply}
-            </span>
-          ) : null}
+          {replaceAction}
         </div>
         {menuPosition && eligible && panelActive ? (
           <MessageContextMenu
             id={menuId}
             items={[
+              ...(menuTarget && !readOnly && !editing
+                ? [
+                    {
+                      icon: ArrowBackUp,
+                      label: quoteStrings.quote,
+                      onSelect: () => void selectQuote(controller, menuTarget)
+                    }
+                  ]
+                : []),
               ...(menuSelection
                 ? [
                     {

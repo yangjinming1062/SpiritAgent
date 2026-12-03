@@ -1,9 +1,11 @@
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
+from features.conversation.quotes import QuoteSelection
+from features.conversation.store_contracts import ToolResultData
 from features.media.turn_state import MediaTurnState
 from features.scenes.turn_state import SceneTurnState
 from infrastructure.ai.user_config import UserLlmConfig
@@ -56,6 +58,7 @@ class _ToolDispatchContext:
     outfit_turn: OutfitTurnState
     proactive_turn: bool
     user_messages: dict[int, str]
+    quote_selection: QuoteSelection = field(default_factory=QuoteSelection)
     goal: str = ""
     unavailable_tool_names: frozenset[str] = frozenset()
     open_contact: Callable[[], Awaitable[None]] | None = None
@@ -79,18 +82,16 @@ _INTERRUPTED_PENDING_ERROR = "Not executed: the turn was interrupted before this
 _INVALID_ARGUMENTS_ERROR = "Not executed: the tool arguments were not a valid JSON object. Resend the call with complete, valid JSON arguments."
 
 
-def interrupted_tool_results(tool_calls_list: list[dict], progress: _BatchProgress) -> list[tuple[str, Any]]:
+def interrupted_tool_results(tool_calls_list: list[dict], progress: _BatchProgress) -> list[ToolResultData]:
     """回合被中断时各工具调用应记录的结果：已产生的照实保留，运行中的记为结果未知，未开始的记为未执行。"""
-    results: list[tuple[str, Any]] = []
+    results = []
     for tc in tool_calls_list:
         call_id = tc.get("call_id", "")
         if (settled := progress.settled.get(call_id)) is not None:
-            content: Any = settled.get("content", "")
-        elif call_id in progress.started:
-            content = tool_error(INTERRUPTED_RUNNING_ERROR)
-        else:
-            content = tool_error(_INTERRUPTED_PENDING_ERROR)
-        results.append((call_id, content))
+            results.append(ToolResultData.from_result(settled))
+            continue
+        error = INTERRUPTED_RUNNING_ERROR if call_id in progress.started else _INTERRUPTED_PENDING_ERROR
+        results.append(ToolResultData(call_id, tool_error(error)))
     return results
 
 
@@ -102,7 +103,9 @@ def matched_tool_names(output: object) -> list[str]:
     return [str(tool["name"]) for tool in parsed["matched_tools"] if isinstance(tool, dict) and tool.get("name")]
 
 
-def available_media_tool_schemas(schemas: list[dict], state: MediaTurnState) -> list[dict]:
+def available_media_tool_schemas(
+    schemas: list[dict], state: MediaTurnState, user_messages: dict[int, str] | None = None
+) -> list[dict]:
     """按真实图片与验图状态披露工具，参数只接受可用产物标识。"""
     ready_images = {
         artifact.media_id: artifact
@@ -117,6 +120,22 @@ def available_media_tool_schemas(schemas: list[dict], state: MediaTurnState) -> 
     available = []
     for schema in schemas:
         name = schema["name"]
+        if name in {"image_generate", "video_generate"} and user_messages and len(user_messages) > 1:
+            parameters = schema["parameters"]
+            source = {
+                "type": "string",
+                "enum": [str(mid) for mid in user_messages],
+                "description": "Select the original user message requesting this work: "
+                + json.dumps({str(mid): text[:240] for mid, text in user_messages.items()}, ensure_ascii=False),
+            }
+            schema = {
+                **schema,
+                "parameters": {
+                    **parameters,
+                    "properties": {**parameters["properties"], "request_message_id": source},
+                    "required": [*parameters.get("required", []), "request_message_id"],
+                },
+            }
         if name == "video_generate_status" and not any(a.type == "video" for a in state.artifacts.values()):
             continue  # 没有视频任务可查时不披露。
         if name not in {"media_inspect", "image_regenerate"}:
@@ -233,6 +252,18 @@ async def _execute_single_tool(tc: dict, ctx: _ToolDispatchContext, progress: _B
         match tool_location:
             case "backend":
                 # 委派工具只返回控制动作；子回合由对话执行层接管，避免工具处理器反向重入对话入口。
+                media_turn = ctx.media_turn
+                if name in {"image_generate", "video_generate"} and len(ctx.user_messages) > 1:
+                    args = dict(args)
+                    source = args.pop("request_message_id", None)
+                    source_id = next((mid for mid in ctx.user_messages if str(mid) == source), None)
+                    if source_id is None:
+                        return make_tool_result_message(
+                            name, tool_error("Choose the user message that requested this work"), tc["call_id"]
+                        )
+                    media_turn = replace(media_turn, source_message_id=source_id)
+                if name in {"image_generate", "video_generate"} and media_turn.source_message_id:
+                    media_turn.requested_sources.add(media_turn.source_message_id)
                 result = await REGISTRY.execute_backend_tool(
                     name,
                     args,
@@ -246,7 +277,8 @@ async def _execute_single_tool(tc: dict, ctx: _ToolDispatchContext, progress: _B
                     else ctx.excluded_tool_names,
                     scene_turn=ctx.scene_turn,
                     outfit_turn=ctx.outfit_turn,
-                    media_turn=ctx.media_turn,
+                    media_turn=media_turn,
+                    quote_selection=ctx.quote_selection,
                     memory_scope=ctx.memory_scope,
                     tool_call_id=tc["call_id"],
                     proactive_turn=ctx.proactive_turn,
@@ -278,7 +310,10 @@ async def _execute_single_tool(tc: dict, ctx: _ToolDispatchContext, progress: _B
             trusted_suffix += "\n[System: The file write/patch operation successfully landed.]"
 
         final_content = _redact_tool_payload(result_str)
-        return make_tool_result_message(name, final_content, tc["call_id"], trusted_suffix=trusted_suffix)
+        result = make_tool_result_message(name, final_content, tc["call_id"], trusted_suffix=trusted_suffix)
+        if name == "chat_quote" and isinstance(final_content, list):
+            result["selected_quote"] = ctx.quote_selection.target
+        return result
     finally:
         await ctx.emitter.send_json({"type": "tool_end", "name": name, "call_id": tc["call_id"]})
 

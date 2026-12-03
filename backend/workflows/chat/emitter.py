@@ -55,6 +55,8 @@ class ChatEventEmitter:
             return
         event_name = _TRANSLATED[raw_type]
         payload = self._translate(raw_type, data)
+        if raw_type in {"bubble.append", "message.complete"} and data.get("reply_to"):
+            payload["reply_to"] = data["reply_to"]
         turn = self.active_turn
         if turn is not None:
             if raw_type in ("message.start", "bubble.break"):
@@ -67,6 +69,7 @@ class ChatEventEmitter:
                 turn.reasoning += payload.get("text", "")
             elif raw_type == "bubble.append" and payload.get("bubble"):
                 turn.assistant_message_id = payload.get("message_id")
+                turn.reply_to = payload.get("reply_to") or turn.reply_to
                 bubbles = turn.bubbles
                 index = payload.get("bubble_index")
                 if isinstance(index, int) and 0 <= index < len(bubbles):

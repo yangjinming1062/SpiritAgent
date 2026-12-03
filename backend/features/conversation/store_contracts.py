@@ -3,6 +3,7 @@ from typing import Any
 
 from infrastructure.ai.selection import GenerationOrigin
 
+from features.conversation.quote_contracts import QuoteTarget
 from features.conversation.replies import CompanionReply
 
 
@@ -20,6 +21,18 @@ class CompressionInfo:
 
 
 @dataclass(frozen=True, slots=True)
+class ToolResultData:
+    call_id: str
+    content: str | list[dict[str, Any]]
+    selected_quote: QuoteTarget | None = None
+
+    @classmethod
+    def from_result(cls, result: dict[str, Any]) -> "ToolResultData":
+        quote = result.get("selected_quote")
+        return cls(result["tool_call_id"], '{"selected":true}' if quote else result["content"], quote)
+
+
+@dataclass(frozen=True, slots=True)
 class AssistantTurnData:
     content: str
     tool_calls: list[dict[str, Any]]
@@ -29,3 +42,4 @@ class AssistantTurnData:
     duration_ms: int
     reply: CompanionReply | None
     generation_origin: GenerationOrigin | None = None
+    reply_to: QuoteTarget | None = None

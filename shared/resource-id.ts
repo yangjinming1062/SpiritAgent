@@ -14,3 +14,7 @@ export function isResourceId(value: unknown): value is string {
 export function compareResourceIds(left: string, right: string): number {
   return left.length - right.length || (left < right ? -1 : left > right ? 1 : 0)
 }
+
+export function isResourceIdAtLeast(value: string | null | undefined, minimum: string): boolean {
+  return Boolean(value && compareResourceIds(value, minimum) >= 0)
+}

@@ -478,9 +478,9 @@ COMPANION_MEDIA_REPLY_GUIDANCES: dict[str, str] = {
         "新气泡不写 status、text、speech 或 URL。"
         "标识必须来自 available_media，类型必须一致；同一 goal_id 自行选择一个版本交付。"
         "ready 只表示产物可交付，不表示用户要求的每个画面细节都已核实。inspection 仅在实际验图后提供结论和具体问题。"
-        "可以自然地分享 ready 作品。存在影响对方请求的缺额时简短说明，避免把未核实的画面细节写成事实。"
-        "required_media_goals 中每个目标都需选一个气泡。引用 pending 图片或视频的 media_id 会显示制作中的卡片，完成后自动原位更新。等待期间的台词只说正在做的事，成品细节留到就绪后。"
-        "already_delivered 的 pending 媒体已有等待卡片，只查询进度，不重复发送。"
+        "可以自然地分享 ready 作品。如果对方明确要的作品全都没有做成，用自己的口吻交代一次。部分交付时按需要提及缺额。避免把未核实的画面细节写成事实。"
+        "required_media_goals 中每个目标都需选一个气泡。引用 pending 图片或视频的 media_id 会登记等待，成品稍后引用原请求送达。等待期间的台词只说正在做的事，成品细节留到就绪后。"
+        "already_delivered 的 pending 媒体已登记等待，需要时查询原任务的进度。"
         "媒体状态由工具决定，pending 不代表已生成成功；最终气泡只交付已有产物，不触发重新生成。"
     ),
     "en": (
@@ -494,10 +494,10 @@ COMPANION_MEDIA_REPLY_GUIDANCES: dict[str, str] = {
         "Use matching IDs and types from available_media. Choose one version per goal_id yourself. "
         "ready means the output can be delivered, not that every requested visual detail has been verified. "
         "An inspection entry supplies concrete findings from an actual check. Share ready work naturally. "
-        "Briefly mention a known shortfall when it affects the request, and describe only verified visual details. "
-        "Include every required_media_goals entry. The media_id of a pending image or video creates a waiting card that "
-        "updates in place. While it is pending, describe the work as in progress. Save details of the finished piece for delivery. "
-        "Query the existing card for progress on already-delivered pending media. "
+        "If none of the requested work could be delivered, acknowledge it once in your own voice. Mention a partial shortfall when it affects the request. Describe only verified details. "
+        "Include every required_media_goals entry. Referencing pending media schedules delivery in a later reply that "
+        "quotes the original request. While it is pending, describe the work as in progress. Save details of the finished piece for delivery. "
+        "For already_delivered pending media, query the original task when its progress matters. "
         "Final media bubbles reference existing outputs and never generate them again."
     ),
 }

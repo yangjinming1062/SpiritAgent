@@ -4,6 +4,8 @@ import type {
   CompanionBubble,
   CompanionLinkBubble,
   CompanionMediaBubble,
+  MessageQuote,
+  QuoteTarget,
   ReplyAudio
 } from '@protocol'
 
@@ -13,10 +15,15 @@ export interface ChatMessageListItem {
   subtype?: string
   /** 后端 Message.id——fork/undo 回传 source_message_id；hydrate 历史行与活路径绑定后都有值。 */
   backendMessageId?: string
+  /** 并入此行的历史推理来源，独立推理行用它定位页内顺序。 */
+  reasoningMessageIds?: string[]
+  inboxPosition?: string
   timestamp?: number
 }
 
 export interface ChatMessageBody {
+  replyTo?: MessageQuote
+  paragraphIndex?: number
   callDurationMs?: number
   canReplaceReply?: boolean
   /** 完整用户输入；陪伴拆泡与附件展示文案不能用作编辑原文。 */
@@ -51,6 +58,7 @@ export interface ConversationHistorySync {
 export type ChatSessionKind = 'special' | 'standard'
 
 export interface PendingPromptItem {
+  replyTo?: QuoteTarget
   text: string
   attachments?: ChatAttachment[]
   messageId?: string
@@ -65,6 +73,7 @@ export interface ChatEditDraft {
 }
 
 export interface ChatUndoDraft {
+  replyTo?: MessageQuote | null
   session_id: string
   text: string
   attachments?: ChatAttachment[]

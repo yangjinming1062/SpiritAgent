@@ -11,6 +11,7 @@ from features.conversation.ai_routing import conversation_ai_task
 from features.conversation.edit import EditNotAllowedError
 from features.conversation.http_contracts import PromptSubmitRequest
 from features.conversation.memory_scope import conversation_memory_scope
+from features.conversation.quotes import QuoteUnavailableError
 from features.conversation.replacement import ReplyReplacementNotAllowedError
 from features.conversation.request_contracts import ChatMessageRequest, ChatRequest
 from features.conversation.retry import ReplyRetryNotAllowedError
@@ -98,7 +99,7 @@ def create_submission_handler(
             validated_batch = []
             for item in batch:
                 att = _validate_attachments(item.attachments, runtime.session_id)
-                validated_batch.append({"text": item.text, "attachments": att})
+                validated_batch.append({"text": item.text, "attachments": att, "reply_to": item.reply_to})
             # 整批合为一个回合，附件上限按全批合计。
             if sum(len(item["attachments"] or ()) for item in validated_batch) > SETTINGS.max_attachments_per_turn:
                 raise RequestError(422, f"too many attachments (max {SETTINGS.max_attachments_per_turn})")
@@ -107,7 +108,7 @@ def create_submission_handler(
             text = last_item["text"]
             attachments = last_item["attachments"]
             precursor_messages = [
-                ChatMessageRequest(content=item["text"], attachments=item["attachments"])
+                ChatMessageRequest(content=item["text"], attachments=item["attachments"], reply_to=item["reply_to"])
                 for item in validated_batch[:-1]
             ]
         else:
@@ -116,7 +117,9 @@ def create_submission_handler(
 
         req = ChatRequest(
             session_id=runtime.session_id,
-            message=ChatMessageRequest(content=text, attachments=attachments),
+            message=ChatMessageRequest(
+                content=text, attachments=attachments, reply_to=batch[-1].reply_to if batch else body.reply_to
+            ),
             response_preference=response_preference,
         )
 
@@ -391,6 +394,8 @@ def create_submission_handler(
                             user_id, request_id, "failed", error="消息未被受理，请修改后重新发送。"
                         )
                         raise
+        except QuoteUnavailableError as exc:
+            raise RequestError(422, str(exc), code="quote_unavailable") from exc
         except (SubmissionConflictError, ReplyRetryNotAllowedError) as exc:
             raise RequestError(422, str(exc)) from exc
 

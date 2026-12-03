@@ -5,17 +5,35 @@ from collections.abc import Collection
 from infrastructure.request_errors import RequestError
 from infrastructure.text import utc_now
 from runtime.events.emit import emit_ws_event
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .chain import MediaChainState, video_failure_message
 from .contracts import ReleasedVideoJobs, VideoJobAssetReferences, VideoJobSnapshot
 from .identity_contracts import VisualIdentitySnapshot
-from .models import VideoGenJob
+from .models import ImageGenJob, VideoGenJob
 from .reference_reader import visual_identity_is_current
 from .review_contracts import MediaSelection, VisualReview
 from .video_queue.contracts import VideoQueueInfo
 from .video_queue.service import video_attempt_queue_info
+
+
+async def source_media_jobs(
+    db: AsyncSession, user_id: int, conversation_id: int, source_id: int, job_ids: Collection[int]
+) -> set[int]:
+    """同一回复可回答多个用户输入，作品按制作任务绑定的原请求区分。"""
+    if not job_ids:
+        return set()
+    queries = [
+        select(model.id).where(
+            model.owner_id == user_id,
+            model.conversation_id == conversation_id,
+            model.source_message_id == source_id,
+            model.id.in_(job_ids),
+        )
+        for model in (ImageGenJob, VideoGenJob)
+    ]
+    return set(await db.scalars(union_all(*queries)))
 
 
 def video_job_snapshot(row: VideoGenJob, queue_info: VideoQueueInfo | None = None) -> VideoJobSnapshot:

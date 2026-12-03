@@ -15,6 +15,7 @@ from features.conversation.asset_bindings import commit_conversation, flush_conv
 from features.conversation.formatting import message_text
 from features.conversation.history import build_session_messages
 from features.conversation.models import Message
+from features.conversation.quotes import require_quote_targets
 from features.conversation.request_contracts import ChatMessageRequest
 from features.conversation.submission_models import PromptSubmission, SubmissionMessage
 from features.conversation.turn_store import build_persisted_content
@@ -25,9 +26,17 @@ class SubmissionConflictError(ValueError):
 
 
 async def submission_user_messages(
-    db: AsyncSession, user_id: int, conversation_id: int, request_id: str
+    db: AsyncSession, user_id: int, conversation_id: int, source_message_id: int
 ) -> dict[int, str]:
-    """按受理顺序交付本轮原文，回复、其他会话和历史消息不能成为本轮指令来源。"""
+    """原受理记录拥有完整输入批次，后来重试和换回答的账本只关联末条。"""
+    original = (
+        select(SubmissionMessage.submission_id)
+        .where(SubmissionMessage.user_id == user_id, SubmissionMessage.message_id == source_message_id)
+        .order_by(SubmissionMessage.submission_id)
+        .limit(1)
+        .correlate(None)
+        .scalar_subquery()
+    )
     rows = await db.scalars(
         select(Message)
         .join(SubmissionMessage, SubmissionMessage.message_id == Message.id)
@@ -35,7 +44,7 @@ async def submission_user_messages(
         .where(
             PromptSubmission.user_id == user_id,
             PromptSubmission.conversation_id == conversation_id,
-            PromptSubmission.request_id == request_id,
+            PromptSubmission.id == original,
             Message.user_id == user_id,
             Message.conversation_id == conversation_id,
             Message.role == "user",
@@ -244,7 +253,9 @@ async def persist_submission_inputs(
                 len(identifiers) != len(contents)
                 or any(
                     (existing[identifier].content, existing[identifier].content_type) != content
-                    for identifier, content in zip(identifiers, contents, strict=False)
+                    or existing[identifier].reply_to_json
+                    != (msg.reply_to.model_dump(mode="json") if msg.reply_to else None)
+                    for identifier, content, msg in zip(identifiers, contents, messages, strict=False)
                 )
             ):
                 raise SubmissionConflictError("这个提交已经用于不同的输入内容")
@@ -253,6 +264,7 @@ async def persist_submission_inputs(
         if submission.status != "accepted":
             raise SubmissionConflictError("提交已结束，不能重新创建输入消息")
         if persisted_message_id is None:
+            await require_quote_targets(db, conversation_id, (msg.reply_to for msg in messages if msg.reply_to))
             rows = [
                 Message(
                     user_id=user_id,
@@ -261,8 +273,9 @@ async def persist_submission_inputs(
                     content=content,
                     content_type=content_type,
                     call_record_id=call_record_id,
+                    reply_to_json=msg.reply_to.model_dump(mode="json") if msg.reply_to else None,
                 )
-                for content, content_type in contents
+                for msg, (content, content_type) in zip(messages, contents, strict=True)
             ]
             db.add_all(rows)
             await flush_conversation(db)

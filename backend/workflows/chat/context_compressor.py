@@ -107,7 +107,11 @@ async def _summary_conflicts(block: list[dict[str, Any]], indices: set[int], sum
 
 
 def _pick_compressible_block(
-    rest: list[dict[str, Any]], *, source_message_ids: list[int | None], preserve_recent: int = 4
+    rest: list[dict[str, Any]],
+    *,
+    source_message_ids: list[int | None],
+    preserve_recent: int = 4,
+    current_input_start: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """压缩连续历史前缀，保留最近输入及无持久化来源的本轮资料。"""
     if len(rest) != len(source_message_ids):
@@ -115,6 +119,8 @@ def _pick_compressible_block(
     if len(rest) <= preserve_recent + 1:
         return [], rest
     keep_start = len(rest) - preserve_recent
+    if current_input_start is not None:
+        keep_start = min(keep_start, current_input_start)
     keep_start = min(keep_start, next((i for i, mid in enumerate(source_message_ids) if mid is None), len(rest)))
     call_positions = {
         item["call_id"]: index
@@ -272,7 +278,10 @@ async def _compress_history_with_provider(
 ) -> tuple[dict[str, Any], CompressionInfo | None]:
     """按当前模型窗口选择历史前缀。仅完整、通过校验的摘要可以覆盖原消息。"""
     source_ids: list[int | None] = context["source_message_ids"]
-    block, keep = _pick_compressible_block(context["input"], source_message_ids=source_ids)
+    current_start = context.get("current_input_start")
+    block, keep = _pick_compressible_block(
+        context["input"], source_message_ids=source_ids, current_input_start=current_start
+    )
     checkpoint_indices = set(context.get("checkpoint_indices", ()))
     checkpoint_ids = {source_ids[index] for index in checkpoint_indices}
     dialogue_ids = set(context["dialogue_message_ids"])
@@ -337,6 +346,7 @@ async def _compress_history_with_provider(
     kept_ids = source_ids[len(block) :]
     kept_dialogue_ids = dialogue_ids.intersection(kept_ids)
     compressed: dict[str, Any] = {
+        **({"current_input_start": current_start - len(block) + 1} if current_start is not None else {}),
         "instructions": context["instructions"],
         "input": [placeholder, *keep],
         "source_message_ids": [through_id, *kept_ids],

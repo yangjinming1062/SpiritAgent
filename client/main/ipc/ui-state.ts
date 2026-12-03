@@ -21,6 +21,7 @@ import {
   type UiStateRequest
 } from '@ipc/contracts'
 
+import { isMessageQuote } from '../../../shared/chat-quote-data'
 import { isLifeReaderState } from '../../../shared/life-reader-state'
 
 interface UiStateOptions {
@@ -60,6 +61,7 @@ function stateData(raw: MainUiStateData): MainUiStateData {
         draft &&
         (draft.sessionId === null || typeof draft.sessionId === 'string') &&
         typeof draft.text === 'string' &&
+        (draft.quote == null || isMessageQuote(draft.quote)) &&
         Array.isArray(draft.externalPaths) &&
         draft.externalPaths.every(path => typeof path === 'string') &&
         (draft.pending === null || ['image', 'video', 'file', 'folder'].includes(draft.pending?.type)) &&

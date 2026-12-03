@@ -104,12 +104,12 @@ async def _generate_batch(
     result = await produce_image_batch(
         user_id,
         turn.session_id,
-        turn.source_message_id,
+        turn.artifacts[media_ids[0]].source_user_message_id or turn.source_message_id,
         plan,
         media_ids,
         directory=directory,
         task=task,
-        request_id=f"chat-image:{turn.request_scope}:{key}",
+        request_id=f"chat-image:{turn.request_scope}:{turn.artifacts[media_ids[0]].source_user_message_id or turn.source_message_id}:{key}",
         request_scope=turn.request_scope,
         goal_ids=[turn.artifacts[media_id].goal_id for media_id in media_ids],
         parent_media_id=parent_media_id,
@@ -185,7 +185,7 @@ def _delivery_hint(state: MediaTurnState) -> str:
     if state.structured_reply:
         return (
             "Put each ready image in its own final-reply bubble. A pending image with a task_id can have one "
-            "waiting bubble that updates automatically. Select one version per goal."
+            "reference for later delivery. Select one version per goal."
         )
     return "Ready images are attached to your reply automatically; describe the result briefly."
 
@@ -207,7 +207,9 @@ def _call_result(state: MediaTurnState, media_ids: list[str], *, reused: bool = 
     if ready:
         payload["next"] = _delivery_hint(state)
     elif any(item["status"] == "pending" for item in media):
-        payload["next"] = "The accepted images are still being prepared. Their waiting bubbles update automatically."
+        payload["next"] = (
+            "The accepted images are still being prepared. The original request will receive the available results."
+        )
     else:
         payload["error"] = next((item["error"] for item in media if item.get("error")), "图片生成失败")
     return json.dumps(payload, ensure_ascii=False)
@@ -228,14 +230,16 @@ async def generate_chat_images(arguments: dict, state: MediaTurnState) -> str:
         return tool_error(_validation_message(exc))
     if request.outfit_override and request.subject != "self":
         return tool_error("outfit_override 仅用于 subject='self' 的本人出镜图片")
-    key = request.model_dump_json()
+    key = f"{state.source_message_id}:{request.model_dump_json()}"
     async with state.lock:
         if (media_ids := state.image_requests.get(key)) is not None:
             return _call_result(state, media_ids, reused=True)
         artifacts: list[MediaArtifact] = []
         for _ in range(request.n):
             media_id = uuid4().hex
-            artifact = MediaArtifact(media_id, "image", media_id, "pending")
+            artifact = MediaArtifact(
+                media_id, "image", media_id, "pending", source_user_message_id=state.source_message_id
+            )
             state.artifacts[media_id] = artifact
             state.current_versions[media_id] = media_id
             artifacts.append(artifact)
@@ -415,7 +419,13 @@ async def regenerate_chat_image(media_id: str, inspection_id: str, correction: s
             pose_goal=original.pose_goal + adjustment if original.pose_goal else None,
         )
         revised = MediaArtifact(
-            uuid4().hex, "image", artifact.goal_id, "pending", parent_media_id=media_id, image_plan=plan
+            uuid4().hex,
+            "image",
+            artifact.goal_id,
+            "pending",
+            parent_media_id=media_id,
+            image_plan=plan,
+            source_user_message_id=artifact.source_user_message_id,
         )
         state.artifacts[revised.media_id] = revised
         state.current_versions[artifact.goal_id] = revised.media_id

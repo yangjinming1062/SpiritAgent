@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol, TypedDict
 
 from features.companion.intent_contracts import DeferredReply
+from features.conversation.quote_contracts import QuoteTarget
 from features.conversation.replies import CompanionReply
 from infrastructure.ai.selection import GenerationOrigin
 
@@ -26,6 +27,7 @@ class LLMTurnResult:
     generation_origin: GenerationOrigin | None = None
     decision: Literal["silent", "deferred"] | None = None
     followup: DeferredReply | None = None
+    reply_to: QuoteTarget | None = None
 
 
 class LifeContactEvidence(TypedDict):

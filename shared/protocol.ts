@@ -38,6 +38,7 @@ export type ChatMediaItem = Pick<ApiSchemas['ClientMediaEntry'], 'type' | 'url'>
 
 /** 用户侧聊天附件：图片为 data URL，音视频为后端上传返回的会话级 URL；水合与发送共用同一形状。 */
 export interface ChatAttachment {
+  sourceIndex?: number
   type: 'image' | 'video' | 'audio'
   url: string
   duration?: number
@@ -50,6 +51,9 @@ export type ReplyAudio = ApiSchemas['RpcReplyAudio']
 export type CacheUsageSummary = ApiSchemas['RpcCacheUsage']
 
 export type VideoQueueState = ApiSchemas['RpcVideoQueueInfo']
+
+export type QuoteTarget = ApiSchemas['QuoteTarget']
+export type MessageQuote = ApiSchemas['MessageQuote']
 
 export type CompanionMediaBubble = ApiSchemas['RpcClientMediaBubble']
 export type CompanionLinkBubble = ApiSchemas['RpcLinkBubble']

@@ -17,7 +17,7 @@ export { conversationRuntimes, findConversationRuntime, getConversationRuntime, 
 export { ConversationInput } from './conversation-input'
 export { $conversationInputBusy, beginConversationInputActivity } from './conversation-input-busy'
 export { ConversationSurface } from './conversation-surface'
-export { $conversationViews, isConversationActive } from './conversation-view'
+export { $conversationViews, type ConversationViewController, isConversationActive } from './conversation-view'
 
 export { handleConversationEvent } from './gateway-events'
 
@@ -28,7 +28,8 @@ export {
   recoverCompanionInbox,
   rememberPendingMessage,
   rememberProactiveMessage,
-  silenceInboxPreviews
+  silenceInboxPreviews,
+  syncMediaDelivery
 } from './pending-messages'
 export { pendingReplyText } from './pending-reply'
 export { presetDisplayName } from './preset-labels'

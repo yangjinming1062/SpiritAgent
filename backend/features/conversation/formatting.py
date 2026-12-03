@@ -121,7 +121,7 @@ def visible_bubble_count(
 ) -> ColumnElement[int]:
     """已保存消息的聊天气泡数；查询须关联 Conversation，系统状态与工具记录不计。"""
     saved_bubbles = message.reply_json["bubbles"]
-    reply_bubbles = func.jsonb_array_length(saved_bubbles)
+    reply_bubbles = func.conversation_reply_bubble_count(saved_bubbles, conversation.system_preset_id)
     assistant_text = func.btrim(_visible_message_text(message), _DISPLAY_WHITESPACE)
     has_media = case(
         (
@@ -163,6 +163,9 @@ def companion_context_items(message: Message | MessageSnapshot, *, dialogue_only
         if isinstance(bubble, LinkBubbleInput)
         else bubble.model_dump(include={"type", "text"} if dialogue_only else None, exclude_unset=True)
         for bubble in source.root
+        if not isinstance(bubble, MediaBubbleInput)
+        or not media[bubble.media_id].followup_source_id
+        or media[bubble.media_id].status in {"pending", "result_unknown"}
     ]
 
 

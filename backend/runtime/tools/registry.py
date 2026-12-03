@@ -55,6 +55,7 @@ RESERVED_KEYS = frozenset(
         "scene_turn",
         "outfit_turn",
         "media_turn",
+        "quote_selection",
         "system_preset_id",
         "scope",
         "source_kind",

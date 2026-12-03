@@ -198,7 +198,6 @@ def _user_run_start(items: list[dict[str, Any]], start: int, checkpoints: set[in
 def truncate_responses_context(
     context: dict[str, Any],
     *,
-    current_message_id: int | None = None,
     max_recent_items: int | None = None,
     protected_start: int | None = None,
 ) -> dict[str, Any]:
@@ -206,13 +205,9 @@ def truncate_responses_context(
     items = context["input"]
     checkpoint_indices = set(context.get("checkpoint_indices", ()))
     if protected_start is None:
-        # 手动重试的工具结果可排在原请求之后，按持久化来源保护发起请求的连续用户输入。
-        user_start = len(items)
-        if current_message_id is not None:
-            user_start = next(
-                (i for i, mid in enumerate(context["source_message_ids"]) if mid == current_message_id), user_start
-            )
-        protected_start = _user_run_start(items, user_start, checkpoint_indices)
+        protected_start = context.get("current_input_start")
+        if protected_start is None:
+            protected_start = _user_run_start(items, len(items), checkpoint_indices)
     count = _MAX_RECENT_ITEMS if max_recent_items is None else max_recent_items
     keep_start = min(protected_start, max(0, len(items) - count))
     call_positions = {
@@ -275,6 +270,11 @@ def truncate_responses_context(
     return {
         "instructions": context["instructions"],
         "input": kept,
+        **(
+            {"current_input_start": kept_indices.index(context["current_input_start"])}
+            if "current_input_start" in context
+            else {}
+        ),
         "user_input_indices": [index for index, original in enumerate(kept_indices) if original in user_indices],
         "checkpoint_indices": [index for index, original in enumerate(kept_indices) if original in checkpoint_indices],
     }
@@ -350,7 +350,9 @@ def fit_chat_history(context: dict[str, Any], request: dict[str, Any], config: P
     users = context.get("user_input_indices") or [
         i for i, item in enumerate(original) if item.get("role") == "user" and i not in checkpoints
     ]
-    anchor = _user_run_start(original, max(users, default=max(0, len(original) - 1)), checkpoints)
+    anchor = context.get("current_input_start")
+    if anchor is None:
+        anchor = _user_run_start(original, max(users, default=max(0, len(original) - 1)), checkpoints)
     protected_items = {id(item) for item in original[anchor:]}
     protected = next((i for i, item in enumerate(items) if id(item) in protected_items), 0)
     checkpoint_items = {id(original[i]) for i in checkpoints}

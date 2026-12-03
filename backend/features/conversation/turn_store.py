@@ -20,12 +20,13 @@ from features.conversation.asset_bindings import commit_conversation, flush_conv
 from features.conversation.attachments import prune_media_in_range
 from features.conversation.context_window import CHECKPOINT_SUBTYPE
 from features.conversation.models import PRIVATE_CHECKPOINT_SUBTYPE, Conversation, Message
+from features.conversation.quotes import require_quote_targets
 from features.conversation.replacement import replacement_source_id
 from features.conversation.replies import CompanionReply, MediaBubble, TextBubble
 from features.conversation.reply_media import apply_video_status, bind_reply_videos
 from features.conversation.request_contracts import ChatAttachment, ChatMessageRequest
 from features.conversation.snapshots import MessageSnapshot
-from features.conversation.store_contracts import AssistantTurnData, CompressionInfo
+from features.conversation.store_contracts import AssistantTurnData, CompressionInfo, ToolResultData
 from features.conversation.submission_models import PromptSubmission
 from features.conversation.turn_access import message_snapshot
 from features.media.image_jobs import transfer_image_bindings
@@ -69,8 +70,15 @@ def build_persisted_content(text: str, attachments: list[ChatAttachment] | None)
 async def persist_user_message(db: AsyncSession, conv_id: int, message: ChatMessageRequest, *, user_id: int) -> int:
     """插入 user 角色 Message 行并提交，返回行 id。"""
     db_content, db_content_type = build_persisted_content(message.content, message.attachments)
+    if message.reply_to is not None:
+        await require_quote_targets(db, conv_id, [message.reply_to])
     row = Message(
-        user_id=user_id, conversation_id=conv_id, role="user", content=db_content, content_type=db_content_type
+        user_id=user_id,
+        conversation_id=conv_id,
+        role="user",
+        content=db_content,
+        content_type=db_content_type,
+        reply_to_json=message.reply_to.model_dump(mode="json") if message.reply_to else None,
     )
     db.add(row)
     await commit_conversation(db)
@@ -120,18 +128,19 @@ async def persist_compression_checkpoint(
 
 
 async def persist_tool_results(
-    conv_id: int, results: list[tuple[str, Any]], *, user_id: int, call_record_id: int | None = None
+    conv_id: int, results: list[ToolResultData], *, user_id: int, call_record_id: int | None = None
 ) -> None:
     async with SESSION_LOCAL() as db:
-        for call_id, content in results:
-            text, content_type = _tool_result_row(content)
+        for result in results:
+            text, content_type = _tool_result_row(result.content)
             db.add(
                 Message(
                     user_id=user_id,
                     conversation_id=conv_id,
                     role="tool",
                     call_record_id=call_record_id,
-                    tool_call_id=call_id,
+                    tool_call_id=result.call_id,
+                    reply_to_json=result.selected_quote.model_dump(mode="json") if result.selected_quote else None,
                     content=text,
                     content_type=content_type,
                 )
@@ -180,6 +189,7 @@ async def persist_assistant_message(
             call_record_id=call_record_id,
             content=data.content or None,
             content_type="companion_reply" if data.reply is not None else "text",
+            reply_to_json=data.reply_to.model_dump(mode="json") if data.reply_to else None,
             media_json=media if media else None,
             reasoning_content=data.reasoning or None,
             reply_json=data.reply.model_dump(mode="json") if data.reply else None,
@@ -226,6 +236,7 @@ async def replace_assistant_message(
             role="assistant",
             content=data.content,
             content_type="companion_reply" if data.reply is not None else "text",
+            reply_to_json=data.reply_to.model_dump(mode="json") if data.reply_to else None,
             reasoning_content=data.reasoning or None,
             prompt_tokens=data.prompt_tokens,
             completion_tokens=data.completion_tokens,
@@ -247,6 +258,8 @@ async def replace_assistant_message(
         )
         if old is None:
             raise ValueError("Previous reply is no longer available")
+        if row.reply_to_json is None:
+            row.reply_to_json = old.reply_to_json
         reply = data.reply
         if reply is None and old.reply_json:
             previous_reply = CompanionReply.from_saved_snapshot(old.reply_json, old.content or "")
@@ -265,6 +278,14 @@ async def replace_assistant_message(
             old_reply = (
                 CompanionReply.from_saved_snapshot(old.reply_json, old.content or "") if old.reply_json else None
             )
+            previous_waits = (
+                {b.media_id: b.followup_source_id for b in old_reply.bubbles if isinstance(b, MediaBubble)}
+                if old_reply
+                else {}
+            )
+            for bubble in reply.bubbles:
+                if isinstance(bubble, MediaBubble) and previous_waits.get(bubble.media_id):
+                    bubble.followup_source_id = previous_waits[bubble.media_id]
             selected = {b.media_id for b in reply.bubbles if isinstance(b, MediaBubble)}
             if old_reply is not None and any(
                 isinstance(b, MediaBubble) and b.media_id not in selected for b in old_reply.bubbles

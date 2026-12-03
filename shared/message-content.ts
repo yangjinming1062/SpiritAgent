@@ -15,19 +15,21 @@ export function multimodalParts(content: string): MessagePart[] | null {
     return null
   }
   const parts: MessagePart[] = []
-  for (const part of decoded) {
+  const offset = decoded[0]?.type === 'input_text' ? 1 : 0
+  for (const [index, part] of decoded.entries()) {
     if (!isRecord(part)) {
       continue
     }
     if (part.type === 'input_text' && typeof part.text === 'string') {
       parts.push({ type: 'text', text: part.text })
     } else if (part.type === 'input_image' && typeof part.image_url === 'string' && part.image_url) {
-      parts.push({ type: 'image', url: part.image_url })
+      parts.push({ type: 'image', sourceIndex: index - offset, url: part.image_url })
     } else if (part.type === 'input_video' && typeof part.video_url === 'string' && part.video_url) {
-      parts.push({ type: 'video', url: part.video_url })
+      parts.push({ type: 'video', sourceIndex: index - offset, url: part.video_url })
     } else if (part.type === 'input_audio' && typeof part.audio_url === 'string' && part.audio_url) {
       parts.push({
         type: 'audio',
+        sourceIndex: index - offset,
         url: part.audio_url,
         ...(typeof part.duration === 'number' ? { duration: part.duration } : {}),
         ...(typeof part.transcript === 'string' ? { transcript: part.transcript } : {})

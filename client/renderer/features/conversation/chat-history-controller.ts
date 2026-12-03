@@ -1,10 +1,15 @@
 import type { SnapshotCoveredEvent } from '@/shared/lib/gateway-protocol'
 import { getStrings } from '@/shared/strings'
-import type { ActiveTurnSnapshot, SessionMessage, SessionRuntimeInfo, SessionSnapshot } from '@protocol'
+import type { ActiveTurnSnapshot, MessageQuote, SessionMessage, SessionRuntimeInfo, SessionSnapshot } from '@protocol'
 
 import { compareResourceIds, isResourceId } from '../../../../shared/resource-id'
 
-import { mergeLiveHistoryRows, preserveLiveHistoryRows, projectSessionMessages } from './chat-history-projection'
+import {
+  historyRowMessageId,
+  mergeLiveHistoryRows,
+  preserveLiveHistoryRows,
+  projectSessionMessages
+} from './chat-history-projection'
 import type { ChatMessageController } from './chat-message-controller'
 import type { ConversationState } from './chat-runtime-state'
 import type { ConversationHistorySync } from './chat-runtime-types'
@@ -51,6 +56,7 @@ export function createChatHistoryController(
   const { bindTrailingUserMessageIds, mergePersistedUserMessages } = submission
 
   let lastSnapshotReadId = 0
+  let lastSnapshotMessageId: string | undefined
 
   let snapshotVoiceTurns: {
     activeRequestId: string | null
@@ -116,6 +122,7 @@ export function createChatHistoryController(
   function hydrateEditedChatMessages(messages: SessionMessage[], info?: SessionRuntimeInfo): void {
     forgetDeletedVoiceMessages(messages)
     state.historyEditRevision++
+    state.stores.$olderCursor.set(null)
     const pendingIds = new Set($pendingPromptBatch.get().map(item => item.messageId))
 
     const pendingRows = $chatMessageList
@@ -140,7 +147,76 @@ export function createChatHistoryController(
 
   function hydrateChatMessages(messages: SessionMessage[], info?: SessionRuntimeInfo): void {
     state.historyReplacementRevision++
+    lastSnapshotMessageId = undefined
     replaceChatMessages(messages, info)
+  }
+
+  function mergeHistoryPage(incoming: SessionMessage[]): void {
+    const list = $chatMessageList.get()
+    const seen = new Map<string, string | undefined>()
+
+    for (const row of list) {
+      if (row.backendMessageId) {
+        seen.set(row.backendMessageId, row.inboxPosition)
+      }
+
+      for (const id of row.reasoningMessageIds ?? []) {
+        seen.set(id, undefined)
+      }
+    }
+
+    const page = projectHistory(
+      incoming.filter(message => {
+        const current = seen.get(message.id)
+
+        return (
+          !seen.has(message.id) ||
+          (message.inbox_position && (!current || compareResourceIds(message.inbox_position, current) > 0))
+        )
+      })
+    )
+
+    if (!page.items.length) {
+      return
+    }
+
+    const replaceIds = new Set(page.items.map(row => row.backendMessageId).filter(isResourceId))
+    const next = list.filter(row => !row.backendMessageId || !replaceIds.has(row.backendMessageId))
+
+    for (const item of page.items) {
+      const itemId = historyRowMessageId(item)
+
+      const index = next.findIndex(row => {
+        const rowId = historyRowMessageId(row)
+
+        return !rowId || (itemId && compareResourceIds(rowId, itemId) > 0)
+      })
+
+      next.splice(index < 0 ? next.length : index, 0, item)
+    }
+
+    const bodies = { ...$chatMessageBodies.get(), ...page.bodies }
+
+    for (const row of list) {
+      if (row.backendMessageId && replaceIds.has(row.backendMessageId)) {
+        delete bodies[row.id]
+      }
+    }
+
+    $chatMessageBodies.set(bodies)
+    $chatMessageList.set(next)
+  }
+
+  function setReplyQuote(id: string, quote?: MessageQuote | null): void {
+    if (!quote) {
+      return
+    }
+
+    for (const row of $chatMessageList.get()) {
+      if (row.backendMessageId === id) {
+        $chatMessageBodies.setKey(row.id, { ...$chatMessageBodies.get()[row.id], replyTo: quote })
+      }
+    }
   }
 
   type HistoryProjection = ReturnType<typeof projectSessionMessages>
@@ -197,11 +273,27 @@ export function createChatHistoryController(
       return false
     }
 
-    if (snapshot.history_revision !== state.serverHistoryRevision) {
+    const replaced = snapshot.history_revision !== state.serverHistoryRevision
+
+    if (replaced) {
       hydrateEditedChatMessages(snapshot.messages, snapshot.info)
-    } else if (!hydrateSyncedChatMessages(snapshot.messages, snapshot.info, historySync ?? captureHistorySync())) {
+    } else if (
+      !hydrateSyncedChatMessages(
+        snapshot.messages,
+        snapshot.info,
+        historySync ?? captureHistorySync(),
+        snapshot.truncated === true
+      )
+    ) {
       return false
     }
+
+    // 引用跳转可加载孤立的旧页；只有原快照的尾消息还在新窗口中，手动翻页的游标才仍然连续。
+    if (replaced || !snapshot.truncated || !snapshot.messages.some(message => message.id === lastSnapshotMessageId)) {
+      state.stores.$olderCursor.set(snapshot.next_cursor ?? null)
+    }
+
+    lastSnapshotMessageId = snapshot.messages.at(-1)?.id
 
     restoreActiveTurn(snapshot.active_turn, snapshot.info.running)
     state.serverHistoryRevision = snapshot.history_revision
@@ -319,6 +411,7 @@ export function createChatHistoryController(
 
     if (isResourceId(assistantMessageId)) {
       snapshot.bubbles.forEach((bubble, index) => appendCompanionBubble(assistantMessageId, index, bubble))
+      setReplyQuote(assistantMessageId, snapshot.reply_to)
     } else {
       for (const bubble of snapshot.bubbles) {
         if (bubble.type === 'text') {
@@ -363,6 +456,8 @@ export function createChatHistoryController(
     conversationVoiceSink().cancel($chatSessionId.get())
     $chatMessageList.set([])
     $chatMessageBodies.set({})
+    state.stores.$olderCursor.set(undefined)
+    lastSnapshotMessageId = undefined
     $chatSessionPresetId.set(null)
     $lastAssistantStreaming.set(false)
     $chatTurnInFlight.set(false)
@@ -380,7 +475,8 @@ export function createChatHistoryController(
   const hydrateSyncedChatMessages = (
     messages: SessionMessage[],
     info?: SessionRuntimeInfo,
-    snapshot?: ConversationHistorySync
+    snapshot?: ConversationHistorySync,
+    truncated = false
   ): boolean => {
     // 编辑、撤回及清空的全量结果有独立权威，较早发起的同步不能恢复其已删除行。
     if (!isCurrent() || state.historyReplacementRevision !== (snapshot?.historyRevision ?? 0)) {
@@ -408,6 +504,21 @@ export function createChatHistoryController(
     }
 
     const projection = projectHistory(messages)
+    const boundary = truncated && messages[0]?.id
+
+    if (boundary) {
+      const earlier = $chatMessageList.get().filter(row => {
+        const id = historyRowMessageId(row)
+
+        return id && compareResourceIds(id, boundary) < 0
+      })
+
+      projection.items.unshift(...earlier)
+
+      for (const row of earlier) {
+        projection.bodies[row.id] = liveBodies[row.id]
+      }
+    }
 
     if (liveList.length > 0) {
       // 活行与投影结果合并后只落库一次，保持展示连续。
@@ -423,6 +534,8 @@ export function createChatHistoryController(
   }
 
   return {
+    mergeHistoryPage,
+    setReplyQuote,
     hydrateEditedChatMessages,
     replaceAssistantReplyMessage,
     hydrateChatMessages,

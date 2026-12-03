@@ -1,6 +1,7 @@
 import { type ApiOperations, EVENT_POLICIES, type GatewayEventPayloads, type RpcOperations } from './api.generated'
 import { ApiError } from './errors'
 import { isRecord } from './is-record'
+import { isResourceIdAtLeast } from './resource-id'
 export { isJsonValue } from './errors'
 export type { JsonValue } from './errors'
 
@@ -97,6 +98,12 @@ function snapshotCoversEvent(event: GatewayEvent, snapshot: SessionSnapshot): bo
     event.seq !== undefined &&
     snapshot.current_seq !== null &&
     event.seq <= snapshot.current_seq &&
+    (event.type !== 'message.media_delivery' ||
+      snapshot.messages.some(
+        message =>
+          message.id === event.payload.message_id &&
+          isResourceIdAtLeast(message.inbox_position, event.payload.inbox_position)
+      )) &&
     (event.type !== 'command.result' || Boolean(event.payload.result.hydrate)) &&
     EVENT_POLICIES[event.type].recovery === 'session'
   )

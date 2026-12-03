@@ -35,7 +35,8 @@ export function createRowWriter(shared: ProjectionShared): RowWriter {
         text: '',
         replyType: media.type,
         replyMedia: media,
-        media: media.status === 'ready' && media.url ? [{ type: media.type, url: media.url }] : undefined
+        media:
+          media.status === 'ready' && media.url && !media.followup ? [{ type: media.type, url: media.url }] : undefined
       }
     }
 

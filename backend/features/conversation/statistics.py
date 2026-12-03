@@ -62,7 +62,14 @@ def _aggregate(source: str, *, sign: int = 1, compare: str | None = None, change
 
 def conversation_statistics_ddl() -> tuple[str, ...]:
     """完整、可独立执行的 PostgreSQL 函数及触发器，禁止迁移运行时导入模型。"""
-    statements = []
+    statements = [
+        """CREATE FUNCTION conversation_reply_bubble_count(bubbles jsonb, preset varchar) RETURNS integer
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT CASE WHEN preset = 'companion' THEN jsonb_array_length(jsonb_path_query_array(bubbles,
+        '$[*] ? ((@.type != "image" && @.type != "video") || (@.status == "ready" && (!exists(@.followup_source_id) || @.followup_source_id == null)))'))
+        ELSE jsonb_array_length(bubbles) END
+$$"""
+    ]
     for operation in ("insert", "update", "delete"):
         names = (
             ("new_rows", "old_rows")
@@ -142,7 +149,11 @@ def conversation_statistics_drop_ddl() -> tuple[str, ...]:
         f"DROP TRIGGER IF EXISTS {'conversations' if operation == 'context' else 'messages'}_statistics_{operation} ON {'conversations' if operation == 'context' else 'messages'}"
         for operation in operations
     )
-    return (*triggers, *(f"DROP FUNCTION IF EXISTS conversation_statistics_{operation}()" for operation in operations))
+    return (
+        *triggers,
+        *(f"DROP FUNCTION IF EXISTS conversation_statistics_{operation}()" for operation in operations),
+        "DROP FUNCTION IF EXISTS conversation_reply_bubble_count(jsonb, varchar)",
+    )
 
 
 def _install(_metadata: MetaData, connection: Connection, **kwargs: object) -> None:

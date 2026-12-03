@@ -110,7 +110,7 @@ export function useChatSubmit({
 
     const trimmed = currentText.trim()
 
-    if (currentSending) {
+    if (currentSending || (!edit && controller.$pendingQuote.get())) {
       return
     }
 
@@ -257,6 +257,7 @@ export function useChatSubmit({
     setSending(true)
     conversationVoiceSink().cancel($chatSessionId.get())
 
+    const quote = controller.$quote.get()
     let id: string | null = null
     const initialSessionId = $chatSessionId.get()
     const epoch = currentClearEpoch()
@@ -296,19 +297,19 @@ export function useChatSubmit({
       externalPathsRef.current = []
       onClearExternalPaths()
 
-      target.pushUserMessage(fullText || content.displayFallback || '', content.displayAttachments)
+      controller.enqueueDraftMessage(
+        id,
+        { text: promptText || content.promptFallback || '', attachments: content.attachments },
+        quote,
+        { text: fullText || content.displayFallback || '', attachments: content.displayAttachments }
+      )
+
       setText('')
       controller.$pending.set(null)
 
       if (!target.$chatTurnInFlight.get()) {
         presentationPorts().setSpriteState('listening')
       }
-
-      target.pushPendingPrompt({
-        attachments: content.attachments,
-        text: promptText || content.promptFallback || ''
-      })
-      target.schedulePendingFlush()
     } catch (err) {
       if (
         requestCurrent() &&

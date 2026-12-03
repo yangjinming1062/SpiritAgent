@@ -8,6 +8,8 @@ from infrastructure.web.social_content import validate_platform_url
 from infrastructure.web.social_platforms import SocialPlatform
 from pydantic import BaseModel, ConfigDict, Field, RootModel, StringConstraints, field_validator, model_validator
 
+from .quote_contracts import QuoteTarget
+
 
 class SpeechPerformance(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -93,6 +95,7 @@ class MediaBubble(MediaBubbleInput):
     # 服务端绑定，不下发模型也不由客户端决定归属。
     goal_id: str = Field(min_length=1, max_length=128)
     job_id: ResourceId | None = Field(default=None, gt=0)
+    followup_source_id: ResourceId | None = Field(default=None, gt=0)
     media_revision: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")
@@ -137,6 +140,7 @@ class VoiceBubble(BaseModel):
 
 
 class CompanionReply(BaseModel):
+    reply_to: QuoteTarget | None = None
     model_config = ConfigDict(extra="forbid")
 
     # 服务端冻结首次语音制作的本地日期；不进入模型输入或客户端气泡。

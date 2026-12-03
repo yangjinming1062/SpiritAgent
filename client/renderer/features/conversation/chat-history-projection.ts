@@ -5,6 +5,9 @@ import { isResourceId } from '../../../../shared/resource-id'
 import { extractMessageContent, splitUserText } from './chat-message-rules'
 import type { ChatMessageBody, ChatMessageListItem, ConversationHistorySync } from './chat-runtime-types'
 
+export const historyRowMessageId = (row: ChatMessageListItem): string | undefined =>
+  row.backendMessageId ?? row.reasoningMessageIds?.at(-1)
+
 // 投影只消费历史与规则；调用方选择会话拆泡策略、ID 分配和已收到的媒体终态。
 export function projectSessionMessages(
   messages: SessionMessage[],
@@ -22,25 +25,30 @@ export function projectSessionMessages(
   const bodies: Record<string, ChatMessageBody> = {}
 
   let totalChars = 0
-  const pendingReasoning: string[] = []
+  const pendingReasoning: { id: string; text: string }[] = []
 
-  const takeReasoning = (current?: string): string | undefined => {
-    const parts = [...pendingReasoning, current].filter((part): part is string => Boolean(part?.trim()))
+  const takeReasoning = (current?: string) => {
+    const parts = [...pendingReasoning.map(row => row.text), current].filter((part): part is string =>
+      Boolean(part?.trim())
+    )
+
+    const ids = pendingReasoning.map(row => row.id).filter(isResourceId)
+
     pendingReasoning.length = 0
 
-    return parts.length ? parts.join('\n\n') : undefined
+    return { text: parts.length ? parts.join('\n\n') : undefined, ids: ids.length ? ids : undefined }
   }
 
   const flushPendingReasoning = (timestamp?: number): void => {
     const reasoning = takeReasoning()
 
-    if (!reasoning) {
+    if (!reasoning.text) {
       return
     }
 
     const id = nextMessageId()
-    items.push({ id, role: 'assistant', timestamp })
-    bodies[id] = { text: '', reasoning, streaming: false, toolName: null }
+    items.push({ id, role: 'assistant', timestamp, reasoningMessageIds: reasoning.ids })
+    bodies[id] = { text: '', reasoning: reasoning.text, streaming: false, toolName: null }
   }
 
   for (const m of messages) {
@@ -57,7 +65,7 @@ export function projectSessionMessages(
     // 无正文无媒体的助手行（工具中间帧）不单独占气泡，推理并到下一可见助手行。
     if (m.role === 'assistant' && !companionBubbles?.length && !textContent.trim() && !m.media?.length) {
       if (reasoningContent.trim()) {
-        pendingReasoning.push(reasoningContent)
+        pendingReasoning.push({ id: m.id, text: reasoningContent })
       }
 
       continue
@@ -87,6 +95,7 @@ export function projectSessionMessages(
 
     for (const [index, segment] of segments.entries()) {
       const id = nextMessageId()
+      const reasoning = m.role === 'assistant' && index === 0 ? takeReasoning(reasoningContent) : undefined
 
       items.push({
         id,
@@ -94,18 +103,22 @@ export function projectSessionMessages(
         // 普通消息的空 subtype 与实时消息统一，供编辑资格判断使用。
         subtype: m.subtype || undefined,
         backendMessageId: isResourceId(m.id) ? m.id : undefined,
+        reasoningMessageIds: reasoning?.ids,
+        inboxPosition: m.inbox_position ?? undefined,
         timestamp: m.timestamp
       })
 
       // 拆分后附件只挂首个气泡（附件伴随连发首条发出，每段都挂会重复渲染媒体卡）。
       bodies[id] = {
+        replyTo: m.reply_to ?? undefined,
+        paragraphIndex: canSplit && segment ? index : undefined,
         callDurationMs: m.content_type === 'text' ? (m.call_duration_ms ?? undefined) : undefined,
         canReplaceReply: m.can_replace_reply === true && index === segments.length - 1,
         text: segment,
         editableText: m.role === 'user' ? textContent : undefined,
         replyIndex: companionBubbles ? index : undefined,
         ...(companionBubbles?.[index] ? projectBubble(companionBubbles[index], m.id) : {}),
-        reasoning: m.role === 'assistant' && index === 0 ? takeReasoning(reasoningContent || undefined) : undefined,
+        reasoning: reasoning?.text,
         toolName: m.tool_name ?? null,
         tools: m.tool_name ? [m.tool_name] : undefined,
         streaming: false,
@@ -132,10 +145,12 @@ export function preserveLiveHistoryRows(
 
   const preserved = list.filter(
     item =>
-      item.backendMessageId === undefined ||
       item.id === playingId ||
       bodies[item.id]?.streaming ||
-      (changed && (original.get(item.id) !== item || snapshot?.bodies[item.id] !== bodies[item.id]))
+      historyRowMessageId(item) === undefined ||
+      (item.backendMessageId !== undefined &&
+        changed &&
+        (original.get(item.id) !== item || snapshot?.bodies[item.id] !== bodies[item.id]))
   )
 
   const preservedIds = new Set(preserved.map(item => item.id))

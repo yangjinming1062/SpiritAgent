@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 from infrastructure.api_ids import ResourceId
 from pydantic import BaseModel, Field, JsonValue
 
+from features.conversation.quote_contracts import MessageQuote
 from features.conversation.replies import LinkBubble, TextBubble, VoiceBubbleView
 from features.media.video_queue.contracts import VideoQueueInfo
 
@@ -17,6 +18,7 @@ class ClientMediaBubble(BaseModel):
     media_revision: int = 0
     url: str | None
     error: str | None
+    followup: bool = False
     video_queue: VideoQueueInfo | None = None
 
 
@@ -40,6 +42,8 @@ class SessionMessageFields(BaseModel):
     subtype: str = ""
     reasoning: str | None = None
     timestamp: int = 0
+    reply_to: MessageQuote | None = None
+    inbox_position: ResourceId | None = None
     can_replace_reply: bool = False
     media: list[ClientMediaEntry] = Field(default_factory=list)
     tool_calls: JsonValue = None

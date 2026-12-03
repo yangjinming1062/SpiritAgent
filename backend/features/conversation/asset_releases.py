@@ -49,6 +49,9 @@ async def collect_message_asset_releases(
         message_ids,
         {str(job_id) for job_id in jobs.job_ids},
         session_ids if from_message_id is None else (),
+        followup_sources={
+            int(row.reply_to_json["message_id"]) for row in messages if row.media_followup_key and row.reply_to_json
+        },
     )
     released |= asset_paths(payloads, user_id)
     await enqueue_asset_cleanup(db, user_id, released)

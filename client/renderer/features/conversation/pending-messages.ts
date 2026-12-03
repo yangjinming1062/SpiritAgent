@@ -5,7 +5,13 @@ import { log } from '@/shared/lib/log'
 import { requestResource } from '@/shared/lib/resource-request'
 import { accountStorageKey, definePersistedAtom, registerStorageClearHandler, storedJson } from '@/shared/lib/storage'
 
-import { type InboxEntry, isNewMessage, loadCompanionInbox } from '../../../../shared/companion-inbox'
+import {
+  type InboxEntry,
+  isNewMessage,
+  loadCompanionInbox,
+  type MediaDeliveryPosition,
+  readMediaDelivery
+} from '../../../../shared/companion-inbox'
 import { compareResourceIds, isResourceId } from '../../../../shared/resource-id'
 
 import {
@@ -14,14 +20,16 @@ import {
   isChatReadStorageKey,
   isProactiveUnread
 } from './chat-read'
-import { conversationRuntimes } from './chat-store'
+import { conversationRuntimes, findConversationRuntime } from './chat-store'
 import { setCompanionSessionId } from './conversation-state'
+import { pendingReplyText } from './pending-reply'
 
 interface PendingMessage {
   sessionId: string
   // 快照只提供未读位置，首次实际到达的事件才有预览正文。
   text?: string
   messageId?: string
+  inboxPosition?: string
   silent?: boolean
 }
 
@@ -31,6 +39,7 @@ function isPendingList(value: unknown): value is PendingMessage[] {
     value.every(
       item =>
         typeof item?.sessionId === 'string' &&
+        (item.inboxPosition === undefined || isResourceId(item.inboxPosition)) &&
         (item.messageId === undefined
           ? typeof item.text === 'string'
           : isResourceId(item.messageId) && (item.text === undefined || typeof item.text === 'string'))
@@ -40,8 +49,14 @@ function isPendingList(value: unknown): value is PendingMessage[] {
 
 const PENDING_KEY = 'da.companion.pendingMessages'
 
+function pendingPosition(item: PendingMessage): string | undefined {
+  return item.inboxPosition ?? item.messageId
+}
+
 function unreadPending(item: PendingMessage): boolean {
-  return !item.messageId || isProactiveUnread(item.sessionId, item.messageId)
+  const position = pendingPosition(item)
+
+  return !position || isProactiveUnread(item.sessionId, position)
 }
 
 export const pendingMessages = definePersistedAtom<PendingMessage[]>({
@@ -56,25 +71,85 @@ export const pendingMessages = definePersistedAtom<PendingMessage[]>({
 const received = new Map<string, string>()
 registerStorageClearHandler(() => received.clear())
 
-type InboxPosition = Pick<InboxEntry, 'session_id' | 'message_id'>
+type InboxPosition = Pick<InboxEntry, 'session_id' | 'message_id'> & { inbox_position?: string }
 
-export function rememberProactiveMessage(entry: InboxPosition, text: string, silent: boolean): boolean {
-  if (
-    !isProactiveUnread(entry.session_id, entry.message_id) ||
-    !isNewMessage(entry.message_id, received.get(entry.session_id))
-  ) {
+export async function syncMediaDelivery({
+  session_id,
+  message_id,
+  inbox_position
+}: MediaDeliveryPosition): Promise<boolean> {
+  const current = captureAuthScope()
+
+  if (!current) {
     return false
   }
 
-  received.set(entry.session_id, entry.message_id)
+  const revision = () =>
+    current() ? (findConversationRuntime(session_id)?.captureHistorySync().historyRevision ?? 0) : undefined
+
+  try {
+    const message = await readMediaDelivery(
+      inbox_position,
+      () => requestResource('sessions.get_session_message', { path: { session_id, message_id } }),
+      revision
+    )
+
+    if (!current()) {
+      return false
+    }
+
+    if (!message?.inbox_position) {
+      const notes = pendingMessages.get()
+
+      const remaining = notes.filter(
+        note =>
+          note.sessionId !== session_id || note.messageId !== message_id || pendingPosition(note) !== inbox_position
+      )
+
+      if (remaining.length !== notes.length) {
+        pendingMessages.set(remaining)
+      }
+
+      return false
+    }
+
+    findConversationRuntime(session_id)?.mergeHistoryPage([message])
+
+    const summary =
+      message.content_type === 'companion_reply'
+        ? pendingReplyText(undefined, message.bubbles).pending
+        : (message.content ?? '')
+
+    rememberProactiveMessage({ session_id, message_id, inbox_position: message.inbox_position }, summary, true)
+
+    return true
+  } catch (error) {
+    if (current()) {
+      log.warn('chat-delivery', 'Could not read a media update', error)
+    }
+
+    return false
+  }
+}
+
+export function rememberProactiveMessage(entry: InboxPosition, text: string, silent: boolean): boolean {
+  const position = entry.inbox_position ?? entry.message_id
+
+  if (!isProactiveUnread(entry.session_id, position) || !isNewMessage(position, received.get(entry.session_id))) {
+    return false
+  }
+
+  received.set(entry.session_id, position)
   const current = pendingMessages.get()
   const prior = current.find(item => item.sessionId === entry.session_id && item.messageId)
 
-  if (prior?.messageId && compareResourceIds(entry.message_id, prior.messageId) < 0) {
+  const priorPosition = prior && pendingPosition(prior)
+
+  if (priorPosition && compareResourceIds(position, priorPosition) < 0) {
     return false
   }
 
-  if (prior?.messageId === entry.message_id && prior.text !== undefined) {
+  if (priorPosition === position && prior?.text !== undefined) {
     return !silent && !prior.silent
   }
 
@@ -83,6 +158,7 @@ export function rememberProactiveMessage(entry: InboxPosition, text: string, sil
     {
       sessionId: entry.session_id,
       messageId: entry.message_id,
+      inboxPosition: position,
       text,
       silent
     }
@@ -104,7 +180,7 @@ export async function recoverCompanionInbox(isCurrent: () => boolean): Promise<v
     pendingMessages
       .get()
       .filter(item => item.messageId)
-      .map(item => [item.sessionId, item.messageId])
+      .map(item => [item.sessionId, pendingPosition(item)])
   )
 
   const entries = await loadCompanionInbox(cursor =>
@@ -119,13 +195,13 @@ export async function recoverCompanionInbox(isCurrent: () => boolean): Promise<v
   const current = pendingMessages.get()
 
   const next = current.filter(item => {
-    if (!item.messageId || before.get(item.sessionId) !== item.messageId) {
+    if (!item.messageId || before.get(item.sessionId) !== pendingPosition(item)) {
       return true
     }
 
     const entry = latest.get(item.sessionId)
 
-    return entry && item.messageId === entry.message_id && unreadPending(item)
+    return entry && pendingPosition(item) === (entry.inbox_position ?? entry.message_id) && unreadPending(item)
   })
 
   const positions = new Map(next.flatMap((item, index) => (item.messageId ? [[item.sessionId, index] as const] : [])))
@@ -137,11 +213,13 @@ export async function recoverCompanionInbox(isCurrent: () => boolean): Promise<v
 
     const index = positions.get(entry.session_id)
 
+    const position = entry.inbox_position ?? entry.message_id
+
     if (
-      isProactiveUnread(entry.session_id, entry.message_id) &&
-      isNewMessage(entry.message_id, index === undefined ? undefined : next[index].messageId)
+      isProactiveUnread(entry.session_id, position) &&
+      isNewMessage(position, index === undefined ? undefined : pendingPosition(next[index]))
     ) {
-      const note = { sessionId: entry.session_id, messageId: entry.message_id, silent: true }
+      const note = { sessionId: entry.session_id, messageId: entry.message_id, inboxPosition: position, silent: true }
 
       if (index === undefined) {
         next.push(note)
@@ -156,12 +234,13 @@ export async function recoverCompanionInbox(isCurrent: () => boolean): Promise<v
   }
 }
 
-export function markProactiveRead(sessionId: string, messageId: string): void {
-  advanceSessionReadBoundary(sessionId, messageId)
+export function markProactiveRead(sessionId: string, position: string): void {
+  advanceSessionReadBoundary(sessionId, position)
   const current = pendingMessages.get()
 
   const remaining = current.filter(
-    item => item.sessionId !== sessionId || !item.messageId || compareResourceIds(item.messageId, messageId) > 0
+    item =>
+      item.sessionId !== sessionId || !item.messageId || isNewMessage(item.inboxPosition ?? item.messageId, position)
   )
 
   if (remaining.length !== current.length) {
@@ -190,8 +269,10 @@ export async function markAllConversationsRead(): Promise<void> {
 
   // 本地已知的消息可立即确认；服务端水位同时覆盖尚未分页载入的历史。
   const known = [
-    ...pendingMessages.get().map(item => item.messageId),
-    ...conversationRuntimes().flatMap(runtime => runtime.$chatMessageList.get().map(item => item.backendMessageId))
+    ...pendingMessages.get().map(pendingPosition),
+    ...conversationRuntimes().flatMap(runtime =>
+      runtime.$chatMessageList.get().map(item => item.inboxPosition ?? item.backendMessageId)
+    )
   ]
 
   let latest: string | undefined
@@ -206,12 +287,16 @@ export async function markAllConversationsRead(): Promise<void> {
   pendingMessages.set([])
 
   try {
-    const { message_id } = await requestResource('sessions.get_read_boundary')
+    const boundary = await requestResource('sessions.get_read_boundary')
+    const position = boundary.inbox_position ?? boundary.message_id
 
-    if (isCurrent() && message_id) {
-      advanceChatReadBoundary(message_id)
+    if (isCurrent() && position) {
+      advanceChatReadBoundary(position)
       const current = pendingMessages.get()
-      const remaining = current.filter(item => !item.messageId || isNewMessage(item.messageId, message_id))
+
+      const remaining = current.filter(
+        item => !item.messageId || isNewMessage(item.inboxPosition ?? item.messageId, position)
+      )
 
       if (current.length !== remaining.length) {
         pendingMessages.set(remaining)

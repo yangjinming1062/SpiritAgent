@@ -1,23 +1,27 @@
 import { useStore } from '@nanostores/react'
 import type React from 'react'
-import { type RefObject, useEffect, useMemo, useRef } from 'react'
+import { type RefObject, useEffect, useMemo, useRef, useState } from 'react'
 
 import { useAtomListen } from '@/shared/hooks/use-atom-listen'
+import { requestResource } from '@/shared/lib/resource-request'
 import { cn } from '@/shared/lib/utils'
 import { presentationPorts } from '@/shared/presentation-ports'
 import { $whisperOpen } from '@/shared/store/chat-visibility'
 import { $gatewayState } from '@/shared/store/gateway'
+import { $locale } from '@/shared/store/locale'
+import { notifyError } from '@/shared/store/notifications'
 import { $surfaceOpen, $surfaceOpenVisible, $surfaceRole } from '@/shared/store/surfaces'
 import { useStrings } from '@/shared/strings'
 
-import { observeProactiveMessages } from '../../../../shared/companion-inbox'
+import { focusMediaDelivery, isNewMessage, observeProactiveMessages } from '../../../../shared/companion-inbox'
+import { isResourceIdAtLeast } from '../../../../shared/resource-id'
 
 import { type ConversationVariant, MessageBubble } from './chat-dock-message-bubble'
 import { CompanionAvatar } from './companion-avatar'
 import { collectTimeDividerIds } from './conversation-time'
 import { useConversationView } from './conversation-view'
 import { createVisibleMessageList, isMessageGroupRow } from './message-presentation'
-import { consumePendingMessages, markProactiveRead, pendingMessages } from './pending-messages'
+import { consumePendingMessages, markProactiveRead, pendingMessages, syncMediaDelivery } from './pending-messages'
 import { conversationVoiceSink } from './voice-link'
 
 interface ConversationSurfaceProps {
@@ -52,6 +56,52 @@ export function ConversationSurface({
     $pendingPromptBatch,
     $scrollAnchor
   } = view.controller
+
+  const olderCursor = useStore(view.runtime.$olderCursor)
+  const [loadingOlder, setLoadingOlder] = useState(false)
+  const locale = useStore($locale)
+
+  async function loadOlder(): Promise<void> {
+    const root = scrollRef.current
+
+    if (loadingOlder || !sessionId || !olderCursor || !root) {
+      return
+    }
+
+    setLoadingOlder(true)
+    const revision = view.runtime.captureHistorySync().historyRevision
+
+    try {
+      const page = await requestResource('sessions.get_session_history', {
+        path: { session_id: sessionId },
+        query: { before_id: olderCursor, limit: 60 }
+      })
+
+      if (
+        !root.isConnected ||
+        !view.runtime.isCurrent() ||
+        view.runtime.$chatSessionId.get() !== sessionId ||
+        view.runtime.captureHistorySync().historyRevision !== revision ||
+        view.runtime.$olderCursor.get() !== olderCursor
+      ) {
+        return
+      }
+
+      const height = root.scrollHeight
+      followBottom.current = false
+      view.runtime.mergeHistoryPage(page.messages)
+      view.runtime.$olderCursor.set(page.next_cursor)
+      requestAnimationFrame(() => {
+        if (root.isConnected) {
+          root.scrollTop += root.scrollHeight - height
+        }
+      })
+    } catch (error) {
+      notifyError(error, dict.chat.nav.loadFailed)
+    } finally {
+      setLoadingOlder(false)
+    }
+  }
 
   const locked = useStore(presentationPorts().$screenLocked)
   const sessionId = useStore($chatSessionId)
@@ -92,6 +142,28 @@ export function ConversationSurface({
   )
 
   const list = useStore($visibleMessages)
+
+  const unread = pending.find(
+    item =>
+      item.sessionId === sessionId &&
+      item.messageId &&
+      item.inboxPosition &&
+      isNewMessage(item.inboxPosition, item.messageId)
+  )
+
+  const deliveryId = unread?.messageId
+  const deliveryPosition = unread?.inboxPosition
+
+  const loadedDelivery =
+    deliveryId &&
+    deliveryPosition &&
+    isResourceIdAtLeast(list.find(row => row.backendMessageId === deliveryId)?.inboxPosition, deliveryPosition)
+
+  useEffect(() => {
+    if (readable && sessionId && deliveryId && deliveryPosition && !loadedDelivery) {
+      void syncMediaDelivery({ session_id: sessionId, message_id: deliveryId, inbox_position: deliveryPosition })
+    }
+  }, [readable, sessionId, deliveryId, deliveryPosition, loadedDelivery])
   useEffect(() => {
     const root = scrollRef.current
 
@@ -117,6 +189,28 @@ export function ConversationSurface({
   const revealed = useRef<number | null>(null)
   const previousSession = useRef<string | null>(null)
   const followBottom = useRef(true)
+
+  async function revealDelivery(): Promise<void> {
+    const root = scrollRef.current
+
+    if (!root || !sessionId || !deliveryId || !deliveryPosition) {
+      return
+    }
+
+    followBottom.current = false
+
+    if (focusMediaDelivery(root, deliveryId, deliveryPosition)) {
+      return
+    }
+
+    if (await syncMediaDelivery({ session_id: sessionId, message_id: deliveryId, inbox_position: deliveryPosition })) {
+      requestAnimationFrame(() => {
+        if (root.isConnected) {
+          focusMediaDelivery(root, deliveryId, deliveryPosition)
+        }
+      })
+    }
+  }
 
   useEffect(() => {
     if (!view.eligible) {
@@ -222,6 +316,21 @@ export function ConversationSurface({
       }}
       ref={scrollRef}
     >
+      {readable && deliveryId && deliveryPosition && (
+        <button className="sa-inbox-jump" onClick={() => void revealDelivery()} type="button">
+          {locale === 'zh' ? '查看新到的作品' : 'View new attachments'}
+        </button>
+      )}
+      {olderCursor && (
+        <button
+          className="mx-auto block rounded px-2 py-1 text-xs text-muted hover:underline"
+          disabled={loadingOlder}
+          onClick={() => void loadOlder()}
+          type="button"
+        >
+          {locale === 'zh' ? '查看更早的消息' : 'View earlier messages'}
+        </button>
+      )}
       {list.length === 0 && (
         <div className="flex flex-1 items-center justify-center py-10 pointer-events-none select-none">
           <span
@@ -246,7 +355,9 @@ export function ConversationSurface({
         return (
           <MessageBubble
             avatar={grouped ? (continued ? 'reserve' : 'show') : undefined}
+            firstOfMessage={!item.backendMessageId || previous?.backendMessageId !== item.backendMessageId}
             key={item.id}
+            lastOfMessage={!item.backendMessageId || visibleList[index + 1]?.backendMessageId !== item.backendMessageId}
             message={item}
             showTimeLabel={showTimeSet.has(item.id)}
             variant={variant}

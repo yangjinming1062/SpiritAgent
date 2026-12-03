@@ -1,4 +1,36 @@
 /* 语义 token：浅色为默认（[data-theme='light']），深色由 [data-theme='dark'] 整体覆写。主题在 index.html 首帧前解析。 */
+.remote-quote-unit {
+  position: relative;
+  min-width: 0;
+  padding-inline-end: 1.6rem;
+}
+.remote-quote-more,
+.remote-quote-choice {
+  color: inherit;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+.remote-quote-more {
+  position: absolute;
+  top: 0;
+  inset-inline-end: 0;
+  min-width: 1.6rem;
+  min-height: 1.7rem;
+  opacity: 0.68;
+}
+.remote-quote-choice {
+  position: absolute;
+  top: 1.5rem;
+  inset-inline-end: 0.25rem;
+  z-index: 4;
+  min-width: 4rem;
+  padding: 0.45rem;
+  background: Canvas;
+  color: CanvasText;
+  border: 1px solid currentColor;
+  border-radius: 0.4rem;
+}
 :root {
   color-scheme: light;
 

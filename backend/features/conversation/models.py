@@ -113,6 +113,7 @@ class Message(ModelBase):
     __tablename__ = "messages"
     gesture_request_id: Mapped[UUID | None] = mapped_column()
     inbox_delivery: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    inbox_position: Mapped[int | None] = mapped_column(BigInteger)
     life_excerpt_id: Mapped[int | None] = mapped_column(ForeignKey("life_events.id", ondelete="SET NULL"))
     __table_args__ = (
         UniqueConstraint("user_id", "id", name="uq_messages_user_id"),
@@ -148,8 +149,14 @@ class Message(ModelBase):
             "ix_messages_proactive_inbox",
             "user_id",
             "conversation_id",
-            text("id DESC"),
+            text("coalesce(inbox_position, id) DESC"),
             postgresql_where=text("inbox_delivery"),
+        ),
+        Index(
+            "ix_messages_user_inbox_position",
+            "user_id",
+            "inbox_position",
+            postgresql_where=text("inbox_position IS NOT NULL"),
         ),
         Index(
             "ix_messages_conversation_user_preview",
@@ -182,6 +189,8 @@ class Message(ModelBase):
     content_type: Mapped[Literal["text", "multimodal_v1", "companion_reply"]] = mapped_column(
         String(32), default="text", server_default=text("'text'")
     )
+    reply_to_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    media_followup_key: Mapped[str | None] = mapped_column(String(96), nullable=True, unique=True)
     # 文本会话的生成附件；结构化回复的媒体保存在 reply_json。
     media_json: Mapped[list[Any] | None] = mapped_column(JSONB, nullable=True)
     # 助手推理过程原文；只给工作台展示与历史水合，装配 Responses 输入时不回灌。

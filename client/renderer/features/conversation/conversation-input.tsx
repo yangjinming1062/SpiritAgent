@@ -33,14 +33,18 @@ import {
   type SlashCommandMeta
 } from '@/shared/lib/slash-commands'
 import { cn } from '@/shared/lib/utils'
+import { $locale } from '@/shared/store/locale'
 import { useStrings } from '@/shared/strings'
 import type { ChatAttachment } from '@protocol'
+
+import { LoadingQuote, quoteCopy } from '../../../../shared/chat-quotes'
 
 import { attachVideoFile, pickFile, pickFolder, pickImage, pickVideo } from './chat-attach-picker'
 import type { ConversationVariant } from './chat-dock-message-bubble'
 import { EditRetainedAttachments, PendingAttachmentView } from './chat-pending-attachment'
 import { type PendingAttachment } from './chat-store'
 import { useConversationView } from './conversation-view'
+import { ChatQuoteStrip } from './quoted-message'
 import { SlashCommandPopover } from './slash-command-popover'
 
 export interface ChatSubmitState {
@@ -120,6 +124,9 @@ export function ConversationInput(props: ConversationInputProps): React.JSX.Elem
     text
   } = submit
 
+  const quote = useStore(controller.$quote)
+  const pendingQuote = useStore(controller.$pendingQuote)
+  const quoteStrings = quoteCopy[useStore($locale)]
   const isEditing = editMessageId !== undefined
 
   const [slashDismissed, setSlashDismissed] = useState(false)
@@ -208,6 +215,7 @@ export function ConversationInput(props: ConversationInputProps): React.JSX.Elem
     (stopping && !showStop) ||
     (!showStop &&
       (sending ||
+        (!isEditing && Boolean(pendingQuote)) ||
         (!text.trim() && !pending && externalPaths.length === 0) ||
         (pending?.type === 'video' && pending.status !== 'ready')))
 
@@ -340,6 +348,8 @@ export function ConversationInput(props: ConversationInputProps): React.JSX.Elem
       }}
       onDrop={onDrop}
     >
+      {!isEditing && pendingQuote && <LoadingQuote copy={quoteStrings} onRemove={controller.clearQuote} />}
+      {!isEditing && quote && <ChatQuoteStrip onRemove={controller.clearQuote} quote={quote} />}
       {isReadOnlySession && <p className="text-center text-[10px] text-faint">{dict.chat.input.readOnlyHint}</p>}
 
       {pending && (
@@ -492,7 +502,7 @@ export function ConversationInput(props: ConversationInputProps): React.JSX.Elem
               isEditing && 'hidden',
               recording && 'border-rose-400/70 bg-rose-500/25 text-rose-300 animate-pulse'
             )}
-            disabled={isReadOnlySession}
+            disabled={isReadOnlySession || (!recording && Boolean(pendingQuote))}
             onPointerCancel={onRecordingPointerCancel}
             onPointerDown={onRecordingPointerDown}
             onPointerUp={onRecordingPointerUp}

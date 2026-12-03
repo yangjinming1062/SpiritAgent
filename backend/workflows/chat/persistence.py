@@ -8,6 +8,8 @@ from features.companion.intents import enqueue_deferred_reply
 from features.companion.mood import update_mood_from_companion_turn
 from features.conversation.audio_input import ensure_audio_transcripts
 from features.conversation.history import build_session_messages, client_media_entries
+from features.conversation.quote_contracts import QuoteTarget
+from features.conversation.quotes import resolve_quotes
 from features.conversation.replies import LinkBubble, MediaBubble, TextBubble
 from features.conversation.reply_audio import (
     cancel_reply_audio,
@@ -17,7 +19,7 @@ from features.conversation.reply_audio import (
 )
 from features.conversation.reply_media import plain_media_delivery_reply
 from features.conversation.snapshots import ConversationSnapshot
-from features.conversation.store_contracts import AssistantTurnData
+from features.conversation.store_contracts import AssistantTurnData, ToolResultData
 from features.conversation.submissions import settle_no_reply_in_session
 from features.conversation.title_generation import auto_generate_title
 from features.conversation.turn_access import turn_conversation
@@ -132,7 +134,7 @@ def _spawn_post_turn_task(
 async def _persist_interrupted_tool_results(
     call_row: asyncio.Task[None],
     conv_id: int,
-    results: list[tuple[str, Any]],
+    results: list[ToolResultData],
     user_id: int,
     call_record_id: int | None,
 ) -> None:
@@ -269,13 +271,35 @@ async def _persist_assistant_no_tool_turn(
         return
     reply = result.reply
     turn_content = result.turn_content
-    turn_data = _turn_data(result)
+    target = result.reply_to
+    if media_turn and conv.system_preset_id == COMPANION_PRESET_ID and submitted_message_id is not None:
+        requested = {mid for ids in media_turn.image_requests.values() for mid in ids}
+        attempted = [
+            a
+            for a in media_turn.artifacts.values()
+            if a.goal_id in media_turn.required_goals or a.media_id in requested
+        ]
+        if (attempted or media_turn.requested_sources) and all(a.status == "failed" for a in attempted):
+            source_id = next((a.source_user_message_id for a in attempted if a.source_user_message_id), None)
+            if source_id is None and len(media_turn.requested_sources) == 1:
+                source_id = next(iter(media_turn.requested_sources))
+            target = QuoteTarget.message(source_id or submitted_message_id)
+    if reply is not None:
+        reply.reply_to = target
+    turn_data = replace(_turn_data(result), reply_to=target)
+    quote_view = None
+    if target:
+        async with SESSION_LOCAL() as db:
+            quote_view = (await resolve_quotes(db, conv.id, [target], thumbnails=True))[target].preview.model_dump(
+                mode="json"
+            )
     if conv.system_preset_id == COMPANION_PRESET_ID:
         turn_data = replace(turn_data, reasoning=None)
     if persist and reply is None and media_turn is not None:
         async with SESSION_LOCAL() as db:
             plain_reply = await plain_media_delivery_reply(db, media_turn, turn_content)
         if plain_reply is not None:
+            plain_reply.reply_to = target
             reply = plain_reply
             turn_content = json.dumps(
                 [bubble.model_dump(include={"type", "text", "media_id"}) for bubble in reply.bubbles],
@@ -327,7 +351,13 @@ async def _persist_assistant_no_tool_turn(
 
         async def deliver_bubble(index: int, bubble: dict[str, Any]) -> None:
             await emitter.send_json(
-                {"type": "bubble.append", "message_id": message_id, "bubble_index": index, "bubble": bubble}
+                {
+                    "type": "bubble.append",
+                    "message_id": message_id,
+                    "bubble_index": index,
+                    "bubble": bubble,
+                    "reply_to": quote_view,
+                }
             )
 
         try:
@@ -393,6 +423,7 @@ async def _persist_assistant_no_tool_turn(
         {
             "type": "message.complete",
             **({"text": turn_content} if reply is None else {}),
+            "reply_to": quote_view,
             **({"bubbles": client_reply_bubbles(reply)} if reply else {}),
             **({"reply": reply.model_dump(mode="json"), "content": turn_content} if reply and not persist else {}),
             **(
@@ -481,7 +512,12 @@ async def _persist_assistant_with_tool_calls_and_results(
 
     if isinstance(dispatch_ctx.emitter, HeadlessEmitter):
         dispatch_ctx.emitter.record_tool_results(tool_results)
+    quote_material = []
     for res in tool_results:
+        if selected := res.get("selected_quote"):
+            # 工具批次保持 call/result 配对。历史原图作为独立的模型输入，与恢复该选择时使用同一格式。
+            quote_material.append({"role": "user", "content": res["content"]})
+            res = {**res, "content": json.dumps({"selected": True, "target": selected.model_dump(mode="json")})}
         context["input"].extend(message_to_response_items(res))
         if res.get("name") != "search_tools":
             continue
@@ -491,13 +527,14 @@ async def _persist_assistant_with_tool_calls_and_results(
                 schema = REGISTRY.get_schema(dispatch_ctx.user_id, name)
                 if schema is not None:
                     schemas_by_name[name] = schema
+    context["input"].extend(quote_material)
     if persist:
         # 工具已经执行，结果保存同样不随取消中断。
         await _wait_persistence_write(
             _start_persistence_write(
                 persist_tool_results(
                     conv.id,
-                    [(res["tool_call_id"], res.get("content", "")) for res in tool_results],
+                    [ToolResultData.from_result(res) for res in tool_results],
                     user_id=dispatch_ctx.user_id,
                     call_record_id=call_record_id,
                 ),

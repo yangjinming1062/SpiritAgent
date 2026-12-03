@@ -8,7 +8,8 @@ import {
   rememberPendingMessage,
   rememberProactiveMessage,
   setCompanionSessionId,
-  showMediaHint
+  showMediaHint,
+  syncMediaDelivery
 } from '@/features/conversation'
 import { type GatewayEvent } from '@/shared/lib/gateway-protocol'
 import { $chatVisible } from '@/shared/store/chat-visibility'
@@ -21,6 +22,12 @@ import { isResourceId } from '../../../../../shared/resource-id'
 
 export function handleDeliveryEvent(event: GatewayEvent): void {
   switch (event.type) {
+    case 'message.media_delivery': {
+      void syncMediaDelivery(event.payload)
+
+      break
+    }
+
     case 'companion.message': {
       const payload = event.payload
       const bubbles = payload.bubbles
@@ -44,6 +51,8 @@ export function handleDeliveryEvent(event: GatewayEvent): void {
       const updated = rememberProactiveMessage(payload, pendingText, !live)
       const runtime = findConversationRuntime(payload.session_id)
       runtime?.finalizeCompanionReply(bubbles, payload.message_id, undefined, true, payload.timestamp)
+
+      runtime?.setReplyQuote(payload.message_id, payload.reply_to)
 
       if (live && updated) {
         runtime?.enqueueCompanionVoices(payload.message_id, bubbles, { receivedAt: event.voiceReceivedAt })

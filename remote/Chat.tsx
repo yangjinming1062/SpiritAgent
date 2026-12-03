@@ -13,16 +13,27 @@ import {
 } from '@tabler/icons-react'
 import type { ReactElement } from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 
 import type { ApiResponse } from '../shared/api'
 import { EVENT_POLICIES } from '../shared/api.generated'
-import { type InboxEntry, observeProactiveMessages } from '../shared/companion-inbox'
+import { readStoredQuote } from '../shared/chat-quote-data'
+import { companionMediaSummary, focusQuote, LoadingQuote, quoteCopy, QuoteStrip } from '../shared/chat-quotes'
+import {
+  focusMediaDelivery,
+  type InboxEntry,
+  isNewMessage,
+  type MediaDeliveryPosition,
+  observeProactiveMessages,
+  readMediaDelivery
+} from '../shared/companion-inbox'
 import { eventsAfterSnapshot } from '../shared/gateway'
 import { isRecord } from '../shared/is-record'
 import { mergePagedRows } from '../shared/paged-rows'
+import type { MessageQuote, QuoteTarget } from '../shared/protocol'
 import { callCopy, CallTranscriptPage, formatCallDuration, LiveCallPage, useCallView } from '../shared/realtime-call-ui'
 import { newRequestId } from '../shared/request-id'
-import { compareResourceIds, isResourceId } from '../shared/resource-id'
+import { compareResourceIds, isResourceId, isResourceIdAtLeast } from '../shared/resource-id'
 import { createTurnCancellation, type TurnReference } from '../shared/turn-cancellation'
 
 import type { GatewayEvent, RemoteApi, RemoteGateway } from './api'
@@ -38,12 +49,17 @@ import {
   readTurnReceipt
 } from './chat-state'
 import { Bubble, Message } from './ChatMessage'
+import { QuoteUnit } from './QuoteUnit'
 import { useRemoteRealtimeCall } from './realtime-call-service'
 import { useAlive, useTask } from './tasks'
 import { TopicFeedbackProvider } from './TopicLink'
 import type { ActiveTurn, ChatAttachment, SessionInfo, SessionMessage, SystemPresetSummary } from './types'
 import { Empty, FileInput, ListSkeleton, Media, Notice, PageHeader, pauseMedia, timestamp } from './ui'
 import { useVoiceRecording } from './use-voice-recording'
+
+function turnFailure(diagnostic?: string | null): string {
+  return diagnostic || quoteCopy.zh.replyInterrupted
+}
 
 export function Chat({
   api,
@@ -52,9 +68,10 @@ export function Chat({
   refresh,
   userId,
   device,
-  archivedNotes,
+  inbox,
   unreadSessions,
-  onNoteRead
+  onNoteRead,
+  onMissingDelivery
 }: {
   api: RemoteApi
   gateway: RemoteGateway
@@ -62,9 +79,10 @@ export function Chat({
   refresh: number
   userId: string
   device: string
-  archivedNotes: readonly InboxEntry[]
+  inbox: readonly InboxEntry[]
   unreadSessions: ReadonlySet<string>
   onNoteRead: (sessionId: string, messageId: string) => void
+  onMissingDelivery: (sessionId: string, messageId: string, position: string) => void
 }): ReactElement {
   const alive = useAlive()
   const { run, runLatest, busy, error } = useTask()
@@ -103,7 +121,12 @@ export function Chat({
   const [sessionInfo, setSessionInfo] = useState<ApiResponse<'sessions.snapshot'>['info'] | null>(null)
   const readOnly = sessionInfo?.is_automation === true
   const [hasMore, setHasMore] = useState(false)
+  const olderCursor = useRef<string | null | undefined>(undefined)
+  const lastSnapshotMessageId = useRef<string | undefined>(undefined)
   const [draft, setDraft] = useState('')
+  const [quote, setQuote] = useState<MessageQuote | null>(null)
+  const quoteSelection = useRef<QuoteTarget | null>(null)
+  const [loadingQuote, setLoadingQuote] = useState(false)
   const [attachments, setAttachments] = useState<ChatAttachment[]>([])
   const attachmentsRef = useRef(attachments)
   attachmentsRef.current = attachments
@@ -115,6 +138,7 @@ export function Chat({
     url => setAttachments(previous => [...previous, { type: 'audio', url }]),
     setFailure
   )
+  const companion = sessionInfo?.system_preset_id === 'companion'
   const callEligible = connected && sessionInfo?.system_preset_id === 'companion' && !readOnly
   const realtimeCall = useRemoteRealtimeCall({
     api,
@@ -127,6 +151,7 @@ export function Chat({
   const liveOpen = callView.isOpen && !recordId
   const visibleTurn = turn && !turn.replace_reply_message_id && !activeReplyIsPersisted(turn, messages) ? turn : null
   const liveBubbles = visibleTurn?.bubbles
+  const liveSummary = companion && liveBubbles ? companionMediaSummary(liveBubbles, Boolean(visibleTurn?.text)) : null
   const topicIds = useMemo(
     () =>
       [
@@ -165,6 +190,50 @@ export function Chat({
   } | null>(null)
   const applyEvent = useRef<(event: GatewayEvent) => void>(() => {})
   const listRef = useRef<HTMLDivElement>(null)
+  const loadDelivery = useCallback(
+    async (entry: MediaDeliveryPosition, reveal = false) => {
+      const { session_id, message_id, inbox_position } = entry
+      const revision = () => (alive() && selectedRef.current === session_id ? navigation.current : undefined)
+      try {
+        const message = await readMediaDelivery(
+          inbox_position,
+          () => api.invoke('sessions.get_session_message', { path: { session_id, message_id } }),
+          revision
+        )
+        if (revision() === undefined) {
+          return
+        }
+        if (!message) {
+          onMissingDelivery(session_id, message_id, inbox_position)
+          return
+        }
+        const merge = () => setMessages(previous => mergeMessages(previous, [message]))
+        if (reveal) {
+          flushSync(merge)
+          focusMediaDelivery(listRef.current, message_id, inbox_position)
+        } else {
+          merge()
+        }
+      } catch (error) {
+        if (revision() !== undefined) {
+          setFailure(errorText(error))
+        }
+      }
+    },
+    [alive, api, onMissingDelivery]
+  )
+  const unread =
+    selected && unreadSessions.has(selected)
+      ? inbox.find(note => note.session_id === selected && isNewMessage(note.inbox_position, note.message_id))
+      : undefined
+  const loadedDelivery =
+    unread &&
+    isResourceIdAtLeast(messages.find(item => item.id === unread.message_id)?.inbox_position, unread.inbox_position)
+  useEffect(() => {
+    if (sessionInfo && unread && !loadedDelivery) {
+      void loadDelivery(unread)
+    }
+  }, [sessionInfo, unread, loadedDelivery, loadDelivery])
   useEffect(() => {
     const root = listRef.current
     if (!root || !selected || callView.isOpen) {
@@ -203,6 +272,7 @@ export function Chat({
   )
   useEffect(() => () => cancellations.close(), [cancellations])
   const draftKey = useCallback((id: string) => `remote:${userId}:${device}:draft:${id}`, [userId, device])
+  const quoteKey = useCallback((id: string) => `remote:${userId}:${device}:quote:${id}`, [userId, device])
   const promptKey = useCallback((id: string) => `remote:${userId}:${device}:submission:${id}`, [userId, device])
   const cancellationKey = useCallback((id: string) => `remote:${userId}:${device}:cancellation:${id}`, [userId, device])
 
@@ -213,6 +283,14 @@ export function Chat({
         return
       }
       sessionStorage.removeItem(promptKey(id))
+      const savedQuote = readStoredQuote(sessionStorage.getItem(quoteKey(id)))
+      const consumesQuote =
+        !request.replace &&
+        !request.retry &&
+        JSON.stringify(savedQuote?.target) === JSON.stringify(request.quote?.target)
+      if (consumesQuote) {
+        sessionStorage.removeItem(quoteKey(id))
+      }
       if (!request.replace && sessionStorage.getItem(draftKey(id))?.trim() === request.text) {
         sessionStorage.removeItem(draftKey(id))
       }
@@ -220,6 +298,9 @@ export function Chat({
         return
       }
       pending.current = null
+      if (consumesQuote) {
+        setQuote(null)
+      }
       if (!request.replace) {
         setDraft(value => (value.trim() === request.text ? '' : value))
         setAttachments(value =>
@@ -233,7 +314,7 @@ export function Chat({
         )
       }
     },
-    [alive, draftKey, promptKey]
+    [alive, draftKey, promptKey, quoteKey]
   )
 
   const loadSessions = useCallback(
@@ -298,7 +379,7 @@ export function Chat({
 
         setSessionInfo(result.info)
         const incoming = mergeMessages(result.messages, result.active_turn?.messages ?? [])
-        const firstId = incoming[0]?.id
+        const firstId = result.messages[0]?.id
         // 快照已覆盖的全量替换仍使旧分页失效，不能重放它的旧正文。
         const historyReplaced =
           result.history_revision !== (historyRevisions.current.get(id) ?? 0) ||
@@ -310,6 +391,15 @@ export function Chat({
               (event.type === 'message.replaced' || commandHistory(event) !== null)
           )
         historyRevisions.current.set(id, result.history_revision)
+        if (
+          historyReplaced ||
+          !result.truncated ||
+          !result.messages.some(message => message.id === lastSnapshotMessageId.current)
+        ) {
+          olderCursor.current = result.next_cursor
+        }
+        lastSnapshotMessageId.current = result.messages.at(-1)?.id
+        setHasMore(Boolean(olderCursor.current))
         setMessages(previous =>
           result.truncated && !historyReplaced
             ? mergeMessages(
@@ -324,7 +414,7 @@ export function Chat({
         const receipt = result.last_submission
 
         if (!result.active_turn && receipt && (receipt.status === 'failed' || receipt.status === 'interrupted')) {
-          setFailure(receipt.error || '上一回合已中断，请核对会话后重试')
+          setFailure(turnFailure(receipt.error))
           setRetryMessage(receipt.retry_message_id)
         }
 
@@ -337,7 +427,7 @@ export function Chat({
             return
           }
           if (known && (known.status === 'failed' || known.status === 'interrupted')) {
-            setFailure(known.error || '上一回合已中断，请核对会话后重试')
+            setFailure(turnFailure(known.error))
           }
           if (known) {
             cancellations.observe({ sessionId: id, requestId: known.request_id }, known)
@@ -347,7 +437,6 @@ export function Chat({
         if (prior && confirmed) {
           confirmPrompt(id, prior)
         }
-        setHasMore(result.truncated === true || Boolean(result.next_cursor))
         const stopId = sessionStorage.getItem(cancellationKey(id))
         setStoppingId(stopId)
         if (stopId) {
@@ -415,9 +504,7 @@ export function Chat({
       if (error) {
         setFailure(errorText(error))
       } else {
-        setFailure(
-          receipt?.status === 'failed' || receipt?.status === 'interrupted' ? receipt.error || '回复已中断' : ''
-        )
+        setFailure(receipt?.status === 'failed' || receipt?.status === 'interrupted' ? turnFailure(receipt.error) : '')
       }
       await resume(turn.sessionId)
     }
@@ -457,16 +544,41 @@ export function Chat({
 
     setTurn(previous => advanceTurn(previous, event))
 
+    if (event.type === 'message.media') {
+      const { message_id, bubble_index, bubble } = event.payload
+      setMessages(previous =>
+        previous.map(message => {
+          if (message.id !== message_id || message.content_type !== 'companion_reply') {
+            return message
+          }
+          const current = message.bubbles[bubble_index]
+          if (
+            (current?.type !== 'image' && current?.type !== 'video') ||
+            current.media_id !== bubble.media_id ||
+            current.media_revision >= bubble.media_revision
+          ) {
+            return message
+          }
+          const bubbles = [...message.bubbles]
+          bubbles[bubble_index] = bubble
+          return { ...message, bubbles }
+        })
+      )
+    }
     const replacement = commandHistory(event)
 
     if (replacement !== null) {
       navigation.current++
       setMessages(replacement)
+      olderCursor.current = null
       setHasMore(false)
       scheduleListRefresh()
     } else if (event.type === 'message.start') {
       setFailure('')
       setRetryMessage(null)
+    } else if (event.type === 'message.media_delivery') {
+      void loadDelivery(event.payload)
+      scheduleListRefresh()
     } else if (event.type === 'message.persisted') {
       setMessages(previous => mergeMessages(previous, event.payload.messages))
 
@@ -529,10 +641,10 @@ export function Chat({
         }
       }
       if (typeof event.payload.error === 'string') {
-        setFailure(event.payload.error)
+        setFailure(turnFailure(event.payload.error))
       }
     } else if (event.type === 'error') {
-      setFailure(event.payload.message)
+      setFailure(turnFailure(event.payload.message))
       setRetryMessage(event.payload.retry_message_id)
     } else if (
       event.type === 'message.media' ||
@@ -592,11 +704,16 @@ export function Chat({
     selectedRef.current = id
     setSelected(id)
     setMessages([])
+    olderCursor.current = undefined
+    lastSnapshotMessageId.current = undefined
     setTurn(null)
     setSessionInfo(null)
     setHasMore(false)
     setStoppingId(null)
     setDraft(draft)
+    quoteSelection.current = null
+    setLoadingQuote(false)
+    setQuote(prior?.quote ?? readStoredQuote(sessionStorage.getItem(quoteKey(id))))
     setAttachments(prior?.attachments ?? [])
     setFailure('')
     setRetryMessage(null)
@@ -609,10 +726,80 @@ export function Chat({
     })
   }
 
+  const clearQuote = () => {
+    quoteSelection.current = null
+    setLoadingQuote(false)
+    setQuote(null)
+    if (selectedRef.current) {
+      sessionStorage.removeItem(quoteKey(selectedRef.current))
+    }
+  }
+
+  const chooseQuote = async (target: QuoteTarget) => {
+    const id = selectedRef.current
+    if (!id || readOnly || pending.current) {
+      return
+    }
+    const request = { ...target }
+    quoteSelection.current = request
+    setLoadingQuote(true)
+    setQuote(null)
+    try {
+      sessionStorage.removeItem(quoteKey(id))
+      const result = await api.invoke('sessions.quote_preview', {
+        path: { session_id: id, message_id: target.message_id },
+        query: { part: target.part, index: target.index }
+      })
+      if (!alive() || selectedRef.current !== id || request !== quoteSelection.current) {
+        return
+      }
+      if (result.kind === 'unavailable') {
+        throw new Error(quoteCopy.zh.unavailable)
+      }
+      sessionStorage.setItem(quoteKey(id), JSON.stringify(result))
+      setQuote(result)
+      listRef.current?.closest('.chat-page')?.querySelector('textarea')?.focus()
+    } catch (error) {
+      if (alive() && selectedRef.current === id && quoteSelection.current === request) {
+        setFailure(errorText(error))
+      }
+    } finally {
+      if (alive() && quoteSelection.current === request) {
+        quoteSelection.current = null
+        setLoadingQuote(false)
+      }
+    }
+  }
+
+  const openQuote = async (target: QuoteTarget) => {
+    const id = selectedRef.current
+    if (!id || focusQuote(listRef.current, target)) {
+      return
+    }
+    const revision = navigation.current
+    try {
+      const page = await api.invoke('sessions.get_session_history', {
+        path: { session_id: id },
+        query: { around_id: target.message_id }
+      })
+      if (!alive() || selectedRef.current !== id || navigation.current !== revision) {
+        return
+      }
+      flushSync(() => setMessages(previous => mergeMessages(page.messages, previous)))
+      if (!focusQuote(listRef.current, target)) {
+        setFailure(quoteCopy.zh.unavailable)
+      }
+    } catch (error) {
+      if (selectedRef.current === id) {
+        setFailure(errorText(error))
+      }
+    }
+  }
+
   const submit = async (retry?: string, replace?: string) => {
     const id = selectedRef.current
 
-    if (!id || id !== selected || !sessionInfo || readOnly || turn?.running) {
+    if (!id || id !== selected || !sessionInfo || readOnly || turn?.running || quoteSelection.current) {
       return
     }
 
@@ -621,6 +808,7 @@ export function Chat({
       id: newRequestId(),
       text: replace ? '' : draft.trim(),
       attachments: replace ? [] : attachments,
+      quote: replace || retry ? null : quote,
       retry,
       replace
     }
@@ -661,6 +849,7 @@ export function Chat({
                 ? { retry_message_id: request.retry }
                 : {
                     text: request.text,
+                    ...(request.quote ? { reply_to: request.quote.target } : {}),
                     attachments: request.attachments.map(attachment => ({
                       type: attachment.type,
                       file_url: attachment.url
@@ -675,7 +864,7 @@ export function Chat({
 
       if (alive() && selectedRef.current === id) {
         if (result.status === 'failed' || result.status === 'interrupted') {
-          setFailure(result.error || '上一回合已结束，请查看会话后重新提交')
+          setFailure(turnFailure(result.error))
         }
 
         await resume(id)
@@ -687,12 +876,16 @@ export function Chat({
       if (alive() && selectedRef.current === id && pending.current?.id === request.id) {
         if (
           failure instanceof ApiError &&
-          failure.code === 'turn_busy' &&
-          isRecord(failure.business.details) &&
-          failure.business.details.realtime_call === true
+          (failure.code === 'quote_unavailable' ||
+            (failure.code === 'turn_busy' &&
+              isRecord(failure.business.details) &&
+              failure.business.details.realtime_call === true))
         ) {
           pending.current = null
           sessionStorage.removeItem(promptKey(id))
+          if (failure.code === 'quote_unavailable') {
+            clearQuote()
+          }
         }
         setFailure(errorText(failure))
       }
@@ -701,7 +894,7 @@ export function Chat({
 
   if (!selected) {
     const mainSession = sessions.find(session => session.id === mainId)
-    const archivedUnread = archivedNotes.filter(note => unreadSessions.has(note.session_id))
+    const archivedUnread = inbox.filter(note => note.archived && unreadSessions.has(note.session_id))
     const archivedIds = new Set(archivedUnread.map(note => note.session_id))
     const listed = [
       ...archivedUnread.map(note => ({
@@ -830,7 +1023,7 @@ export function Chat({
 
   const title =
     sessions.find(item => item.id === selected)?.title?.trim() ||
-    archivedNotes.find(note => note.session_id === selected)?.title?.trim() ||
+    inbox.find(note => note.session_id === selected)?.title?.trim() ||
     (selected === mainId ? '我的伙伴' : '新的对话')
   const lastReplyMessageId = messages.findLast(item => item.role === 'assistant' || item.role === 'user')?.id
 
@@ -893,6 +1086,19 @@ export function Chat({
         ) : null}
       </header>
       <div className="message-scroll" ref={listRef}>
+        {unread && (
+          <button
+            className="sa-inbox-jump"
+            onClick={() => {
+              if (!focusMediaDelivery(listRef.current, unread.message_id, unread.inbox_position)) {
+                void loadDelivery(unread, true)
+              }
+            }}
+            type="button"
+          >
+            查看新到的作品
+          </button>
+        )}
         {hasMore ? (
           <button
             className="load-more"
@@ -901,7 +1107,10 @@ export function Chat({
               run(async () => {
                 const revision = navigation.current
                 const current = () => alive() && selectedRef.current === selected && navigation.current === revision
-                const before = messages.find(message => isResourceId(message.id))?.id
+                const before = olderCursor.current
+                if (!before) {
+                  return
+                }
                 const height = listRef.current?.scrollHeight ?? 0
 
                 const result = await api.invoke('sessions.get_session_history', {
@@ -909,8 +1118,9 @@ export function Chat({
                   query: { limit: 60, before_id: before }
                 })
 
-                if (current()) {
+                if (current() && olderCursor.current === before) {
                   setMessages(previous => mergeMessages(result.messages, previous))
+                  olderCursor.current = result.next_cursor
                   setHasMore(result.has_more)
                   requestAnimationFrame(() => {
                     if (current() && listRef.current) {
@@ -931,19 +1141,27 @@ export function Chat({
             message.subtype === 'realtime_call' &&
             message.content_type === 'text' &&
             typeof message.call_duration_ms === 'number' ? (
-              <div className="remote-call-marker" key={message.id}>
-                <button
-                  className="sa-call-record"
-                  onClick={event => callView.open(event.currentTarget, message.id)}
-                  type="button"
-                >
-                  <IconPhoneCall aria-hidden size={16} /> {callCopy.zh.call} ·{' '}
-                  {formatCallDuration(message.call_duration_ms)}
-                </button>
-              </div>
+              <QuoteUnit
+                key={message.id}
+                select={readOnly ? undefined : chooseQuote}
+                target={{ message_id: message.id, part: 'message', index: 0 }}
+              >
+                <div className="remote-call-marker">
+                  <button
+                    className="sa-call-record"
+                    onClick={event => callView.open(event.currentTarget, message.id)}
+                    type="button"
+                  >
+                    <IconPhoneCall aria-hidden size={16} /> {callCopy.zh.call} ·{' '}
+                    {formatCallDuration(message.call_duration_ms)}
+                  </button>
+                </div>
+              </QuoteUnit>
             ) : (
               <Message
                 api={api}
+                assistantName={companion ? callIdentity.name || undefined : undefined}
+                companion={companion}
                 device={device}
                 key={message.id}
                 message={message}
@@ -959,6 +1177,7 @@ export function Chat({
                     )
                   )
                 }
+                openQuote={openQuote}
                 refresh={refreshMessages}
                 replace={
                   message.can_replace_reply && message.id === lastReplyMessageId
@@ -967,6 +1186,7 @@ export function Chat({
                 }
                 replaceDisabled={readOnly || busy || Boolean(turn?.running) || Boolean(pending.current)}
                 replacing={turn?.replace_reply_message_id === message.id}
+                selectQuote={readOnly ? undefined : chooseQuote}
                 userId={userId}
               />
             )
@@ -974,9 +1194,28 @@ export function Chat({
         {visibleTurn ? (
           <div className="message assistant">
             <div className="bubble">
-              {visibleTurn.bubbles.map((bubble, index) => (
-                <Bubble bubble={bubble} key={index} refresh={refreshMessages} />
-              ))}
+              {visibleTurn.reply_to && (
+                <QuoteStrip
+                  copy={quoteCopy.zh}
+                  onOpen={() => openQuote(visibleTurn.reply_to!.target)}
+                  quote={visibleTurn.reply_to}
+                  thumbnail={visibleTurn.reply_to.image_url && <img alt="" src={visibleTurn.reply_to.image_url} />}
+                />
+              )}
+              {visibleTurn.bubbles.map((bubble, index) => {
+                if (
+                  companion &&
+                  (bubble.type === 'image' || bubble.type === 'video') &&
+                  (bubble.status !== 'ready' || bubble.followup)
+                ) {
+                  return liveSummary?.index === index ? (
+                    <span className="sa-quote-status" key={index} role="status">
+                      {quoteCopy.zh[liveSummary.state]}
+                    </span>
+                  ) : null
+                }
+                return <Bubble bubble={bubble} key={index} refresh={refreshMessages} />
+              })}
               {visibleTurn.text ? (
                 <p>{visibleTurn.text}</p>
               ) : visibleTurn.bubbles.length === 0 ? (
@@ -986,7 +1225,7 @@ export function Chat({
                   <i />
                 </span>
               ) : null}
-              {visibleTurn.tools.length ? (
+              {!companion && visibleTurn.tools.length ? (
                 <details className="reasoning">
                   <summary>正在处理你的请求 · 查看进度</summary>
                   {visibleTurn.tools.map(tool => (
@@ -1027,6 +1266,15 @@ export function Chat({
             void run(() => submit())
           }}
         >
+          {loadingQuote && <LoadingQuote copy={quoteCopy.zh} onRemove={clearQuote} />}
+          {quote && (
+            <QuoteStrip
+              copy={quoteCopy.zh}
+              onRemove={clearQuote}
+              quote={quote}
+              thumbnail={quote.image_url && <img alt="" src={quote.image_url} />}
+            />
+          )}
           {attachments.length > 0 ? (
             <div className="attachments">
               {attachments.map((attachment, index) => (
@@ -1111,6 +1359,7 @@ export function Chat({
               className="send-button"
               disabled={
                 busy ||
+                loadingQuote ||
                 Boolean(turn?.running) ||
                 recording ||
                 transcribing ||

@@ -1,7 +1,7 @@
 import { useStore } from '@nanostores/react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 
-import type { ConversationRuntime } from '@/features/conversation'
+import type { ConversationViewController } from '@/features/conversation'
 import { captureAuthScope } from '@/shared/lib/authed-api'
 import { blobToDataUrl } from '@/shared/lib/blob-data-url'
 import { log } from '@/shared/lib/log'
@@ -10,6 +10,7 @@ import { presentationPorts } from '@/shared/presentation-ports'
 import { getSpiritAgentConfig } from '@/shared/spiritagent'
 import { $auth } from '@/shared/store/auth'
 import { getStrings } from '@/shared/strings'
+import type { MessageQuote } from '@protocol'
 import { errorMessage } from '@runtime'
 
 import { CHAT_AUDIO_CONSTRAINTS } from './audio-constraints'
@@ -66,7 +67,7 @@ function stopTracks(stream: MediaStream | null): void {
 let recordingOwner: symbol | null = null
 
 type Options = {
-  runtime: ConversationRuntime
+  runtime: ConversationViewController
   eligible?: boolean
   isReadOnlySession?: boolean
   /** 录制与上传的活动占用，由对话输入侧提供。 */
@@ -93,7 +94,7 @@ export function useVoiceRecorder({
 } {
   const auth = useStore($auth)
   const authSessionId = auth.kind === 'authenticated' ? auth.snapshot.sessionId : null
-  const { markAssistantTerminal, pushPendingPrompt, pushUserMessage, schedulePendingFlush } = runtime
+  const { markAssistantTerminal, enqueueDraftMessage, $quote, $pendingQuote } = runtime
   const [recording, setRecording] = useState(false)
   const ownerToken = useRef(Symbol('recording-view'))
   const scopeRef = useRef({ runtime, eligible })
@@ -105,7 +106,7 @@ export function useVoiceRecorder({
     [runtime]
   )
 
-  const recordingRef = useRef<{ recorder: MediaRecorder; chunks: Blob[] } | null>(null)
+  const recordingRef = useRef<{ recorder: MediaRecorder; chunks: Blob[]; quote: MessageQuote | null } | null>(null)
   const autoStopRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const configRef = useRef<{ voice?: { max_recording_seconds?: number } }>({})
   const startPendingRef = useRef<Promise<void> | null>(null)
@@ -213,7 +214,7 @@ export function useVoiceRecorder({
       return
     }
 
-    const { recorder, chunks } = capture
+    const { recorder, chunks, quote } = capture
     const mimeType = recorder.mimeType || getSupportedOpusMimeType() || 'audio/webm'
 
     const blob = await new Promise<Blob | null>(resolve => {
@@ -282,9 +283,7 @@ export function useVoiceRecorder({
       }
 
       const attachments = [{ type: 'audio' as const, url: uploaded.url }]
-      pushUserMessage('', attachments)
-      pushPendingPrompt({ text: '', attachments })
-      schedulePendingFlush()
+      enqueueDraftMessage(sessionId, { text: '', attachments }, quote)
     } catch (err) {
       log.warn('voice-recorder', 'Voice message send failed:', err)
 
@@ -308,9 +307,7 @@ export function useVoiceRecorder({
     ensureSession,
     isReadOnlySession,
     markAssistantTerminal,
-    pushPendingPrompt,
-    pushUserMessage,
-    schedulePendingFlush,
+    enqueueDraftMessage,
     isCurrent,
     cancelAutoStop,
     endRecording
@@ -322,6 +319,7 @@ export function useVoiceRecorder({
     if (
       !isCurrent() ||
       isReadOnlySession ||
+      $pendingQuote.get() ||
       recordingOwner !== null ||
       startPendingRef.current ||
       recordingRef.current !== null
@@ -329,6 +327,7 @@ export function useVoiceRecorder({
       return
     }
 
+    const quote = $quote.get()
     recordingOwner = ownerToken.current
     finishRecordingActivity.current = beginInputActivity('recording')
     const operation = ++operationRef.current
@@ -352,7 +351,7 @@ export function useVoiceRecorder({
         const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream)
 
         const chunks: Blob[] = []
-        recordingRef.current = { recorder, chunks }
+        recordingRef.current = { recorder, chunks, quote }
 
         recorder.ondataavailable = e => {
           if (e.data.size > 0) {
@@ -391,7 +390,16 @@ export function useVoiceRecorder({
       }
     })()
     startPendingRef.current = pending
-  }, [beginInputActivity, endRecording, isCurrent, isReadOnlySession, markAssistantTerminal, setRecordingState])
+  }, [
+    beginInputActivity,
+    endRecording,
+    isCurrent,
+    isReadOnlySession,
+    markAssistantTerminal,
+    setRecordingState,
+    $quote,
+    $pendingQuote
+  ])
 
   useEffect(() => {
     if (eligible) {

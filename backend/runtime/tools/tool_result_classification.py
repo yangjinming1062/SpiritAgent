@@ -5,6 +5,8 @@ from infrastructure.text import safe_json_loads
 _READ_ONLY_TOOLS: frozenset[str] = frozenset(
     {
         "search_tools",
+        "chat_history_search",
+        "chat_quote",
         "companion_wait",
         "memory_inspect",
         "memory_recall",

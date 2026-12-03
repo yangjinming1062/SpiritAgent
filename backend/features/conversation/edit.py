@@ -47,11 +47,17 @@ async def replace_user_message(
         )
 
     replacement = Message(
-        user_id=user_id, conversation_id=conv.id, role="user", content=content, content_type=source.content_type
+        user_id=user_id,
+        conversation_id=conv.id,
+        role="user",
+        content=content,
+        content_type=source.content_type,
+        reply_to_json=source.reply_to_json,
     )
     async with user_asset_lock(user_id):
         removed = await collect_message_asset_releases(db, user_id, [conv.id], from_message_id=source_message_id)
         await db.execute(delete(Message).where(Message.conversation_id == conv.id, Message.id >= source_message_id))
+        conv.history_revision += 1
         db.add(replacement)
         await commit_conversation(db)
     await cancel_reply_audio(user_id, removed)

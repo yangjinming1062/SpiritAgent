@@ -68,6 +68,13 @@ DOMAIN_CATALOG: tuple[ToolDomain, ...] = (
         extra_tools=("web_search", "web_extract"),
     ),
     ToolDomain(
+        id="chat",
+        description_zh="查找和引用本会话的历史消息及图片",
+        description_en="Find and quote messages or pictures from this conversation",
+        aliases=("chat", "quote", "reply", "history", "聊天", "引用", "历史消息"),
+        extra_tools=("chat_history_search", "chat_quote"),
+    ),
+    ToolDomain(
         id="memory",
         description_zh="查找从前聊过的内容、经历或偏好，管理长期记忆",
         description_en="Recall past conversations, experiences or preferences and manage long-term memory",

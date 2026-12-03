@@ -78,7 +78,7 @@ IMAGE_GENERATION_PARAM_DESCS = {
 VIDEO_GENERATION_DESC = (
     "Generate a short video from a description and return its media_id and task_id. Call it directly when the user "
     "asks for a clip or continuous motion. Use a separate request for each distinct clip. For a pending clip, "
-    "deliver its media_id in the final reply (the waiting card updates when ready) and do not "
+    "deliver its media_id in the final reply (delivery continues when ready) and do not "
     "resubmit. Later turns can check the task with video_generate_status. If the status is result_unknown, do not "
     "retry before the original task is checked."
 )

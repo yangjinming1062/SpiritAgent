@@ -6,6 +6,7 @@ import { registerStorageClearHandler } from '@/shared/lib/storage'
 import { presentationPorts } from '@/shared/presentation-ports'
 import { getStrings } from '@/shared/strings'
 import type { ConversationScrollAnchor, MainConversationDraftSnapshot } from '@client-shared/ipc/ui-state'
+import type { ChatAttachment, MessageQuote, QuoteTarget } from '@protocol'
 
 import { stripAttachmentDirectives } from './chat-display-text'
 import { type ConversationRuntime } from './chat-runtime'
@@ -16,6 +17,8 @@ function createViewDraft() {
   return {
     $chatEditDraft: atom<ChatEditDraft | null>(null),
     $text: atom(''),
+    $quote: atom<MessageQuote | null>(null),
+    $pendingQuote: atom<QuoteTarget | null>(null),
     $pending: atom<PendingAttachment | null>(null),
     $externalPaths: atom<string[]>([]),
     $sending: atom(false),
@@ -75,8 +78,31 @@ function createViewController(runtime: ConversationRuntime, draft: ConversationV
     })
   }
 
+  function enqueueDraftMessage(
+    sessionId: string,
+    input: { text: string; attachments?: ChatAttachment[] },
+    quote: MessageQuote | null,
+    display = input
+  ): void {
+    const target = runtime.$chatSessionId.get() === sessionId ? runtime : getConversationRuntime(sessionId)
+    const messageId = target.pushUserMessage({ ...display, editableText: input.text, replyTo: quote ?? undefined })
+    target.pushPendingPrompt({ ...input, messageId, replyTo: quote?.target })
+    target.schedulePendingFlush()
+
+    if (draft.$quote.get() === quote) {
+      draft.$quote.set(null)
+    }
+  }
+
   return {
     ...runtime,
+    enqueueDraftMessage,
+    $quote: draft.$quote,
+    $pendingQuote: draft.$pendingQuote,
+    clearQuote() {
+      draft.$pendingQuote.set(null)
+      draft.$quote.set(null)
+    },
     $chatEditDraft,
     $retryableAssistantMessage,
     $replaceableAssistantMessage,
@@ -119,6 +145,7 @@ function mainDraftFor(sessionId: string | null, migratePending = true): Conversa
     } else {
       for (const store of [
         draft.$text,
+        draft.$quote,
         draft.$pending,
         draft.$externalPaths,
         draft.$chatEditDraft,
@@ -140,6 +167,7 @@ export function exportMainConversationDraftSnapshot(): MainConversationDraftSnap
     drafts: [...mainDrafts].map(([sessionId, draft]) => ({
       sessionId,
       text: draft.$text.get(),
+      quote: draft.$quote.get(),
       pending: draft.$pending.get(),
       externalPaths: draft.$externalPaths.get(),
       editing: draft.$chatEditDraft.get(),
@@ -155,6 +183,8 @@ export function importMainConversationDraftSnapshot(snapshot: MainConversationDr
     if (!incomingSessions.has(sessionId)) {
       mainDrafts.delete(sessionId)
       draft.$text.set('')
+      draft.$pendingQuote.set(null)
+      draft.$quote.set(null)
       draft.$pending.set(null)
       draft.$externalPaths.set([])
       draft.$chatEditDraft.set(null)
@@ -165,6 +195,8 @@ export function importMainConversationDraftSnapshot(snapshot: MainConversationDr
   for (const entry of structuredClone(snapshot.drafts)) {
     const draft = mainDraftFor(entry.sessionId, false)
     draft.$text.set(entry.text)
+    draft.$pendingQuote.set(null)
+    draft.$quote.set(entry.quote ?? null)
     draft.$pending.set(
       entry.pending?.type === 'video' && entry.pending.status === 'uploading'
         ? { ...entry.pending, status: 'error', error: getStrings().chat.attachment.uploadInterrupted }

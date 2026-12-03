@@ -1,5 +1,7 @@
 import type { HttpCallOptions } from '../shared/api'
+import { readStoredQuote } from '../shared/chat-quote-data'
 import { isRecord } from '../shared/is-record'
+import type { MessageQuote } from '../shared/protocol'
 import { compareResourceIds, isResourceId } from '../shared/resource-id'
 import type { TurnReference } from '../shared/turn-cancellation'
 
@@ -11,6 +13,7 @@ function emptyTurn(): ActiveTurn {
     request_id: '',
     message_ids: [],
     assistant_message_id: null,
+    reply_to: null,
     messages: [],
     replace_reply_message_id: null,
     text: '',
@@ -59,7 +62,12 @@ export function advanceTurn(previous: ActiveTurn | null, event: GatewayEvent): A
       const turn = previous ?? emptyTurn()
       const bubbles = [...turn.bubbles]
       bubbles[event.payload.bubble_index] = event.payload.bubble
-      return { ...turn, assistant_message_id: event.payload.message_id, bubbles }
+      return {
+        ...turn,
+        assistant_message_id: event.payload.message_id,
+        reply_to: event.payload.reply_to ?? turn.reply_to,
+        bubbles
+      }
     }
     case 'tool.start':
     case 'tool.complete': {
@@ -95,7 +103,17 @@ export function commandHistory(event: GatewayEvent): SessionMessage[] | null {
 
 export function mergeMessages(previous: SessionMessage[], incoming: SessionMessage[]): SessionMessage[] {
   const messages = new Map(previous.map(message => [message.id, message]))
-  incoming.forEach(message => messages.set(message.id, message))
+  for (const message of incoming) {
+    const current = messages.get(message.id)
+    if (
+      current?.inbox_position &&
+      message.inbox_position &&
+      compareResourceIds(current.inbox_position, message.inbox_position) > 0
+    ) {
+      continue
+    }
+    messages.set(message.id, message)
+  }
 
   return [...messages.values()].sort((left, right) => compareResourceIds(left.id, right.id))
 }
@@ -113,6 +131,7 @@ export function activeReplyIsPersisted(turn: ActiveTurn | null, messages: Sessio
 }
 
 export interface PendingPrompt {
+  quote?: MessageQuote | null
   id: string
   text: string
   attachments: ChatAttachment[]
@@ -154,6 +173,7 @@ export function readPendingPrompt(key: string): PendingPrompt | null {
 
   return {
     id: value.id,
+    quote: readStoredQuote(JSON.stringify(value.quote ?? null)),
     text: value.text,
     attachments,
     retry: isResourceId(value.retry) ? value.retry : undefined,
@@ -180,7 +200,11 @@ export function clearChatState(account: RemoteSession): void {
   const prefix = `remote:${account.user.id}:${account.device.id}:`
   try {
     for (const key of Object.keys(sessionStorage)) {
-      if (key.startsWith(prefix + 'submission:') || key.startsWith(prefix + 'cancellation:')) {
+      if (
+        key.startsWith(prefix + 'quote:') ||
+        key.startsWith(prefix + 'submission:') ||
+        key.startsWith(prefix + 'cancellation:')
+      ) {
         sessionStorage.removeItem(key)
       }
     }

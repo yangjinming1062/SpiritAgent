@@ -54,9 +54,13 @@ async def context_message_watermark(db: AsyncSession, conv: Conversation | Conve
     return (await _context_checkpoint(db, conv))[1]
 
 
-async def load_context_messages(db: AsyncSession, conv: Conversation | ConversationSnapshot) -> list[Message]:
+async def load_context_messages(
+    db: AsyncSession, conv: Conversation | ConversationSnapshot, *, retain_from: int | None = None
+) -> list[Message]:
     """按摘要的原消息覆盖边界读取未总结的历史，按消息 id 排序。"""
     checkpoint, watermark = await _context_checkpoint(db, conv)
+    if retain_from is not None:
+        watermark = max(conv.context_after_message_id, min(watermark, retain_from - 1))
     stmt = select(Message).where(Message.conversation_id == conv.id, Message.id > watermark, context_visible_subtype())
     rows = list((await db.scalars(stmt.order_by(Message.id))).all())
     return [checkpoint, *rows] if checkpoint is not None else rows

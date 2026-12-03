@@ -1,11 +1,4 @@
-import type {
-  ChatAttachment,
-  ChatMediaItem,
-  CompanionBubble,
-  CompanionMediaBubble,
-  SessionMessage,
-  VideoQueueState
-} from '@protocol'
+import type { ChatMediaItem, CompanionBubble, CompanionMediaBubble, SessionMessage, VideoQueueState } from '@protocol'
 
 import type { ConversationState } from '../chat-runtime-state'
 import type { ChatMessageBody, ChatMessageListItem } from '../chat-runtime-types'
@@ -40,7 +33,7 @@ export interface RowWriter {
 
 export interface UserMessageProjection {
   pushMediaMessage: (media: ChatMediaItem[]) => string
-  pushUserMessage: (text: string, attachments?: ChatAttachment[]) => string
+  pushUserMessage: (body: Pick<ChatMessageBody, 'text' | 'editableText' | 'attachments' | 'replyTo'>) => string
   splitUserBubblesEnabled: () => boolean
   reconcilePersistedMessages: (list: ChatMessageListItem[], boundIds: Set<string>) => void
 }

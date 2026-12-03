@@ -79,6 +79,8 @@ export function createPromptSubmission(base: SubmissionBase, peers: SubmissionPe
         const id = segmentIndex === 0 ? item.id : nextChatMessageId()
         $chatMessageBodies.setKey(id, {
           ...body,
+          editableText: body.editableText ?? body.text,
+          paragraphIndex: splitUserBubblesEnabled() && text ? segmentIndex : undefined,
           text,
           attachments: segmentIndex === 0 ? body.attachments : undefined
         })
@@ -147,6 +149,8 @@ export function createPromptSubmission(base: SubmissionBase, peers: SubmissionPe
         $chatMessageBodies.setKey(id, {
           text,
           editableText: content.text,
+          replyTo: message.reply_to ?? undefined,
+          paragraphIndex: splitUserBubblesEnabled() && text ? index : undefined,
           attachments: index === 0 ? content.attachments : undefined,
           streaming: false,
           toolName: null

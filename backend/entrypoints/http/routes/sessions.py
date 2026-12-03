@@ -1,9 +1,10 @@
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import HTTPException, Path, Query, Request
 from features.conversation import session_management
 from features.conversation.call_records import CallRecordPage, read_call_record
+from features.conversation.client_contracts import SessionMessageView
 from features.conversation.fork import ForkNotAllowedError, SourceNotFoundError
 from features.conversation.http_contracts import (
     CommandDispatchRequest,
@@ -17,6 +18,8 @@ from features.conversation.http_contracts import (
     TurnCancelResult,
 )
 from features.conversation.proactive_messages import companion_inbox
+from features.conversation.quote_contracts import MessageQuote, QuoteTarget
+from features.conversation.quotes import resolve_quotes
 from features.conversation.replies import VoiceBubbleView
 from features.conversation.reply_audio import client_reply_bubbles, synthesize_reply_audio
 from features.conversation.schemas import (
@@ -37,6 +40,7 @@ from features.conversation.session_operations import (
     fork_conversation,
     get_conversation,
     history_page,
+    session_message,
 )
 from infrastructure.api_ids import ResourceId
 from infrastructure.config import SETTINGS
@@ -159,7 +163,7 @@ async def get_companion_inbox(user: CurrentUser, db: DbSession, cursor: Resource
 
 @router.get("/read-boundary", response_model=SessionReadBoundary)
 async def get_read_boundary(user: CurrentUser, db: DbSession) -> SessionReadBoundary:
-    return SessionReadBoundary(message_id=await session_management.latest_message_id(db, user.id))
+    return await session_management.read_boundary(db, user.id)
 
 
 @router.post("", response_model=SessionCreateResult)
@@ -214,15 +218,43 @@ async def get_call(
     return page
 
 
+@router.get("/{session_id}/messages/{message_id}", response_model=SessionMessageView | None)
+async def get_session_message(
+    user: CurrentUser, db: DbSession, session_id: ResourceId, message_id: ResourceId
+) -> dict[str, Any] | None:
+    """读取指定的消息现状。来源已经删除时返回空。"""
+    return await session_message(db, user.id, session_id, message_id)
+
+
+@router.get("/{session_id}/quotes/{message_id}", operation_id="sessions.quote_preview")
+async def quote_preview(
+    user: CurrentUser,
+    db: DbSession,
+    session_id: str,
+    message_id: ResourceId,
+    part: Literal["message", "text", "bubble", "attachment"],
+    index: int = Query(ge=0, le=2**31 - 1),
+) -> MessageQuote:
+    try:
+        conversation = await get_conversation(user.id, session_id)
+        target = QuoteTarget(message_id=message_id, part=part, index=index)
+    except (ValueError, ConversationNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail="原消息已不可用") from exc
+    return (await resolve_quotes(db, conversation.id, [target], thumbnails=True))[target].preview
+
+
 @router.get("/{session_id}/history", response_model=SessionHistoryResponse)
 async def get_session_history(
     user: CurrentUser,
     session_id: str,
     before_id: ResourceId | None = Query(default=None, gt=0, le=POSTGRES_INT8_MAX),
+    around_id: ResourceId | None = Query(default=None, gt=0, le=POSTGRES_INT8_MAX),
     limit: int = Query(default=50, ge=1, le=100),
 ) -> SessionHistoryResponse:
     try:
-        return SessionHistoryResponse.model_validate(await history_page(user.id, session_id, before_id, limit))
+        return SessionHistoryResponse.model_validate(
+            await history_page(user.id, session_id, before_id, limit, around_id=around_id)
+        )
     except ConversationNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:

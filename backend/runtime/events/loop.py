@@ -35,15 +35,22 @@ _WAKEUP_WAIT_TIMEOUT_SECONDS = 60.0
 WORKER_ID = f"worker-{secrets.token_hex(4)}"  # 进程唯一，用于原子锁追踪
 
 InternalEventHandler = Callable[[int, dict[str, Any]], Coroutine[Any, Any, None]]
+DurableEventHandler = Callable[[int, int, dict[str, Any]], Coroutine[Any, Any, None]]
 
 # 需要进程内处理器的事件类型及其处理器；由装配层在应用导入期注册（bootstrap/registrations.py），先于事件回路启动
 _handlers: dict[str, InternalEventHandler] = {}
+_durable_handlers: dict[str, DurableEventHandler] = {}
 
 _EVENT_TASKS = TaskScope[tuple[str, int, int]]("events.handlers")
 
 
 def register_internal_event_handler(event_type: str, handler: InternalEventHandler) -> None:
     _handlers[event_type] = handler
+
+
+def register_durable_event_handler(event_type: str, handler: DurableEventHandler) -> None:
+    """处理器凭事件 ID 核对撤回；业务事务完成后才确认，重投须幂等。"""
+    _durable_handlers[event_type] = handler
 
 
 class _WakeupState:
@@ -86,12 +93,13 @@ def compute_backoff(retry_count: int) -> timedelta:
 async def _recover_stale_locks() -> None:
     """恢复超过 STALE_LOCK_TIMEOUT_SECONDS 仍处于 PROCESSING 的僵尸锁行。"""
     cutoff = utc_now() - timedelta(seconds=STALE_LOCK_TIMEOUT_SECONDS)
+    stale = update(WSEvent).where(WSEvent.status == "PROCESSING", WSEvent.locked_at < cutoff)
+    # 当前单实例持有的任务可能仍在等待模型；重启后新进程会回收原 worker 的认领。
+    running = [key[2] for key in _EVENT_TASKS if key[0] in _durable_handlers and _EVENT_TASKS.running(key)]
+    if running:
+        stale = stale.where(~and_(WSEvent.locked_by == WORKER_ID, WSEvent.id.in_(running)))
     async with SESSION_LOCAL() as db:
-        await db.execute(
-            update(WSEvent)
-            .where(WSEvent.status == "PROCESSING", WSEvent.locked_at < cutoff)
-            .values(status="PENDING", locked_by=None, locked_at=None)
-        )
+        await db.execute(stale.values(status="PENDING", locked_by=None, locked_at=None))
         await db.commit()
 
 
@@ -103,7 +111,7 @@ async def _claim_pending_events(local_user_ids: list[int]) -> list[Row]:
             select(WSEvent.id)
             .where(
                 or_(
-                    WSEvent.event_type.in_(tuple(_handlers)),
+                    WSEvent.event_type.in_((*_handlers, *_durable_handlers)),
                     WSEvent.user_id.in_(MANAGER.local_user_ids()),
                     and_(WSEvent.user_id.in_(local_user_ids), WSEvent.event_type.in_(remote_event_types())),
                 ),
@@ -162,7 +170,7 @@ async def _mark_event_failure(event_id: int, current_retries: int, error: str) -
     async with SESSION_LOCAL() as db:
         await db.execute(
             update(WSEvent)
-            .where(WSEvent.id == event_id)
+            .where(WSEvent.id == event_id, WSEvent.status == "PROCESSING", WSEvent.locked_by == WORKER_ID)
             .values(
                 status=new_status,
                 retry_count=new_retry_count,
@@ -172,6 +180,17 @@ async def _mark_event_failure(event_id: int, current_retries: int, error: str) -
             )
         )
         await db.commit()
+
+
+async def _consume_durable(event_type: str, event_id: int, user_id: int, payload: dict, retries: int) -> None:
+    try:
+        await _durable_handlers[event_type](event_id, user_id, payload)
+    except Exception as exc:
+        logger.exception("Durable event handler failed", extra={"event_type": event_type, "event_id": event_id})
+        await _mark_event_failure(event_id, retries, str(exc))
+        return
+    # 取消或进程中断保留 PROCESSING 供恢复。提交之后、确认之前的崩溃会重放同一事件。
+    await _mark_events_delivered([event_id])
 
 
 async def _flush_gateway_delivered() -> None:
@@ -285,7 +304,7 @@ async def _process_events(seen: int) -> int:
 async def _dispatch_claimed_batch() -> tuple[int, bool]:
     """认领并派发一批待投递事件，返回认领数量与是否有事件未能交给用户派发器。"""
     local_user_ids = MANAGER.event_user_ids()
-    if not local_user_ids and not _handlers:
+    if not local_user_ids and not (_handlers or _durable_handlers):
         return 0, False
     claimed = await _claim_pending_events(local_user_ids)
 
@@ -295,6 +314,15 @@ async def _dispatch_claimed_batch() -> tuple[int, bool]:
         if payload is None:
             logger.warning("Skipping and failing unparseable WSEvent", extra={"event_id": event_id})
             await _mark_event_failure(event_id, retry_count, error="Unparseable JSON payload")
+            continue
+
+        if event_type in _durable_handlers:
+            with library_work(work_id):
+                _EVENT_TASKS.spawn(
+                    (event_type, user_id, event_id),
+                    partial(_consume_durable, event_type, event_id, user_id, payload, retry_count),
+                    user_id=user_id,
+                )
             continue
 
         handler = _handlers.get(event_type)

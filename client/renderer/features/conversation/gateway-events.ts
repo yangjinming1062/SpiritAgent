@@ -130,6 +130,7 @@ export function handleConversationEvent(
       const delivery = { firstIndex: payload.bubble_index, receivedAt: event.voiceReceivedAt }
 
       if (event.coveredBySnapshot) {
+        runtime.setReplyQuote(payload.message_id, payload.reply_to)
         enqueueCompanionVoices(payload.message_id, [payload.bubble], delivery)
 
         break
@@ -286,6 +287,10 @@ export function handleConversationEvent(
         }
       }
 
+      if (isResourceId(payload.message_id)) {
+        runtime.setReplyQuote(payload.message_id, payload.reply_to)
+      }
+
       if (!replyExists) {
         rememberReply(payload.text ?? undefined, bubbles, media)
       }
@@ -302,7 +307,10 @@ export function handleConversationEvent(
       // 媒体已送达但对话界面收起：可见精灵用系统提示引导到轻语或主对话；不可见或锁屏时不弹出，媒体保留在会话历史。
       if (
         (media?.length ||
-          bubbles?.some(bubble => (bubble.type === 'image' || bubble.type === 'video') && bubble.status === 'ready')) &&
+          bubbles?.some(
+            bubble =>
+              (bubble.type === 'image' || bubble.type === 'video') && bubble.status === 'ready' && !bubble.followup
+          )) &&
         spriteOverlayVisible()
       ) {
         const sys = getStrings().notifications.system
@@ -427,6 +435,7 @@ export function handleConversationEvent(
         $chatDraftFromUndo.set({
           session_id: payload.session_id,
           text: payload.anchor.text,
+          replyTo: payload.anchor.reply_to,
           attachments: payload.anchor.attachments
         })
       }

@@ -13,12 +13,17 @@ export function pendingReplyText(
     text ??
     ''
 
-  const hasMedia = media?.length || bubbles?.some(bubble => bubble.type === 'image' || bubble.type === 'video')
+  const hasMedia =
+    media?.length ||
+    bubbles?.some(
+      bubble => (bubble.type === 'image' || bubble.type === 'video') && bubble.status === 'ready' && !bubble.followup
+    )
 
   const pending =
     preview ||
     (hasMedia
-      ? media?.some(item => item.type === 'video') || bubbles?.some(bubble => bubble.type === 'video')
+      ? media?.some(item => item.type === 'video') ||
+        bubbles?.some(bubble => bubble.type === 'video' && bubble.status === 'ready' && !bubble.followup)
         ? getStrings().notifications.system.videoReady
         : getStrings().notifications.system.imageReady
       : '')

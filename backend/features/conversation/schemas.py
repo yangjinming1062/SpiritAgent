@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from runtime.conversation import SessionSettingsPatch
 
 from features.conversation.client_contracts import SessionMessageView
+from features.conversation.quote_contracts import MessageQuote
 
 
 class DesktopSessionInfo(BaseModel):
@@ -33,6 +34,7 @@ class DesktopSessionListResponse(BaseModel):
 class CompanionInboxEntry(BaseModel):
     session_id: ResourceId
     message_id: ResourceId
+    inbox_position: ResourceId
     timestamp: int
     is_main: bool
     title: str | None
@@ -46,6 +48,7 @@ class CompanionInboxPage(BaseModel):
 
 class SessionReadBoundary(BaseModel):
     message_id: ResourceId | None
+    inbox_position: ResourceId | None
 
 
 class SessionCreateRequest(BaseModel):
@@ -89,3 +92,4 @@ class UndoAnchor(BaseModel):
 
     text: str
     attachments: list[UndoAttachment]
+    reply_to: MessageQuote | None = None

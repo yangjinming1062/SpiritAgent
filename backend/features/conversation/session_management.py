@@ -27,6 +27,7 @@ from features.conversation.schemas import (
     DesktopSessionListResponse,
     DesktopSessionOperationResponse,
     DesktopSessionPatchRequest,
+    SessionReadBoundary,
 )
 from features.conversation.snapshots import ConversationSnapshot
 from features.conversation.turn_access import conversation_snapshot
@@ -52,8 +53,18 @@ _preview_subquery = (
 )
 
 
-async def latest_message_id(db: AsyncSession, user_id: int) -> int | None:
-    return await db.scalar(select(func.max(Message.id)).where(Message.user_id == user_id))
+async def read_boundary(db: AsyncSession, user_id: int) -> SessionReadBoundary:
+    owned = Message.user_id == user_id
+    messages = select(Message.id).where(owned).order_by(Message.id.desc()).limit(1).scalar_subquery()
+    deliveries = (
+        select(Message.inbox_position)
+        .where(owned, Message.inbox_position.is_not(None))
+        .order_by(Message.inbox_position.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+    latest, delivery = (await db.execute(select(messages, deliveries))).one()
+    return SessionReadBoundary(message_id=latest, inbox_position=max(latest, delivery or 0) if latest else None)
 
 
 def _conversation_to_session_info(

@@ -15,7 +15,7 @@ export interface ApiSchemas {
   "ActionReviewRequest": { "expected_updated_at": string }
   "ActionUpdateRequest": { "design": { [key: string]: unknown }; "expected_updated_at": string }
   "ActivateRequest": { "code": string; "client_version"?: string; "client_context"?: (ApiSchemas["ChatRequestClientContext"] | null) }
-  "ActiveTurnView": { "request_id": string; "message_ids": Array<string>; "assistant_message_id": (string | null); "messages": Array<ApiSchemas["SessionMessageView"]>; "text": string; "reasoning": string; "bubbles": Array<ApiSchemas["ReplyBubbleView"]>; "tools": Array<ApiSchemas["ToolSnapshot"]>; "running": boolean; "replace_reply_message_id": (string | null) }
+  "ActiveTurnView": { "reply_to": (ApiSchemas["MessageQuote"] | null); "request_id": string; "message_ids": Array<string>; "assistant_message_id": (string | null); "messages": Array<ApiSchemas["SessionMessageView"]>; "text": string; "reasoning": string; "bubbles": Array<ApiSchemas["ReplyBubbleView"]>; "tools": Array<ApiSchemas["ToolSnapshot"]>; "running": boolean; "replace_reply_message_id": (string | null) }
   "ActorClipBody": { "mask_path": (string | null); "first_frame_path": (string | null); "last_frame_path": (string | null); "foot_anchor": ([number, number] | null); "head_anchor": ([number, number] | null); "body_bounds": ([number, number, number, number] | null); "hit_bounds": ([number, number, number, number] | null); "continuity_key": (string | null) }
   "ActorClipRef": { "visual_id": string; "version": number }
   "ActorClipSource": { "original_filename": (string | null); "original_path": (string | null); "original_content_hash": (string | null); "original_width": (number | null); "original_height": (number | null); "original_duration_ms": (number | null); "analysis_job_id": (string | null); "analysis_revision": (number | null); "analysis_pending": boolean; "presentation_approved": boolean; "identity_reason": string; "kind": "actor"; "identity": ApiSchemas["VisualIdentitySnapshot"]; "identity_path": string; "identity_hash": string; "portrait_path": string; "portrait_hash": string; "identity_reference_role": "portrait" | "fullbody"; "outfit": ApiSchemas["ComboMaterialRef"]; "action": ApiSchemas["ActionMaterialRef"]; "opening_frame": (ApiSchemas["ActorOpeningFrame"] | null); "media_semantics": (ApiSchemas["MediaSemantics"] | null); "plan": (ApiSchemas["VisualCreationPlan"] | null); "requirements": string; "feedback": string; "video_feedback": string; "persona": { [key: string]: string } }
@@ -48,7 +48,7 @@ export interface ApiSchemas {
   "ChatRequestClientContext": { "environment_hints"?: (string | null); "platform_hints"?: (string | null) }
   "ChatVideoUploadResponse": { "url": string }
   "CinematicSource": { "original_filename": (string | null); "original_path": (string | null); "original_content_hash": (string | null); "original_width": (number | null); "original_height": (number | null); "original_duration_ms": (number | null); "analysis_job_id": (string | null); "analysis_revision": (number | null); "analysis_pending": boolean; "presentation_approved": boolean; "identity_reason": string; "kind": "cinematic"; "identity": ApiSchemas["VisualIdentitySnapshot"]; "identity_path": string; "identity_hash": string; "portrait_path": string; "portrait_hash": string; "identity_reference_role": "portrait" | "fullbody"; "outfit": ApiSchemas["ComboMaterialRef"]; "scene": ApiSchemas["SceneMediaRef"]; "action": ApiSchemas["ActionMaterialRef"]; "opening_frame"?: (ApiSchemas["ActorOpeningFrame"] | null); "delivery_first_frame"?: (ApiSchemas["VisualFrameRef"] | null); "media_semantics": (ApiSchemas["MediaSemantics"] | null); "plan": (ApiSchemas["VisualCreationPlan"] | null); "requirements": string; "feedback": string; "video_feedback": string; "persona": { [key: string]: string } }
-  "ClientMediaBubble": { "type": "image" | "video"; "media_id": string; "status": "pending" | "ready" | "failed" | "result_unknown"; "job_id": (string | null); "media_revision": number; "url": (string | null); "error": (string | null); "video_queue": (ApiSchemas["VideoQueueInfo"] | null) }
+  "ClientMediaBubble": { "type": "image" | "video"; "media_id": string; "status": "pending" | "ready" | "failed" | "result_unknown"; "job_id": (string | null); "media_revision": number; "url": (string | null); "error": (string | null); "followup": boolean; "video_queue": (ApiSchemas["VideoQueueInfo"] | null) }
   "ClientMediaEntry": { "type": "image" | "video" | "audio"; "url": string; "audio_url": (string | null); "duration": (number | null); "transcript": (string | null) }
   "ComboMaterialRef": { "material_id": (string | null); "name": string; "path": string; "content_hash": string; "description": string; "revision": (string | null) }
   "CommandDispatchRequest": { "command": string; "args"?: Array<string>; "confirmed"?: boolean }
@@ -56,10 +56,10 @@ export interface ApiSchemas {
   "CommandListResponse": { "commands": Array<ApiSchemas["CommandSummary"]> }
   "CommandResult": { "status": "ok" | "error"; "message": string; "payload": (ApiSchemas["SessionClearResult"] | ApiSchemas["SessionCompressionResult"] | ApiSchemas["RememberCommandResult"] | null); "hydrate": boolean }
   "CommandSummary": { "name": string; "aliases": Array<string>; "description": string; "requires_confirmation": boolean }
-  "CompanionInboxEntry": { "session_id": string; "message_id": string; "timestamp": number; "is_main": boolean; "title": (string | null); "archived": boolean }
+  "CompanionInboxEntry": { "session_id": string; "message_id": string; "inbox_position": string; "timestamp": number; "is_main": boolean; "title": (string | null); "archived": boolean }
   "CompanionInboxPage": { "entries": Array<ApiSchemas["CompanionInboxEntry"]>; "next_cursor": (string | null) }
   "CompanionOperationResponse": { "ok": boolean }
-  "CompanionSessionMessageView": { "id": string; "role": "assistant"; "content": (string | null); "subtype": string; "reasoning": (string | null); "timestamp": number; "can_replace_reply": boolean; "media": Array<ApiSchemas["ClientMediaEntry"]>; "tool_calls": ApiSchemas["JsonValue"]; "tool_call_id": (string | null); "tool_name": string; "content_type": "companion_reply"; "bubbles": Array<ApiSchemas["ReplyBubbleView"]> }
+  "CompanionSessionMessageView": { "id": string; "role": "assistant"; "content": (string | null); "subtype": string; "reasoning": (string | null); "timestamp": number; "reply_to": (ApiSchemas["MessageQuote"] | null); "inbox_position": (string | null); "can_replace_reply": boolean; "media": Array<ApiSchemas["ClientMediaEntry"]>; "tool_calls": ApiSchemas["JsonValue"]; "tool_call_id": (string | null); "tool_name": string; "content_type": "companion_reply"; "bubbles": Array<ApiSchemas["ReplyBubbleView"]> }
   "CompressionUsage": { "total_tokens": number; "context_window": number }
   "CurrentVoiceRequest": { "voice_id": string }
   "CurrentVoiceResponse": { "voice_id": string }
@@ -130,6 +130,7 @@ export interface ApiSchemas {
   "MemoryProfileRequest": { "system_preset_id": "companion"; "changes": Array<ApiSchemas["MemoryProfileChange"]> }
   "MemoryProfileResponse": { "memories": Array<ApiSchemas["MemoryListItem"]>; "system_preset_id": "companion" }
   "MemoryUpdateRequest": { "system_preset_id": string; "content": string; "expected_version": number }
+  "MessageQuote": { "target": ApiSchemas["QuoteTarget"]; "author": ("assistant" | "user" | "system" | null); "kind": "text" | "image" | "video" | "audio" | "voice" | "link" | "status" | "unavailable"; "timestamp": (number | null); "excerpt": string; "image_url": (string | null) }
   "MessageResponse": { "message": string }
   "ModelDiscoveryRequest": { "provider": ApiSchemas["ProviderCardUpdate"]; "user_id"?: (string | null); "service": "llm" | "stt" | "tts" | "image_gen" | "video_gen" | "embedding"; "model_name"?: (string | null); "catalog_id"?: (string | null); "refresh"?: boolean }
   "ModelDiscoveryResponse": { "models": Array<ApiSchemas["ModelMetadata"]>; "candidates": { [key: string]: Array<ApiSchemas["ModelMetadata"]> }; "warnings": Array<string>; "unsupported": boolean; "catalog_updated_at": (string | null) }
@@ -154,17 +155,19 @@ export interface ApiSchemas {
   "PairingResponse": { "id": string; "url"?: (string | null); "expires_at": string; "state": "pending" | "paired" | "cancelled" | "expired" }
   "PersonaResponse": { "definition_json": { [key: string]: string }; "is_complete": boolean; "personality_tags": Array<string>; "current_mood": (string | null) }
   "PersonaUpdate": { "definition_json": { [key: string]: (string | null) }; "expected_fields"?: ({ [key: string]: (string | null) } | null) }
-  "PlainSessionMessageView": { "id": string; "role": "assistant" | "system" | "tool" | "user"; "content": (string | null); "subtype": string; "reasoning": (string | null); "timestamp": number; "can_replace_reply": boolean; "media": Array<ApiSchemas["ClientMediaEntry"]>; "tool_calls": ApiSchemas["JsonValue"]; "tool_call_id": (string | null); "tool_name": string; "content_type": "multimodal_v1" | "text"; "call_duration_ms": (number | null) }
+  "PlainSessionMessageView": { "id": string; "role": "assistant" | "system" | "tool" | "user"; "content": (string | null); "subtype": string; "reasoning": (string | null); "timestamp": number; "reply_to": (ApiSchemas["MessageQuote"] | null); "inbox_position": (string | null); "can_replace_reply": boolean; "media": Array<ApiSchemas["ClientMediaEntry"]>; "tool_calls": ApiSchemas["JsonValue"]; "tool_call_id": (string | null); "tool_name": string; "content_type": "multimodal_v1" | "text"; "call_duration_ms": (number | null) }
   "PortraitConfirmRequest": { "expected_avatar_id": string }
   "PreparationRetryRequest": { "expected_revision": number }
-  "PromptBatchMessage": { "text": string; "attachments"?: (Array<ApiSchemas["ChatAttachment"]> | null) }
+  "PromptBatchMessage": { "reply_to"?: (ApiSchemas["QuoteTargetInput"] | null); "text": string; "attachments"?: (Array<ApiSchemas["ChatAttachment"]> | null) }
   "PromptPresetListResponse": { "presets": Array<ApiSchemas["PromptPresetSummary"]> }
   "PromptPresetSummary": { "id": string; "name": string; "description": string; "icon_key": string }
-  "PromptSubmitRequest": { "request_id": string; "text"?: (string | null); "attachments"?: (Array<ApiSchemas["ChatAttachment"]> | null); "batch"?: (Array<ApiSchemas["PromptBatchMessage"]> | null); "edit_message_id"?: (string | null); "retry_message_id"?: (string | null); "replace_reply_message_id"?: (string | null); "response_preference"?: ("text" | "voice" | null) }
+  "PromptSubmitRequest": { "reply_to"?: (ApiSchemas["QuoteTargetInput"] | null); "request_id": string; "text"?: (string | null); "attachments"?: (Array<ApiSchemas["ChatAttachment"]> | null); "batch"?: (Array<ApiSchemas["PromptBatchMessage"]> | null); "edit_message_id"?: (string | null); "retry_message_id"?: (string | null); "replace_reply_message_id"?: (string | null); "response_preference"?: ("text" | "voice" | null) }
   "PromptSubmitResult": { "queued": boolean; "request_id": string; "status": "accepted" | "running" | "completed" | "silent" | "deferred" | "cancelled" | "interrupted" | "failed"; "error": (string | null); "message_ids": Array<string>; "messages": Array<ApiSchemas["SessionMessageView"]>; "replace_reply_message_id": (string | null); "result_message_id": (string | null) }
   "ProviderCardPublic": { "id": string; "name": string; "provider_type": string; "api_key": string; "base_url": string; "api_key_set": boolean }
   "ProviderCardUpdate": { "id": string; "name": string; "provider_type": string; "api_key"?: string; "base_url"?: string; "api_key_set"?: boolean; "clear_api_key"?: boolean }
   "ProviderDefaults": { "base_url": string; "requires_api_key": boolean; "supports_voice_design": boolean; "voice_design_model": (string | null); "supports_voice_clone": boolean; "voice_clone_model": (string | null); "input_modalities": Array<ApiSchemas["ModelModality"]> }
+  "QuoteTarget": { "message_id": string; "part": "message" | "text" | "bubble" | "attachment"; "index": number }
+  "QuoteTargetInput": { "message_id": string; "part": "message" | "text" | "bubble" | "attachment"; "index": number }
   "ReactionVisual": { "visual_id": string; "version": number }
   "ReadingResultView": { "sources": Array<ApiSchemas["ReadingSourceView"]>; "notes": string }
   "ReadingSourceView": { "url": string; "title": string; "retrieved_at": string; "content_kind": "extracted_text" | "summary"; "excerpted": boolean }
@@ -184,14 +187,14 @@ export interface ApiSchemas {
   "RpcAppearancePreparationEvent": { "avatar_id": string }
   "RpcCacheUsage": { "request_count": number; "reported_request_count": number; "input_tokens": (number | null); "cached_input_tokens": (number | null); "cache_hit_rate": (number | null) }
   "RpcCallRecordedEvent": { "session_id": string; "record_id": string }
-  "RpcClientMediaBubble": { "type": "image" | "video"; "media_id": string; "status": "pending" | "ready" | "failed" | "result_unknown"; "job_id": (string | null); "media_revision": number; "url": (string | null); "error": (string | null); "video_queue": (ApiSchemas["RpcVideoQueueInfo"] | null) }
+  "RpcClientMediaBubble": { "type": "image" | "video"; "media_id": string; "status": "pending" | "ready" | "failed" | "result_unknown"; "job_id": (string | null); "media_revision": number; "url": (string | null); "error": (string | null); "followup": boolean; "video_queue": (ApiSchemas["RpcVideoQueueInfo"] | null) }
   "RpcClientMediaEntry": { "type": "image" | "video" | "audio"; "url": string; "audio_url": (string | null); "duration": (number | null); "transcript": (string | null) }
   "RpcComboMaterialRef": { "material_id": (string | null); "name": string; "path": string; "content_hash": string; "description": string; "revision": (string | null) }
   "RpcCommandDispatchResult": { "command": string; "result": ApiSchemas["RpcCommandResult"] }
   "RpcCommandResult": { "status": "ok" | "error"; "message": string; "payload": (ApiSchemas["RpcSessionClearResult"] | ApiSchemas["RpcSessionCompressionResult"] | ApiSchemas["RpcRememberCommandResult"] | null); "hydrate": boolean }
-  "RpcCompanionMessageEvent": { "read_aloud": boolean; "timestamp": number; "notify_desktop": boolean; "gesture_at": (string | null); "is_main": boolean; "session_id": string; "message_id": string; "bubbles": Array<ApiSchemas["RpcReplyBubbleView"]> }
+  "RpcCompanionMessageEvent": { "reply_to": (ApiSchemas["RpcMessageQuote"] | null); "read_aloud": boolean; "timestamp": number; "notify_desktop": boolean; "gesture_at": (string | null); "is_main": boolean; "session_id": string; "message_id": string; "bubbles": Array<ApiSchemas["RpcReplyBubbleView"]> }
   "RpcCompanionReactionEvent": { "visual_id": string; "version": number; "occurred_at": string }
-  "RpcCompanionSessionMessageView": { "id": string; "role": "assistant"; "content": (string | null); "subtype": string; "reasoning": (string | null); "timestamp": number; "can_replace_reply": boolean; "media": Array<ApiSchemas["RpcClientMediaEntry"]>; "tool_calls": ApiSchemas["RpcJsonValue"]; "tool_call_id": (string | null); "tool_name": string; "content_type": "companion_reply"; "bubbles": Array<ApiSchemas["RpcReplyBubbleView"]> }
+  "RpcCompanionSessionMessageView": { "id": string; "role": "assistant"; "content": (string | null); "subtype": string; "reasoning": (string | null); "timestamp": number; "reply_to": (ApiSchemas["RpcMessageQuote"] | null); "inbox_position": (string | null); "can_replace_reply": boolean; "media": Array<ApiSchemas["RpcClientMediaEntry"]>; "tool_calls": ApiSchemas["RpcJsonValue"]; "tool_call_id": (string | null); "tool_name": string; "content_type": "companion_reply"; "bubbles": Array<ApiSchemas["RpcReplyBubbleView"]> }
   "RpcCompanionSignalResult": { "queued": boolean }
   "RpcCompressionEvent": { "request_id": (string | null); "replace_reply_message_id": (string | null); "session_id": (string | null); "subtype": string; "text": string; "message_id": (string | null) }
   "RpcCompressionUsage": { "total_tokens": number; "context_window": number }
@@ -211,21 +214,24 @@ export interface ApiSchemas {
   "RpcJsonValue": unknown
   "RpcLifeUpdatedEvent": { "revision": (number | null); "pursuit_id": (string | null); "step_id": (string | null); "event_key": (string | null) }
   "RpcLinkBubble": { "type": "link"; "topic_id": string; "title": string; "platform": "x" | "xiaohongshu" | "bilibili"; "url": string; "published_at": string }
+  "RpcMediaDeliveryEvent": { "session_id": string; "message_id": string; "inbox_position": string }
   "RpcMediaReviewUpdatedEvent": { "job_id": string }
   "RpcMemoryChangedEvent": { "system_preset_id": string; "memory_id": (string | null) }
   "RpcMessageAudioEvent": { "session_id": string; "message_id": string; "audio_url": string; "duration": (number | null); "transcript": (string | null) }
-  "RpcMessageBubbleEvent": { "request_id": (string | null); "replace_reply_message_id": (string | null); "message_id": string; "bubble_index": number; "bubble": ApiSchemas["RpcReplyBubbleView"] }
-  "RpcMessageCompleteEvent": { "request_id": (string | null); "replace_reply_message_id": (string | null); "decision": ("silent" | "deferred" | null); "text": (string | null); "bubbles": (Array<ApiSchemas["RpcReplyBubbleView"]> | null); "reasoning": (string | null); "media": (Array<ApiSchemas["RpcClientMediaEntry"]> | null); "usage": (ApiSchemas["RpcTokenUsage"] | null); "cache_usage": (ApiSchemas["RpcCacheUsage"] | null); "message_id": (string | null); "can_replace_reply": boolean }
+  "RpcMessageBubbleEvent": { "request_id": (string | null); "replace_reply_message_id": (string | null); "reply_to": (ApiSchemas["RpcMessageQuote"] | null); "message_id": string; "bubble_index": number; "bubble": ApiSchemas["RpcReplyBubbleView"] }
+  "RpcMessageCompleteEvent": { "request_id": (string | null); "replace_reply_message_id": (string | null); "reply_to": (ApiSchemas["RpcMessageQuote"] | null); "decision": ("silent" | "deferred" | null); "text": (string | null); "bubbles": (Array<ApiSchemas["RpcReplyBubbleView"]> | null); "reasoning": (string | null); "media": (Array<ApiSchemas["RpcClientMediaEntry"]> | null); "usage": (ApiSchemas["RpcTokenUsage"] | null); "cache_usage": (ApiSchemas["RpcCacheUsage"] | null); "message_id": (string | null); "can_replace_reply": boolean }
   "RpcMessageDeletedEvent": { "session_id": string; "messages": Array<ApiSchemas["RpcSessionMessageView"]>; "deleted_count": number; "anchor": ApiSchemas["RpcUndoAnchor"] }
   "RpcMessageDeltaEvent": { "request_id": (string | null); "replace_reply_message_id": (string | null); "text": string }
   "RpcMessageEditedEvent": { "session_id": string; "messages": Array<ApiSchemas["RpcSessionMessageView"]> }
-  "RpcMessageMediaEvent": { "request_id": (string | null); "replace_reply_message_id": (string | null); "message_id": string; "bubble_index": number; "bubble": ApiSchemas["RpcClientMediaBubble"]; "media_revision": number; "session_id": string; "media_id": string }
+  "RpcMessageMediaEvent": { "request_id": (string | null); "replace_reply_message_id": (string | null); "reply_to": (ApiSchemas["RpcMessageQuote"] | null); "message_id": string; "bubble_index": number; "bubble": ApiSchemas["RpcClientMediaBubble"]; "media_revision": number; "session_id": string; "media_id": string }
   "RpcMessagePersistedEvent": { "request_id": (string | null); "replace_reply_message_id": (string | null); "role": string; "message_ids": Array<string>; "messages": Array<ApiSchemas["RpcSessionMessageView"]> }
+  "RpcMessageQuote": { "target": ApiSchemas["RpcQuoteTarget"]; "author": ("assistant" | "user" | "system" | null); "kind": "text" | "image" | "video" | "audio" | "voice" | "link" | "status" | "unavailable"; "timestamp": (number | null); "excerpt": string; "image_url": (string | null) }
   "RpcMessageReplacedEvent": { "request_id": (string | null); "replace_reply_message_id": (string | null); "session_id": string; "replaced_message_id": string; "message": ApiSchemas["RpcSessionMessageView"]; "history_revision": number }
-  "RpcMessageVoiceEvent": { "request_id": (string | null); "replace_reply_message_id": (string | null); "message_id": string; "bubble_index": number; "bubble": ApiSchemas["RpcVoiceBubbleView"]; "session_id": string }
+  "RpcMessageVoiceEvent": { "request_id": (string | null); "replace_reply_message_id": (string | null); "reply_to": (ApiSchemas["RpcMessageQuote"] | null); "message_id": string; "bubble_index": number; "bubble": ApiSchemas["RpcVoiceBubbleView"]; "session_id": string }
   "RpcMoodEvent": { "mood": string }
   "RpcOutfitChangedEvent": { "outfit_id": string }
-  "RpcPlainSessionMessageView": { "id": string; "role": "assistant" | "system" | "tool" | "user"; "content": (string | null); "subtype": string; "reasoning": (string | null); "timestamp": number; "can_replace_reply": boolean; "media": Array<ApiSchemas["RpcClientMediaEntry"]>; "tool_calls": ApiSchemas["RpcJsonValue"]; "tool_call_id": (string | null); "tool_name": string; "content_type": "multimodal_v1" | "text"; "call_duration_ms": (number | null) }
+  "RpcPlainSessionMessageView": { "id": string; "role": "assistant" | "system" | "tool" | "user"; "content": (string | null); "subtype": string; "reasoning": (string | null); "timestamp": number; "reply_to": (ApiSchemas["RpcMessageQuote"] | null); "inbox_position": (string | null); "can_replace_reply": boolean; "media": Array<ApiSchemas["RpcClientMediaEntry"]>; "tool_calls": ApiSchemas["RpcJsonValue"]; "tool_call_id": (string | null); "tool_name": string; "content_type": "multimodal_v1" | "text"; "call_duration_ms": (number | null) }
+  "RpcQuoteTarget": { "message_id": string; "part": "message" | "text" | "bubble" | "attachment"; "index": number }
   "RpcRememberCommandResult": { "memory_id": string; "content": string }
   "RpcReplyAudio": { "url": string; "duration": number }
   "RpcReplyBubbleView": (ApiSchemas["RpcTextBubble"] | ApiSchemas["RpcVoiceBubbleView"] | ApiSchemas["RpcClientMediaBubble"] | ApiSchemas["RpcLinkBubble"])
@@ -252,7 +258,7 @@ export interface ApiSchemas {
   "RpcToolsSyncResult": { "count": number }
   "RpcTopicFeedbackSnapshot": { "topic_id": string; "value": ("like" | "less" | null); "updated_at": (string | null) }
   "RpcTurnEvent": { "request_id": (string | null); "replace_reply_message_id": (string | null) }
-  "RpcUndoAnchor": { "text": string; "attachments": Array<ApiSchemas["RpcUndoAttachment"]> }
+  "RpcUndoAnchor": { "text": string; "attachments": Array<ApiSchemas["RpcUndoAttachment"]>; "reply_to": (ApiSchemas["RpcMessageQuote"] | null) }
   "RpcUndoAttachment": { "type": "image"; "url": string }
   "RpcVideoCompletedEvent": { "task_id": string; "session_id": (string | null); "url": string; "media": Array<ApiSchemas["RpcClientMediaEntry"]>; "warning": (string | null) }
   "RpcVideoFailedEvent": { "task_id": string; "session_id": (string | null); "error": (string | null); "status_message_id": (string | null); "status_text": (string | null) }
@@ -324,7 +330,7 @@ export interface ApiSchemas {
   "SessionForkRequest": { "source_message_id": string }
   "SessionHistoryResponse": { "messages": Array<ApiSchemas["SessionMessageView"]>; "next_cursor": (string | null); "has_more": boolean }
   "SessionMessageView": (ApiSchemas["PlainSessionMessageView"] | ApiSchemas["CompanionSessionMessageView"])
-  "SessionReadBoundary": { "message_id": (string | null) }
+  "SessionReadBoundary": { "message_id": (string | null); "inbox_position": (string | null) }
   "SessionRuntimeInfo": { "model": (string | null); "provider": string; "running": boolean; "system_preset_id": string; "settings": { [key: string]: unknown }; "context_window": (number | null); "kind": string; "is_automation": boolean }
   "SessionSettingsPatch": { "temperature"?: (number | null); "context_compression_threshold"?: (number | null); "reasoning_effort"?: ("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | null) }
   "SessionSnapshotResponse": { "session_id": string; "message_count": number; "last_active": number; "messages": Array<ApiSchemas["SessionMessageView"]>; "info": ApiSchemas["SessionRuntimeInfo"]; "current_seq": (number | null); "stream_id": (string | null); "active_turn": (ApiSchemas["ActiveTurnView"] | null); "last_submission": (ApiSchemas["LastSubmissionSnapshot"] | null); "truncated": boolean; "next_cursor": (string | null); "history_revision": number }
@@ -354,7 +360,7 @@ export interface ApiSchemas {
   "TopicFeedbackSnapshot": { "topic_id": string; "value": ("like" | "less" | null); "updated_at": (string | null) }
   "TtsRequest": { "text"?: string; "voice"?: string; "language"?: string }
   "TurnCancelResult": { "request_id": string; "cancelled": boolean }
-  "UndoAnchor": { "text": string; "attachments": Array<ApiSchemas["UndoAttachment"]> }
+  "UndoAnchor": { "text": string; "attachments": Array<ApiSchemas["UndoAttachment"]>; "reply_to": (ApiSchemas["MessageQuote"] | null) }
   "UndoAttachment": { "type": "image"; "url": string }
   "UserCreate": { "username": string; "base_url": string }
   "UserInfo": { "id": string; "username": string }
@@ -570,7 +576,9 @@ export interface ApiOperations {
   "sessions.delete_session": { path: { "session_id": string }; query: Record<string, never>; body: undefined; input: { path: { "session_id": string }; query?: never; body?: never }; response: ApiSchemas["DesktopSessionOperationResponse"] }
   "sessions.fork_session": { path: { "session_id": string }; query: Record<string, never>; body: ApiSchemas["SessionForkRequest"]; input: { path: { "session_id": string }; query?: never; body: ApiSchemas["SessionForkRequest"] }; response: ApiSchemas["SessionCreateResult"] }
   "sessions.get_call": { path: { "session_id": string; "record_id": string }; query: { "after_id"?: (string | null); "limit"?: number }; body: undefined; input: { path: { "session_id": string; "record_id": string }; query?: { "after_id"?: (string | null); "limit"?: number }; body?: never }; response: ApiSchemas["CallRecordPage"] }
-  "sessions.get_session_history": { path: { "session_id": string }; query: { "before_id"?: (string | null); "limit"?: number }; body: undefined; input: { path: { "session_id": string }; query?: { "before_id"?: (string | null); "limit"?: number }; body?: never }; response: ApiSchemas["SessionHistoryResponse"] }
+  "sessions.get_session_message": { path: { "session_id": string; "message_id": string }; query: Record<string, never>; body: undefined; input: { path: { "session_id": string; "message_id": string }; query?: never; body?: never }; response: (ApiSchemas["SessionMessageView"] | null) }
+  "sessions.quote_preview": { path: { "session_id": string; "message_id": string }; query: { "part": "message" | "text" | "bubble" | "attachment"; "index": number }; body: undefined; input: { path: { "session_id": string; "message_id": string }; query: { "part": "message" | "text" | "bubble" | "attachment"; "index": number }; body?: never }; response: ApiSchemas["MessageQuote"] }
+  "sessions.get_session_history": { path: { "session_id": string }; query: { "before_id"?: (string | null); "around_id"?: (string | null); "limit"?: number }; body: undefined; input: { path: { "session_id": string }; query?: { "before_id"?: (string | null); "around_id"?: (string | null); "limit"?: number }; body?: never }; response: ApiSchemas["SessionHistoryResponse"] }
   "social_accounts.list_social_accounts": { path: Record<string, never>; query: Record<string, never>; body: undefined; input: { path?: never; query?: never; body?: never }; response: ApiSchemas["SocialAccountList"] }
   "social_accounts.put_social_credentials": { path: { "platform": "x" | "xiaohongshu" | "bilibili" }; query: Record<string, never>; body: ApiSchemas["SocialCredentialsRequest"]; input: { path: { "platform": "x" | "xiaohongshu" | "bilibili" }; query?: never; body: ApiSchemas["SocialCredentialsRequest"] }; response: ApiSchemas["SocialAccountView"] }
   "social_accounts.clear_social_account": { path: { "platform": "x" | "xiaohongshu" | "bilibili" }; query: Record<string, never>; body: undefined; input: { path: { "platform": "x" | "xiaohongshu" | "bilibili" }; query?: never; body?: never }; response: ApiSchemas["SocialAccountView"] }
@@ -630,6 +638,7 @@ export interface GatewayEventPayloads {
   "message.delta": ApiSchemas["RpcMessageDeltaEvent"]
   "message.edited": ApiSchemas["RpcMessageEditedEvent"]
   "message.media": ApiSchemas["RpcMessageMediaEvent"]
+  "message.media_delivery": ApiSchemas["RpcMediaDeliveryEvent"]
   "message.persisted": ApiSchemas["RpcMessagePersistedEvent"]
   "message.reasoning.delta": ApiSchemas["RpcMessageDeltaEvent"]
   "message.replaced": ApiSchemas["RpcMessageReplacedEvent"]
@@ -2457,6 +2466,30 @@ export const API_OPERATIONS = {
     "wait_for_model": false,
     "ipc": true
   },
+  "sessions.get_session_message": {
+    "path": "/api/sessions/{session_id}/messages/{message_id}",
+    "method": "GET",
+    "encoding": "json",
+    "response": "json",
+    "identities": [
+      "desktop",
+      "remote"
+    ],
+    "wait_for_model": false,
+    "ipc": true
+  },
+  "sessions.quote_preview": {
+    "path": "/api/sessions/{session_id}/quotes/{message_id}",
+    "method": "GET",
+    "encoding": "json",
+    "response": "json",
+    "identities": [
+      "desktop",
+      "remote"
+    ],
+    "wait_for_model": false,
+    "ipc": true
+  },
   "sessions.get_session_history": {
     "path": "/api/sessions/{session_id}/history",
     "method": "GET",
@@ -2854,6 +2887,12 @@ export const EVENT_POLICIES = {
     "baseline": false
   },
   "message.media": {
+    "audience": "all",
+    "snapshot": true,
+    "recovery": "session",
+    "baseline": false
+  },
+  "message.media_delivery": {
     "audience": "all",
     "snapshot": true,
     "recovery": "session",
