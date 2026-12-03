@@ -38,6 +38,7 @@ import {
   clearVisualDetail,
   commandVisualJob,
   loadVisualDetail,
+  playVisualOnce,
   refreshVisualJobs,
   refreshVisualPresentation,
   refreshVisuals,
@@ -261,6 +262,18 @@ export function VisualsPage(): React.JSX.Element {
     )
   }
 
+  const upgradeDetail = (description: string): void => {
+    if (detail) {
+      void run(
+        async () => {
+          await visualsApi.upgradeToVideo(detail.id, detail.version, description.trim())
+          await Promise.all([reloadDetail(), refreshVisuals(), refreshVisualJobs()])
+        },
+        { failure: t.upgradeFailed }
+      )
+    }
+  }
+
   const deleteDetail = (): void => {
     if (!detail) {
       return
@@ -341,9 +354,15 @@ export function VisualsPage(): React.JSX.Element {
           onBack={closeDetail}
           onCommand={jobCommand}
           onDelete={deleteDetail}
+          onPlayOnce={() => {
+            if (detail) {
+              void run(() => playVisualOnce(detail.id, detail.version), { failure: t.playOnceFailed })
+            }
+          }}
           onRedo={redoDetail}
           onRetryLoad={() => void reloadDetail()}
           onSetDefaultWallpaper={setDefaultWallpaper}
+          onUpgrade={upgradeDetail}
         />
       </SettingsContent>
     )

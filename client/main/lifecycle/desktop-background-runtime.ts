@@ -117,7 +117,7 @@ export function createDesktopBackgroundRuntime(options: DesktopBackgroundOptions
 
     // 资源路径不可变，签名 query 变化不触发重载。
     const sameMedia = (a: DesktopMediaReference | null, b: DesktopMediaReference | null): boolean =>
-      a?.url.split('?')[0] === b?.url.split('?')[0]
+      !a?.reload && a?.url.split('?')[0] === b?.url.split('?')[0]
 
     const unchanged =
       loadedBackground &&

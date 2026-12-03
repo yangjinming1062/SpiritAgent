@@ -30,7 +30,13 @@ export function MediaPreview({ children, type, url }: MediaPreviewProps): React.
   const [attempt, setAttempt] = useState(0)
 
   return (
-    <MediaPreviewBody key={attempt} onRetry={() => setAttempt(value => value + 1)} type={type} url={url}>
+    <MediaPreviewBody
+      key={attempt}
+      onRetry={() => setAttempt(value => value + 1)}
+      reload={attempt > 0}
+      type={type}
+      url={url}
+    >
       {children}
     </MediaPreviewBody>
   )
@@ -39,15 +45,17 @@ export function MediaPreview({ children, type, url }: MediaPreviewProps): React.
 function MediaPreviewBody({
   children,
   onRetry,
+  reload,
   type,
   url
 }: {
   children: (state: MediaPreviewState) => ReactNode
   onRetry: () => void
+  reload: boolean
   type: 'image' | 'video'
   url: string
 }): React.JSX.Element {
-  const media = useResolvedMediaSrc({ type, url })
+  const media = useResolvedMediaSrc({ type, url }, reload)
   const [failedUrl, setFailedUrl] = useState<string | null>(null)
   const failed = media.status === 'failed' || failedUrl === url
 

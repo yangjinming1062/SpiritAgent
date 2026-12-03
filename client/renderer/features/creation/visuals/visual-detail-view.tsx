@@ -23,7 +23,12 @@ import {
 } from '@/ui'
 import type { VisualDetail, VisualJob, VisualJobCommand } from '@protocol'
 
-import { isAdvancingVisualState, isPendingVisualState } from '../../../../../shared/visuals'
+import {
+  activeImageUpgrade,
+  isAdvancingVisualState,
+  isPendingVisualState,
+  latestImageUpgrade
+} from '../../../../../shared/visuals'
 
 import { loadVisualDetail } from './library'
 import { VisualImportAnalysis } from './visual-import-analysis'
@@ -41,9 +46,11 @@ export function VisualDetailView({
   onBack,
   onCommand,
   onDelete,
+  onPlayOnce,
   onRedo,
   onRetryLoad,
-  onSetDefaultWallpaper
+  onSetDefaultWallpaper,
+  onUpgrade
 }: {
   busy: boolean
   current: boolean
@@ -53,9 +60,11 @@ export function VisualDetailView({
   onBack: () => void
   onCommand: (job: VisualJob, command: VisualJobCommand) => void
   onDelete: () => void
+  onPlayOnce: () => void
   onRedo: (feedback: string, videoFeedback: string) => void
   onRetryLoad: () => void
   onSetDefaultWallpaper: () => void
+  onUpgrade: (description: string) => void
 }): React.JSX.Element {
   const dict = useStrings()
   const t = dict.visuals
@@ -101,9 +110,12 @@ export function VisualDetailView({
           current={current}
           defaultWallpaper={defaultWallpaper}
           detail={detail}
+          key={detail.media_kind}
           onCommand={onCommand}
+          onPlayOnce={onPlayOnce}
           onRedo={onRedo}
           onSetDefaultWallpaper={onSetDefaultWallpaper}
+          onUpgrade={onUpgrade}
         />
       ) : detailError ? (
         <ErrorBanner message={t.detailLoadFailed} onRetry={onRetryLoad} retryLabel={dict.common.retry} />
@@ -120,55 +132,69 @@ function VisualDetailContent({
   defaultWallpaper,
   detail,
   onCommand,
+  onPlayOnce,
   onRedo,
-  onSetDefaultWallpaper
+  onSetDefaultWallpaper,
+  onUpgrade
 }: {
   busy: boolean
   current: boolean
   defaultWallpaper: boolean
   detail: VisualDetail
   onCommand: (job: VisualJob, command: VisualJobCommand) => void
+  onPlayOnce: () => void
   onRedo: (feedback: string, videoFeedback: string) => void
   onSetDefaultWallpaper: () => void
+  onUpgrade: (description: string) => void
 }): React.JSX.Element {
   const dict = useStrings()
   const t = dict.visuals
   const [feedback, setFeedback] = useState('')
   const [videoFeedback, setVideoFeedback] = useState('')
-  const [showOriginal, setShowOriginal] = useState(Boolean(detail.analysis))
+  const [upgradeDescription, setUpgradeDescription] = useState('')
+  const [showOriginal, setShowOriginal] = useState(Boolean(detail.analysis && !detail.snapshot.source.image_upgrade))
   const [zoom, setZoom] = useState(false)
 
   const source = detail.snapshot.source
   const title = visualDisplayTitle(detail, t)
-  const analysisPending = isPendingVisualState(detail.analysis?.state)
+  const upgraded = Boolean(source.image_upgrade)
+  const analysisPending = !upgraded && isPendingVisualState(detail.analysis?.state)
+  const isUpgradedShort = Boolean(upgraded && detail.clip_kind === 'once')
+  const upgradeState = detail.image_upgrade_state
+  const upgradeJob = upgradeState ? latestImageUpgrade(detail.jobs) : undefined
+  const activeUpgrade = Boolean(upgradeJob && activeImageUpgrade(upgradeJob))
+  const history = detail.jobs.filter(job => job.id !== upgradeJob?.id)
 
   const canSetDefaultWallpaper =
     !analysisPending &&
     source.kind !== 'analysis' &&
     (detail.asset_kind === 'scene' || detail.asset_kind === 'cinematic') &&
     source.presentation_approved &&
-    detail.clip_kind !== 'once'
+    (upgraded || detail.clip_kind !== 'once')
 
   const wallpaperHint = detail.media_kind === 'image' ? t.defaultWallpaperImageHint : t.defaultWallpaperHint
-
-  const canCompare = Boolean(detail.original_url && detail.original_url !== detail.media_url)
-  const originalSource = showOriginal && detail.original_url ? source : null
-  const mediaUrl = showOriginal && detail.original_url ? detail.original_url : detail.media_url
+  const originalUrl = upgraded ? null : detail.original_url
+  const canCompare = Boolean(originalUrl && originalUrl !== detail.media_url)
+  const originalSource = showOriginal && originalUrl ? source : null
+  const mediaUrl = showOriginal && originalUrl ? originalUrl : detail.media_url
+  const mediaKind = detail.media_kind
 
   const preview = useResolvedMediaSrc({
     type: 'image',
-    url: detail.media_kind === 'image' ? mediaUrl : ''
+    url: mediaKind === 'image' ? mediaUrl : ''
   })
 
   const poster = useResolvedMediaSrc({ type: 'image', url: detail.poster_url ?? '' })
   const size = `${originalSource?.original_width ?? detail.width} × ${originalSource?.original_height ?? detail.height}`
+
   const duration = formatDuration(originalSource?.original_duration_ms ?? detail.duration_ms, t.seconds)
 
   const targetDiffers = detail.snapshot.target_width !== detail.width || detail.snapshot.target_height !== detail.height
 
   const meta = [
-    detail.is_opening_image ? t.openingImage : detail.media_kind === 'video' ? t.mediaKindVideo : t.mediaKindImage,
+    detail.is_opening_image ? t.openingImage : mediaKind === 'video' ? t.mediaKindVideo : t.mediaKindImage,
     t.assetKindLabels[detail.asset_kind],
+    upgraded && source.kind === 'scene' ? (isUpgradedShort ? t.clipOnce : t.clipLoop) : null,
     size,
     duration,
     t.versionMark(detail.version),
@@ -206,12 +232,17 @@ function VisualDetailContent({
 
       <SettingCard divided={false}>
         <div className="relative bg-fill-trough">
-          <MediaPreview type={detail.media_kind} url={mediaUrl}>
+          <MediaPreview type={mediaKind} url={mediaUrl}>
             {({ failed, onError, onRetry, src, status }) =>
               failed ? (
                 <div className="px-4 py-6">
+                  {upgraded && detail.input_image_url ? (
+                    <InlineMedia alt={title} audioUrl={null} mediaType="image" url={detail.input_image_url} />
+                  ) : null}
                   <ErrorBanner
-                    message={dict.creation.previewFailed}
+                    message={
+                      upgraded && detail.input_image_url ? t.upgradeVideoUnavailable : dict.creation.previewFailed
+                    }
                     onRetry={onRetry}
                     retryLabel={dict.creation.retryLoad}
                   />
@@ -220,7 +251,7 @@ function VisualDetailContent({
                 <div className="grid min-h-[220px] place-items-center">
                   <LoadingBlock label={t.loading} />
                 </div>
-              ) : detail.media_kind === 'video' ? (
+              ) : mediaKind === 'video' ? (
                 <VideoSurface
                   className="mx-auto block max-h-[min(62vh,640px)] w-full"
                   frameClassName="block w-full"
@@ -267,12 +298,50 @@ function VisualDetailContent({
               {showOriginal ? t.showProcessed : t.showOriginal}
             </button>
           ) : null}
+          {isUpgradedShort && source.presentation_approved ? (
+            <button className={BTN_SUBTLE} disabled={busy} onClick={onPlayOnce} type="button">
+              {t.playOnce}
+            </button>
+          ) : null}
         </div>
       </SettingCard>
 
       <p className="text-[11px] leading-relaxed text-muted">{meta}</p>
 
-      {detail.input_image_url ? (
+      {upgradeState === 'available' && !activeUpgrade ? (
+        <Disclosure hint={t.upgradeHint} title={t.upgradeTitle}>
+          <form
+            className="space-y-2"
+            onSubmit={event => {
+              event.preventDefault()
+              onUpgrade(upgradeDescription)
+            }}
+          >
+            <label className="block">
+              <span className={FIELD_LABEL}>{t.upgradeDescription}</span>
+              <textarea
+                className={`${INPUT_CLASS} min-h-16`}
+                disabled={busy}
+                maxLength={2000}
+                onChange={event => setUpgradeDescription(event.currentTarget.value)}
+                value={upgradeDescription}
+              />
+            </label>
+            <button className={BTN_PRIMARY} disabled={busy} type="submit">
+              {t.upgradeSubmit}
+            </button>
+          </form>
+        </Disclosure>
+      ) : upgradeState === 'analysis_required' ? (
+        <p className={VISUAL_BODY}>{t.upgradeAnalysisRequired}</p>
+      ) : null}
+      {upgradeJob ? (
+        <SettingCard divided={false}>
+          <VisualJobRow busy={busy} job={upgradeJob} onCommand={command => onCommand(upgradeJob, command)} t={t} />
+        </SettingCard>
+      ) : null}
+
+      {detail.input_image_url && !upgraded ? (
         <Disclosure title={t.openingImage} variant="panel">
           <InlineMedia alt={t.openingImage} audioUrl={null} mediaType="image" url={detail.input_image_url} />
         </Disclosure>
@@ -295,7 +364,7 @@ function VisualDetailContent({
             <div className="min-w-0">
               <p className="text-xs font-medium text-strong">{t.defaultWallpaperTitle}</p>
               <p className="mt-1 text-[11px] leading-relaxed text-muted">
-                {canSetDefaultWallpaper ? wallpaperHint : t.defaultWallpaperUnavailable}
+                {canSetDefaultWallpaper || defaultWallpaper ? wallpaperHint : t.defaultWallpaperUnavailable}
               </p>
             </div>
             <button
@@ -310,17 +379,19 @@ function VisualDetailContent({
         </SettingCard>
       ) : null}
 
-      {!detail.analysis && source.kind !== 'analysis' ? (
-        <Disclosure hint={t.redoHint} title={t.redoTitle} variant="panel">
+      {!activeUpgrade && (!detail.analysis || upgraded) && source.kind !== 'analysis' ? (
+        <Disclosure hint={upgraded ? t.upgradeRedoHint : t.redoHint} title={t.redoTitle} variant="panel">
           <div className="space-y-2">
-            <label className="block">
-              <span className={FIELD_LABEL}>{t.feedbackLabel}</span>
-              <textarea
-                className={`${INPUT_CLASS} min-h-16`}
-                onChange={event => setFeedback(event.currentTarget.value)}
-                value={feedback}
-              />
-            </label>
+            {!upgraded ? (
+              <label className="block">
+                <span className={FIELD_LABEL}>{t.feedbackLabel}</span>
+                <textarea
+                  className={`${INPUT_CLASS} min-h-16`}
+                  onChange={event => setFeedback(event.currentTarget.value)}
+                  value={feedback}
+                />
+              </label>
+            ) : null}
             {detail.media_kind === 'video' ? (
               <label className="block">
                 <span className={FIELD_LABEL}>{t.videoFeedbackLabel}</span>
@@ -389,10 +460,10 @@ function VisualDetailContent({
       <AutoPlayGuidance detail={detail} />
       {detail.analysis ? <VisualImportAnalysis job={detail.analysis} visualId={detail.id} /> : null}
 
-      {detail.jobs.length > 0 ? (
+      {history.length > 0 ? (
         <Disclosure title={t.jobsHistoryTitle} variant="panel">
           <SettingCard divided>
-            {detail.jobs.map(job => (
+            {history.map(job => (
               <VisualJobRow busy={busy} job={job} key={job.id} onCommand={command => onCommand(job, command)} t={t} />
             ))}
           </SettingCard>

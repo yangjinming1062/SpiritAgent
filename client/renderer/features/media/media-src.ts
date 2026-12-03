@@ -38,7 +38,11 @@ const MEDIA_MIME_BY_EXT: Record<string, string> = {
 }
 
 /** 图片本地路径读盘，其余走后端资产通道。 */
-function resolveImageSrc(url: string): string | Promise<string | null> {
+function resolveImageSrc(url: string, reload: boolean): string | Promise<string | null> {
+  if (reload) {
+    imageSrcCache.delete(url)
+  }
+
   const cached = imageSrcCache.get(url) ?? imageSrcRequests.get(url)
 
   if (cached) {
@@ -50,7 +54,7 @@ function resolveImageSrc(url: string): string | Promise<string | null> {
   const load = (async () => {
     const dataUrl = await (LOCAL_PATH_RE.test(url) && !url.startsWith('/api/')
       ? fileApi().readFileDataUrl(url)
-      : backendApi().apiAsset({ url, preferCache: true }))
+      : backendApi().apiAsset({ url, preferCache: true, reload }))
 
     if (epoch !== currentClearEpoch()) {
       return null
@@ -77,7 +81,7 @@ type MediaSrcState = { status: 'failed' } | { status: 'loading' } | { status: 'r
 const LOADING: MediaSrcState = { status: 'loading' }
 
 /** data URL 直接使用；图片经共享缓存解析，影音取字节转 blob URL，组件卸载时回收。 */
-export function useResolvedMediaSrc(item: ChatMediaItem): MediaSrcState {
+export function useResolvedMediaSrc(item: ChatMediaItem, reload = false): MediaSrcState {
   const [resolved, setResolved] = useState<{ url: string; type: ChatMediaItem['type']; state: MediaSrcState } | null>(
     null
   )
@@ -98,9 +102,9 @@ export function useResolvedMediaSrc(item: ChatMediaItem): MediaSrcState {
         if (item.url.startsWith('data:')) {
           src = item.url
         } else if (item.type === 'image') {
-          src = await resolveImageSrc(item.url)
+          src = await resolveImageSrc(item.url, reload)
         } else {
-          const buf = await backendApi().apiAssetBuffer({ url: item.url, preferCache: true })
+          const buf = await backendApi().apiAssetBuffer({ url: item.url, preferCache: true, reload })
 
           if (!isCurrent()) {
             return
@@ -141,7 +145,7 @@ export function useResolvedMediaSrc(item: ChatMediaItem): MediaSrcState {
         URL.revokeObjectURL(objectUrl)
       }
     }
-  }, [item.type, item.url])
+  }, [item.type, item.url, reload])
 
   return resolved?.url === item.url && resolved.type === item.type ? resolved.state : LOADING
 }

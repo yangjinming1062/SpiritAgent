@@ -31,7 +31,7 @@ from features.visuals.generation import schedule_visual_job
 from features.visuals.queries import (
     creation_preferences,
     read_current_outfit_reference,
-    read_static_wallpaper_scene,
+    read_preparation_wallpaper_scene,
 )
 from features.visuals.repository import VisualCapabilityError
 from features.visuals.schemas import (
@@ -199,7 +199,7 @@ async def _context(db: AsyncSession, user_id: int) -> _Context | None:
     idle = await action_by_preset_key(db, user_id, "idle")
     idle_action_id = idle.id if idle and idle.status == "approved" else None
     named = [scene for scene in scenes if scene.title.strip().casefold() == intent.scene_title.strip().casefold()]
-    wallpaper = await read_static_wallpaper_scene(db, user_id)
+    wallpaper = await read_preparation_wallpaper_scene(db, user_id)
     wallpaper_material = next((scene for scene in scenes if wallpaper and scene.id == wallpaper.scene_id), None)
     idle_wallpaper = wallpaper if wallpaper_material else None
     base = await preparation_base_scene(db, user_id) if scenes else None

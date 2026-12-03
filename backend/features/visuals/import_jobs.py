@@ -29,7 +29,7 @@ from .repository import (
     VisualNotFoundError,
     VisualStateError,
     notify_visuals_updated,
-    visual_item,
+    visual_import_entry,
 )
 from .schemas import (
     ActionMaterialRef,
@@ -263,7 +263,7 @@ async def command_import_job(user_id: int, visual_id: int, body: ImportAnalysisR
                     correction_notes=context.correction_notes,
                 )
                 job.result_json, job.selections_json = None, []
-                item = await visual_item(db, user_id, visual_id)
+                item = await visual_import_entry(db, job)
                 original = VisualSnapshot.model_validate(item.snapshot_json).source.original_path or item.media_path
                 await sync_import_assets(db, user_id, job.id, context, None, original)
             else:
@@ -278,7 +278,7 @@ async def command_import_job(user_id: int, visual_id: int, body: ImportAnalysisR
                 context.correction_notes = body.notes.strip()
         job.context_json = context.model_dump(mode="json")
         if body.command == "apply" and job.state != "running":
-            item = await visual_item(db, user_id, visual_id)
+            item = await visual_import_entry(db, job)
             original = VisualSnapshot.model_validate(item.snapshot_json).source.original_path or item.media_path
             await sync_import_assets(db, user_id, job.id, context, result, original)
         await db.flush()
@@ -310,7 +310,7 @@ async def claim_import_job(user_id: int, job_id: int) -> ImportWork | None:
         )
         if job is None or job.state != "queued":
             return None
-        item = await visual_item(db, user_id, job.visual_id)
+        item = await visual_import_entry(db, job)
         context = ImportContext.model_validate(job.context_json)
         context.execution_key = uuid4().hex
         job.state, job.context_json = "running", context.model_dump(mode="json")

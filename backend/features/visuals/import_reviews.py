@@ -30,7 +30,7 @@ from .import_jobs import ImportContext, ImportWork, pause_for_import_input, sync
 from .import_operations import ImportOperation, import_operations, import_result_view
 from .import_publication import update_pending_import_review
 from .models import VisualImportJob
-from .repository import notify_visuals_updated, visual_item, visual_snapshot
+from .repository import notify_visuals_updated, visual_import_entry, visual_snapshot
 from .schemas import ImportAnalysisResult
 
 
@@ -43,7 +43,7 @@ async def import_review_view(user_id: int, job_id: int) -> MediaJobView:
             raise RequestError(status_code=404, message="找不到导入任务")
         context = ImportContext.model_validate(job.context_json)
         report = context.presentation_review
-        item = await visual_item(db, user_id, job.visual_id)
+        item = await visual_import_entry(db, job)
         result = ImportAnalysisResult.model_validate(job.result_json) if job.result_json else None
         if result is not None:
             result = import_result_view(result, context.image_chains, import_operations(job.selections_json), job.state)
@@ -117,7 +117,7 @@ async def manually_review_import(
     original_context = deepcopy(job.context_json)
     context = ImportContext.model_validate(job.context_json)
     result = ImportAnalysisResult.model_validate(job.result_json) if job.result_json else None
-    item = await visual_item(db, user_id, job.visual_id)
+    item = await visual_import_entry(db, job)
     snapshot = visual_snapshot(item)
     presentation_slot = context.actor_asset is not None
     component_slot_start = 1

@@ -17,6 +17,7 @@ from .schemas import (
     PlaybackSource,
     VisualClaimRequest,
     VisualClaimResponse,
+    VisualImageUpgradeRequest,
     VisualJobCommandRequest,
     VisualJobView,
     VisualPlayCommand,
@@ -84,6 +85,10 @@ async def regenerate(user_id: int, visual_id: int, body: VisualRegenerateRequest
         feedback=body.feedback,
         video_feedback=body.video_feedback,
     )
+
+
+async def upgrade_image_to_video(user_id: int, visual_id: int, body: VisualImageUpgradeRequest) -> VisualJobView:
+    return await service.upgrade_image_to_video(user_id, visual_id, body)
 
 
 async def claim_play(user_id: int, play_id: str, body: VisualClaimRequest) -> VisualClaimResponse:

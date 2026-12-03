@@ -47,6 +47,16 @@ export function isAdvancingVisualState(state: string | null | undefined): boolea
   return state === 'queued' || state === 'running'
 }
 
+export function activeImageUpgrade(job: ApiSchemas['VisualJobView']): boolean {
+  return job.image_upgrade && (isPendingVisualState(job.state) || job.state === 'unknown')
+}
+
+export function latestImageUpgrade(
+  jobs: readonly ApiSchemas['VisualJobView'][]
+): ApiSchemas['VisualJobView'] | undefined {
+  return jobs.find(activeImageUpgrade) ?? jobs.find(job => job.image_upgrade && job.state === 'failed')
+}
+
 export function showVisualJobActivity(job: Pick<ApiSchemas['VisualJobView'], 'state' | 'request_source'>): boolean {
   const recoverableSource = job.request_source === 'user_requested' || job.request_source === 'stage_preparation'
 
@@ -78,7 +88,7 @@ export function visualJobCommands(state: VisualJobState, failureReason?: string 
     case 'paused':
       return ['resume', 'cancel']
     case 'failed':
-      return ['retry', 'cancel']
+      return failureReason === 'activity_unsupported' ? ['cancel'] : ['retry', 'cancel']
     case 'unknown':
       return failureReason === 'result_download_failed' ? ['resume', 'cancel'] : ['cancel']
     case 'succeeded':

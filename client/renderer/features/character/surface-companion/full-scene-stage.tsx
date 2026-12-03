@@ -4,7 +4,7 @@ import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 
 import { RENDERER_TIMINGS } from '@/shared/constants'
 import { captureAuthScope } from '@/shared/lib/authed-api'
-import { acquireStageVideo } from '@/shared/lib/stage-video-cache'
+import { acquireStageVideo, stageAssetRequest } from '@/shared/lib/stage-video-cache'
 import { createStageVideoLayer } from '@/shared/lib/stage-video-layer'
 import { backendApi } from '@/shared/platform/desktop'
 import { $lifeStageMedia, type LifeStageMedia } from '@/shared/store/window-stage'
@@ -280,7 +280,7 @@ export function FullSceneStage({ owner }: { owner: string }): React.JSX.Element 
     }
 
     void backendApi()
-      .apiAsset({ url: target.url, preferCache: retry?.key !== target.key })
+      .apiAsset({ ...stageAssetRequest(target.url), preferCache: retry?.key !== target.key })
       .then(async url => {
         if (!current()) {
           return

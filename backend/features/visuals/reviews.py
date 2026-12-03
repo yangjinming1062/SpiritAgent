@@ -41,7 +41,7 @@ from .generation import (
 )
 from .life import RECOVERY_WAITING, RESUME_WAITING, settle_visual_steps
 from .repository import notify_visuals_updated, visual_job_row, visual_progress, visual_snapshot
-from .schemas import OpeningReview, VisualAsset
+from .schemas import OpeningReview, VisualAsset, video_generation_kind
 
 
 async def visual_review_view(user_id: int, job_id: int) -> MediaJobView:
@@ -97,9 +97,7 @@ async def manually_review_visual(
         if not any(not entry.excluded and optional_quality_choice(entry.review) for entry in candidates):
             raise RequestError(status_code=409, message="这次影像制作没有可选候选")
         if media_type == "video":
-            await restart_video_generation(
-                user_id, "loop" if source.kind == "scene" else source.action.clip_kind, progress
-            )
+            await restart_video_generation(db, user_id, video_generation_kind(source), progress)
         else:
             if progress.image_chain_json:
                 original = ImageChainState.model_validate_json(progress.image_chain_json)

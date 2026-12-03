@@ -135,15 +135,39 @@ function phaseAllowed(media: LayerMedia, phase: DayPhase): boolean {
   return media.day_phase === null || media.day_phase === phase
 }
 
+function displayableLayer(media: LayerMedia | null | undefined, failed?: ReadonlySet<string>): LayerMedia | null {
+  if (!media || !failed?.has(mediaKey(media))) {
+    return media ?? null
+  }
+
+  const image = media.fallback_image
+
+  if (!image || failed.has(mediaKey({ visual_id: media.visual_id, version: image.version }))) {
+    return null
+  }
+
+  return {
+    ...media,
+    ...image,
+    media_kind: 'image',
+    clip_kind: null,
+    duration_ms: null,
+    poster_url: null,
+    fallback_image: null
+  }
+}
+
 export function desktopStandbyWallpaper(presentation: VisualsPresentation | null, failed?: ReadonlySet<string>) {
   const wallpaper = presentation?.default_wallpaper
   const plan = presentation?.stage_plan
 
-  if (
-    !presentation ||
-    !wallpaper ||
-    (wallpaper.visual.media_kind === 'video' && failed?.has(`${wallpaper.visual.id}:${wallpaper.visual.version}`))
-  ) {
+  if (!presentation || !wallpaper) {
+    return null
+  }
+
+  const media = wallpaper.composition.media
+
+  if (wallpaper.visual.media_kind === 'video' && !displayableLayer(media?.cinematic ?? media?.scene, failed)) {
     return null
   }
 
@@ -160,7 +184,7 @@ export function desktopStandbyWallpaper(presentation: VisualsPresentation | null
     const playingActivity = plan.cinematic_variants.some(
       entry =>
         entry.media_semantics?.activity_type === plan.activity_type &&
-        !failed?.has(mediaKey(entry)) &&
+        displayableLayer(entry, failed) &&
         (entry.media_kind === 'image' || canAutoSelect(entry))
     )
 
@@ -184,7 +208,7 @@ export function sceneForStage(
       version: media.version,
       url: media.media_url,
       posterUrl: media.poster_url ?? material?.path ?? null,
-      fallbackScene: media.poster_url ? null : (material ?? null),
+      fallbackScene: media.media_kind === 'video' && !media.poster_url ? (material ?? null) : null,
       sceneContentHash: media.scene_content_hash,
       isVideo: media.media_kind === 'video',
       phaseMatched: !matchPhase || media.day_phase === phase
@@ -243,16 +267,13 @@ export function deriveStagePlan(
 
   const regularActor = full ? null : actorFromEntry(choice)
 
-  const isUsable = (entry: LayerMedia | null | undefined): entry is LayerMedia =>
-    Boolean(entry && !failedMedia?.has(mediaKey(entry)))
-
   const scene = sceneForStage(
-    isUsable(target?.scene_media) ? target.scene_media : null,
+    displayableLayer(target?.scene_media, failedMedia),
     target?.scene ?? fallbackMaterial,
     dayPhase
   )
 
-  const favoriteScene = isUsable(favorite?.scene) ? favorite.scene : null
+  const favoriteScene = displayableLayer(favorite?.scene, failedMedia)
 
   const regularScene = wallpaperComposition
     ? sceneForStage(favoriteScene, wallpaperComposition.scene_material, dayPhase, false)
@@ -261,9 +282,11 @@ export function deriveStagePlan(
   const fullCandidates = wallpaper?.cinematic_variants ?? target?.cinematic_variants ?? []
 
   const still =
-    full && !favoriteScene ? fullCandidates.find(entry => entry.media_kind === 'image' && isUsable(entry)) : null
+    full && !favoriteScene
+      ? fullCandidates.map(entry => displayableLayer(entry, failedMedia)).find(entry => entry?.media_kind === 'image')
+      : null
 
-  const favoriteCinematic = isUsable(favorite?.cinematic) ? favorite.cinematic : null
+  const favoriteCinematic = displayableLayer(favorite?.cinematic, failedMedia)
 
   const cinematic = full ? (choice ?? favoriteCinematic ?? still) : null
 
@@ -307,7 +330,7 @@ export function deriveStagePlan(
         body: command.body ?? null
       },
       cinematic: null,
-      scene: regularScene ?? sceneForStage(isUsable(committedScene) ? committedScene : null, fallbackMaterial, dayPhase)
+      scene: regularScene ?? sceneForStage(displayableLayer(committedScene, failedMedia), fallbackMaterial, dayPhase)
     }
   }
 

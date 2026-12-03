@@ -9,6 +9,7 @@
 | 受理、重做和工作项控制 | [service.py](service.py)、[policy.py](policy.py)、[use_cases.py](use_cases.py) |
 | 描述整理、候选和冻结输入 | [interpret.py](interpret.py)、[material_selection.py](material_selection.py)、[visuals_companion.py](../../workflows/visuals_companion.py) |
 | 起始图、视频、候选与发布 | [generation.py](generation.py)、[prompt_assembly.py](prompt_assembly.py)、[publication.py](publication.py)、[video_queue.py](video_queue.py) |
+| 升级原图的文件校验与情境核对 | [image_upgrade.py](image_upgrade.py) |
 | 原件分析、恢复和关联整理 | [imports.py](imports.py)、[import_jobs.py](import_jobs.py)、[import_operations.py](import_operations.py)、[import_reasoning.py](import_reasoning.py)、[visual_imports.py](../../workflows/visual_imports.py) |
 | 播出目录、回执和查询 | [stage_selection.py](stage_selection.py)、[static_presentation.py](static_presentation.py)、[queries.py](queries.py)、[repository.py](repository.py) |
 | 整景及精灵基础准备 | [stage_preparation.py](stage_preparation.py)、[visual_stage_preparation.py](../../workflows/visual_stage_preparation.py)、[visual_preparation.py](../../workflows/visual_preparation.py) |

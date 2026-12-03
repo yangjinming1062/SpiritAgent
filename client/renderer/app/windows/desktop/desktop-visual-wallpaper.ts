@@ -34,6 +34,7 @@ import {
 } from '@/features/creation/visuals'
 import { captureAuthScope } from '@/shared/lib/authed-api'
 import { log } from '@/shared/lib/log'
+import { stageAssetRequest } from '@/shared/lib/stage-video-cache'
 import { shellApi } from '@/shared/platform/desktop'
 import { $auth } from '@/shared/store/auth'
 import { $presentation } from '@/shared/store/presentation'
@@ -322,7 +323,7 @@ export function useDesktopVisualWallpaper(): void {
         const key = target?.visualId && target.visualVersion ? `${target.visualId}:${target.visualVersion}` : null
 
         if (current() && receipt.status === 'failed' && key) {
-          recordStageMediaFailure(key)
+          recordStageMediaFailure(key, target?.video?.url ?? target?.poster?.url)
         }
 
         if (
@@ -354,8 +355,8 @@ export function useDesktopVisualWallpaper(): void {
         )
       }
 
-      if (receipt.status === 'failed' && claimed?.play_id === receipt.playId && claimed.asset_kind === 'cinematic') {
-        recordStageMediaFailure(`${claimed.visual_id}:${claimed.visual_version}`)
+      if (receipt.status === 'failed' && claimed?.play_id === receipt.playId && claimed.asset_kind !== 'actor') {
+        recordStageMediaFailure(`${claimed.visual_id}:${claimed.visual_version}`, claimed.media_path)
       }
 
       if (staticTarget && receipt.playId === staticPresentationKey(staticTarget)) {
@@ -405,10 +406,9 @@ export function useDesktopVisualWallpaper(): void {
       ? claimed
       : null
 
-  // 同一成品的新播放请求应重新尝试完整场景。失败标记只针对上一次
-  // 播放，不能让后续手动或导演重试永久继承分层降级。
+  // 新的整景或环境点播可以再次尝试先前失败的版本。
   useEffect(() => {
-    if (activeCommand?.asset_kind === 'cinematic') {
+    if (activeCommand?.asset_kind === 'cinematic' || activeCommand?.asset_kind === 'scene') {
       retryStageMedia(`${activeCommand.visual_id}:${activeCommand.visual_version}`)
     }
   }, [activeCommand?.asset_kind, activeCommand?.play_id, activeCommand?.visual_id, activeCommand?.visual_version])
@@ -469,7 +469,11 @@ export function useDesktopVisualWallpaper(): void {
 
     const { localSceneHash: _localSceneHash, sceneHash: _sceneHash, ...background } = attempt
     void shellApi()
-      .presentation.setBackground(background)
+      .presentation.setBackground({
+        ...background,
+        video: background.video && stageAssetRequest(background.video.url),
+        poster: background.poster && stageAssetRequest(background.poster.url)
+      })
       .catch(error => {
         if (displayedTarget.current !== attempt || !scope?.()) {
           return
@@ -478,15 +482,18 @@ export function useDesktopVisualWallpaper(): void {
         log.warn('desktop-visual', 'Background publish failed', error)
         publishedKey.current = ''
 
+        if (attempt.visualId && attempt.visualVersion) {
+          recordStageMediaFailure(
+            `${attempt.visualId}:${attempt.visualVersion}`,
+            attempt.video?.url ?? attempt.poster?.url
+          )
+        }
+
         if (activeCommand) {
           recordReceipt(activeCommand.play_id, 'failed', String(error))
         } else if (staticTarget && attempt.playId === staticPresentationKey(staticTarget)) {
           void settleStatic(staticTarget, 'failed', String(error))
         } else if (attempt.playId?.startsWith('render:')) {
-          if (attempt.visualId && attempt.visualVersion) {
-            recordStageMediaFailure(`${attempt.visualId}:${attempt.visualVersion}`)
-          }
-
           recordLocalStagePlayback(attempt.playId, 'failed')
         }
       })

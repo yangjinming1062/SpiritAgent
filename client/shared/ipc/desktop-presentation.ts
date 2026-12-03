@@ -52,6 +52,7 @@ export interface DesktopTrayLayout {
 
 export interface DesktopMediaReference {
   url: string
+  reload?: boolean
 }
 
 export type DesktopStageLayer = 'scene' | 'actor' | 'cinematic' | 'effects'

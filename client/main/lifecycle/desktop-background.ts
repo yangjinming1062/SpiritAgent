@@ -20,6 +20,7 @@ function mediaReference(raw: unknown): DesktopMediaReference | null {
   if (
     !value ||
     typeof value.url !== 'string' ||
+    (value.reload !== undefined && typeof value.reload !== 'boolean') ||
     value.url.length > 8192 ||
     !value.url.startsWith('/api/companion/asset/')
   ) {
@@ -32,7 +33,7 @@ function mediaReference(raw: unknown): DesktopMediaReference | null {
     throw new Error('无效桌面媒体路径。')
   }
 
-  return { url: value.url }
+  return { url: value.url, reload: value.reload === true }
 }
 
 const STAGE_LAYERS: readonly DesktopStageLayer[] = ['scene', 'actor', 'cinematic', 'effects']

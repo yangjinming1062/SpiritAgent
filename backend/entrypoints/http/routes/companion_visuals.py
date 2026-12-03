@@ -17,6 +17,7 @@ from features.visuals.schemas import (
     VisualClaimResponse,
     VisualCreateRequest,
     VisualDetailView,
+    VisualImageUpgradeRequest,
     VisualInterpretation,
     VisualInterpretRequest,
     VisualItemView,
@@ -247,6 +248,16 @@ async def regenerate_visual(
     visual_id: Annotated[ResourceId, Path(gt=0, le=POSTGRES_INT8_MAX)], user: CurrentUser, body: VisualRegenerateRequest
 ) -> VisualJobView:
     return await _visuals.regenerate(user_id=user.id, visual_id=visual_id, body=body)
+
+
+@router.post("/{visual_id}/upgrade-to-video", response_model=VisualJobView, status_code=202)
+async def upgrade_visual_to_video(
+    visual_id: ResourceId, user: CurrentUser, body: VisualImageUpgradeRequest
+) -> VisualJobView:
+    try:
+        return await _visuals.upgrade_image_to_video(user.id, visual_id, body)
+    except VisualRequestConflictError as exc:
+        raise RequestError(status_code=409, code="request_conflict", message=str(exc)) from exc
 
 
 @router.post("/jobs/{job_id}/commands", response_model=VisualJobView, status_code=202)

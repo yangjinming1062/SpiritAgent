@@ -256,6 +256,11 @@ def visual_reference_basis(source: dict) -> str:
     }
     if opening_frame := source.get("opening_frame"):
         value["opening_frame"] = opening_frame["content_hash"]
+    if image_upgrade := source.get("image_upgrade"):
+        value["image_upgrade"] = image_upgrade
+        value["video_feedback"] = source.get("video_feedback", "")
+        if source.get("kind") == "scene":
+            value["clip_kind"] = source.get("clip_kind", "loop")
     return hashlib.sha256(review_context(value).encode()).hexdigest()
 
 

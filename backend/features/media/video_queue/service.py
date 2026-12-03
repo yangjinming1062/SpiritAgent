@@ -670,19 +670,7 @@ async def _run_lane(lane_id: int) -> None:
         if not await _claim(row):
             return
         _CONFIGS[row.token] = config
-        # 认领后重查取消、维护和业务代次，再进行唯一一次非幂等提交。
-        current, _lane = await _read(row.token)
-        readiness = await _readiness(current)
-        if readiness == "pending":
-            await _change(row.token, expected=("claimed",), state="queued")
-            return
-        if current.cancel_requested or readiness == "gone":
-            await _change(row.token, expected=("claimed",), state="cancelled", request_json=None)
-            return
-        if current.pause_requested or readiness == "paused":
-            await _change(row.token, expected=("claimed",), state="paused")
-            return
-        request = _REQUEST.validate_python(current.request_json or {})
+        request = _REQUEST.validate_python(row.request_json or {})
         try:
             request = _with_image_references(
                 request, await materialize_image_references(_image_references(request), user_id=row.user_id)
@@ -696,6 +684,20 @@ async def _run_lane(lane_id: int) -> None:
                 error_message="视频参考图片无法读取，请重新准备素材",
                 request_json=None,
             )
+            return
+        # 读取参考图期间业务输入仍可变更，准备就绪后再核对这次付费提交。
+        current, _lane = await _read(row.token)
+        if current.state != "claimed":
+            return
+        readiness = await _readiness(current)
+        if readiness == "pending":
+            await _change(row.token, expected=("claimed",), state="queued")
+            return
+        if current.cancel_requested or readiness == "gone":
+            await _change(row.token, expected=("claimed",), state="cancelled", request_json=None)
+            return
+        if current.pause_requested or readiness == "paused":
+            await _change(row.token, expected=("claimed",), state="paused")
             return
         async with SESSION_LOCAL() as db:
             claimed = await db.get(ProviderAttempt, row.id, with_for_update=True)

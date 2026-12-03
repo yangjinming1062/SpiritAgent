@@ -15,6 +15,7 @@ from features.life.queries import referenced_visual_versions
 
 from .eligibility import automatic_media_blocks
 from .models import (
+    VisualImportJob,
     VisualItem,
     VisualJob,
     VisualPlayback,
@@ -46,7 +47,7 @@ async def _automatic_version_ids(db: AsyncSession, user_id: int) -> set[int]:
     """每组冻结素材与画幅保留最新合格版本，供目录回退与准备复用。"""
 
     rows = await db.stream(
-        select(VisualVersion, VisualItem.media_kind)
+        select(VisualVersion)
         .join(VisualItem, VisualItem.id == VisualVersion.visual_id)
         .where(
             VisualItem.user_id == user_id,
@@ -59,7 +60,8 @@ async def _automatic_version_ids(db: AsyncSession, user_id: int) -> set[int]:
     protected: set[int] = set()
     selected: set[str] = set()
     try:
-        async for version, media_kind in rows:
+        async for version in rows.scalars():
+            media_kind = version.media_kind
             snapshot = VisualSnapshot.model_validate(version.snapshot_json)
             source = snapshot.source
             if (
@@ -170,6 +172,12 @@ async def cleanup_obsolete_assets(db: AsyncSession, user_id: int) -> set[str]:
         .exists(),
         ~select(VisualPlayback.id).where(VisualPlayback.version_id == VisualVersion.id).exists(),
         ~select(dependent_version.id).where(dependent_version.input_image_version_id == VisualVersion.id).exists(),
+        ~select(VisualImportJob.id)
+        .where(
+            VisualImportJob.visual_id == VisualVersion.visual_id,
+            VisualImportJob.expected_version == VisualVersion.number,
+        )
+        .exists(),
         ~select(VisualJob.id)
         .where(
             VisualJob.state.in_(("queued", "running", "paused", "unknown")),

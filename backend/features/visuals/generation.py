@@ -154,6 +154,7 @@ from .geometry import (
     visual_aspect_matches,
     visual_aspect_ratio,
 )
+from .image_upgrade import preserves_image_usage, read_upgrade_image, upgrade_motion_context, upgrade_reference_uri
 from .life import RECOVERY_WAITING, RESUME_WAITING, restart_visual_steps, settle_visual_steps
 from .models import VisualJob
 from .naming import schedule_visual_title
@@ -183,7 +184,10 @@ from .repository import (
     VisualStateError,
     dispatch_play_command,
     notify_visuals_updated,
+    presented_frame,
     publication_rows,
+    stage_composition,
+    visual_item,
     visual_job_row,
     visual_progress,
     visual_snapshot,
@@ -194,6 +198,7 @@ from .schemas import (
     CinematicSource,
     MediaSemantics,
     OpeningReview,
+    PresentedVisual,
     RejectedVisualVideo,
     SceneMediaSource,
     VisualAsset,
@@ -204,6 +209,8 @@ from .schemas import (
     VisualJobState,
     VisualMediaKind,
     VisualSnapshot,
+    VisualSourceMetadata,
+    video_generation_kind,
 )
 from .video_planning import (
     VisualVideoPlan,
@@ -485,18 +492,26 @@ class JobInputs(NamedTuple):
     progress: VisualJobProgress
 
 
-async def _job_inputs(user_id: int, job_id: int, generation_id: str) -> JobInputs:
+async def _job_inputs(user_id: int, job_id: int, generation_id: str, *, before_submit: bool = False) -> JobInputs:
     async with SESSION_LOCAL() as db:
         job = await visual_job_row(db, user_id, job_id, lock=True)
         progress = visual_progress(job)
-        if job.purpose == "regenerate" and job.target_visual_id is None and job.state in {"queued", "running"}:
-            job.state, job.stage, job.error = "cancelled", "cancelled", "重做目标已删除，制作已停止"
+        if progress is None or progress.generation_id != generation_id or job.state not in {"queued", "running"}:
+            raise LlmCallBlockedError("影像制作任务已经失效")
+        if job.purpose in {"regenerate", "upgrade"} and job.target_visual_id is None:
+            job.state, job.stage, job.error = "cancelled", "cancelled", "制作目标已删除，制作已停止"
+        elif job.purpose == "upgrade" and (before_submit or not visual_progress_has_video_work(progress)):
+            # 已付费的尝试可继续接收结果，每次新的模型调用须以仍可采纳的原图为目标。
+            target = await visual_item(db, user_id, job.target_visual_id)
+            if target.version != job.expected_version:
+                progress.failure_reason = "activity_unsupported"
+                job.checkpoint = progress.model_dump(mode="json")
+                job.state, job.stage, job.error = "failed", "failed", "原图版本已更新，请从最新图片发起升级"
+        if job.state in {"cancelled", "failed"}:
             await settle_visual_steps(db, user_id, job)
             await notify_visuals_updated(db, user_id)
             await db.commit()
-            raise LlmCallBlockedError("影像重做目标已删除")
-        if progress is None or progress.generation_id != generation_id or job.state not in {"queued", "running"}:
-            raise LlmCallBlockedError("影像制作任务已经失效")
+            raise LlmCallBlockedError(job.error)
         snapshot = visual_snapshot(job)
         db.expunge(job)
         return JobInputs(job=job, snapshot=snapshot, progress=progress)
@@ -504,11 +519,16 @@ async def _job_inputs(user_id: int, job_id: int, generation_id: str) -> JobInput
 
 async def require_visual_generation_submission(user_id: int, job_id: int, generation_id: str) -> None:
     require_new_generation_call(user_id)
-    await _job_inputs(user_id, job_id, generation_id)
+    await _job_inputs(user_id, job_id, generation_id, before_submit=True)
 
 
 async def _save_progress(
-    user_id: int, job_id: int, progress: VisualJobProgress, *, stage: str, repair_count: int | None = None
+    user_id: int,
+    job_id: int,
+    progress: VisualJobProgress,
+    *,
+    stage: str,
+    repair_count: int | None = None,
 ) -> None:
     async with SESSION_LOCAL() as db:
         job = await visual_job_row(db, user_id, job_id, lock=True)
@@ -1078,13 +1098,19 @@ async def _check_confirmed_geometry(progress: VisualJobProgress) -> None:
     progress.aspect_ratio = _delivery_aspect(progress)
 
 
+async def _opening_reference(source: VisualSourceMetadata, progress: VisualJobProgress) -> str | None:
+    if source.image_upgrade is not None:
+        return await asyncio.to_thread(upgrade_reference_uri, source.image_upgrade)
+    return await asyncio.to_thread(read_valid_image_data_uri, progress.pose_path)
+
+
 async def _prepare_motion(
     user_id: int, job: VisualJob, snapshot: ActorClipSource | CinematicSource, progress: VisualJobProgress
 ) -> None:
     if progress.motion_prompt:
         return
     await _save_progress(user_id, job.id, progress, stage="motion")
-    pose = await asyncio.to_thread(read_valid_image_data_uri, progress.pose_path)
+    pose = await _opening_reference(snapshot, progress)
     if not pose:
         raise VisualStateError("已确认的起始画面无法读取")
 
@@ -1098,7 +1124,13 @@ async def _prepare_motion(
             "action": progress.action_description,
             "requirements": snapshot.requirements,
             "creation_plan": progress.creation_plan.model_dump() if progress.creation_plan else None,
-            "kind": snapshot.action.clip_kind,
+            "kind": video_generation_kind(snapshot),
+            **upgrade_motion_context(snapshot.image_upgrade),
+            **(
+                {"personality": snapshot.persona["personality"]}
+                if snapshot.image_upgrade and snapshot.persona.get("personality")
+                else {}
+            ),
             "duration_seconds": progress.duration_seconds,
             "feedback": job.feedback,
             "video_feedback": job.video_feedback,
@@ -1230,7 +1262,7 @@ async def _evaluate_candidate(user_id: int, job: VisualJob, progress: VisualJobP
     if review.needs_new_portrait_candidate:
         return
     resolved = resolve_asset_reference(candidate.media_path)
-    reference = await asyncio.to_thread(read_valid_image_data_uri, progress.pose_path)
+    reference = await _opening_reference(source, progress)
     if resolved is None or not reference:
         raise VisualStateError("视频或已确认的参考画面无法读取")
     samples = await asyncio.to_thread(
@@ -1307,7 +1339,7 @@ async def _evaluate_candidate(user_id: int, job: VisualJob, progress: VisualJobP
                 "isolated_subject": job.asset_kind == "actor",
                 "has_scene_reference": has_scene_reference,
                 "video_feedback": job.video_feedback,
-                "kind": source.action.clip_kind,
+                "kind": video_generation_kind(source),
                 "duration_seconds": progress.duration_seconds,
                 "frame_times_seconds": samples.times_seconds,
                 "face_detail_times_seconds": tuple(time for time, _ in face_details),
@@ -1321,7 +1353,8 @@ async def _evaluate_candidate(user_id: int, job: VisualJob, progress: VisualJobP
                 "customization_priority": progress.customization_priority,
                 "action_conditions": {"use_when": source.action.use_when, "avoid_when": source.action.avoid_when},
                 "paired_opening": source.opening_frame is not None,
-                "requires_visible_motion": progress.source == "stage_preparation",
+                "requires_visible_motion": progress.source == "stage_preparation" or source.image_upgrade is not None,
+                **upgrade_motion_context(source.image_upgrade),
             }
             original_evidence = progress.video_evidence
             if progress.video_evidence is None:
@@ -1429,6 +1462,13 @@ async def _evaluate_candidate(user_id: int, job: VisualJob, progress: VisualJobP
             if review.goal is None or review.goal.verdict == "review":
                 review.goal = ReviewDecision(verdict=result.verdict, reason=result.reason)
                 candidate.media_semantics = result.media_semantics
+                if result.verdict == "pass" and source.image_upgrade and (usage := source.image_upgrade.usage):
+                    if not preserves_image_usage(usage, result.media_semantics):
+                        review.goal = ReviewDecision(verdict="fail", reason="视频中的活动或适用情境与原图不符")
+                    else:
+                        candidate.media_semantics = usage.model_copy(
+                            update={"motion_intensity": result.media_semantics.motion_intensity}
+                        )
             if review.quality is None or review.quality.verdict == "review":
                 review.quality = await _review_visual_video_quality(
                     user_id, result, progress.video_evidence, before_submit
@@ -1610,6 +1650,10 @@ async def _finish_job(
             await notify_visuals_updated(db, user_id)
             await db.commit()
             return
+        if frozen.source.image_upgrade and (usage := frozen.source.image_upgrade.usage):
+            actual = progress.candidate.media_semantics
+            if actual is None or not preserves_image_usage(usage, actual):
+                raise VisualCreationError("视频未保留原图中的活动或适用情境", "quality_failed")
         snapshot = _publication_snapshot(frozen, progress)
         asset = progress.candidate
         if asset.media_kind == "video" and snapshot.kind != "actor":
@@ -1664,24 +1708,36 @@ async def _finish_job(
                 )
             ],
         )
-        if job.purpose == "regenerate":
-            state = presentation
+        if job.purpose in {"regenerate", "upgrade"} and not presentation.pending_command_json:
             presence = get_presentation_snapshot(user_id)
-            if (
-                state is not None
-                and state.current_visual_id == published.id
-                and not state.pending_command_json
-                and presence is not None
-                and visual_surface_accepts(presence.surface, published.asset_kind)
-            ):
-                await dispatch_play_command(db, user_id, published, source="restore")
+            if presence is not None and visual_surface_accepts(presence.surface, published.asset_kind):
+                if frozen.source.image_upgrade:
+                    shown = presented_frame(presentation, presence)
+                    composition = stage_composition(presentation)
+                    if (
+                        isinstance(shown, PresentedVisual)
+                        and shown.play_id is not None
+                        and (shown.id, shown.version) == (published.id, job.expected_version)
+                        and presentation.loop_version_id == presentation.current_version_id
+                    ):
+                        await dispatch_play_command(
+                            db,
+                            user_id,
+                            published,
+                            source="restore",
+                            selection=composition.selection_source if composition else "base",
+                            life_revision=composition.life_revision if composition else None,
+                            life_activity_type=composition.life_activity_type if composition else None,
+                        )
+                elif presentation.current_visual_id == published.id:
+                    await dispatch_play_command(db, user_id, published, source="restore")
         if published.asset_kind == "cinematic" and published.media_kind == "video":
             emit_ws_event(db, user_id=user_id, event_type="companion.visual.preparation_requested", payload={})
         await notify_visuals_updated(db, user_id)
         await db.commit()
     if published is not None and allow_followup_work and not published.title.strip():
         schedule_visual_title(user_id, published.id)
-    if published is not None and allow_followup_work and job.purpose == "create":
+    if published is not None and allow_followup_work and job.purpose in {"create", "upgrade"}:
         notify_visual_ready(user_id)
         if published.asset_kind == "actor":
             request_base_motion_preparation(user_id)
@@ -1814,7 +1870,7 @@ async def _prepare_scene_motion(
     user_id: int, job: VisualJob, source: SceneMediaSource, progress: VisualJobProgress
 ) -> None:
     await _save_progress(user_id, job.id, progress, stage="motion")
-    reference = await asyncio.to_thread(read_valid_image_data_uri, progress.pose_path)
+    reference = await _opening_reference(source, progress)
     if not reference:
         raise VisualStateError("环境起始画面无法读取")
 
@@ -1830,6 +1886,8 @@ async def _prepare_scene_motion(
             "video_feedback": job.video_feedback,
             "customization_priority": progress.customization_priority,
             "duration_seconds": progress.duration_seconds,
+            "kind": video_generation_kind(source),
+            **upgrade_motion_context(source.image_upgrade),
         },
         response_model=VisualMotionScript,
         schema_name="scene_motion_script",
@@ -1849,18 +1907,19 @@ async def _evaluate_scene_candidate(user_id: int, job: VisualJob, progress: Visu
     """环境视频抽样复核：只看环境演化，不判断人物身份。"""
 
     candidate = progress.candidate
+    job_source = visual_snapshot(job).source
     if candidate is None:
         raise VisualStateError("制作的视频缺失")
     review = progress.review_result
     if review is None:
         review = VisualReview(
             required=("goal", "quality"),
-            reference_basis=visual_reference_basis(visual_snapshot(job).source.model_dump(mode="json")),
+            reference_basis=visual_reference_basis(job_source.model_dump(mode="json")),
         )
         progress.review_result = review
     await require_visual_generation_submission(user_id, job.id, progress.generation_id)
     resolved = resolve_asset_reference(candidate.media_path)
-    reference = await asyncio.to_thread(read_valid_image_data_uri, progress.pose_path)
+    reference = await _opening_reference(job_source, progress)
     if resolved is None or not reference:
         raise VisualStateError("视频或环境起始画面无法读取")
     if (
@@ -1869,7 +1928,6 @@ async def _evaluate_scene_candidate(user_id: int, job: VisualJob, progress: Visu
         or review.quality is None
         or review.quality.verdict == "review"
     ):
-        job_source = visual_snapshot(job).source
         source_reference = None
         if isinstance(job_source, SceneMediaSource) and job_source.day_phase is not None:
             source_reference = await asyncio.to_thread(read_valid_image_data_uri, job_source.scene.path)
@@ -1893,6 +1951,8 @@ async def _evaluate_scene_candidate(user_id: int, job: VisualJob, progress: Visu
                 "video_feedback": job.video_feedback,
                 "customization_priority": progress.customization_priority,
                 "duration_seconds": progress.duration_seconds,
+                "kind": video_generation_kind(job_source),
+                **upgrade_motion_context(job_source.image_upgrade),
                 "frame_times_seconds": samples.times_seconds,
                 "has_source_reference": source_reference is not None,
                 "output_language": language,
@@ -2301,6 +2361,11 @@ async def _build_video_request(
     if resolved is None:
         raise VisualStateError("已确认的起始画面无法读取")
     raw_frame = await asyncio.to_thread(resolved[0].read_bytes)
+    if (
+        snapshot.source.image_upgrade
+        and hashlib.sha256(raw_frame).hexdigest() != snapshot.source.image_upgrade.content_hash
+    ):
+        raise VisualCreationError("原图文件已变化，请重新选择图片", "activity_unsupported")
     normalized, frame_width, frame_height = await asyncio.to_thread(
         prepare_rgb_frame, raw_frame, None, provider.first_frame_size_range
     )
@@ -2435,7 +2500,11 @@ async def _prepare_visual_inputs(
             if snapshot.source.kind == "actor":
                 await asyncio.to_thread(require_matting_model)
             await _ensure_video_chain(user_id, job_id, clip_kind, progress)
-        if snapshot.source.kind == "scene":
+        if snapshot.source.image_upgrade is not None:
+            await asyncio.to_thread(read_upgrade_image, snapshot.source.image_upgrade)
+            if isinstance(snapshot.source, CinematicSource):
+                await read_character_references(snapshot.source, include_scene=True)
+        elif snapshot.source.kind == "scene":
             await _prepare_scene_opening(user_id, job, snapshot.source, progress, directory)
         else:
             await _prepare_opening(user_id, job, snapshot.source, progress, directory)
@@ -2523,6 +2592,8 @@ async def _prepare_video_motion(
                 chain = _freeze_video_chain(progress, seconds, providers)
                 await _save_progress(user_id, job_id, progress, stage="video")
                 continue
+            if snapshot.source.image_upgrade is not None:
+                raise VisualCreationError(str(exc), "activity_unsupported") from exc
             if (
                 exc.script.failure_kind == "unsupported"
                 or snapshot.source.kind == "scene"
@@ -2636,7 +2707,7 @@ async def _run_visual_job(user_id: int, job_id: int, *, allow_model_steps: bool 
             await asyncio.sleep(5)
         job_inputs = await _job_inputs(user_id, job_id, generation_id)
         job, snapshot, progress = job_inputs
-        clip_kind = "loop" if snapshot.source.kind == "scene" else snapshot.source.action.clip_kind
+        clip_kind = video_generation_kind(snapshot.source)
         progress.aspect_ratio = _delivery_aspect(progress)
         if await reattach_visual_video_attempt(user_id, job_id, progress):
             await _save_progress(user_id, job_id, progress, stage="video")
@@ -2749,7 +2820,7 @@ async def _run_visual_job(user_id: int, job_id: int, *, allow_model_steps: bool 
                 await settle_visual_steps(db, user_id, row)
                 await notify_visuals_updated(db, user_id)
                 await db.commit()
-                if allow_model_steps and row.result_image_id is not None:
+                if allow_model_steps and row.result_image_id is not None and row.purpose != "upgrade":
                     notify_visual_ready(user_id)
     finally:
         if directory:

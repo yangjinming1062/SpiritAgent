@@ -15,19 +15,36 @@ interface Entry {
 }
 
 const entries = new Map<string, Entry>()
+const failedAssets = new Set<string>()
+const liveObjectUrls = new Set<string>()
 let generation = 0
+
+/** 解码失败的文件在下一次实际加载时回源，播放同一作品的备用图使用自己的路径。 */
+export function markStageAssetFailed(url: string): void {
+  failedAssets.add(url.split('?')[0])
+  const oldest = failedAssets.values().next().value
+
+  if (failedAssets.size > 64 && oldest) {
+    failedAssets.delete(oldest)
+  }
+}
+
+export function stageAssetRequest(url: string): { url: string; reload: boolean } {
+  return { url, reload: failedAssets.delete(url.split('?')[0]) }
+}
 
 /** 主进程负责跨窗口磁盘缓存；本窗口的并发消费者共用对象地址。 */
 export async function acquireStageVideo(url: string): Promise<StageVideoLease> {
   const key = url.split('?')[0]
+  const request = stageAssetRequest(url)
   let entry = entries.get(key)
 
-  if (!entry) {
+  if (!entry || request.reload) {
     const scope = captureAuthScope()
     const epoch = generation
     const created: Entry = { references: 0, url: null, request: Promise.resolve('') }
     created.request = backendApi()
-      .apiAssetBuffer({ url, preferCache: true })
+      .apiAssetBuffer({ ...request, preferCache: true })
       .then(bytes => {
         if (!scope?.() || generation !== epoch || entries.get(key) !== created) {
           throw new Error('Stage media account changed')
@@ -42,6 +59,7 @@ export async function acquireStageVideo(url: string): Promise<StageVideoLease> {
             type: key.endsWith('.webm') ? 'video/webm' : 'video/mp4'
           })
         )
+        liveObjectUrls.add(created.url)
 
         return created.url
       })
@@ -61,10 +79,12 @@ export async function acquireStageVideo(url: string): Promise<StageVideoLease> {
     released = true
     held.references -= 1
 
-    if (held.references === 0 && entries.get(key) === held) {
-      entries.delete(key)
+    if (held.references === 0) {
+      if (entries.get(key) === held) {
+        entries.delete(key)
+      }
 
-      if (held.url) {
+      if (held.url && liveObjectUrls.delete(held.url)) {
         URL.revokeObjectURL(held.url)
       }
     }
@@ -81,11 +101,11 @@ export async function acquireStageVideo(url: string): Promise<StageVideoLease> {
 registerStorageClearHandler(() => {
   generation += 1
 
-  for (const entry of entries.values()) {
-    if (entry.url) {
-      URL.revokeObjectURL(entry.url)
-    }
+  for (const url of liveObjectUrls) {
+    URL.revokeObjectURL(url)
   }
 
+  liveObjectUrls.clear()
+  failedAssets.clear()
   entries.clear()
 })

@@ -77,24 +77,6 @@ def _asset_hash(path: str) -> str:
     return compute_file_sha256(resolved[0])
 
 
-def freeze_action_reference(action: ActionAssetView) -> ActionMaterialRef:
-    return ActionMaterialRef(
-        action_id=action.id,
-        revision=action.updated_at,
-        name=action.name,
-        motion_description=action.motion_description,
-        clip_kind=action.clip_kind,
-        duration_seconds=action.duration_seconds,
-        semantic_tags=action.semantic_tags,
-        performance_role=action.performance_role,
-        motion_intensity=action.motion_intensity,
-        interruptible=action.interruptible,
-        use_when=action.use_when,
-        avoid_when=action.avoid_when,
-        allowed_triggers=action.allowed_triggers,
-    )
-
-
 async def load_visual_snapshot(
     db: AsyncSession,
     user_id: int,
@@ -158,7 +140,7 @@ async def load_visual_snapshot(
             description=outfit.description or "",
             revision=outfit.updated_at,
         ),
-        "action": freeze_action_reference(action),
+        "action": ActionMaterialRef.from_action(action),
         "plan": None,
         "requirements": requirements,
         "persona": persona_definition,

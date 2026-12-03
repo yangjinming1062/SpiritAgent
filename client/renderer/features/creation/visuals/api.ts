@@ -18,6 +18,7 @@ import { creationSubmitter } from '../creation-request'
 import type { VisualPlayCommand, VisualsPresentation } from './types'
 
 const submitCreation = creationSubmitter('da.visuals.creationRequests')
+const submitUpgrade = creationSubmitter('da.visuals.upgradeRequests')
 
 export type VisualsListQuery = ApiOperation<'companion_visuals.list_visuals'>['query']
 type VisualJobsListQuery = ApiOperation<'companion_visuals.list_visual_jobs'>['query']
@@ -57,6 +58,13 @@ export const visualsApi = {
 
   regenerate: (visualId: string, body: VisualRegenerateRequest): Promise<VisualJob> =>
     requestResource('companion_visuals.regenerate_visual', { path: { visual_id: visualId }, body }),
+  upgradeToVideo: (visualId: string, expectedVersion: number, description: string): Promise<VisualJob> =>
+    submitUpgrade({ visualId, expectedVersion, description }, requestId =>
+      requestResource('companion_visuals.upgrade_visual_to_video', {
+        path: { visual_id: visualId },
+        body: { request_id: requestId, expected_version: expectedVersion, description }
+      })
+    ),
   jobs: (query?: VisualJobsListQuery): Promise<VisualJobListResponse> =>
     requestResource('companion_visuals.list_visual_jobs', { query }),
   job: (jobId: string): Promise<VisualJob> =>

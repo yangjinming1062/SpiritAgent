@@ -55,7 +55,7 @@ ORM 留在数据所有者内部。跨域读取返回 DTO/冻结快照，写入�
 
 [system_settings.py](features/configuration/system_settings.py) 串行合并并校验整批运营参数，数据库提交成功后才更新运行时及相关资源；启动水合覆盖文件中的动态值，非法持久值中止启动，启动专用键不能在管理页修改。用户点键配置统一经 [settings/values.py](features/configuration/settings/values.py) 读写。
 
-启动执行 `alembic upgrade head`，空库从修订 [`001`](alembic/versions/001_initial.py) 初始化，已有数据库沿修订增量升级。[`004`](alembic/versions/004_remove_autonomy_preferences.py) 移除影像和素材的自主偏好，并从账户的禁用工具集中清除图片生成，保留素材、作品和任务进度。旧开关暂停的系统备片按账户逐个从原工作项恢复。手动暂停和提交结果未知的工作项继续等待处理。随此次协议更新一起升级桌面端和手机端。启动后检查 `/health`，在 Backend 容器内执行 `uv run alembic current`，确认当前修订为 `004 (head)`。
+启动执行 `alembic upgrade head`，空库从修订 [`001`](alembic/versions/001_initial.py) 初始化，已有数据库沿修订增量升级。[`004`](alembic/versions/004_remove_autonomy_preferences.py) 移除影像和素材的自主偏好，并从账户的禁用工具集中清除图片生成，保留素材、作品和任务进度。旧开关暂停的系统备片按账户逐个从原工作项恢复。手动暂停和提交结果未知的工作项继续等待处理。随此次协议更新一起升级桌面端和手机端。启动后检查 `/health`，在 Backend 容器内执行 `uv run alembic current` 和 `uv run alembic heads`，确认数据库当前修订与部署代码的最新修订一致。
 
 从早于 `001` 的旧结构切换到空库基线时，先停止原 Backend，再配置空 PostgreSQL 数据库和独立的数据目录，然后构建并启动 Backend。默认 Compose 的数据目录对应宿主机 `backend/data`。新建空库后设置模型等运营参数并创建账户。
 

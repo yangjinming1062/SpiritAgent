@@ -163,7 +163,7 @@ export function useLifeVisualPresentation(): void {
       }
 
       if (status === 'failed' && visualKey) {
-        recordStageMediaFailure(visualKey)
+        recordStageMediaFailure(visualKey, url)
       }
 
       if (status === 'started') {

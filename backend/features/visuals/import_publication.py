@@ -20,7 +20,7 @@ from .import_jobs import (
 from .import_operations import import_operations
 from .models import VisualImportJob
 from .publication import publish_import_revision
-from .repository import VisualStateError, notify_visuals_updated, visual_item
+from .repository import VisualStateError, notify_visuals_updated, visual_import_entry
 from .schemas import (
     ActorClipSource,
     AnalyzingVisualSource,
@@ -116,7 +116,7 @@ async def _publish_pending_import(
 ) -> None:
     """自动发布和人工确认在同一事务内核对版本、采纳成品并转移资产引用。"""
     user_id, visual_id = job.user_id, job.visual_id
-    item = await visual_item(db, user_id, visual_id, lock=True)
+    item = await visual_import_entry(db, job)
     job.expected_version = await publish_import_revision(
         db,
         user_id,
@@ -245,7 +245,7 @@ async def complete_import_analysis(
             raise VisualStateError("分析任务已取消或更新")
         if any(entry.state in {"queued", "running"} for entry in import_operations(job.selections_json)):
             return False
-        item = await visual_item(db, work.user_id, work.visual_id, lock=True)
+        item = await visual_import_entry(db, job, lock=True)
         source.analysis_revision = job.revision
         if work.context.animated_image:
             source.original_duration_ms = work.duration_ms

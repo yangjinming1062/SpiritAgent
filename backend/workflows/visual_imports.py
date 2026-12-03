@@ -64,6 +64,7 @@ from features.visuals.import_reasoning import (
 from features.visuals.material_references import material_has_external_references
 from features.visuals.repository import VisualStateError
 from features.visuals.schemas import (
+    ActionMaterialRef,
     ComboMaterialRef,
     ImportAnalysisRequest,
     ImportAnalysisResult,
@@ -92,7 +93,7 @@ from runtime.paid_work import GenerationWorkPaused, require_new_generation_call
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .visuals_companion import freeze_action_reference, load_action_review_source
+from .visuals_companion import load_action_review_source
 
 logger = get_logger(__name__)
 _TASKS = TaskScope("visuals.import")
@@ -276,7 +277,7 @@ def _action_candidate(row: ActionAssetView) -> ImportCatalogCandidate:
         material_id=row.id,
         name=row.name,
         description=row.motion_description,
-        action=freeze_action_reference(row),
+        action=ActionMaterialRef.from_action(row),
     )
 
 

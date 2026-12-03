@@ -4,10 +4,13 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 
 import type { VisualDetail, VisualItem, VisualJob, VisualJobCommand, VisualMediaKind } from '@protocol'
 
+import { newRequestId } from '../shared/request-id'
 import { visualAnalysisControls, visualMaterialCopy } from '../shared/visual-materials'
 import {
+  activeImageUpgrade,
   isAdvancingVisualState,
   isPendingVisualState,
+  latestImageUpgrade,
   showVisualJobActivity,
   VISUAL_LIBRARY_SECTIONS,
   visualJobCommands,
@@ -88,6 +91,9 @@ function cardMarks(row: VisualItem, currentVisualId: string | null): string[] {
 }
 
 function visualJobLabel(job: VisualJob, visualTitle?: string): string {
+  if (job.image_upgrade) {
+    return '升级成视频'
+  }
   if (visualTitle) {
     return visualTitle
   }
@@ -134,7 +140,7 @@ function VisualJobRow({
             versionId={job.result_version_id}
           />
         ) : null}
-        {job.result_image_id && job.result_image_version_id ? (
+        {job.result_image_id && job.result_image_version_id && job.result_image_id !== job.result_visual_id ? (
           <VisualVersionPreview
             api={api}
             id={job.result_image_id}
@@ -186,25 +192,51 @@ function VisualDetailPanel({
 }): ReactElement {
   const { run, busy, error } = useTask()
   const [feedback, setFeedback] = usePageState(`visual.${visual.id}.feedback`, '')
+  const [upgrade, setUpgrade] = usePageState(`visual.${visual.id}.upgrade.${visual.version}`, {
+    description: '',
+    requestId: ''
+  })
   const alive = useAlive()
-  const [showOriginal, setShowOriginal] = useState(Boolean(visual.analysis))
+  const [showOriginal, setShowOriginal] = useState(Boolean(visual.analysis && !visual.snapshot.source.image_upgrade))
   const { check, clearSubmission, reconciled, submit, submitted } = useAssetSubmission(`visual.${visual.id}`, onChanged)
   const jobs = visual.jobs
   const pendingAnalysis = isPendingVisualState(visual.analysis?.state)
   const source = visual.snapshot.source
-  // 原始文件与可呈现版本的尺寸、时长不同，跟随当前查看的那一份。
-  const original = showOriginal && visual.original_url ? source : null
+  const upgradeState = visual.image_upgrade_state
+  const upgradeJob = upgradeState ? latestImageUpgrade(jobs) : undefined
+  const activeUpgrade = Boolean(upgradeJob && activeImageUpgrade(upgradeJob))
+  const history = jobs.filter(job => job.id !== upgradeJob?.id)
+  const upgraded = Boolean(source.image_upgrade)
+  const originalUrl = upgraded ? null : visual.original_url
+  const kind = visual.media_kind
+  const original = showOriginal && originalUrl ? source : null
   const shownWidth = original?.original_width ?? visual.width
   const shownHeight = original?.original_height ?? visual.height
   const shownDurationMs = original?.original_duration_ms ?? visual.duration_ms
   const mediaLabel =
     visual.asset_kind === 'actor'
       ? SECTION_LABELS.sprite
-      : visual.media_kind === 'video'
+      : kind === 'video'
         ? '视频'
         : visual.is_opening_image
           ? '起始图'
           : '图片'
+
+  const submitUpgrade = async () => {
+    const requestId = upgrade.requestId || newRequestId()
+    setUpgrade({ ...upgrade, requestId })
+    await submit(
+      () =>
+        api.invoke('companion_visuals.upgrade_visual_to_video', {
+          path: { visual_id: visual.id },
+          body: { request_id: requestId, expected_version: visual.version, description: upgrade.description.trim() }
+        }),
+      onRefresh
+    )
+    if (alive()) {
+      setUpgrade({ description: '', requestId: '' })
+    }
+  }
 
   return (
     <section className="asset-detail">
@@ -215,18 +247,20 @@ function VisualDetailPanel({
         <h1>{visual.title || '未命名影像'}</h1>
       </div>
       <Media
+        fallbackImageUrl={upgraded ? visual.input_image_url : null}
         refresh={() => {
           void run(onChanged)
         }}
-        type={visual.media_kind === 'video' ? 'video' : 'image'}
-        url={showOriginal && visual.original_url ? visual.original_url : visual.media_url}
+        type={kind}
+        url={showOriginal && originalUrl ? originalUrl : visual.media_url}
       />
       <p className="muted">
         {mediaLabel} · {shownWidth} × {shownHeight}
+        {upgraded ? (visual.clip_kind === 'once' ? ' · 短片' : ' · 循环') : ''}
         {durationText(shownDurationMs) ? ` · ${durationText(shownDurationMs)}` : ''} · 第 {visual.version} 版
         {currentVisualId === visual.id ? ' · 当前呈现' : ''}
       </p>
-      {visual.input_image_url ? (
+      {visual.input_image_url && !upgraded ? (
         <details className="optional-details">
           <summary>起始图</summary>
           <Media
@@ -238,21 +272,56 @@ function VisualDetailPanel({
           />
         </details>
       ) : null}
-      {visual.original_url && visual.original_url !== visual.media_url && (
-        <button onClick={() => setShowOriginal(value => !value)} type="button">
+      {originalUrl && originalUrl !== visual.media_url && (
+        <button aria-pressed={showOriginal} onClick={() => setShowOriginal(value => !value)} type="button">
           {showOriginal ? '查看可呈现版本' : '查看原始文件'}
         </button>
       )}
-      {!visual.analysis && source.kind !== 'analysis' && (
+      {upgradeState === 'available' && !activeUpgrade ? (
+        <details className="optional-details">
+          <summary>升级成视频</summary>
+          <p className="muted">伙伴会沿用图片里的活动和环境。审核通过后，这份作品会直接播放视频。</p>
+          <form
+            onSubmit={event => {
+              event.preventDefault()
+              void run(submitUpgrade)
+            }}
+          >
+            <label>
+              想让画面怎么动（选填）
+              <textarea
+                disabled={busy || submitted}
+                maxLength={2000}
+                onChange={event => setUpgrade({ description: event.currentTarget.value, requestId: '' })}
+                rows={3}
+                value={upgrade.description}
+              />
+            </label>
+            <button disabled={busy || submitted} type="submit">
+              开始制作视频
+            </button>
+          </form>
+        </details>
+      ) : upgradeState === 'analysis_required' ? (
+        <p className="muted">完成素材分析与确认后，可以将图片升级成视频。</p>
+      ) : null}
+      {upgradeJob ? (
+        <ul className="visual-list">
+          <VisualJobRow api={api} job={upgradeJob} onChanged={onRefresh} />
+        </ul>
+      ) : null}
+      {!activeUpgrade && (!visual.analysis || upgraded) && source.kind !== 'analysis' && (
         <details className="optional-details">
           <summary>重做</summary>
-          <p className="muted">按原来的素材组合重新制作，可以附上修改要求。不需要电脑在线。</p>
+          <p className="muted">
+            {upgraded ? '沿用原图作为首帧，可以调整视频里的动作。' : '按原来的素材组合重新制作，可以附上修改要求。'}
+          </p>
           <textarea
             aria-label="修改要求"
             disabled={busy || submitted}
             maxLength={2000}
             onChange={event => setFeedback(event.target.value)}
-            placeholder="例如：背景换成傍晚的光线，动作保持不变"
+            placeholder={upgraded ? '例如：让动作慢一点' : '例如：背景换成傍晚的光线，动作保持不变'}
             rows={3}
             value={feedback}
           />
@@ -264,7 +333,12 @@ function VisualDetailPanel({
                   await submit(() =>
                     api.invoke('companion_visuals.regenerate_visual', {
                       path: { visual_id: visual.id },
-                      body: { expected_version: visual.version, feedback: feedback.trim() || null }
+                      body: {
+                        expected_version: visual.version,
+                        ...(upgraded
+                          ? { video_feedback: feedback.trim() || null }
+                          : { feedback: feedback.trim() || null })
+                      }
                     })
                   )
                   if (alive()) {
@@ -364,11 +438,11 @@ function VisualDetailPanel({
           ) : null}
         </>
       )}
-      {jobs.length ? (
+      {history.length ? (
         <details className="optional-details">
           <summary>制作记录</summary>
           <ul className="visual-list">
-            {jobs.map(job => (
+            {history.map(job => (
               <VisualJobRow api={api} job={job} key={job.id} onChanged={onRefresh} />
             ))}
           </ul>
@@ -532,6 +606,7 @@ export function Visuals({
   const producing =
     jobs.some(job => isAdvancingVisualState(job.state)) ||
     rows.some(row => isAdvancingVisualState(row.analysis_state)) ||
+    selected?.jobs.some(job => isAdvancingVisualState(job.state)) ||
     isAdvancingVisualState(selected?.analysis?.state)
   useVisiblePolling(producing, readCurrent, runLatest)
 
@@ -676,6 +751,7 @@ export function Visuals({
         <VisualDetailPanel
           api={api}
           currentVisualId={currentVisualId}
+          key={`${selected.id}:${selected.media_kind}`}
           onChanged={load}
           onClose={() => {
             if (activeRead.current?.load === load) {

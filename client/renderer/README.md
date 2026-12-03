@@ -80,7 +80,7 @@
 
 [panel-activity](shared/context/panel-activity.tsx) 把活动资格传入子面板和 Portal，子级不能解除父级禁用。切页保留对话实例及草稿，但关闭录音和新播放资格；旧麦克风或上传回包不能因重新激活而复活。查看器归发起视图，离开来源页释放。参考图片由 [creation-draft-image.ts](shared/lib/creation-draft-image.ts) 按账户保存并跨窗通知，不等同服务端成品。
 
-[desktop-visual-wallpaper.ts](app/windows/desktop/desktop-visual-wallpaper.ts) 消费呈现状态、认领和回执；分层宿主的正式静态目标优先显示冻结素材并确认回执，桌面已有同场景完整画面时保持当前画面。短动作结束后接续当前活动，缺少合适画面时使用账户默认壁纸；该壁纸解码失败后，导演从其余合格候选中重新选择。静态回执共用 [performance.ts](features/creation/visuals/performance.ts) 的目标检查，按请求、呈现代次和状态修订去重。回执冲突不当作图片失败，服务端退避期间不重复上报。缓存与预加载使用成品 ID、版本及去签名不可变路径，不用签名 URL 作持久键。
+[desktop-visual-wallpaper.ts](app/windows/desktop/desktop-visual-wallpaper.ts) 消费呈现状态、认领和回执；分层宿主的正式静态目标优先显示冻结素材并确认回执，桌面已有同场景完整画面时保持当前画面。短动作结束后接续当前活动。活动视频解码失败时优先显示该作品的备用原图。缺少合适画面时使用账户默认壁纸，壁纸不可用时再从其余合格候选中选择。静态回执共用 [performance.ts](features/creation/visuals/performance.ts) 的目标检查，按请求、呈现代次和状态修订去重。回执冲突不当作图片失败，服务端退避期间不重复上报。缓存与预加载使用成品 ID、版本及去签名不可变路径，不用签名 URL 作持久键。
 
 [背景播放器](app/windows/desktop/player/engine.ts) 预加载完整场景、环境或壁纸，双缓冲等待实际首帧。短动作只能回到仍有效的持续画面。预览、播放和过渡共用 [desktop-media-geometry.ts](../shared/desktop-media-geometry.ts)，失败保留仍适用的画面，主进程同时核对账号与选中路径。
 
@@ -168,7 +168,7 @@ speech 持唯一合成与播放队列，自动和点播共用。[conversation-sp
 
 [performance-scheduler.ts](features/creation/visuals/performance-scheduler.ts) 继续持有唯一宿主的点播及互动任务，管理优先级、队列和请求去重；[performance.ts](features/creation/visuals/performance.ts) 处理正式播放认领与串行回执。精灵单击、进入对话及身体反应可通过带账户、舞台代次、身份和有效期的信号转发。普通身体反应在安睡或起身期间暂停。切换账户或宿主时释放待执行的本地动画。
 
-视频下载和磁盘缓存由主进程按账户共享；[stage-video-cache.ts](shared/lib/stage-video-cache.ts) 合并本窗口对象地址，每个可见舞台自行解码，引用释放与换号使迟到加载失效。窗口与桌面只在实际播放后回执，首帧预载或取得地址不算开播；短动作结束才完成，普通待机循环不逐圈记账。桌面使用完整视频、同场景静帧或环境图。锁屏、隐藏或全屏时保留静帧并暂停解码推进。
+视频下载和磁盘缓存由主进程按账户共享；[stage-video-cache.ts](shared/lib/stage-video-cache.ts) 合并本窗口对象地址，每个可见舞台自行解码，引用释放与换号使迟到加载失效。视频和备用原图分别记录加载失败，重试时重新下载对应文件。窗口与桌面只在实际播放后回执，首帧预载或取得地址不算开播；短动作结束才完成，普通待机循环不逐圈记账。桌面使用完整视频、同场景静帧或环境图。锁屏、隐藏或全屏时保留静帧并暂停解码推进。
 
 边缘栖息在有效拖拽结束后贴边；取消不触发吸附。轻量移动由客户端执行，受主动联系档位、锁屏、全屏、可见性与交互状态约束，不创建生活经历。
 

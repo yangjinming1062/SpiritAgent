@@ -313,6 +313,15 @@ function publishPlayCommand(command: VisualPlayCommand): void {
   receivePerformanceCommand(command)
 }
 
+export async function playVisualOnce(visualId: string, version: number): Promise<void> {
+  const scope = captureAuthScope()
+  const command = await visualsApi.playVisual(visualId, version)
+
+  if (scope?.() === true) {
+    publishPlayCommand(command)
+  }
+}
+
 /**
  * 网关事件：`companion.visual.updated` 刷新库与呈现，`companion.visual.play`
  * 派发播放指令（载荷为播放指令本身），`companion.visual.playback` 同步播放账本。

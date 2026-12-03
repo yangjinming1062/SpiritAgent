@@ -256,11 +256,13 @@ export function Media({
   type,
   url,
   refresh,
+  fallbackImageUrl,
   onReady
 }: {
   type: 'image' | 'video' | 'audio'
   url: string
   refresh?: () => void
+  fallbackImageUrl?: string | null
   onReady?: () => void
 }): ReactElement {
   const failed = useRef(false)
@@ -282,6 +284,7 @@ export function Media({
   if (error) {
     return (
       <div className="media-retry" role="status">
+        {fallbackImageUrl ? <Media type="image" url={fallbackImageUrl} /> : null}
         <p>{type === 'image' ? '图片' : type === 'video' ? '视频' : '语音'}暂时没有加载出来</p>
         <button
           onClick={() => {
@@ -299,6 +302,13 @@ export function Media({
   if (type !== 'image') {
     const Tag = type === 'video' ? 'video' : 'audio'
 
+    let src = url
+    if (revision && fallbackImageUrl) {
+      const retryUrl = new URL(url, document.baseURI)
+      retryUrl.searchParams.set('retry', String(revision))
+      src = retryUrl.href
+    }
+
     return (
       <Tag
         className={type === 'video' ? 'media' : 'voice'}
@@ -308,7 +318,7 @@ export function Media({
         onPlay={event => pauseMedia(event.currentTarget)}
         playsInline={type === 'video' || undefined}
         preload={type === 'video' ? 'metadata' : 'none'}
-        src={url}
+        src={src}
       />
     )
   }

@@ -13,7 +13,7 @@ from infrastructure.api_ids import ResourceId
 from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
 from runtime.presentation import PlayableSurface
 
-from features.action_library.schemas import ActionAssetDesign
+from features.action_library.schemas import ActionAssetDesign, ActionAssetView
 from features.companion.rhythm import RhythmView
 from features.life.schemas import FactType
 from features.media.described import DescribedDetail
@@ -33,6 +33,7 @@ VISUAL_MAX_EDGE = 65536
 
 VisualMediaKind = Literal["image", "video"]
 VisualAssetKind = Literal["actor", "scene", "cinematic"]
+VisualImageUpgradeState = Literal["available", "analysis_required", "animated", "image_unavailable"]
 VisualCatalogTitle = Annotated[
     str,
     Field(min_length=1, max_length=160, description="便于检索的主体造型、姿态或地点短名。省略衬底和拍摄条件。"),
@@ -107,6 +108,24 @@ class ActionMaterialRef(BaseModel):
     allowed_triggers: list[str] = Field(max_length=8)
     revision: datetime | None = None
 
+    @classmethod
+    def from_action(cls, action: ActionAssetView) -> "ActionMaterialRef":
+        return cls(
+            action_id=action.id,
+            revision=action.updated_at,
+            name=action.name,
+            motion_description=action.motion_description,
+            clip_kind=action.clip_kind,
+            duration_seconds=action.duration_seconds,
+            semantic_tags=action.semantic_tags,
+            performance_role=action.performance_role or ("sustained" if action.clip_kind == "loop" else "reaction"),
+            motion_intensity=action.motion_intensity,
+            interruptible=action.interruptible,
+            use_when=action.use_when,
+            avoid_when=action.avoid_when,
+            allowed_triggers=action.allowed_triggers,
+        )
+
     def media_basis(self) -> dict:
         """影响媒体内容的动作版本；名称、数据库身份与描述分析时间不重置制作。"""
 
@@ -159,6 +178,22 @@ class MediaSemantics(BaseModel):
     avoid_scene_tags: SceneTags = Field(default_factory=list)
 
 
+class VisualFrameRef(BaseModel):
+    """已解码画格的文件和摘要。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(min_length=1)
+    content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class VisualUpgradeImageRef(VisualFrameRef):
+    """升级成片与同一作品原图版本的固定关联。"""
+
+    version_id: ResourceId
+    usage: MediaSemantics | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 class VisualSourceMetadata(BaseModel):
     """可选的原始文件与内容理解记录；不代表影像的业务类型。"""
 
@@ -175,15 +210,7 @@ class VisualSourceMetadata(BaseModel):
     analysis_pending: bool = False
     presentation_approved: bool = False
     identity_reason: str = ""
-
-
-class VisualFrameRef(BaseModel):
-    """已解码画格的文件和摘要。"""
-
-    model_config = ConfigDict(extra="forbid")
-
-    path: str = Field(min_length=1)
-    content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    image_upgrade: VisualUpgradeImageRef | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ActorOpeningFrame(BaseModel):
@@ -235,10 +262,11 @@ class ActorClipSource(_CharacterMediaSource):
 
 
 class SceneMediaSource(VisualSourceMetadata):
-    """环境媒体的冻结输入：一张环境素材即可制作静态图或循环视频。"""
+    """环境媒体的冻结输入，默认制作持续画面。"""
 
     kind: Literal["scene"] = "scene"
     scene: SceneMediaRef
+    clip_kind: ActionClipKind = Field(default="loop", exclude_if=lambda value: value == "loop")
     # 冻结的适用时段；随版本保存，重做或定义编辑不追改历史版本。
     day_phase: DayPhase | None = None
     requirements: str = ""
@@ -503,6 +531,15 @@ VisualSource = Annotated[
 ]
 
 
+def source_clip_kind(source: ActorClipSource | CinematicSource | SceneMediaSource) -> ActionClipKind:
+    return source.clip_kind if source.kind == "scene" else source.action.clip_kind
+
+
+def video_generation_kind(source: ActorClipSource | CinematicSource | SceneMediaSource) -> ActionClipKind:
+    """原位升级保留静图可持续展示的用途，点播仍可按原动作只播一轮。"""
+    return "loop" if source.image_upgrade else source_clip_kind(source)
+
+
 def carries_character(source: VisualSource) -> bool:
     """来源是否携带当前角色，含分析暂存的主体结果。"""
     return source.kind in ("actor", "cinematic") or (
@@ -692,6 +729,15 @@ class VisualItemView(BaseModel):
     original_url: str | None = None
 
 
+class StageFallbackImage(BaseModel):
+    """同一作品中已通过呈现审核的原图版本。"""
+
+    version: int
+    media_url: str
+    width: int
+    height: int
+
+
 class StageLayerMedia(BaseModel):
     """舞台某一层的可播媒体投影；客户端据此合成分层画面。"""
 
@@ -703,6 +749,7 @@ class StageLayerMedia(BaseModel):
     asset_kind: VisualAssetKind
     clip_kind: ActionClipKind | None = None
     media_url: str
+    fallback_image: StageFallbackImage | None = None
     poster_url: str | None = None
     width: int
     height: int
@@ -750,6 +797,7 @@ class VisualJobView(BaseModel):
     action_name: str = ""
     request_source: VisualCreationSource | None = None
     target_visual_id: ResourceId | None = None
+    image_upgrade: bool = False
     state: VisualJobState
     stage: str
     error: str | None = None
@@ -773,6 +821,7 @@ class VisualDetailView(VisualItemView):
     snapshot: VisualSnapshot
     is_opening_image: bool = False
     input_image_url: str | None = None
+    image_upgrade_state: VisualImageUpgradeState | None = None
     jobs: list[VisualJobView] = Field(default_factory=list)
     analysis: ImportAnalysisView | None = None
     auto_play_blocks: list[VisualAutoPlayBlock] = Field(default_factory=list)
@@ -1078,6 +1127,7 @@ class PresentedVisual(BaseModel):
     # actor 版本冻结的主体元数据；随版本保存，播放指令据此携带锚点。
     body_json: dict | None = None
     play_id: str | None = None
+    playback_clip_kind: ActionClipKind | None = None
     target_surface: PlayableSurface | None = None
     receipt_kind: PlaybackReceiptKind | None = None
     presentation_epoch: int | None = None
@@ -1101,6 +1151,14 @@ class VisualRegenerateRequest(BaseModel):
     expected_version: int = Field(ge=1, strict=True)
     feedback: str | None = Field(default=None, max_length=2000)
     video_feedback: str | None = Field(default=None, max_length=2000)
+
+
+class VisualImageUpgradeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    request_id: str = Field(min_length=1, max_length=128)
+    expected_version: int = Field(ge=1, le=2**31 - 1, strict=True)
+    description: str = Field(default="", max_length=2000)
 
 
 class DisplayedOutfit(BaseModel):

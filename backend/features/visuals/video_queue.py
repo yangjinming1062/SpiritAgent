@@ -2,6 +2,7 @@
 
 from typing import Literal
 
+from infrastructure.ai.error_classifier import LlmCallBlockedError
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.library_visibility import library_work
 from runtime.paid_work import GenerationWorkPaused
@@ -21,7 +22,7 @@ async def inspect_visual_video_owner(
         if (
             job is None
             or job.user_id != owner.user_id
-            or (job.purpose == "regenerate" and job.target_visual_id is None)
+            or (job.purpose in {"regenerate", "upgrade"} and job.target_visual_id is None)
         ):
             return "gone"
         progress = visual_progress(job)
@@ -48,4 +49,6 @@ async def inspect_visual_video_owner(
             await require_visual_generation_submission(owner.user_id, owner.job_id, chain.generation_id)
     except GenerationWorkPaused:
         return "paused"
+    except LlmCallBlockedError:
+        return "gone"
     return "ready"

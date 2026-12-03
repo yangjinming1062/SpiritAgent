@@ -1,6 +1,7 @@
 """影像库的只读查询与对外视图装配；签名 URL 只在响应出口生成。"""
 
 import asyncio
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal, Protocol
@@ -12,7 +13,7 @@ from infrastructure.text import utc_now
 from runtime.presentation import visual_surface_accepts
 from sqlalchemy import and_, case, func, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import lazyload
+from sqlalchemy.orm import aliased, lazyload
 from sqlalchemy.sql.elements import ColumnElement
 
 from features.action_library.queries import action_by_preset_key, action_preset_keys
@@ -22,9 +23,10 @@ from features.companion.rhythm import RhythmView, read_rhythm
 from features.jobs.service import requested_job_id
 from features.life.queries import active_pursuit_title, get_life_state_view
 from features.media.chain import MediaChainState
+from features.media.review_evidence import asset_file_hash
 from features.media.video_queue.contracts import VideoQueueInfo
 from features.media.video_queue.service import video_attempt_queue_info
-from features.media.visual_semantics import ActivityType, DayPhase
+from features.media.visual_semantics import ActionPerformanceRole, ActivityType, DayPhase
 
 from .client_assets import client_body
 from .eligibility import actor_body_ready, automatic_media_blocks, existing_asset
@@ -41,6 +43,7 @@ from .repository import (
     presentation_outfit,
     presented_frame,
     presented_item,
+    presented_version,
     stage_composition,
     version_view,
     visual_clip_kind,
@@ -51,6 +54,7 @@ from .repository import (
     visual_snapshot,
 )
 from .schemas import (
+    ActionClipKind,
     ActionMaterialRef,
     ActionMediaEntry,
     ActionMediaListResponse,
@@ -72,12 +76,14 @@ from .schemas import (
     StageComposition,
     StageCompositionLayout,
     StageCompositionMedia,
+    StageFallbackImage,
     StageIntent,
     StageLayerMedia,
     StagePlaybackPlan,
     StagePresentation,
     VisualAutoPlayBlock,
     VisualDetailView,
+    VisualImageUpgradeState,
     VisualItemView,
     VisualJobListResponse,
     VisualJobState,
@@ -125,9 +131,9 @@ def _frozen_asset_kind() -> ColumnElement[str]:
 def _frozen_clip_kind() -> ColumnElement[str | None]:
     source = VisualVersion.snapshot_json["source"]
     return case(
-        (VisualItem.media_kind == "image", None),
+        (VisualVersion.media_kind == "image", None),
         (source["kind"].astext == "analysis", source["clip_kind"].astext),
-        (source["kind"].astext == "scene", "loop"),
+        (source["kind"].astext == "scene", func.coalesce(source["clip_kind"].astext, "loop")),
         else_=source["action"]["clip_kind"].astext,
     )
 
@@ -530,6 +536,7 @@ def _job_view(job: VisualJob, queue_info: VideoQueueInfo | None = None) -> Visua
         action_name=_job_action_name(job.snapshot_json),
         request_source=checkpoint.get("source"),
         target_visual_id=job.target_visual_id,
+        image_upgrade=job.purpose == "upgrade",
         state=job.state,  # type: ignore[arg-type]
         stage=job.stage,
         error=job.error,
@@ -578,7 +585,25 @@ async def list_visuals(
     """成品分页；制作工作项由 list_jobs 单独读取。"""
 
     async with SESSION_LOCAL() as db:
-        filters = [VisualItem.user_id == user_id, VisualItem.opening_only.is_(False)]
+        video, video_version = aliased(VisualItem), aliased(VisualVersion)
+        used_by_video = (
+            select(video.id)
+            .join(video_version, video_version.id == video.current_version_id)
+            .where(
+                video.user_id == user_id,
+                video.media_kind == "video",
+                video.status == "ready",
+                video_version.input_image_id == VisualItem.id,
+                video_version.input_image_hash == VisualItem.content_hash,
+            )
+            .correlate(VisualItem)
+            .exists()
+        )
+        filters = [
+            VisualItem.user_id == user_id,
+            VisualItem.opening_only.is_(False),
+            or_(VisualItem.media_kind != "image", ~used_by_video),
+        ]
         if section is not None:
             filters.append(VisualItem.asset_kind.in_(_LIBRARY_SECTIONS[section]))
         if query and query.strip():
@@ -679,7 +704,8 @@ async def list_visuals(
         views = []
         for row in rows[:limit]:
             values = dict(row)
-            values["analysis_state"] = analysis_states.get(values["id"])
+            if not (values["reference_source"] or {}).get("image_upgrade"):
+                values["analysis_state"] = analysis_states.get(values["id"])
             values["media_url"] = client_asset_url(values.pop("media_path"))
             poster = values.pop("poster_path")
             values["poster_url"] = client_asset_url(poster) if poster else None
@@ -730,6 +756,22 @@ async def visual_version(user_id: int, visual_id: int, version_id: int) -> Visua
         return item_view(version_view(*row)) if row else None
 
 
+def image_upgrade_state(
+    item: VisualItem, snapshot: VisualSnapshot, analysis: VisualImportJob | None
+) -> VisualImageUpgradeState | None:
+    if item.media_kind != "image" or item.opening_only or item.status != "ready":
+        return None
+    if (
+        snapshot.source.kind == "analysis"
+        or snapshot.source.analysis_pending
+        or (analysis is not None and analysis.state != "succeeded")
+    ):
+        return "analysis_required"
+    if (analysis is not None and analysis.context_json.get("animated_image")) or item.duration_ms is not None:
+        return "animated"
+    return "available" if visual_playable(item) else "image_unavailable"
+
+
 async def visual_detail(user_id: int, visual_id: int) -> VisualDetailView:
     async with SESSION_LOCAL() as db:
         item = await db.scalar(select(VisualItem).where(VisualItem.id == visual_id, VisualItem.user_id == user_id))
@@ -776,7 +818,7 @@ async def visual_detail(user_id: int, visual_id: int) -> VisualDetailView:
             )
         auto_play_blocks = _item_auto_play_blocks(item, snapshot)
         view = item_view(item, snapshot, auto_play_blocks=auto_play_blocks)
-        if analysis is not None and not view.auto_playable:
+        if analysis is not None and snapshot.source.image_upgrade is None and not view.auto_playable:
             import_blocks = _import_auto_play_blocks(analysis)
             if import_blocks:
                 auto_play_blocks = _merge_import_auto_play_blocks(auto_play_blocks, import_blocks)
@@ -786,6 +828,7 @@ async def visual_detail(user_id: int, visual_id: int) -> VisualDetailView:
             snapshot=snapshot,
             is_opening_image=item.opening_only,
             input_image_url=client_asset_url(input_image) if input_image else None,
+            image_upgrade_state=image_upgrade_state(item, snapshot, analysis_job),
             jobs=await job_views(db, jobs),
             analysis=analysis,
             auto_play_blocks=auto_play_blocks,
@@ -818,6 +861,7 @@ async def list_jobs(
             func.coalesce(VisualJob.snapshot_json["source"]["action"]["name"].astext, "").label("action_name"),
             VisualJob.checkpoint["source"].as_string().label("request_source"),
             VisualJob.target_visual_id,
+            (VisualJob.purpose == "upgrade").label("image_upgrade"),
             VisualJob.state,
             VisualJob.stage,
             VisualJob.error,
@@ -906,18 +950,38 @@ async def _existing_composition(
     return (composition.model_copy(update=update), True) if update else (composition, False)
 
 
-async def _wallpaper_item(db: AsyncSession, user_id: int, visual_id: int | None) -> VisualItem | None:
+async def _wallpaper_item(
+    db: AsyncSession, user_id: int, visual_id: int | None, *, stage: VisualPresentation | None = None
+) -> VisualItem | PresentedVisual | None:
     if visual_id is None:
         return None
     item = await db.scalar(select(VisualItem).where(VisualItem.id == visual_id, VisualItem.user_id == user_id))
-    if item is None or item.current_version is None or item.status != "ready" or not visual_playable(item):
+    if item is None or item.current_version is None or item.status != "ready":
         return None
     snapshot = visual_snapshot(item)
+    if upgrade := snapshot.source.image_upgrade:
+        matches_stage = True
+        if stage is not None and snapshot.source.kind == "cinematic":
+            outfit, identity_hash = frozen_stage_reference(stage)
+            matches_stage = _source_matches_stage(
+                snapshot.source.model_dump(mode="json"), outfit=outfit, identity_hash=identity_hash
+            )
+        if not matches_stage or not visual_playable(item):
+            original = await presented_version(db, user_id, upgrade.version_id)
+            if (
+                original is None
+                or original.id != item.id
+                or original.media_kind != "image"
+                or asset_file_hash(original.media_path) != upgrade.content_hash
+            ):
+                return None
+            item, snapshot = original, visual_snapshot(original)
     source = snapshot.source
     if (
         item.asset_kind not in {"scene", "cinematic"}
+        or not visual_playable(item)
         or not source.presentation_approved
-        or not visual_plays_as_loop(item, snapshot)
+        or not (source.image_upgrade or visual_plays_as_loop(item, snapshot))
     ):
         return None
     scene = getattr(source, "scene", None)
@@ -926,14 +990,17 @@ async def _wallpaper_item(db: AsyncSession, user_id: int, visual_id: int | None)
     return item
 
 
-async def read_static_wallpaper_scene(db: AsyncSession, user_id: int) -> SceneMediaRef | None:
+async def read_preparation_wallpaper_scene(db: AsyncSession, user_id: int) -> SceneMediaRef | None:
+    """沿用所选壁纸照片的备片地点，原位升级后仍适用。"""
     visual_id = await db.scalar(
         select(VisualPresentation.default_visual_id).where(VisualPresentation.user_id == user_id)
     )
     item = await _wallpaper_item(db, user_id, visual_id)
-    if item is None or item.media_kind != "image":
+    if item is None:
         return None
     source = visual_snapshot(item).source
+    if item.media_kind == "video" and not source.image_upgrade:
+        return None
     return source.scene if carries_scene(source) else None
 
 
@@ -947,7 +1014,7 @@ async def _default_wallpaper(
     rhythm: RhythmView,
 ) -> DefaultWallpaperView | None:
     """稳定成品跟随当前版本，静态壁纸的环境在换装后仍可用于备片和呈现。"""
-    item = await _wallpaper_item(db, user_id, state.default_visual_id)
+    item = await _wallpaper_item(db, user_id, state.default_visual_id, stage=state)
     if item is None:
         return None
     snapshot = visual_snapshot(item)
@@ -1235,21 +1302,59 @@ def _presentation_catalog(
     return [*actors, *[*reserved.values(), *remaining][:_STAGE_REACTION_LIMIT]]
 
 
-def _layer_media(item: VisualItem, version_row: VisualVersion) -> StageLayerMedia | None:
+def _upgrade_image_join(image: type[VisualVersion]) -> ColumnElement[bool]:
+    return and_(
+        image.id == VisualVersion.input_image_version_id,
+        image.visual_id == VisualVersion.visual_id,
+        image.media_kind == "image",
+        image.snapshot_json["source"]["presentation_approved"].as_boolean().is_(True),
+    )
+
+
+def _stage_fallback_image(original: VisualVersion | None, *, automatic: bool = True) -> StageFallbackImage | None:
+    if original is None or asset_file_hash(original.media_path) != original.content_hash:
+        return None
+    source = original.snapshot_json["source"]
+    if automatic and automatic_media_blocks(
+        media_kind="image",
+        asset_kind=source["kind"],
+        media_path=original.media_path,
+        auto_selectable=(source.get("media_semantics") or {}).get("auto_selectable"),
+        clip_kind=None,
+        body=None,
+        presentation_approved=source.get("presentation_approved"),
+        review_result=original.snapshot_json.get("review_result"),
+        reference_source=source,
+        media_content_hash=original.content_hash,
+        scene_reference=bool(source.get("scene")),
+    ):
+        return None
+    return StageFallbackImage(
+        version=original.number,
+        media_url=client_asset_url(original.media_path),
+        width=original.width,
+        height=original.height,
+    )
+
+
+def _layer_media(
+    item: VisualItem, version_row: VisualVersion, original: VisualVersion | None
+) -> StageLayerMedia | None:
     """按组合引用的版本装配该层可播媒体；引用缺失或文件不完整时返回 None。"""
 
     if existing_asset(version_row.media_path) is None:
         return None
-    snapshot = VisualSnapshot.model_validate(version_row.snapshot_json)
+    version = version_view(item, version_row)
     source = version_row.snapshot_json.get("source") or {}
     scene = source.get("scene") or {}
     return StageLayerMedia(
         visual_id=item.id,
         version=version_row.number,
-        media_kind=item.media_kind,
-        asset_kind=item.asset_kind,
-        clip_kind=visual_clip_kind(item, snapshot),
+        media_kind=version.media_kind,
+        asset_kind=version.asset_kind,
+        clip_kind=visual_clip_kind(version),
         media_url=client_asset_url(version_row.media_path),
+        fallback_image=_stage_fallback_image(original, automatic=False),
         poster_url=client_asset_url(version_row.poster_path) if version_row.poster_path else None,
         width=version_row.width,
         height=version_row.height,
@@ -1291,6 +1396,18 @@ def _stage_catalog_priority(candidate: StageMediaCandidate, intent: StageIntent 
     return 3
 
 
+def _catalog_playback_modes(
+    media_kind: str, clip_kind: ActionClipKind | None, source: dict
+) -> Iterator[tuple[ActionClipKind | None, ActionPerformanceRole, list[str]]]:
+    """同一版本可用于常驻画面，也可按冻结动作参与一次性互动。"""
+    if media_kind == "image" or source.get("image_upgrade"):
+        yield ("loop" if media_kind == "video" else None), "sustained", ["manual", "periodic"]
+        if clip_kind != "once":
+            return
+    action = source.get("action") or {}
+    yield clip_kind, action.get("performance_role"), action.get("allowed_triggers") or []
+
+
 async def ambient_catalog(
     db: AsyncSession,
     state: VisualPresentation,
@@ -1309,14 +1426,17 @@ async def ambient_catalog(
     preset_keys = await action_preset_keys(db, state.user_id)
     asset_kind = _frozen_asset_kind()
     clip_kind = _frozen_clip_kind()
+    current_version = aliased(VisualVersion)
+    original = aliased(VisualVersion, name="original_image")
     query = (
         select(
             VisualItem.id,
             asset_kind.label("asset_kind"),
             clip_kind.label("clip_kind"),
             VisualVersion.action_id,
-            VisualItem.media_kind,
+            VisualVersion.media_kind,
             VisualVersion.number,
+            original,
             VisualVersion.media_path,
             VisualVersion.poster_path,
             VisualVersion.width,
@@ -1330,12 +1450,19 @@ async def ambient_catalog(
         )
         .select_from(VisualItem)
         .join(VisualVersion, VisualVersion.visual_id == VisualItem.id)
+        .join(current_version, current_version.id == VisualItem.current_version_id)
+        .outerjoin(original, _upgrade_image_join(original))
         .where(
             VisualItem.user_id == state.user_id,
             VisualItem.status == "ready",
             asset_kind.in_(("actor", "cinematic")),
+            or_(
+                current_version.input_image_id.is_distinct_from(VisualItem.id),
+                VisualVersion.id == current_version.id,
+                VisualVersion.id == current_version.input_image_version_id,
+            ),
             # 完整场景的静态图片同样是可持续画面；actor 仍只能以视频进入目录。
-            or_(VisualItem.media_kind == "video", asset_kind == "cinematic"),
+            or_(VisualVersion.media_kind == "video", asset_kind == "cinematic"),
             *stage_version_conditions(state.user_id, identity_hash, outfit.content_hash),
         )
     )
@@ -1377,133 +1504,128 @@ async def ambient_catalog(
             semantics = source.get("media_semantics") or {}
             tags = semantics.get("semantic_tags") or []
             frozen_action = source.get("action") or {}
-            if row.media_kind == "video":
-                role = frozen_action.get("performance_role")
-                triggers = frozen_action.get("allowed_triggers") or []
-            else:
-                role = "sustained"
-                triggers = ["manual", "periodic"]
-            category = row.clip_kind if row.asset_kind == "actor" else None
-            keep_version = False
-            interaction = ()
-            if "sleeping" in tags and row.clip_kind != "once":
-                category = "sleeping"
-            elif row.asset_kind == "actor" and row.clip_kind == "once" and "waking" in tags:
-                category = "waking"
-            bucket_key = (row.asset_kind, category)
-            if row.asset_kind == "cinematic":
-                if row.clip_kind == "once":
-                    keep_version = retained is not None and (row.id, row.number) in retained
-                    if "waking" in tags:
-                        category = "waking"
-                    elif role == "reaction" and "chat" in triggers:
-                        interaction = ("chat",)
-                    if not (keep_version or category == "waking" or interaction):
-                        continue
-                bucket_key = (
-                    "cinematic",
-                    category or row.clip_kind,
-                    row.media_kind,
-                    semantics.get("activity_type"),
-                    semantics.get("day_phase"),
-                    (source.get("scene") or {}).get("content_hash"),
-                    interaction,
-                )
-            elif bucket_key not in buckets:
-                continue
-            bucket = buckets.get(bucket_key, [])
-            preset = preset_keys.get(row.action_id)
-            if not keep_version and (
-                row.id in selected_items
-                or row.media_content_hash in selected_content
-                or (row.asset_kind == "cinematic" and len(bucket) >= limit)
-            ):
-                continue
-            if not _stage_compatible(
-                row,
-                outfit=outfit,
-                identity_hash=identity_hash,
-                target_width=state.target_width,
-                target_height=state.target_height,
-            ):
-                continue
-            if semantics.get("auto_selectable") is not True:
-                continue
-            actual = MediaSemantics.model_validate(semantics)
-            if row.asset_kind == "cinematic" and row.clip_kind != "once":
-                # 安睡和跨活动的待机兜底使用各自画面里的环境条件。
-                loop_tags = scene_tags if category != "sleeping" and actual.activity_type == activity else set()
-                if not cinematic_loop_allowed(actual, role, triggers, loop_tags):
+            already_selected = row.id in selected_items or row.media_content_hash in selected_content
+            for ambient_kind, role, triggers in _catalog_playback_modes(row.media_kind, row.clip_kind, source):
+                category = ambient_kind if row.asset_kind == "actor" else None
+                keep_version = False
+                interaction = ()
+                if "sleeping" in tags and ambient_kind != "once":
+                    category = "sleeping"
+                elif row.asset_kind == "actor" and ambient_kind == "once" and "waking" in tags:
+                    category = "waking"
+                bucket_key = (row.asset_kind, category)
+                if row.asset_kind == "cinematic":
+                    if ambient_kind == "once":
+                        keep_version = retained is not None and (row.id, row.number) in retained
+                        if "waking" in tags:
+                            category = "waking"
+                        elif role == "reaction" and "chat" in triggers:
+                            interaction = ("chat",)
+                        if not (keep_version or category == "waking" or interaction):
+                            continue
+                    bucket_key = (
+                        "cinematic",
+                        category or ambient_kind,
+                        row.media_kind,
+                        semantics.get("activity_type"),
+                        semantics.get("day_phase"),
+                        (source.get("scene") or {}).get("content_hash"),
+                        interaction,
+                    )
+                elif bucket_key not in buckets:
                     continue
-            if automatic_media_blocks(
-                media_kind=row.media_kind,
-                asset_kind=row.asset_kind,
-                media_path=row.media_path,
-                auto_selectable=actual.auto_selectable,
-                clip_kind=row.clip_kind,
-                body=row.body_json,
-                presentation_approved=source.get("presentation_approved"),
-                review_result=row.review_result,
-                reference_source=source,
-                media_content_hash=row.media_content_hash,
-                scene_reference=bool(source.get("scene")),
-                action_clip_kind=frozen_action.get("clip_kind"),
-            ):
-                continue
-            action = ActionMaterialRef.model_validate(frozen_action) if frozen_action else None
-            if action is None and row.media_kind != "image":
-                continue
-            if not (keep_version or interaction):
+                bucket = buckets.get(bucket_key, [])
+                preset = preset_keys.get(row.action_id)
+                if not keep_version and (already_selected or (row.asset_kind == "cinematic" and len(bucket) >= limit)):
+                    continue
+                if not _stage_compatible(
+                    row,
+                    outfit=outfit,
+                    identity_hash=identity_hash,
+                    target_width=state.target_width,
+                    target_height=state.target_height,
+                ):
+                    continue
+                if semantics.get("auto_selectable") is not True:
+                    continue
+                actual = MediaSemantics.model_validate(semantics)
+                if row.asset_kind == "cinematic" and ambient_kind != "once":
+                    # 安睡和跨活动的待机兜底使用各自画面里的环境条件。
+                    loop_tags = scene_tags if category != "sleeping" and actual.activity_type == activity else set()
+                    if not cinematic_loop_allowed(actual, role, triggers, loop_tags):
+                        continue
+                if automatic_media_blocks(
+                    media_kind=row.media_kind,
+                    asset_kind=row.asset_kind,
+                    media_path=row.media_path,
+                    auto_selectable=actual.auto_selectable,
+                    clip_kind=row.clip_kind,
+                    body=row.body_json,
+                    presentation_approved=source.get("presentation_approved"),
+                    review_result=row.review_result,
+                    reference_source=source,
+                    media_content_hash=row.media_content_hash,
+                    scene_reference=bool(source.get("scene")),
+                    action_clip_kind=frozen_action.get("clip_kind"),
+                ):
+                    continue
+                action = ActionMaterialRef.model_validate(frozen_action) if frozen_action else None
+                if action is None and row.media_kind != "image":
+                    continue
+                if not (keep_version or interaction):
+                    selected_items.add(row.id)
+                if not keep_version and preset and preset_variants.get((bucket_key, preset), 0) >= 6:
+                    continue
+                scene_raw = source.get("scene")
+                scene = SceneMediaRef.model_validate(scene_raw) if scene_raw else None
+                entry = AmbientCatalogEntry(
+                    visual_id=row.id,
+                    version=row.number,
+                    media_kind=row.media_kind,
+                    asset_kind=row.asset_kind,
+                    clip_kind=ambient_kind,
+                    media_url=client_asset_url(row.media_path),
+                    fallback_image=_stage_fallback_image(row.original_image),
+                    poster_url=client_asset_url(row.poster_path) if row.poster_path else None,
+                    width=row.width,
+                    height=row.height,
+                    duration_ms=row.duration_ms,
+                    description=row.description,
+                    body=ActorClipBody.model_validate(row.body_json) if row.body_json else None,
+                    day_phase=actual.day_phase,
+                    scene_content_hash=scene.content_hash if scene else None,
+                    action_id=row.action_id,
+                    action_name=action.name if action else "",
+                    preset_key=preset,
+                    semantic_tags=action.semantic_tags if action else actual.semantic_tags,
+                    performance_role=role,
+                    interruptible=action.interruptible if action else True,
+                    media_semantics=actual,
+                    allowed_triggers=triggers,
+                    use_when=action.use_when if action else [],
+                    avoid_when=action.avoid_when if action else [],
+                )
+                opening = source.get("opening_frame") or {}
+                opening_ref = (
+                    ActorClipRef(visual_id=opening["visual_id"], version=opening["version"]) if opening else None
+                )
+                candidate = StageMediaCandidate(entry, scene, opening.get("content_hash"), opening_ref)
+                if keep_version:
+                    retained_entries.append(candidate)
+                    continue
+                if interaction and not compatible_activity(entry.media_semantics, activity, scene_tags, required=False):
+                    continue
                 selected_items.add(row.id)
-            if not keep_version and preset and preset_variants.get((bucket_key, preset), 0) >= 6:
-                continue
-            scene_raw = source.get("scene")
-            scene = SceneMediaRef.model_validate(scene_raw) if scene_raw else None
-            entry = AmbientCatalogEntry(
-                visual_id=row.id,
-                version=row.number,
-                media_kind=row.media_kind,
-                asset_kind=row.asset_kind,
-                clip_kind=row.clip_kind,
-                media_url=client_asset_url(row.media_path),
-                poster_url=client_asset_url(row.poster_path) if row.poster_path else None,
-                width=row.width,
-                height=row.height,
-                duration_ms=row.duration_ms,
-                description=row.description,
-                body=ActorClipBody.model_validate(row.body_json) if row.body_json else None,
-                day_phase=actual.day_phase,
-                scene_content_hash=scene.content_hash if scene else None,
-                action_id=row.action_id,
-                action_name=action.name if action else "",
-                preset_key=preset,
-                semantic_tags=action.semantic_tags if action else actual.semantic_tags,
-                performance_role=role,
-                interruptible=action.interruptible if action else True,
-                media_semantics=actual,
-                allowed_triggers=triggers,
-                use_when=action.use_when if action else [],
-                avoid_when=action.avoid_when if action else [],
-            )
-            opening = source.get("opening_frame") or {}
-            opening_ref = ActorClipRef(visual_id=opening["visual_id"], version=opening["version"]) if opening else None
-            candidate = StageMediaCandidate(entry, scene, opening.get("content_hash"), opening_ref)
-            if keep_version:
-                retained_entries.append(candidate)
-                continue
-            if interaction and not compatible_activity(entry.media_semantics, activity, scene_tags, required=False):
-                continue
-            selected_items.add(row.id)
-            selected_content.add(row.media_content_hash)
-            bucket.append(candidate)
-            buckets[bucket_key] = bucket
-            if preset:
-                key = (bucket_key, preset)
-                preset_variants[key] = preset_variants.get(key, 0) + 1
-            if len(bucket) > limit:
-                # 精灵候选先保留待机与当前活动优先级，再按分组容量淘汰。
-                bucket.sort(key=lambda candidate: _stage_catalog_priority(candidate, intent))
-                bucket.pop()
+                selected_content.add(row.media_content_hash)
+                bucket.append(candidate)
+                buckets[bucket_key] = bucket
+                if preset:
+                    key = (bucket_key, preset)
+                    preset_variants[key] = preset_variants.get(key, 0) + 1
+                if len(bucket) > limit:
+                    # 精灵候选先保留待机与当前活动优先级，再按分组容量淘汰。
+                    bucket.sort(key=lambda candidate: _stage_catalog_priority(candidate, intent))
+                    bucket.pop()
     finally:
         await rows.close()
     return retained_entries + [
@@ -1531,7 +1653,7 @@ async def _has_idle_actor(db: AsyncSession, state: VisualPresentation) -> bool:
             VisualItem.user_id == state.user_id,
             _frozen_asset_kind() == "actor",
             VisualItem.status == "ready",
-            VisualItem.media_kind == "video",
+            VisualVersion.media_kind == "video",
             VisualVersion.action_id == idle.id,
             _frozen_clip_kind() == "loop",
             *stage_version_conditions(state.user_id, identity_hash, outfit.content_hash),
@@ -1576,9 +1698,11 @@ async def ambient_scene_catalog(db: AsyncSession, user_id: int, scene: SceneMedi
 
     if scene is None:
         return []
+    original = aliased(VisualVersion, name="original_image")
     rows = await db.stream(
         select(
             VisualItem.id,
+            original,
             VisualVersion.number,
             VisualVersion.media_path,
             VisualVersion.poster_path,
@@ -1593,6 +1717,7 @@ async def ambient_scene_catalog(db: AsyncSession, user_id: int, scene: SceneMedi
         )
         .select_from(VisualItem)
         .join(VisualVersion, VisualVersion.id == VisualItem.current_version_id)
+        .outerjoin(original, _upgrade_image_join(original))
         .where(
             VisualItem.user_id == user_id,
             VisualItem.status == "ready",
@@ -1607,9 +1732,25 @@ async def ambient_scene_catalog(db: AsyncSession, user_id: int, scene: SceneMedi
     )
     entries: list[StageLayerMedia] = []
     phases: set[str | None] = set()
+    fallbacks: dict[str | None, StageLayerMedia] = {}
     try:
         async for row in rows:
-            if row.day_phase in phases or automatic_media_blocks(
+            if row.day_phase in phases:
+                continue
+            image = _stage_fallback_image(row.original_image)
+            if not existing_asset(row.media_path):
+                if image is not None and row.day_phase not in fallbacks:
+                    fallbacks[row.day_phase] = StageLayerMedia(
+                        **image.model_dump(),
+                        visual_id=row.id,
+                        media_kind="image",
+                        asset_kind="scene",
+                        day_phase=row.day_phase,
+                        scene_content_hash=scene.content_hash,
+                        description=row.original_image.description,
+                    )
+                continue
+            if automatic_media_blocks(
                 media_kind="video",
                 asset_kind="scene",
                 media_path=row.media_path,
@@ -1631,6 +1772,7 @@ async def ambient_scene_catalog(db: AsyncSession, user_id: int, scene: SceneMedi
                     asset_kind="scene",
                     clip_kind="loop",
                     media_url=client_asset_url(row.media_path),
+                    fallback_image=image,
                     poster_url=client_asset_url(row.poster_path) if row.poster_path else None,
                     width=row.width,
                     height=row.height,
@@ -1645,7 +1787,7 @@ async def ambient_scene_catalog(db: AsyncSession, user_id: int, scene: SceneMedi
                 break
     finally:
         await rows.close()
-    return entries
+    return entries + [image for phase, image in fallbacks.items() if phase not in phases]
 
 
 async def _candidate_scene_ids(db: AsyncSession, user_id: int, candidates: list[StageMediaCandidate]) -> set[int]:
@@ -1953,13 +2095,15 @@ async def composition_with_media(
     references = {ref for ref in (scene, actor, cinematic) if ref is not None}
     media_by_ref: dict[tuple[int, int], StageLayerMedia | None] = {}
     if references:
+        original = aliased(VisualVersion, name="original_image")
         rows = await db.execute(
-            select(VisualItem, VisualVersion)
+            select(VisualItem, VisualVersion, original)
             .join(VisualVersion, VisualVersion.visual_id == VisualItem.id)
+            .outerjoin(original, _upgrade_image_join(original))
             .where(VisualItem.user_id == user_id, tuple_(VisualItem.id, VisualVersion.number).in_(references))
             .options(lazyload(VisualItem.current_version))
         )
-        media_by_ref = {(item.id, version.number): _layer_media(item, version) for item, version in rows}
+        media_by_ref = {(item.id, version.number): _layer_media(item, version, image) for item, version, image in rows}
     media = StageCompositionMedia(
         mode=composition.mode,
         scene=media_by_ref.get(scene) if scene else None,

@@ -1,5 +1,6 @@
 import { atom } from 'nanostores'
 
+import { markStageAssetFailed } from '@/shared/lib/stage-video-cache'
 import {
   accountStorageKey,
   persistString,
@@ -87,7 +88,11 @@ let refreshAtBoundary: () => Promise<void> = async () => {}
 export const $failedStageMedia = atom<ReadonlySet<string>>(new Set())
 
 /** 壁纸和自主动作共用版本失败记录，候选与轮换同时切换。 */
-export function recordStageMediaFailure(key: string): void {
+export function recordStageMediaFailure(key: string, url?: string): void {
+  if (url) {
+    markStageAssetFailed(url)
+  }
+
   const failedVersions = new Set($failedStageMedia.get())
 
   if (failedVersions.has(key)) {
@@ -565,6 +570,27 @@ export function bindPresentationDirector(
     }
   }
 
+  const retryUpgradedVideos = (): void => {
+    const plan = presentation?.stage_plan
+    const wallpaper = presentation?.default_wallpaper
+
+    const layers = [
+      ...(plan?.cinematic_variants ?? []),
+      plan?.scene_media,
+      ...(wallpaper?.cinematic_variants ?? []),
+      wallpaper?.composition.media?.cinematic,
+      wallpaper?.composition.media?.scene
+    ]
+
+    for (const layer of layers) {
+      if (layer?.fallback_image) {
+        retryStageMedia(mediaKey(layer))
+        retryStageMedia(mediaKey({ visual_id: layer.visual_id, version: layer.fallback_image.version }))
+      }
+    }
+  }
+
+  window.addEventListener('online', retryUpgradedVideos)
   window.addEventListener('storage', onStorage)
   window.addEventListener('focus', onFocus)
   const stopEligibility = eligibility.onChanged(refresh)
@@ -588,6 +614,7 @@ export function bindPresentationDirector(
     stopped = true
     stopEligibility()
     stopPerformance()
+    window.removeEventListener('online', retryUpgradedVideos)
     window.removeEventListener('storage', onStorage)
     window.removeEventListener('focus', onFocus)
     directorBound = false

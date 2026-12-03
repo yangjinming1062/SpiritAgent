@@ -174,6 +174,7 @@ class VisualVersion(LibraryMaterial, ModelBase):
         ),
         UniqueConstraint("user_id", "id", name="uq_visual_versions_user_id"),
         CheckConstraint("number > 0 AND width > 0 AND height > 0", name="visual_version_dimensions"),
+        CheckConstraint("media_kind IN ('image', 'video')", name="ck_visual_versions_media_kind"),
     )
 
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
@@ -182,6 +183,7 @@ class VisualVersion(LibraryMaterial, ModelBase):
         foreign_keys=[visual_id], primaryjoin="VisualVersion.visual_id == VisualItem.id"
     )
     number: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    media_kind: Mapped[str] = mapped_column(String(8))
     description: Mapped[str] = mapped_column(Text, default="", server_default="")
     content_hash: Mapped[str] = mapped_column(String(64))
     outfit_id: Mapped[int | None] = mapped_column(ForeignKey("companion_outfits.id", ondelete="SET NULL"))
@@ -270,7 +272,7 @@ class VisualJob(JobRecord):
     scene_id: Mapped[int | None] = mapped_column(ForeignKey("companion_scenes.id", ondelete="SET NULL"))
     action_id: Mapped[int | None] = mapped_column(ForeignKey("action_definitions.id", ondelete="SET NULL"))
 
-    # 重做目标；空表示新建。等待、失败、暂停和取消均保留目标成品。
+    # 重做或图片升级的目标；空表示新建。
     target_visual_id: Mapped[int | None] = mapped_column(
         ForeignKey("visual_items.id", ondelete="SET NULL"), nullable=True, index=True
     )

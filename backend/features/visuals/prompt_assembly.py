@@ -10,7 +10,7 @@ from .prompts import (
     VISUAL_VIDEO_MOTION_TEMPLATE,
     VISUAL_VIDEO_ONCE,
 )
-from .schemas import ActorClipSource, CinematicSource, SceneMediaSource, VisualJobProgress
+from .schemas import ActorClipSource, CinematicSource, SceneMediaSource, VisualJobProgress, video_generation_kind
 
 _PERFORMANCE_EFFECTS = {
     "idle": "适合持续停留的安静陪伴画面",
@@ -32,7 +32,7 @@ def video_generation_prompt(
     feedback: str,
     video_feedback: str,
 ) -> str:
-    clip_kind = "loop" if source.kind == "scene" else source.action.clip_kind
+    clip_kind = video_generation_kind(source)
     common = {
         "duration_seconds": progress.duration_seconds,
         "aspect_ratio": aspect_ratio,
@@ -42,7 +42,10 @@ def video_generation_prompt(
         "customization_priority": progress.customization_priority,
     }
     if source.kind == "scene":
-        return SCENE_VIDEO_MOTION_TEMPLATE.format(motion=progress.motion_prompt, **common)
+        motion = progress.motion_prompt
+        if source.image_upgrade:
+            motion += " 变化过程中保留首帧的地点、陈设和时段。"
+        return SCENE_VIDEO_MOTION_TEMPLATE.format(motion=motion, **common)
     required_props = progress.creation_plan.required_props if progress.creation_plan else None
     props = "使用首帧已有的物品，保持这些物品与角色的真实接触，不引入额外物品。"
     if source.kind == "actor" and required_props == []:
@@ -69,6 +72,8 @@ def video_generation_prompt(
     constraints.extend(f"{label}：{value}" for label, value in adjustments if value)
     if all(value for _, value in adjustments):
         constraints.append("两项调整仅在冲突处以后列要求为准。")
+    if source.image_upgrade:
+        constraints.append("运动始终延续首帧中角色的活动、造型、环境和时段。")
     return VISUAL_VIDEO_MOTION_TEMPLATE.format(
         motion=progress.motion_prompt.strip() or source.action.motion_description,
         background=ACTOR_VIDEO_BACKGROUND if source.kind == "actor" else "环境与光线沿用首帧。",

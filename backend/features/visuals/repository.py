@@ -17,10 +17,11 @@ from sqlalchemy.orm.attributes import set_committed_value
 
 from features.assets.lifecycle import enqueue_asset_cleanup
 from features.companion.proactive_runtime import PresentationSnapshot, get_presentation_snapshot
+from features.media.review_evidence import asset_file_hash
 
 from .asset_references import live_asset_paths
 from .client_assets import client_play_command
-from .models import VisualItem, VisualJob, VisualPlayback, VisualPresentation, VisualVersion
+from .models import VisualImportJob, VisualItem, VisualJob, VisualPlayback, VisualPresentation, VisualVersion
 from .schemas import (
     ActionClipKind,
     ActorClipBody,
@@ -35,6 +36,7 @@ from .schemas import (
     VisualMediaKind,
     VisualPlayCommand,
     VisualSnapshot,
+    source_clip_kind,
 )
 
 
@@ -89,20 +91,18 @@ def presentation_outfit(state: VisualPresentation) -> ComboMaterialRef | None:
 def visual_clip_kind(
     item: VisualItem | PresentedVisual, snapshot: VisualSnapshot | None = None
 ) -> ActionClipKind | None:
-    """播放方式来自冻结输入的动作引用；scene 资产没有动作，图片恒为持续画面。"""
-
     source = (snapshot or visual_snapshot(item)).source
     if item.media_kind == "image":
         return None
+    if isinstance(item, PresentedVisual) and item.playback_clip_kind:
+        return item.playback_clip_kind
     if source.kind == "analysis":
         return source.clip_kind
-    if source.kind == "scene":
-        return "loop"
-    return source.action.clip_kind
+    return source_clip_kind(source)
 
 
 def visual_plays_as_loop(item: VisualItem | PresentedVisual, snapshot: VisualSnapshot | None = None) -> bool:
-    """图片和环境媒体是持续画面；主体/完整影像视频按动作播放方式决定循环。"""
+    """图片是持续画面，视频按冻结播放方式决定循环。"""
 
     if item.media_kind == "image":
         return True
@@ -176,7 +176,7 @@ def version_view(item: VisualItem, version: VisualVersion) -> PresentedVisual:
     return PresentedVisual(
         id=item.id,
         user_id=item.user_id,
-        media_kind=item.media_kind,
+        media_kind=version.media_kind,
         asset_kind=VisualSnapshot.model_validate(version.snapshot_json).kind,
         title=item.title,
         status=item.status,
@@ -221,6 +221,51 @@ async def visual_item(db: AsyncSession, user_id: int, visual_id: int, *, lock: b
     if item is None:
         raise VisualNotFoundError("找不到对应的成品")
     return item
+
+
+async def resolve_upgrade_playback(
+    db: AsyncSession, current: VisualItem, item: VisualItem | PresentedVisual, version_id: int
+) -> tuple[VisualItem | PresentedVisual, int]:
+    """新的播放读取当前成片，已冻结的回执仍按实际播出的版本记账。"""
+    original = visual_snapshot(current).source.image_upgrade
+    if original is None or current.current_version_id is None:
+        return item, version_id
+    if version_id != current.current_version_id and not (
+        (item.media_kind == "image" and item.content_hash == original.content_hash)
+        or item.input_image_version_id == original.version_id
+    ):
+        return item, version_id
+    if visual_playable(current):
+        return current, current.current_version_id
+    fallback = await presented_version(db, item.user_id, original.version_id)
+    if (
+        fallback
+        and fallback.id == item.id
+        and fallback.media_kind == "image"
+        and asset_file_hash(fallback.media_path) == original.content_hash
+        and visual_snapshot(fallback).source.presentation_approved
+    ):
+        return fallback, original.version_id
+    return current, current.current_version_id
+
+
+async def visual_import_entry(
+    db: AsyncSession, job: VisualImportJob, *, lock: bool = False
+) -> VisualItem | PresentedVisual:
+    item = await visual_item(db, job.user_id, job.visual_id, lock=lock)
+    if visual_snapshot(item).source.image_upgrade is None:
+        return item
+    original = await db.scalar(
+        select(VisualVersion).where(
+            VisualVersion.user_id == job.user_id,
+            VisualVersion.visual_id == item.id,
+            VisualVersion.number == job.expected_version,
+            VisualVersion.media_kind == "image",
+        )
+    )
+    if original is None:
+        raise VisualStateError("上传原图的整理版本已不可用")
+    return version_view(item, original)
 
 
 async def visual_job_row(db: AsyncSession, user_id: int, job_id: int, *, lock: bool = False) -> VisualJob:
@@ -312,9 +357,10 @@ async def dispatch_play_command(
     media_kind: VisualMediaKind = "image" if item.media_kind == "image" else "video"
     play_id = uuid4().hex
     expires_at = now + timedelta(seconds=DEFERRED_PLAY_INTENT_TTL_SECONDS)
+    clip_kind = "loop" if source == "restore" and snapshot.source.image_upgrade else visual_clip_kind(item, snapshot)
     payload = item.model_dump(include=set(PresentedVisual.model_fields)) if isinstance(item, PresentedVisual) else item
     frozen = PresentedVisual.model_validate(payload).model_copy(
-        update={"play_id": play_id, "target_surface": presentation.surface}
+        update={"play_id": play_id, "target_surface": presentation.surface, "playback_clip_kind": clip_kind}
     )
     previous = presented_item(state, loop=True)
     natural = (
@@ -324,7 +370,6 @@ async def dispatch_play_command(
         and item.input_image_hash is not None
         and previous.input_image_hash == item.input_image_hash
     )
-    clip_kind = visual_clip_kind(item, snapshot)
     composition = stage_composition(state)
     command = VisualPlayCommand(
         play_id=play_id,

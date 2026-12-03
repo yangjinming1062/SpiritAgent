@@ -139,7 +139,7 @@ export function VisualJobDetail({
               versionId={job.result_version_id}
             />
           ) : null}
-          {job.result_image_id && job.result_image_version_id ? (
+          {job.result_image_id && job.result_image_version_id && job.result_image_id !== job.result_visual_id ? (
             <VisualVersionPreview
               id={job.result_image_id}
               label={t.jobViewOpening}

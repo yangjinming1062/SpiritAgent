@@ -388,7 +388,7 @@ async def preparation_stock(
     else:
         conditions.append(VisualItem.current_version_id == VisualVersion.id)
     rows = await db.stream(
-        select(VisualItem.id, VisualItem.media_kind, VisualVersion)
+        select(VisualItem.id, VisualVersion)
         .join(VisualVersion, VisualItem.id == VisualVersion.visual_id)
         .where(*conditions)
         .order_by(VisualVersion.id.desc()),
@@ -397,7 +397,8 @@ async def preparation_stock(
     stock: list[PreparationStock] = []
     seen: set[tuple[str, str, str]] = set()
     try:
-        async for identifier, media_kind, version in rows:
+        async for identifier, version in rows:
+            media_kind = version.media_kind
             if media_kind not in {"image", "video"} or not visual_aspect_matches(
                 version.width, version.height, *target
             ):

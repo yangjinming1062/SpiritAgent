@@ -264,7 +264,11 @@ export interface IpcInvokeContract {
     cacheOnly?: boolean
     url: string
   }) => Promise<string | null> | string | null
-  'spiritagent:api:asset-buffer': (request: { preferCache?: boolean; url: string }) => Promise<Uint8Array> | Uint8Array
+  'spiritagent:api:asset-buffer': (request: {
+    preferCache?: boolean
+    reload?: boolean
+    url: string
+  }) => Promise<Uint8Array> | Uint8Array
 
   // 会话历史本地缓存：请求携带发起时的鉴权会话，主进程核对后按账户隔离。
   'spiritagent:session-history:get': (

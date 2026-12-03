@@ -40,7 +40,11 @@ def automatic_media_blocks(
     blocks: list[VisualAutoPlayBlock] = []
 
     recovery_step = (
-        "reanalyze" if reference_source is not None and reference_source.get("analysis_job_id") is not None else "redo"
+        "reanalyze"
+        if reference_source is not None
+        and reference_source.get("analysis_job_id") is not None
+        and not reference_source.get("image_upgrade")
+        else "redo"
     )
 
     try:
@@ -115,7 +119,13 @@ def automatic_media_blocks(
         )
     elif media_kind == "video" and asset_kind == "scene" and clip_kind != "loop":
         blocks.append(
-            VisualAutoPlayBlock(code="timing_mismatch", reason="环境视频必须是可循环的持续画面", next_step="redo")
+            VisualAutoPlayBlock(
+                code="timing_mismatch",
+                reason="环境短片适合播放一次，常驻背景使用循环视频"
+                if reference_source and reference_source.get("image_upgrade")
+                else "环境视频必须是可循环的持续画面",
+                next_step="none" if reference_source and reference_source.get("image_upgrade") else "redo",
+            )
         )
     elif media_kind == "video" and asset_kind != "scene" and clip_kind != action_clip_kind:
         blocks.append(
