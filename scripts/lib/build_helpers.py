@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """客户端构建的版本同步、载荷暂存和桌面产物定位。"""
 
+import hashlib
 import json
 import re
 import shutil
@@ -38,33 +39,12 @@ def set_version(version: str, repo_root: Path | None = None) -> None:
         p.write_text(text, encoding="utf-8", newline="\n")
 
 
-def _read_runner_pyproject_version(root: Path) -> str:
-    pyproject = root / "runner" / "pyproject.toml"
-    text = pyproject.read_text(encoding="utf-8")
-    match = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
-    if not match:
-        raise RuntimeError(f"cannot read version from {pyproject}")
-    return match.group(1)
-
-
-def _select_runner_wheel(dist_dir: Path, version: str) -> Path:
-    """暂存产物必须是与 pyproject 版本精确匹配的唯一 wheel。"""
-    exact = sorted(dist_dir.glob(f"spirit_agent-{version}-*.whl"))
-    if not exact:
-        available = sorted(p.name for p in dist_dir.glob("*.whl"))
-        raise FileNotFoundError(
-            f"runner wheel for version {version} not found in {dist_dir}. "
-            f"Available: {available or 'none'}. Rebuild the runner wheel for this version "
-            f"(`uv build --wheel` in runner/) before staging — do not reuse an old wheel.",
-        )
-    if len(exact) > 1:
-        raise RuntimeError(f"multiple wheels for version {version} in {dist_dir}: {[p.name for p in exact]}")
-    return exact[0]
-
-
-def stage_payload(repo_root: Path | None = None) -> None:
+def stage_payload(root: Path, desktop: Path, wheel: Path) -> None:
     """暂存 payload 至 installer/payload/（Runner wheel、技能与安装脚本）。"""
-    root = repo_root or get_repo_root()
+    with wheel.open("rb") as file:
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    if Path(f"{desktop}.runner-sha256").read_text().strip() != digest:
+        raise RuntimeError(f"Runner wheel does not match {desktop.name}; rebuild the desktop artifact")
     print("==> [build_helpers] Staging payload in installer/payload/")
 
     installer = root / "installer"
@@ -80,9 +60,6 @@ def stage_payload(repo_root: Path | None = None) -> None:
     payload_runner.mkdir(parents=True, exist_ok=True)
     payload_client.mkdir(parents=True, exist_ok=True)
 
-    version = _read_runner_pyproject_version(root)
-    dist_dir = root / "runner" / "dist"
-    wheel = _select_runner_wheel(dist_dir, version)
     shutil.copy2(wheel, payload_runner / wheel.name)
 
     # 对实际交付的 wheel 隔离安装，验证包内入口、依赖和静态工具定义。
@@ -105,14 +82,13 @@ def stage_payload(repo_root: Path | None = None) -> None:
         shutil.rmtree(skills_dst)
     shutil.copytree(installer / "skills", skills_dst)
 
-    for name in ("install.sh", "install.ps1"):
+    for name in ("install.sh", "install.ps1", "install_runner.py"):
         target = payload / name
         target.unlink(missing_ok=True)
         shutil.copy2(installer / name, target)
 
     wheel_size = (payload_runner / wheel.name).stat().st_size
     print(f"    runner wheel: {wheel.name} ({wheel_size} bytes)")
-    print("    install scripts: install.sh, install.ps1")
 
 
 def find_desktop_artifact(target: str, version: str, repo_root: Path | None = None) -> Path | None:

@@ -49,7 +49,6 @@ class RunnerToolSchema(BaseModel):
 
 
 class ToolsSyncRequest(RpcRequest):
-    skill_scope_version: Literal[1]
     tools: list[RunnerToolSchema]
 
 

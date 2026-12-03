@@ -18,14 +18,12 @@ class ActivateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     code: str = Field(min_length=1, max_length=2048)
-    client_version: str = Field(default="desktop-app", max_length=64, pattern=r"^[^\x00]*$")
     client_context: ChatRequestClientContext | None = None
 
 
 class RefreshRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    client_version: str = Field(default="desktop-app", max_length=64, pattern=r"^[^\x00]*$")
     client_context: ChatRequestClientContext | None = None
 
 

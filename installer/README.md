@@ -15,12 +15,12 @@ Tauri 安装器负责首次安装、覆盖安装和环境修复。macOS 安装�
 
 载荷包含安装脚本、桌面包、单个 Runner wheel 和技能；构建期校验这些项齐全，缺项直接失败，避免产出装不上的安装器。uv、Python、Runner 第三方依赖及可选 OfficeCLI 仍可能联网下载，不能将载荷完整等同离线可安装。
 
-脚本依次从开发仓库覆盖、Tauri resources 和内嵌 ZIP 查找。Tauri 配置把暂存文件显式映射到资源目录的 `payload/`，与脚本和载荷的运行时查找路径一致。`SPIRITAGENT_SETUP_DEV_REPO_ROOT` 只替换脚本，载荷从 resources 或内嵌 ZIP 读取。单 EXE 在本次安装专用的临时目录解压，所有阶段共用这份载荷，安装结束、失败或取消后释放。`skills/` 经构建暂存并打入桌面 `extraResources`。PowerShell 5.1 所需的 `install.ps1` UTF-8 BOM 必须按字节保留，`install.cmd` 仅用于开发。
+脚本依次从开发仓库覆盖、Tauri resources 和内嵌 ZIP 查找。Tauri 配置把暂存文件显式映射到资源目录的 `payload/`，与脚本和载荷的运行时查找路径一致。`SPIRITAGENT_SETUP_DEV_REPO_ROOT` 只替换脚本，载荷从 resources 或内嵌 ZIP 读取。单 EXE 在本次安装专用的临时目录解压，所有阶段共用这份载荷，安装结束、失败或取消后释放。PowerShell 5.1 所需的 `install.ps1` UTF-8 BOM 必须按字节保留，`install.cmd` 仅用于开发。
 
 | 内容 | 位置 |
 |---|---|
 | Home | 默认 Windows `%LOCALAPPDATA%\SpiritAgent`，macOS `~/Library/Application Support/SpiritAgent`；`SPIRITAGENT_HOME` 可覆盖 |
-| Runner venv | Home 下 `runner/.venv` |
+| Runner venv | 安装 Home 下 `runner/envs/<wheel 的 SHA-256>`，由桌面包内的 `runner-wheel.sha256` 定位 |
 | 安装日志 | Home 下 `logs/bootstrap-installer.log` |
 | 桌面应用 | Windows `%LOCALAPPDATA%\Programs\SpiritAgent`，macOS `/Applications/SpiritAgent.app` |
 
@@ -28,20 +28,20 @@ Tauri 安装器负责首次安装、覆盖安装和环境修复。macOS 安装�
 
 ## 安装与修复
 
-仅 macOS 在未指定 `--repair`／`--reinstall` 时尝试快路径：完成标记、桌面二进制和 Runner 包内 `python -I -m spirit_agent_runner --check` 均有效才启动并退出。探针超时或启动失败回安装 UI；Windows 从桌面快捷方式启动。
+仅 macOS 在未指定 `--repair` 时尝试快路径。完成标记、桌面二进制和 Runner 包内 `python -I -m spirit_agent_runner --check` 均有效才启动并退出。探针超时或启动失败时进入安装界面。Windows 从桌面快捷方式启动。
 
-两端脚本 manifest 定义准备、Python、Runner、桌面包、技能和完成阶段。每阶段使用独立进程。Runner 使用 uv 管理 Python 和独立 venv，优先已有 3.13、再 3.14，否则安装 3.13。准备阶段清除完成标记，收尾阶段写入。macOS 在目标卷复制应用，核对包标识、主执行文件、Electron 框架、应用资源包和桌面原生模块后，原子替换启动路径。复制或检查失败时保留原应用。桌面阶段结束或取消后清理暂存目录；若旧应用的权限阻止清理，日志给出待处理路径，已成功的替换继续收尾。
+两端脚本 manifest 定义准备、Python、Runner、桌面包、技能和完成阶段。每阶段使用独立进程。Runner 使用 uv 管理 Python 和独立 venv，优先已有 3.13、再 3.14，否则安装 3.13。准备阶段清除完成标记。[Runner 安装](install_runner.py)先在独立目录准备并检查环境，桌面包就位后自然选用随包指定的解释器。桌面替换失败或取消时，保留原客户端可用的 Runner。收尾核对已安装的桌面包后，写入完成标记并保留最近两次启用的环境。macOS 在目标卷复制应用，核对包标识、主执行文件、Electron 框架、应用资源包和桌面原生模块后，原子替换启动路径。复制或检查失败时保留原应用。桌面阶段结束或取消后清理暂存目录；若旧应用的权限阻止清理，日志给出待处理路径，已成功的替换继续收尾。
 
 编排经 `-Manifest`／`-Stage` 调用脚本，环境变量 `SPIRITAGENT_BUNDLED_*` 与 `SPIRITAGENT_INSTALLER_FORMAT` 传递载荷。manifest 只解析带哨兵的单行 JSON，普通日志不能充当结果；阶段成败与原因经退出码及 stderr 回传。[失败页](src/routes/failure.tsx) 提供日志和重试入口。
 
-取消与关闭均等待当前流程结束，包含 manifest 读取；关闭中拒绝新安装，重复关闭共用退出。进程树尽力由 macOS 进程组／Windows Job Object 终止，失败回退只停脚本，残余输出读取有预算。取消可能留下半成品或已挂载 DMG；重试从头执行，`uv venv --clear` 重建 Runner，不凭旧标记跳过阶段。
+取消与关闭均等待当前流程结束，包含 manifest 读取；关闭中拒绝新安装，重复关闭共用退出。Windows 的 NSIS 已开始替换桌面文件时，等待该阶段结束再停止后续安装。其余阶段的进程树尽力由 macOS 进程组／Windows Job Object 终止，失败回退只停脚本，残余输出读取有预算。取消可能留下半成品或已挂载 DMG；重试重新核对载荷和 Runner 健康状况。安装器独占安装目录，成功收尾时回收未启用的暂存环境。
 
 ## 平台与失败处理
 
 | 范围 | 处置 |
 |---|---|
 | 依赖下载 | Runner 依赖可按 `SPIRITAGENT_PYPI_INDEX_URL`／`PIP_INDEX_URL` 或默认镜像回退；uv、Python、OfficeCLI 不共享该回退 |
-| 技能与 OfficeCLI | 同名覆盖，用户内容保留；`.no-bundled-skills` 同时跳过技能和 OfficeCLI，后者安装失败不阻断主体；后续技能同步由 [Client](../client/main/lifecycle/bundled-skills.ts) 管理 |
+| 技能与 OfficeCLI | `.no-bundled-skills` 同时跳过技能和 OfficeCLI。OfficeCLI 安装失败不阻断主体。 |
 | 安装器副本 | 尽力复制到 Home 下 `spiritagent-setup[.exe]`。修复优先使用完整安装器加 `--repair` |
 | macOS 签名 | 自拷贝清 quarantine 后检查，未签名或损坏 ad-hoc 可补签，证书签名只验不降级；桌面 `.app` 仅清扩展属性 |
 | Windows 桌面 | Tauri 安装器运行内嵌 NSIS，卸载同时删除 Home 中的凭据、配置、缓存、日志、Runner 与技能，重装后重新激活；`SPIRITAGENT_HOME` 自定义位置不在清理范围，Explorer 映射的托盘样式 DLL 在该登录会话内仍被占用，需重启后手动删除。`install.ps1` 手动 ZIP 模式将用户提供的 ZIP 释放到 Home 下 `apps/SpiritAgent/` |

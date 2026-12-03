@@ -1,10 +1,5 @@
 import os from 'node:os'
 
-interface BuildClientContextOptions {
-  desktopVersion: string
-  spiritagentHome: string
-}
-
 interface ClientContextResult {
   client_context: {
     environment_hints: string
@@ -12,17 +7,13 @@ interface ClientContextResult {
   }
 }
 
-export function buildClientContext({
-  desktopVersion,
-  spiritagentHome
-}: BuildClientContextOptions): ClientContextResult {
+export function buildClientContext(spiritagentHome: string): ClientContextResult {
   const platform = process.platform
   const arch = process.arch
 
   const lines = [
     `${platform} ${os.release()}`,
     `arch=${arch}`,
-    `spiritagent-desktop=${desktopVersion}`,
     `node=${process.versions.node}`,
     `spiritagent_home=${spiritagentHome}`
   ]
@@ -30,7 +21,7 @@ export function buildClientContext({
   return {
     client_context: {
       environment_hints: lines.join('; '),
-      platform_hints: `SpiritAgentDesktop/${desktopVersion} (${platform}; ${arch})`
+      platform_hints: `SpiritAgentDesktop (${platform}; ${arch})`
     }
   }
 }

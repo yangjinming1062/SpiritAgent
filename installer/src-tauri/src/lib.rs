@@ -12,14 +12,13 @@ use std::sync::Arc;
 use tauri::Manager;
 use tokio::sync::Mutex;
 
-/// 传入 `--reinstall` 或 `--repair` 时强制进入安装器 UI（绕过 macOS 启动快路径）。
+/// 传入 `--repair` 时强制进入安装器 UI（绕过 macOS 启动快路径）。
 pub fn force_setup_from_args<I, S>(args: I) -> bool
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    args.into_iter()
-        .any(|a| a.as_ref() == "--reinstall" || a.as_ref() == "--repair")
+    args.into_iter().any(|a| a.as_ref() == "--repair")
 }
 
 /// 进程级安装状态；`Arc` 便于命令处理器克隆持有。
@@ -65,7 +64,7 @@ pub fn run() {
             }
         })
         .setup(move |app| {
-            // 仅 macOS 走已安装快路径；`--reinstall`/`--repair` 强制进入安装 UI。
+            // 仅 macOS 走已安装快路径；`--repair` 强制进入安装 UI。
             if cfg!(target_os = "macos") && !force_setup {
                 if bootstrap::spiritagent_is_installed() {
                     match bootstrap::spawn_installed_desktop() {
@@ -114,8 +113,7 @@ mod tests {
     use super::force_setup_from_args;
 
     #[test]
-    fn reinstall_and_repair_flags_force_setup() {
-        assert!(force_setup_from_args(["--reinstall"]));
+    fn repair_flag_forces_setup() {
         assert!(force_setup_from_args(["--repair"]));
         assert!(force_setup_from_args(["--foo", "--repair", "--bar"]));
     }

@@ -4,7 +4,6 @@
 set -euo pipefail
 shopt -s nullglob
 
-PROTOCOL_VERSION=2
 PYTHON_VERSION="3.13"
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
@@ -21,7 +20,7 @@ DESKTOP_FORMAT="${SPIRITAGENT_INSTALLER_FORMAT:-dmg}"
 UV_CMD="${UV_CMD:-}"
 
 emit_manifest() {
-  printf '__SPIRITAGENT_MANIFEST__:{"protocol_version": %s, "stages": [{"name": "welcome", "title": "准备安装"}, {"name": "install-python", "title": "准备运行环境"}, {"name": "unpack-runner", "title": "安装电脑助手"}, {"name": "unpack-desktop", "title": "安装唤生应用"}, {"name": "install-skills", "title": "准备常用功能"}, {"name": "finalize", "title": "完成安装设置"}]}\n' "$PROTOCOL_VERSION"
+  printf '__SPIRITAGENT_MANIFEST__:{"stages": [{"name": "welcome", "title": "准备安装"}, {"name": "install-python", "title": "准备运行环境"}, {"name": "unpack-runner", "title": "安装电脑助手"}, {"name": "unpack-desktop", "title": "安装唤生应用"}, {"name": "install-skills", "title": "准备常用功能"}, {"name": "finalize", "title": "完成安装设置"}]}\n'
 }
 
 install_uv() {
@@ -62,10 +61,10 @@ test_python() {
     return 1
   fi
 
-  local ver found
+  local ver
   for ver in "$PYTHON_VERSION" "3.14"; do
-    found=$("$UV_CMD" python find "$ver" 2>/dev/null || true)
-    if [[ -n "$found" ]]; then
+    PYTHON_CMD=$("$UV_CMD" python find "$ver" 2>/dev/null || true)
+    if [[ -n "$PYTHON_CMD" ]]; then
       PYTHON_VERSION="$ver"
       return 0
     fi
@@ -73,8 +72,8 @@ test_python() {
 
   # 冷缓存：安装首选版本后只再查该版本
   "$UV_CMD" python install "$PYTHON_VERSION" 2>/dev/null || true
-  found=$("$UV_CMD" python find "$PYTHON_VERSION" 2>/dev/null || true)
-  [[ -n "$found" ]]
+  PYTHON_CMD=$("$UV_CMD" python find "$PYTHON_VERSION" 2>/dev/null || true)
+  [[ -n "$PYTHON_CMD" ]]
 }
 
 # 阶段 1：welcome
@@ -95,60 +94,20 @@ stage_install_python() {
   fi
 }
 
+runner_package() {
+  stage_install_python
+  if [[ "$1" == --prepare ]]; then set -- --prepare "$UV_CMD"; fi
+  "$PYTHON_CMD" -I "$(dirname "$0")/install_runner.py" "${BUNDLED_RUNNER_DIR:?Missing bundled Runner directory}" "$SPIRITAGENT_HOME" "$@"
+}
+
 # 阶段 3：解包运行器
 stage_unpack_runner() {
-  # 每阶段独立进程，须重新推导 uv 与 Python 版本（可能落在 3.14 回退）
-  if ! test_python; then
-    echo "Python runtime not available (uv or Python missing)" >&2
-    return 1
-  fi
-
-  if [[ -z "$BUNDLED_RUNNER_DIR" ]]; then
-    echo "SPIRITAGENT_BUNDLED_RUNNER_DIR is required" >&2
-    return 1
-  fi
-  if [[ ! -d "$BUNDLED_RUNNER_DIR" ]]; then
-    echo "bundled runner dir not found: $BUNDLED_RUNNER_DIR" >&2
-    return 1
-  fi
-
-  local wheel
-  wheel=("$BUNDLED_RUNNER_DIR"/spirit_agent-*.whl)
-  if [[ ${#wheel[@]} -ne 1 || ! -f "${wheel[0]}" ]]; then
-    echo "expected one runner wheel in $BUNDLED_RUNNER_DIR" >&2
-    return 1
-  fi
-  wheel="${wheel[0]}"
-
-  local runner_dir="$SPIRITAGENT_HOME/runner"
-  mkdir -p "$runner_dir"
-
-  # --clear 重建 venv，缺省遇已存在目录会报错并留下损坏环境
-  "$UV_CMD" venv "$runner_dir/.venv" --python "$PYTHON_VERSION" --clear 2>/dev/null || {
-    echo "uv venv failed" >&2
-    return 1
-  }
-
-  # 安装 wheel；PyPI 不稳时回退镜像（SPIRITAGENT_PYPI_INDEX_URL / PIP_INDEX_URL，缺省阿里云）
-  if ! "$UV_CMD" pip install --python "$runner_dir/.venv/bin/python" "$wheel" 2>/dev/null; then
-    local index_url="${SPIRITAGENT_PYPI_INDEX_URL:-${PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple/}}"
-    if ! "$UV_CMD" pip install --python "$runner_dir/.venv/bin/python" \
-        --index-url "$index_url" \
-        "$wheel" 2>/dev/null; then
-      echo "uv pip install failed (PyPI + fallback mirror)" >&2
-      return 1
-    fi
-  fi
-
-  if ! "$runner_dir/.venv/bin/python" -I -m spirit_agent_runner --check; then
-    echo "runner health check failed" >&2
-    return 1
-  fi
-
+  runner_package --prepare
 }
 
 install_desktop_bundle() {
-  "$SPIRITAGENT_HOME/runner/.venv/bin/python" -I - "$1" "$2" <<'PY'
+  stage_install_python
+  "$PYTHON_CMD" -I - "$1" "$2" "$(dirname "$0")/install_runner.py" "$BUNDLED_RUNNER_DIR" "$SPIRITAGENT_HOME" <<'PYTHON'
 import ctypes
 import errno
 import os
@@ -159,7 +118,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-source, target = map(Path, sys.argv[1:])
+source, target = map(Path, sys.argv[1:3])
 parent_stage = os.environ.get("SPIRITAGENT_DESKTOP_STAGE_DIR")
 directory = Path(parent_stage) if parent_stage else Path(tempfile.mkdtemp(prefix=".SpiritAgent-", dir=target.parent))
 try:
@@ -183,6 +142,7 @@ try:
         path = contents / relative
         if not path.is_file() or not path.stat().st_size:
             raise RuntimeError(f"The staged SpiritAgent app is missing {relative}")
+    subprocess.run([sys.executable, "-I", *sys.argv[3:], "--verify", contents / "Resources"], check=True)
     subprocess.run(["/usr/bin/xattr", "-cr", staged], stderr=subprocess.DEVNULL, check=False)
     # 同卷交换后旧包位于暂存目录，其删除权限不影响已就位的新包。
     swap = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True).renamex_np
@@ -198,7 +158,7 @@ finally:
             shutil.rmtree(directory)
         except OSError as error:
             print(f"安装暂存目录未能清理，请在 Finder 中检查并移到废纸篓：{directory} ({error})", file=sys.stderr)
-PY
+PYTHON
 }
 
 # 阶段 4：解包桌面端
@@ -275,6 +235,7 @@ stage_install_skills() {
 
 # 阶段 6：收尾
 stage_finalize() {
+  runner_package --finalize /Applications/SpiritAgent.app/Contents/Resources
   : > "$SPIRITAGENT_HOME/.spiritagent-bootstrap-complete"
 }
 

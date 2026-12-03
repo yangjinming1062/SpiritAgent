@@ -6,7 +6,7 @@ from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.api_ids import ResourceId
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .review_contracts import VisualReview
+from .review_contracts import HumanReviewApproval, ReviewDecision, ReviewDimension, ReviewVerdict, VisualReview
 
 IMAGE_JOB_MAX_SLOTS = 16
 
@@ -64,12 +64,26 @@ class MediaManualRequest(BaseModel):
     candidate_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
+class MediaReviewView(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    verdict: ReviewVerdict
+    required: tuple[ReviewDimension, ...]
+    identity: ReviewDecision | None
+    goal: ReviewDecision | None
+    quality: ReviewDecision | None
+    opening: ReviewDecision | None
+    motion: ReviewDecision | None
+    face: ReviewDecision | None
+    human_approval: HumanReviewApproval | None
+
+
 class MediaCandidateView(BaseModel):
     model_config = ConfigDict(extra="forbid")
     id: str
     preview_url: str
     media_type: Literal["image", "video"]
-    review: VisualReview | None = None
+    review: MediaReviewView | None = None
     can_approve: bool = False
 
 
@@ -82,7 +96,7 @@ class MediaSlotView(BaseModel):
     media_revision: int = 0
     url: str | None = None
     preview_url: str | None = None
-    review: VisualReview | None = None
+    review: MediaReviewView | None = None
     basis_id: str | None = None
     candidate_basis_id: str | None = None
     can_review: bool = False

@@ -47,7 +47,6 @@ async def activate_account(
         LoginRecord(
             user_id=user.id,
             token_jti=token_jti,
-            client_version=payload.client_version,
             ip_address=ip_address,
             user_agent=user_agent,
             is_active=True,
@@ -82,7 +81,6 @@ async def refresh_login(
     context = payload.client_context.model_dump(exclude_none=True) if payload.client_context else None
     token, expires_in, token_jti = create_access_token(user_id=user.id, username=user.username, client_context=context)
     login.token_jti = token_jti
-    login.client_version = payload.client_version
     login.ip_address = ip_address
     login.user_agent = user_agent
     db.add(login)

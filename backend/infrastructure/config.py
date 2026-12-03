@@ -137,8 +137,6 @@ class Settings(BaseSettings):
     tavily_api_key: str = Field(default="", validation_alias="TAVILY_API_KEY")
     tavily_base_url: str = Field(default="", validation_alias="TAVILY_BASE_URL")
 
-    # 服务更新器共享 socket 目录；目录为空或没有 socket 时按未启用处理。
-    service_updater_socket_dir: str = Field(default="", validation_alias="SERVICE_UPDATER_SOCKET_DIR")
     topic_discovery_mode: Literal["full", "search_only", "off"] = Field(
         default="full", validation_alias="TOPIC_DISCOVERY_MODE"
     )

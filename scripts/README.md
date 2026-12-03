@@ -171,7 +171,7 @@ Runner 在临时源码副本构建；暂存只接受目标版本的唯一 wheel�
 uv run --no-project --python 3.13 python scripts/check_runner_package.py
 ```
 
-载荷由 [build_helpers.py](lib/build_helpers.py)暂存，Installer 构建期校验安装脚本、Runner wheel、桌面产物和技能。发布产物为 `SpiritAgent-Setup-<version>.dmg` 或 `SpiritAgent-Setup-<version>.exe`。
+载荷由 [build_helpers.py](lib/build_helpers.py)暂存，Installer 构建期校验安装脚本、Runner wheel、桌面产物和技能。`--skip-desktop` 复用产物时，需保留同目录的 `.runner-sha256` 文件，用于核对待分发的 wheel。发布产物为 `SpiritAgent-Setup-<version>.dmg` 或 `SpiritAgent-Setup-<version>.exe`。
 
 `--sign-identity`／`--notary-profile` 与 `--cert-thumbprint` 作用于桌面产物，不签 Installer 本身；Client `.app` 公证另由上一节配置控制。
 
@@ -181,7 +181,7 @@ uv run --no-project --python 3.13 python scripts/check_runner_package.py
 
 工作流不执行平台证书签名与 macOS 公证。
 
-涉及跨端契约时同步发布 Backend、Client 与 Remote。切换前停止受理新任务、收敛在途工作；数据库按[配置与迁移](../backend/README.md#配置与迁移)准备。核对记录、关联、素材与草稿后再开放写入。
+Backend、Client、Remote 与 Runner 默认从同一提交构建并同步发布。切换前停止受理新任务并收敛在途工作，按[配置与迁移](../backend/README.md#配置与迁移)准备数据库。核对记录、关联、素材与草稿后再开放写入。
 
 ## Release notes
 

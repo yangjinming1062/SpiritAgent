@@ -1,6 +1,8 @@
 'use strict'
 
 const fs = require('node:fs')
+const { execFileSync } = require('node:child_process')
+const { createHash } = require('node:crypto')
 const path = require('node:path')
 const { buildDesktopMacos, macosArchFromBuilder } = require('./build-desktop-macos.cjs')
 const { checkDistBuilt } = require('./assert-dist-built.cjs')
@@ -19,8 +21,20 @@ function cleanStaleAppOutDir(appOutDir) {
 }
 
 exports.default = async function beforePack(context) {
-  const result = checkDistBuilt(path.join(context.packager.projectDir, 'dist'))
+  const root = context.packager.projectDir
+  const result = checkDistBuilt(path.join(root, 'dist'))
   if (!result.ok) throw new Error(`[before-pack] ${result.error}; run pnpm build before packaging`)
+  const wheel =
+    process.env.SPIRITAGENT_BUILD_RUNNER_WHEEL ||
+    execFileSync(
+      'uv',
+      ['run', '--no-project', '--python', '3.13', 'python', path.join(root, '..', 'scripts', 'build_runner.py')],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }
+    ).trim()
+  fs.writeFileSync(
+    path.join(root, 'build', 'runner-wheel.sha256'),
+    createHash('sha256').update(fs.readFileSync(wheel)).digest('hex')
+  )
   if (context.electronPlatformName === 'win32') {
     const arch = windowsArchFromBuilder(context.arch)
     buildDesktopHost(targets[arch])

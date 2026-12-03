@@ -11,7 +11,6 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 
 $InformationPreference = 'Continue'
 $ErrorActionPreference = "Stop"
-$ProtocolVersion = 2
 $PythonVersion = "3.13"
 $PythonFallbackVersions = @("3.14")
 
@@ -24,7 +23,7 @@ $BundledSkillsDir = $env:SPIRITAGENT_BUNDLED_SKILLS_DIR
 $InstallerFormat = if ($env:SPIRITAGENT_INSTALLER_FORMAT) { $env:SPIRITAGENT_INSTALLER_FORMAT } else { "nsis" }
 
 function Emit-Manifest {
-    Write-Output "__SPIRITAGENT_MANIFEST__:{`"protocol_version`": $ProtocolVersion, `"stages`": [{`"name`": `"welcome`", `"title`": `"\u51c6\u5907\u5b89\u88c5`"}, {`"name`": `"install-python`", `"title`": `"\u51c6\u5907\u8fd0\u884c\u73af\u5883`"}, {`"name`": `"unpack-runner`", `"title`": `"\u5b89\u88c5\u7535\u8111\u52a9\u624b`"}, {`"name`": `"unpack-desktop`", `"title`": `"\u5b89\u88c5\u5524\u751f\u5e94\u7528`"}, {`"name`": `"install-skills`", `"title`": `"\u51c6\u5907\u5e38\u7528\u529f\u80fd`"}, {`"name`": `"finalize`", `"title`": `"\u5b8c\u6210\u5b89\u88c5\u8bbe\u7f6e`"}]}"
+    Write-Output "__SPIRITAGENT_MANIFEST__:{`"stages`": [{`"name`": `"welcome`", `"title`": `"\u51c6\u5907\u5b89\u88c5`"}, {`"name`": `"install-python`", `"title`": `"\u51c6\u5907\u8fd0\u884c\u73af\u5883`"}, {`"name`": `"unpack-runner`", `"title`": `"\u5b89\u88c5\u7535\u8111\u52a9\u624b`"}, {`"name`": `"unpack-desktop`", `"title`": `"\u5b89\u88c5\u5524\u751f\u5e94\u7528`"}, {`"name`": `"install-skills`", `"title`": `"\u51c6\u5907\u5e38\u7528\u529f\u80fd`"}, {`"name`": `"finalize`", `"title`": `"\u5b8c\u6210\u5b89\u88c5\u8bbe\u7f6e`"}]}"
 }
 
 function Install-Uv {
@@ -106,7 +105,7 @@ function Test-Python {
         try {
             $found = & $script:UvCmd python find $ver 2>$null
             if ($found) {
-                $script:PythonVersion = $ver
+                $script:PythonExe = $found
                 return $true
             }
         } catch { }
@@ -121,6 +120,7 @@ function Test-Python {
 
         $found = & $script:UvCmd python find $PythonVersion 2>$null
         if ($found) {
+            $script:PythonExe = $found
             return $true
         }
     } catch {
@@ -159,60 +159,23 @@ function Stage-InstallPython {
     return Fail "Python $PythonVersion is required but could not be installed. Install Python manually from https://www.python.org/downloads/ and re-run."
 }
 
+function Invoke-RunnerPackage([string]$Action, [string]$Resources) {
+    if (-not (Test-Python)) { throw "Python runtime not available" }
+    if (-not $BundledRunnerDir) { throw "SPIRITAGENT_BUNDLED_RUNNER_DIR is required" }
+    $argument = if ($Action -eq "--prepare") { $script:UvCmd } else { $Resources }
+    & $script:PythonExe -I (Join-Path $PSScriptRoot "install_runner.py") $BundledRunnerDir $SpiritAgentHome $Action $argument | Out-Host
+    if ($LASTEXITCODE) { throw "Runner installation step $Action failed" }
+}
+
 # 阶段 3：解包运行器
 function Stage-UnpackRunner {
-    if (-not $script:UvCmd -or -not $script:PythonVersion) {
-        if (-not (Test-Python)) {
-            return Fail "Python runtime not available (uv or Python missing)"
-        }
-    }
-
-    if (-not $BundledRunnerDir) {
-        return Fail "SPIRITAGENT_BUNDLED_RUNNER_DIR is required"
-    }
-    if (-not (Test-Path $BundledRunnerDir -PathType Container)) {
-        return Fail "bundled runner dir not found: $BundledRunnerDir"
-    }
-
-    $wheels = @(Get-ChildItem -Path $BundledRunnerDir -Filter "spirit_agent-*.whl" -File -ErrorAction SilentlyContinue)
-    if ($wheels.Count -ne 1) {
-        return Fail "expected one runner wheel in $BundledRunnerDir, found $($wheels.Count)"
-    }
-    $wheel = $wheels[0]
-
-    $venvDir = Join-Path $SpiritAgentHome "runner\.venv"
-    $prevEAP = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = "Continue"
-        # 创建 venv（依赖 install-python 完成）；--clear 重建，避免遗留损坏环境
-        $venvOutput = & $script:UvCmd venv $venvDir --python $script:PythonVersion --clear 2>&1
-        if ($LASTEXITCODE) {
-            return Fail "uv venv failed: $($venvOutput -join ' | ')"
-        }
-
-        # 安装 wheel（含依赖一次性装入 venv）
-        $pythonExe = Join-Path $venvDir "Scripts\python.exe"
-        $pipOutput = & $script:UvCmd pip install --python $pythonExe $wheel.FullName 2>&1
-        if ($LASTEXITCODE) {
-            # 网络不稳时回退国内镜像
-            $pypiIndex = $env:SPIRITAGENT_PYPI_INDEX_URL
-            if (-not $pypiIndex) { $pypiIndex = $env:PIP_INDEX_URL }
-            if (-not $pypiIndex) { $pypiIndex = "https://mirrors.aliyun.com/pypi/simple/" }
-            $pipOutputRetry = & $script:UvCmd pip install --python $pythonExe $wheel.FullName --index-url $pypiIndex 2>&1
-            if ($LASTEXITCODE) {
-                return Fail "uv pip install failed: $($pipOutputRetry -join ' | ')"
-            }
-        }
-
-        $checkOutput = & $pythonExe -I -m spirit_agent_runner --check 2>&1
-        if ($LASTEXITCODE) {
-            return Fail "runner health check failed: $($checkOutput -join ' | ')"
-        }
-    } finally {
-        $ErrorActionPreference = $prevEAP
-    }
-
+    Invoke-RunnerPackage "--prepare"
     return 0
+}
+
+function Get-DesktopInstallDir {
+    if ($InstallerFormat -eq "zip") { return Join-Path $SpiritAgentHome "apps\SpiritAgent" }
+    return Join-Path $env:LOCALAPPDATA "Programs\SpiritAgent"
 }
 
 # 阶段 4：解包桌面端
@@ -236,18 +199,34 @@ function Stage-UnpackDesktop {
         return Fail "no desktop artifact found in $BundledDesktopDir (format=$InstallerFormat)"
     }
 
+    $installDir = Get-DesktopInstallDir
     if ($InstallerFormat -eq "nsis") {
         # NSIS /S 静默安装，/D 指定目录；已有可见窗口，子进程不再开控制台
-        $installDir = Join-Path $env:LOCALAPPDATA "Programs\SpiritAgent"
         if (-not (Test-Path $installDir)) { New-Item -ItemType Directory -Force -Path $installDir | Out-Null }
         $proc = Start-Process -FilePath $artifact.FullName -ArgumentList @("/S", "/D=$installDir") -Wait -NoNewWindow -PassThru
         if ($proc.ExitCode -ne 0) {
             return Fail "NSIS installer exited with code $($proc.ExitCode)"
         }
+        Invoke-RunnerPackage "--verify" (Join-Path $installDir "resources")
     } else {
-        $installDir = Join-Path $SpiritAgentHome "apps\SpiritAgent"
-        if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
-        Expand-Archive -Path $artifact.FullName -DestinationPath $installDir -Force
+        $staged = "$installDir.preparing"
+        $previous = "$installDir.previous"
+        # 上次若中断在两次改名之间，先恢复原应用。
+        if ((Test-Path -LiteralPath $previous) -and -not (Test-Path -LiteralPath $installDir)) {
+            Move-Item -LiteralPath $previous -Destination $installDir
+        }
+        if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Recurse -Force }
+        Expand-Archive -LiteralPath $artifact.FullName -DestinationPath $staged
+        Invoke-RunnerPackage "--verify" (Join-Path $staged "resources")
+        if (-not (Test-Path -LiteralPath (Join-Path $staged "SpiritAgent.exe") -PathType Leaf)) { return Fail "Missing desktop executable" }
+        if (Test-Path -LiteralPath $previous) { Remove-Item -LiteralPath $previous -Recurse -Force }
+        if (Test-Path -LiteralPath $installDir) { Move-Item -LiteralPath $installDir -Destination $previous }
+        try { Move-Item -LiteralPath $staged -Destination $installDir }
+        catch {
+            if (Test-Path -LiteralPath $previous) { Move-Item -LiteralPath $previous -Destination $installDir }
+            throw
+        }
+        if (Test-Path -LiteralPath $previous) { Remove-Item -LiteralPath $previous -Recurse -Force }
     }
     return 0
 }
@@ -282,6 +261,7 @@ function Stage-InstallSkills {
 
 # 阶段 6：收尾
 function Stage-Finalize {
+    Invoke-RunnerPackage "--finalize" (Join-Path (Get-DesktopInstallDir) "resources")
     Set-Content -Path (Join-Path $SpiritAgentHome ".spiritagent-bootstrap-complete") -Value "" -NoNewline
     return 0
 }

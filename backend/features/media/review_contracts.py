@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 ReviewVerdict = Literal["pass", "review", "fail"]
 ReviewServiceStatus = Literal["complete", "unavailable", "invalid", "blocked"]
+ReviewDimension = Literal["identity", "goal", "quality", "opening", "motion", "face"]
 
 
 def review_failure_status(exc: BaseException, response_seen: bool = False) -> ReviewServiceStatus:
@@ -65,6 +66,7 @@ class ReviewEvidence(BaseModel):
     media_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     policy_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     policy_prompt: str = Field(min_length=1)
+    # 固定值属于已保存的证据摘要，人工采纳和候选交付使用该摘要。
     policy_version: Literal[1] = 1
     schema_version: Literal[1] = 1
     context_json: str = Field(min_length=2)
@@ -104,7 +106,7 @@ class VisualReview(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     reference_basis: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-    required: tuple[Literal["identity", "goal", "quality", "opening", "motion", "face"], ...]
+    required: tuple[ReviewDimension, ...]
     identity: ReviewDecision | None = None
     goal: ReviewDecision | None = None
     quality: ReviewDecision | None = None

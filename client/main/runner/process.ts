@@ -4,8 +4,6 @@ import { EventEmitter } from 'node:events'
 
 import { errorMessage } from '@runtime'
 
-import { resolveVenvPython } from './venv'
-
 const STOP_GRACE_MS = 4_000
 
 export interface RunnerProcessState {
@@ -28,6 +26,7 @@ type RunnerProcessEvent =
 
 export interface CreateRunnerProcessOptions {
   spiritagentHome?: null | string
+  installedPython?: null | string
   devPython?: null | string
   executable?: null | string
   fileExists?: (p: string) => boolean
@@ -51,7 +50,7 @@ export interface RunnerProcess {
 }
 
 function resolveRunnerExecutable(options: {
-  spiritagentHome?: null | string
+  installedPython?: null | string
   devPython?: null | string
   executable?: null | string
   fileExists: (p: string) => boolean
@@ -69,14 +68,12 @@ function resolveRunnerExecutable(options: {
     }
   }
 
-  const venvResult = resolveVenvPython({
-    spiritagentHome: options.spiritagentHome,
-    fileExists: options.fileExists,
-    platform: process.platform
-  })
-
-  if (venvResult) {
-    return venvResult
+  if (options.installedPython && options.fileExists(options.installedPython)) {
+    return {
+      args: ['-I', '-X', 'utf8', '-m', 'spirit_agent_runner'],
+      command: options.installedPython,
+      kind: 'venv-python'
+    }
   }
 
   return null
@@ -154,7 +151,7 @@ export function createRunnerProcess(options: CreateRunnerProcessOptions = {}): R
     }
 
     const resolved = resolveRunnerExecutable({
-      spiritagentHome: options.spiritagentHome,
+      installedPython: options.installedPython,
       devPython: options.devPython,
       executable: options.executable,
       fileExists,

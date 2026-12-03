@@ -18,7 +18,6 @@ from .remote import router as remote_router
 from .resource_catalog import router as resource_catalog_router
 from .sessions import router as sessions_router
 from .social_accounts import router as social_accounts_router
-from .update import management_router as update_management_router
 from .user import router as user_router
 from .voices import router as voices_router
 
@@ -42,6 +41,5 @@ ROUTERS = (
     realtime_voice_router,
     sessions_router,
     social_accounts_router,
-    update_management_router,
     user_router,
 )

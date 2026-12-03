@@ -155,21 +155,24 @@ fn repair_macos_installer_helper(path: &Path) {
 #[cfg(not(target_os = "macos"))]
 fn repair_macos_installer_helper(_path: &Path) {}
 
-/// Runner uv venv 中的 Python；与 `path_helpers.py::find_python()` 候选一致，皆无则视为 venv 不健康。
+/// 已安装桌面包所指的 Runner 环境；标识只用于定位本机文件。
 pub fn runner_venv_python() -> Option<PathBuf> {
-    let root = spiritagent_home().join("runner").join(".venv");
-    let candidates: [PathBuf; 2] = if cfg!(target_os = "windows") {
-        [
-            root.join("Scripts").join("python.exe"),
-            root.join("Scripts").join("python3.exe"),
-        ]
+    let resources = if cfg!(target_os = "macos") { "Contents/Resources" } else { "resources" };
+    let marker = crate::bootstrap::desktop_install_root()
+        .join(resources)
+        .join("runner-wheel.sha256");
+    let digest = std::fs::read_to_string(marker).ok()?;
+    let digest = digest.trim();
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return None;
+    }
+    let root = spiritagent_home().join("runner").join("envs").join(digest);
+    let python = if cfg!(target_os = "windows") {
+        root.join("Scripts").join("python.exe")
     } else {
-        [
-            root.join("bin").join("python"),
-            root.join("bin").join("python3"),
-        ]
+        root.join("bin").join("python")
     };
-    candidates.into_iter().find(|p| p.is_file())
+    python.is_file().then_some(python)
 }
 
 /// 初始化 tracing 到 bootstrap-installer.log；返回的 guard 须在进程生命周期内持有以 flush。

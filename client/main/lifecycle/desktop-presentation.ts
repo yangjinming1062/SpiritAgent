@@ -93,7 +93,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
   let stageAvailable = false
   let fullscreen = false
   let spaceRevision: number | undefined
-  let compatibilityWarning: string | null = null
+  let hostWarning: string | null = null
 
   let effectiveMode: PresentationMode = 'window'
   let prepareDesktopMedia = false
@@ -256,7 +256,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       publish()
     },
     onWarning: reason => {
-      compatibilityWarning = reason
+      hostWarning = reason
       publish()
     },
     onApplicationsChanged: state => {
@@ -373,7 +373,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       foreground: foreground && desktopUnlocked,
       stageAvailable: stageAvailable && desktopUnlocked,
       fullscreen,
-      compatibilityWarning,
+      hostWarning,
       displayId: targetDisplay?.id ?? null,
       workArea: effectiveMode === 'desktop' && status === 'active' ? nativeWorkArea : null,
       systemTray: effectiveMode === 'desktop' && status === 'active' ? nativeSystemTray : null,
@@ -735,7 +735,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
     nativeSystemTrayReceived = false
     setRunningApplications({ status: 'loading', error: null, windows: [] })
     failureReason = null
-    compatibilityWarning = null
+    hostWarning = null
     stageEpoch += 1
     publish()
 

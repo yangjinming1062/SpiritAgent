@@ -1,7 +1,11 @@
 import os from 'node:os'
 import path from 'node:path'
 
-function spiritagentHome(): string {
+export function resolveInstallHome(): string {
+  if (process.env.SPIRITAGENT_HOME) {
+    return path.resolve(process.env.SPIRITAGENT_HOME)
+  }
+
   if (process.platform === 'win32') {
     const local = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local')
 
@@ -15,7 +19,7 @@ function spiritagentHome(): string {
   return path.join(os.homedir(), '.spiritagent')
 }
 
-/** 桌面进程的 Home：`SPIRITAGENT_DESKTOP_USER_DATA_DIR` 覆盖时取 `<override>/spiritagent-home`，否则为平台默认位置。 */
+/** 桌面进程的 Home：`SPIRITAGENT_DESKTOP_USER_DATA_DIR` 覆盖时取 `<override>/spiritagent-home`，否则使用安装 Home。 */
 export function resolveDesktopHome(): string {
   const override = process.env.SPIRITAGENT_DESKTOP_USER_DATA_DIR
 
@@ -23,5 +27,5 @@ export function resolveDesktopHome(): string {
     return path.join(path.resolve(override), 'spiritagent-home')
   }
 
-  return spiritagentHome()
+  return resolveInstallHome()
 }

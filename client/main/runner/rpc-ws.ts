@@ -23,10 +23,6 @@ const JSON_RPC_VERSION = '2.0'
 const HEARTBEAT_INTERVAL_MS = 10_000
 const HEARTBEAT_DEADLINE_MS = 120_000
 
-type RunnerReady = RunnerEventPayloads['runner.ready']
-export type RunnerCapabilitiesHealth = RunnerReady['capabilities_health']
-export type RunnerCapabilities = RunnerReady['capabilities']
-
 export interface CreateRunnerWsServerOptions {
   authToken?: string
   log?: (chunk: string) => void
@@ -40,14 +36,9 @@ export interface RunnerWsStatus {
 }
 
 export type RunnerWsEvent =
-  | (RunnerReady & { type: 'runner_ready' })
+  | { type: 'runner_ready' }
   | { code?: number; type: 'disconnected' }
   | { error: unknown; type: 'error' }
-  | {
-      method: 'runner.capabilities_changed'
-      params: RunnerEventPayloads['runner.capabilities_changed']
-      type: 'notification'
-    }
   | { type: 'connected' }
 
 export interface RunnerWsServer {
@@ -70,7 +61,7 @@ interface JsonRpcMessage {
   id?: number | string
   jsonrpc?: string
   method?: string
-  params?: Partial<RunnerReady>
+  params?: RunnerEventPayloads['runner.ready']
   result?: unknown
 }
 
@@ -184,41 +175,12 @@ export function createRunnerWsServer(options: CreateRunnerWsServerOptions = {}):
       if (
         method === 'runner.ready' &&
         params &&
-        typeof params.version === 'string' &&
-        typeof params.run_generation === 'string' &&
-        typeof params.pid === 'number' &&
-        typeof params.probe_failed === 'boolean' &&
-        typeof params.reconnect_streak === 'number' &&
-        params.capabilities &&
-        params.capabilities_health
+        typeof params === 'object' &&
+        !Array.isArray(params) &&
+        Object.keys(params).length === 0
       ) {
         log('[runner-ws] runner.ready received')
-        emit({
-          type: 'runner_ready',
-          version: params.version,
-          run_generation: params.run_generation,
-          pid: params.pid,
-          capabilities: params.capabilities,
-          capabilities_health: params.capabilities_health,
-          probe_failed: params.probe_failed,
-          reconnect_streak: params.reconnect_streak
-        })
-      } else if (
-        method === 'runner.capabilities_changed' &&
-        params &&
-        typeof params.run_generation === 'string' &&
-        typeof params.probe_failed === 'boolean' &&
-        params.capabilities
-      ) {
-        emit({
-          method,
-          params: {
-            run_generation: params.run_generation,
-            capabilities: params.capabilities,
-            probe_failed: params.probe_failed
-          },
-          type: 'notification'
-        })
+        emit({ type: 'runner_ready' })
       } else {
         log(`[runner-ws] rejected notification ${method}`)
       }

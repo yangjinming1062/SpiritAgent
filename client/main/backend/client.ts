@@ -1,5 +1,3 @@
-import { app } from 'electron'
-
 import { createHttpClient, type HttpFetch } from '../../../shared/api'
 import { ApiError } from '../../../shared/errors'
 import type { BackendClientPort } from '../shared/backend-port'
@@ -57,7 +55,7 @@ export function createBackendClient(options: BackendClientOptions): BackendClien
     baseUrl,
     fetch: options.fetch,
     headers: () => ({
-      'User-Agent': `SpiritAgentDesktop/${app.getVersion()} (Electron)`,
+      'User-Agent': 'SpiritAgentDesktop (Electron)',
       ...(token ? { Authorization: `Bearer ${token}` } : {})
     })
   })

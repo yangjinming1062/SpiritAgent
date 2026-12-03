@@ -7,7 +7,7 @@ from dataclasses import asdict
 
 from infrastructure.async_io import cancel_and_wait
 
-from .contracts import MAX_AUDIO_FRAME_BYTES, SAMPLE_RATE, CallState, EventPayload, TurnVersion
+from .contracts import MAX_AUDIO_FRAME_BYTES, CallState, EventPayload, TurnVersion
 
 
 class CallAlreadyActiveError(RuntimeError):
@@ -94,13 +94,7 @@ class CallSession:
         sequence = self._sent_sequence
         await self.emit(
             "audio.chunk",
-            {
-                "sequence": sequence,
-                "sample_rate": SAMPLE_RATE,
-                "channels": 1,
-                "codec": "pcm_s16le",
-                "byte_length": len(pcm),
-            },
+            {"sequence": sequence, "byte_length": len(pcm)},
             version=version,
             audio=pcm,
         )

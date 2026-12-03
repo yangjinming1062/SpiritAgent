@@ -554,15 +554,18 @@ def carries_scene(source: VisualSource) -> bool:
     )
 
 
-class VisualSnapshot(BaseModel):
-    """成品内容哈希使用冻结的制作来源和目标画幅。"""
-
+class VisualSnapshotView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     source: VisualSource
     target_width: int = Field(gt=0, le=VISUAL_MAX_EDGE, strict=True)
     target_height: int = Field(gt=0, le=VISUAL_MAX_EDGE, strict=True)
     review_reason: str = Field(default="", description="已发布成品的实际检查依据；制作输入为空")
+
+
+class VisualSnapshot(VisualSnapshotView):
+    """成品内容哈希使用冻结的制作来源和目标画幅。"""
+
     review_result: VisualReview | None = None
 
     @property
@@ -637,8 +640,6 @@ class VisualJobProgress(BaseModel):
     """制作工作项的持久化进度；恢复沿冻结输入继续，不重置预算。"""
 
     model_config = ConfigDict(extra="forbid")
-
-    schema_version: Literal[1] = 1
 
     generation_id: str
     target_width: int = Field(gt=0, le=VISUAL_MAX_EDGE, strict=True)
@@ -818,7 +819,7 @@ class VisualJobView(BaseModel):
 class VisualDetailView(VisualItemView):
     """成品详情：完整预览、冻结来源与实际媒体信息。"""
 
-    snapshot: VisualSnapshot
+    snapshot: VisualSnapshotView
     is_opening_image: bool = False
     input_image_url: str | None = None
     image_upgrade_state: VisualImageUpgradeState | None = None

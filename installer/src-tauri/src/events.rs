@@ -12,7 +12,6 @@ pub struct StageInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
     pub stages: Vec<StageInfo>,
-    pub protocol_version: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -47,6 +47,7 @@
       "../payload/client": "payload/client",
       "../payload/skills": "payload/skills",
       "../payload/install.sh": "payload/install.sh",
+      "../payload/install_runner.py": "payload/install_runner.py",
       "../payload/install.ps1": "payload/install.ps1"
     },
     "icon": [

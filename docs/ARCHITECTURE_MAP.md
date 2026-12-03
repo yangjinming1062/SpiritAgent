@@ -43,7 +43,7 @@ flowchart TD
         F1["conversation · memory · life · journal"]
         F2["appearance · scenes · action_library · visuals · media"]
         F3["companion · topics · automation"]
-        F4["accounts · configuration · jobs · assets · updates"]
+        F4["accounts · configuration · jobs · assets"]
     end
     RT[runtime 运行态、连接、任务、工具注册]
     INF[infrastructure 数据库、网络、供应商、媒体处理]
@@ -138,11 +138,9 @@ flowchart TD
     subgraph Host[Linux Docker 宿主]
         Backend[backend web 单实例 :10620]
         PG[(PostgreSQL :15432)]
-        Updater[updater 服务更新器<br/>共享 Unix socket]
         XHS[xiaohongshu-mcp 采集服务<br/>内部网络]
         Backend --- PG
         Backend --- XHS
-        Updater --> Backend
     end
     Desktop[Windows / macOS 桌面与安装器] -->|HTTP / WS| Backend
     Phone[手机浏览器 /remote/] -->|HTTP / WS| Backend

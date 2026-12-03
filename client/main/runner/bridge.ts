@@ -17,14 +17,7 @@ import type {
 import { atomicWriteFile, createSerialQueue, RunnerNotConnectedError } from '../shared/utils'
 
 import type { RunnerProcess, RunnerProcessState } from './process'
-import type {
-  CreateRunnerWsServerOptions,
-  RunnerCapabilities,
-  RunnerCapabilitiesHealth,
-  RunnerWsEvent,
-  RunnerWsServer,
-  RunnerWsStatus
-} from './rpc-ws'
+import type { CreateRunnerWsServerOptions, RunnerWsEvent, RunnerWsServer, RunnerWsStatus } from './rpc-ws'
 
 // macOS 的 sun_path 上限为 104 字节；留出余量以确保不超限。
 const MAC_SOCK_PATH_BYTE_LIMIT = 100
@@ -63,12 +56,8 @@ export interface RunnerBridgeOptions {
 }
 
 interface RunnerBridgeState {
-  capabilities: null | RunnerCapabilities
-  capabilitiesHealth: null | RunnerCapabilitiesHealth
   lastError: null | string
   phase: 'error' | 'idle' | 'running' | 'starting' | 'stopped' | 'stopping'
-  probeFailed: boolean | null
-  runnerVersion: null | string
   startedAt: null | number
   stoppedAt: null | number
 }
@@ -79,14 +68,7 @@ export interface RunnerBridgeStatus extends RunnerBridgeState {
 }
 
 export type RunnerBridgeEvent =
-  | {
-      capabilities: null | RunnerCapabilities
-      capabilitiesHealth?: null | RunnerCapabilitiesHealth
-      probeFailed: boolean | null
-      runnerVersion: null | string
-      tools: RunnerTools | null
-      type: 'runner_ready' | 'running'
-    }
+  | { tools: RunnerTools | null; type: 'runner_ready' | 'running' }
   | { error: Error; phase: string; type: 'error' }
   | { errors?: string[]; reason?: string; type: 'stopped' | 'stopping' }
 
@@ -129,12 +111,8 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
   let starting: Promise<RunnerBridgeStatus> | null = null
 
   let state: RunnerBridgeState = {
-    capabilities: null,
-    capabilitiesHealth: null,
     lastError: null,
     phase: 'idle',
-    probeFailed: null,
-    runnerVersion: null,
     startedAt: null,
     stoppedAt: null
   }
@@ -170,14 +148,7 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
 
   // 就绪事件：握手完成与运行中清单变化共用，宿主据此重新同步工具。
   function publishReady(type: 'running' | 'runner_ready'): void {
-    publish({
-      capabilities: state.capabilities,
-      capabilitiesHealth: state.capabilitiesHealth,
-      probeFailed: state.probeFailed,
-      runnerVersion: state.runnerVersion,
-      tools: cachedTools,
-      type
-    })
+    publish({ tools: cachedTools, type })
   }
 
   // 断连、停止或下一次握手使旧查询失效，旧连接不能重新发布执行资格。
@@ -348,7 +319,7 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
 
     const offWs = wsInstance.onEvent((ev: RunnerWsEvent) => {
       if (ev.type === 'runner_ready') {
-        void handleRunnerReady(ev).catch(error => {
+        void handleRunnerReady().catch(error => {
           log(`[runner-bridge] handshake failed: ${errorMessage(error)}`)
         })
       } else if (ev.type === 'connected') {
@@ -378,9 +349,6 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
         }
       } else if (ev.type === 'error') {
         log(`[runner-bridge] ws server error: ${errorMessage(ev.error)}`)
-      } else if (ev.type === 'notification' && ev.method !== 'runner.capabilities_changed') {
-        // Client 不消费运行期能力通知（PROTOCOL「能力与进程代次」），该通知属预期事件。
-        log(`[runner-bridge] unhandled ws server event: notification ${ev.method}`)
       }
     })
 
@@ -475,12 +443,7 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
     return { cancel, promise }
   }
 
-  async function handleRunnerReady(payload: {
-    capabilities?: null | RunnerCapabilities
-    capabilities_health?: null | RunnerCapabilitiesHealth
-    probe_failed?: boolean | null
-    version?: null | string
-  }): Promise<void> {
+  async function handleRunnerReady(): Promise<void> {
     const server = wsServer
 
     if (!server || !server.getStatus().connected || state.phase === 'stopping') {
@@ -493,13 +456,7 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
     cachedTools = null
     handshakePending = true
 
-    setState({
-      capabilities: payload.capabilities ?? null,
-      capabilitiesHealth: payload.capabilities_health ?? null,
-      phase: 'starting',
-      probeFailed: payload.probe_failed ?? null,
-      runnerVersion: payload.version ?? null
-    })
+    setState({ phase: 'starting' })
 
     if (wasRunning) {
       publish({ reason: 'Runner renewed its handshake.', type: 'stopped' })

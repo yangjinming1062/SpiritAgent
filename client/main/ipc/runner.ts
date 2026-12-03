@@ -21,6 +21,7 @@ export interface RunnerHostOptions {
   fileExists?: (p: string) => boolean
   getMainWindow: () => BrowserWindow | null | undefined
   rememberLog: (chunk: string) => void
+  installedPython?: null | string
   spiritagentHome?: null | string
 }
 
@@ -112,6 +113,7 @@ export function createRunnerHost(options: RunnerHostOptions): RunnerHost {
       processFactory: () =>
         options.createRunnerProcess({
           spiritagentHome: options.spiritagentHome,
+          installedPython: options.installedPython,
           devPython: process.env.SPIRITAGENT_DESKTOP_PYTHON || null,
           executable: process.env.SPIRITAGENT_DESKTOP_RUNNER_EXECUTABLE || null,
           fileExists: options.fileExists,

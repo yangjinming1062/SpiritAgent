@@ -14,10 +14,9 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
-const MAGIC: u32 = 0x53545259;
-const VERSION: u32 = 1;
-const PLACEMENT_MAGIC: u32 = 0x5354504c;
-const STYLE_VERSION: u32 = 3;
+// Keep the mapped layout recognized by recovery journals across a client restart.
+const STYLE_MAGIC: u64 = 0x0000_0003_5354_5259;
+const PLACEMENT_MAGIC: u64 = 0x0000_0001_5354_504c;
 const STYLE_TIMEOUT: Duration = Duration::from_secs(15);
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_COMPONENT_BYTES: u64 = 16 * 1024 * 1024;
@@ -59,8 +58,7 @@ fn stage(flags: u32, placed: bool) -> &'static str {
 
 #[repr(C)]
 struct State {
-    magic: u32,
-    version: u32,
+    magic: u64,
     host_pid: u32,
     explorer_pid: u32,
     host_created: u64,
@@ -75,6 +73,7 @@ struct State {
 }
 
 const _: [(); 64] = [(); size_of::<State>()];
+const _: [(); 8] = [(); std::mem::offset_of!(State, host_pid)];
 const _: [(); 40] = [(); std::mem::offset_of!(State, active)];
 const _: [(); 48] = [(); std::mem::offset_of!(State, status)];
 const _: [(); 56] = [(); std::mem::offset_of!(State, fill_count)];
@@ -82,8 +81,7 @@ const _: [(); 60] = [(); std::mem::offset_of!(State, progress)];
 
 #[repr(C)]
 struct PlacementState {
-    magic: u32,
-    version: u32,
+    magic: u64,
     host_pid: u32,
     explorer_pid: u32,
     host_created: u64,
@@ -102,7 +100,6 @@ struct PlacementState {
 
 const _: [(); 72] = [(); size_of::<PlacementState>()];
 const _: [(); 0] = [(); std::mem::offset_of!(PlacementState, magic)];
-const _: [(); 4] = [(); std::mem::offset_of!(PlacementState, version)];
 const _: [(); 8] = [(); std::mem::offset_of!(PlacementState, host_pid)];
 const _: [(); 12] = [(); std::mem::offset_of!(PlacementState, explorer_pid)];
 const _: [(); 16] = [(); std::mem::offset_of!(PlacementState, host_created)];
@@ -217,18 +214,29 @@ impl RestoreTrayStyle {
         Ok(())
     }
 
-    fn matches(&self, state: &State) -> bool {
-        state.magic == MAGIC
-            && (matches!(state.version, 2 | STYLE_VERSION) || (state.version == VERSION && state.progress.load(Ordering::Acquire) == 0))
-            && state.host_pid == self.host_pid
+    fn owns_style(&self, state: &State) -> bool {
+        state.host_pid == self.host_pid
             && state.host_created == self.host_created
             && state.explorer_pid == self.target.pid
             && state.taskbar == self.target.handle
     }
 
+    fn matches(&self, state: &State) -> bool {
+        state.magic == STYLE_MAGIC && self.owns_style(state)
+    }
+
+    fn can_restore(&self, state: &State) -> bool {
+        // Explorer can retain a mapping after its host and guardian have both exited.
+        // These layouts share active/fill_count; the first reserved the progress word as zero.
+        self.owns_style(state) && match state.magic {
+            STYLE_MAGIC | 0x0000_0002_5354_5259 => true,
+            0x0000_0001_5354_5259 => state.progress.load(Ordering::Acquire) == 0,
+            _ => false,
+        }
+    }
+
     fn matches_placement(&self, state: &PlacementState) -> bool {
         state.magic == PLACEMENT_MAGIC
-            && state.version == VERSION
             && state.host_pid == self.host_pid
             && state.host_created == self.host_created
             && state.explorer_pid == self.target.pid
@@ -274,7 +282,7 @@ impl RestoreTrayStyle {
                 return Ok(());
             };
             let state = mapping.state();
-            if !self.matches(state) {
+            if !self.can_restore(state) {
                 return Err("tray style recovery session changed".into());
             }
             state.active.store(0, Ordering::Release);
@@ -344,8 +352,7 @@ impl TrayStyle {
         let mapping = Mapping::create(&record.channel, size_of::<State>())?;
         unsafe {
             mapping.view.Value.cast::<State>().write(State {
-                magic: MAGIC,
-                version: STYLE_VERSION,
+                magic: STYLE_MAGIC,
                 host_pid: journal.host_pid,
                 explorer_pid: target.pid,
                 host_created: journal.host_created,
@@ -363,7 +370,6 @@ impl TrayStyle {
         unsafe {
             placement.view.Value.cast::<PlacementState>().write(PlacementState {
                 magic: PLACEMENT_MAGIC,
-                version: VERSION,
                 host_pid: journal.host_pid,
                 explorer_pid: target.pid,
                 host_created: journal.host_created,
@@ -674,7 +680,6 @@ impl Drop for TrayStyle {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
-    version: u32,
     file: String,
 }
 
@@ -803,8 +808,7 @@ fn component_path() -> Result<PathBuf> {
         .strip_prefix("desktop-tray-style-")
         .and_then(|name| name.strip_suffix(".dll"))
         .ok_or("invalid tray style filename")?;
-    if manifest.version != VERSION
-        || hash.len() != 32
+    if hash.len() != 32
         || !hash
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
@@ -823,8 +827,7 @@ pub(super) fn attach(explorer_pid: u32, channel: &str) -> Result<()> {
     }
     let mapping = Mapping::open(channel)?.ok_or("tray style session is missing")?;
     let state = mapping.state();
-    if state.magic != MAGIC
-        || state.version != STYLE_VERSION
+    if state.magic != STYLE_MAGIC
         || state.explorer_pid != explorer_pid
         || state.host_pid != actual_parent()?
         || !is_explorer(explorer_pid)

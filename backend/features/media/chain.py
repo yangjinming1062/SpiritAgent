@@ -163,8 +163,6 @@ class LocalQualityCorrection(BaseModel):
 class MediaChainState(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal[2] = 2
-
     generation_id: str = Field(default_factory=lambda: uuid4().hex)
     providers: list[FrozenMediaProvider] = Field(default_factory=list)
     next_index: int = 0

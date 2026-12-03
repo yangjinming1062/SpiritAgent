@@ -73,17 +73,20 @@ def manual_candidate_id(candidate: MediaCandidate) -> str:
     ).hexdigest()
 
 
-async def manual_candidate_views(
+async def manual_candidate_options(
     candidates: list[MediaCandidate], *, media_type: Literal["image", "video"] = "image", identity_design: bool = False
-) -> list[MediaCandidateView]:
-    def build() -> list[MediaCandidateView]:
+) -> list[tuple[MediaCandidate, MediaCandidateView]]:
+    def build() -> list[tuple[MediaCandidate, MediaCandidateView]]:
         return [
-            MediaCandidateView(
-                id=manual_candidate_id(candidate),
-                preview_url=client_asset_url(candidate.path),
-                media_type=media_type,
-                review=candidate.review,
-                can_approve=asset_file_hash(candidate.path) is not None,
+            (
+                candidate,
+                MediaCandidateView(
+                    id=manual_candidate_id(candidate),
+                    preview_url=client_asset_url(candidate.path),
+                    media_type=media_type,
+                    review=candidate.review,
+                    can_approve=asset_file_hash(candidate.path) is not None,
+                ),
             )
             for candidate in candidates
             if identity_design
@@ -95,6 +98,13 @@ async def manual_candidate_views(
         ]
 
     return await asyncio.to_thread(build)
+
+
+async def manual_candidate_views(
+    candidates: list[MediaCandidate], *, media_type: Literal["image", "video"] = "image", identity_design: bool = False
+) -> list[MediaCandidateView]:
+    options = await manual_candidate_options(candidates, media_type=media_type, identity_design=identity_design)
+    return [view for _, view in options]
 
 
 async def approve_candidate(

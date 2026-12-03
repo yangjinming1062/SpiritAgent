@@ -90,9 +90,9 @@ export function PresentationPage(): React.JSX.Element {
           </SettingRow>
         )}
       </SettingCard>
-      {(state.switchBlockedReason || state.failureReason || state.compatibilityWarning) && (
+      {(state.switchBlockedReason || state.failureReason || state.hostWarning) && (
         <p className="text-sm text-muted" role="status">
-          {state.switchBlockedReason || state.failureReason || state.compatibilityWarning}
+          {state.switchBlockedReason || state.failureReason || state.hostWarning}
         </p>
       )}
     </section>

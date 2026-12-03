@@ -4,8 +4,6 @@ const fs = require('fs')
 const path = require('path')
 const { execSync } = require('child_process')
 
-const STAMP_SCHEMA_VERSION = 1
-
 const DESKTOP_ROOT = path.resolve(__dirname, '..')
 const REPO_ROOT = path.resolve(DESKTOP_ROOT, '..')
 const OUT_DIR = path.join(DESKTOP_ROOT, 'build')
@@ -75,7 +73,6 @@ function main() {
   }
 
   const payload = {
-    schemaVersion: STAMP_SCHEMA_VERSION,
     commit: stamp.commit,
     branch: stamp.branch,
     builtAt: new Date().toISOString(),

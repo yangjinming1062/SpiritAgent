@@ -116,33 +116,8 @@ class RunnerCancelResult(BaseModel):
     ok: bool
 
 
-class RunnerCapabilitiesPayload(BaseModel):
-    microphone: bool | None = None
-    screen_capture: bool | None = None
-    system_activity: bool | None = None
-    platform: str | None = None
-    python: str | None = None
-
-
-class RunnerCapabilityHealth(BaseModel):
-    available: bool
-    reason: str | None = None
-
-
 class RunnerReadyPayload(BaseModel):
-    version: str
-    run_generation: str
-    pid: int
-    capabilities: RunnerCapabilitiesPayload
-    capabilities_health: dict[str, RunnerCapabilityHealth]
-    probe_failed: bool
-    reconnect_streak: int
-
-
-class RunnerCapabilitiesChangedPayload(BaseModel):
-    run_generation: str
-    capabilities: RunnerCapabilitiesPayload
-    probe_failed: bool
+    model_config = ConfigDict(extra="forbid")
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,4 +134,4 @@ RUNNER_CONTRACTS = {
     "calls.cancel": RunnerRpcContract(CallCancelRequest, RunnerCancelResult),
 }
 
-RUNNER_EVENTS = {"runner.ready": RunnerReadyPayload, "runner.capabilities_changed": RunnerCapabilitiesChangedPayload}
+RUNNER_EVENTS = {"runner.ready": RunnerReadyPayload}

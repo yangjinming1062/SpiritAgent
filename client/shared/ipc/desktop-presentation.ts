@@ -25,7 +25,7 @@ export interface PresentationState {
   foreground: boolean
   stageAvailable: boolean
   fullscreen: boolean
-  compatibilityWarning: string | null
+  hostWarning: string | null
   displayId: number | null
   /** 交互屏本地 DIP 坐标；原生工作区尚未就绪或已退出桌面时为空。 */
   workArea: { x: number; y: number; width: number; height: number } | null
@@ -447,13 +447,9 @@ export function parseNavigationHash(hash: string): AppNavigationTarget | null {
     }
   }
 
-  // 旧的影像直达允许省略分区。无定位的「创作」入口打开首页。
-  const hasLegacyVisualTarget =
-    page === 'creation' && !section && (isResourceId(focus.visualId) || isResourceId(focus.visualJobId))
-
   const location = normalizeAppLocation({
     page,
-    section: hasLegacyVisualTarget ? 'visuals' : section,
+    section,
     tab: params.get(SETTINGS_TAB_KEY) ?? undefined
   })
 

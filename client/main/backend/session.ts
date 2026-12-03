@@ -18,7 +18,6 @@ import { atomicWriteFile, createSerialQueue, safeReadJson } from '../shared/util
 import { createBackendClient, normalizeBaseUrl } from './client'
 
 const SESSION_FILENAME = 'agent-session.json'
-const SESSION_SCHEMA_VERSION = 3
 const REFRESH_LEAD_MS = 5 * 60 * 1000
 const REFRESH_RETRY_FALLBACK_MS = 5000
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1
@@ -76,7 +75,6 @@ interface StoredAccountsPayload {
   // 含读取失败、原样保留的条目。
   accounts: unknown[]
   activeAccountId: null | string
-  schemaVersion: number
 }
 
 type TokenAuthResponse = ApiResponse<'user.activate'>
@@ -96,7 +94,6 @@ export interface AccountSummary {
 }
 
 export interface BackendSessionOptions {
-  appVersion?: string
   fetchImpl: HttpFetch
   log?: (chunk: string) => void
   now?: () => number
@@ -199,7 +196,7 @@ function readStoredAccount(item: unknown, safeStorage?: null | SafeStorageApi): 
 }
 
 export function createBackendSession(options: BackendSessionOptions): BackendSessionPort {
-  const { appVersion = 'unknown', fetchImpl, now = () => Date.now(), safeStorage = null, userDataDir } = options
+  const { fetchImpl, now = () => Date.now(), safeStorage = null, userDataDir } = options
 
   if (!userDataDir || typeof fetchImpl !== 'function') {
     throw new SessionError({ code: 'invalid-session-options', message: 'userDataDir and fetchImpl are required' })
@@ -230,7 +227,7 @@ export function createBackendSession(options: BackendSessionOptions): BackendSes
     loaded = true
     const record = safeReadJson<Partial<StoredAccountsPayload>>(sessionPath)
 
-    if (record?.schemaVersion !== SESSION_SCHEMA_VERSION || !Array.isArray(record.accounts)) {
+    if (!Array.isArray(record?.accounts)) {
       return
     }
 
@@ -263,8 +260,7 @@ export function createBackendSession(options: BackendSessionOptions): BackendSes
 
     const payload: StoredAccountsPayload = {
       accounts: [...stored, ...unreadableAccounts],
-      activeAccountId: nextActiveAccountId,
-      schemaVersion: SESSION_SCHEMA_VERSION
+      activeAccountId: nextActiveAccountId
     }
 
     await atomicWriteFile(sessionPath, JSON.stringify(payload, null, 2))
@@ -413,7 +409,7 @@ export function createBackendSession(options: BackendSessionOptions): BackendSes
 
     try {
       response = await backendAt(baseUrl).invoke('user.activate', {
-        body: { client_context: clientContext || undefined, client_version: appVersion, code }
+        body: { client_context: clientContext || undefined, code }
       })
     } catch (error) {
       return translateBackendError(error)
@@ -506,7 +502,7 @@ export function createBackendSession(options: BackendSessionOptions): BackendSes
       const response = await backendAt(current.baseUrl).invoke(
         'user.refresh_session',
         {
-          body: { client_context: payload.clientContext || undefined, client_version: appVersion }
+          body: { client_context: payload.clientContext || undefined }
         },
         { headers: { Authorization: `Bearer ${current.token}` } }
       )

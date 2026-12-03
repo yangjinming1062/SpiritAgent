@@ -104,7 +104,7 @@ struct Session {
         winrt::check_bool(mapping.value != nullptr);
         state = static_cast<SharedState*>(MapViewOfFile(mapping.value, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(SharedState)));
         winrt::check_bool(state != nullptr);
-        if (state->magic != spirit_tray::state_magic || state->version != spirit_tray::state_version ||
+        if (state->magic != spirit_tray::state_magic ||
             state->explorer_pid != expected_pid || !state->host_pid || !state->host_created ||
             (state->dark != 0 && state->dark != 1)) {
             UnmapViewOfFile(state);
@@ -135,7 +135,7 @@ struct Session {
     ~Session() { if (state) UnmapViewOfFile(state); }
 
     bool owns_state() const noexcept {
-        return state->magic == spirit_tray::state_magic && state->version == spirit_tray::state_version &&
+        return state->magic == spirit_tray::state_magic &&
             state->host_pid == host_pid && state->host_created == host_created &&
             state->explorer_pid == explorer_pid && state->taskbar == reinterpret_cast<std::uintptr_t>(taskbar);
     }
@@ -209,8 +209,8 @@ struct PlacementGuard {
 
     bool owns_state() const noexcept {
         return owner->owns_state() && state->magic == spirit_tray::placement_magic &&
-            state->version == spirit_tray::placement_version && state->host_pid == owner->host_pid &&
-            state->explorer_pid == owner->explorer_pid && state->host_created == owner->host_created &&
+            state->host_pid == owner->host_pid && state->explorer_pid == owner->explorer_pid &&
+            state->host_created == owner->host_created &&
             state->taskbar == reinterpret_cast<std::uintptr_t>(owner->taskbar);
     }
 

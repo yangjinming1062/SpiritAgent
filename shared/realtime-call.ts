@@ -1,5 +1,3 @@
-export const REALTIME_CALL_VERSION = 3
-
 // 出站积压上限：实时音频过期即丢，只有控制帧也发不出去才判定连接不可用。
 const AUDIO_SEND_QUEUE_LIMIT = 32
 const CONTROL_SEND_QUEUE_LIMIT = 64
@@ -326,12 +324,6 @@ export class RealtimeCallController {
         return
 
       case 'session.ready':
-        if (payload.version !== REALTIME_CALL_VERSION) {
-          this.fail('通话版本不匹配，请更新应用后重试')
-
-          return
-        }
-
         this.lastPong = performance.now()
         this.value.state = 'connecting'
         this.ready?.()
@@ -359,9 +351,6 @@ export class RealtimeCallController {
 
       case 'audio.chunk':
         if (
-          payload.codec !== 'pcm_s16le' ||
-          payload.sample_rate !== 24000 ||
-          payload.channels !== 1 ||
           !integer(payload.byte_length) ||
           !payload.byte_length ||
           payload.byte_length > 9600 ||

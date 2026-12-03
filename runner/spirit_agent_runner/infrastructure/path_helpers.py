@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -85,19 +86,12 @@ def find_python() -> str | None:
     if (override := os.environ.get("SPIRITAGENT_PYTHON")) and Path(override).is_file():
         return override
 
-    root = Path(get_spiritagent_home()) / "runner" / ".venv"
-    candidates = (
-        (root / "Scripts" / "python.exe", root / "Scripts" / "python3.exe")
-        if IS_WINDOWS
-        else (root / "bin" / "python", root / "bin" / "python3")
-    )
-    for c in candidates:
-        if c.is_file() and os.access(c, os.X_OK):
-            return str(c)
+    if sys.prefix != sys.base_prefix and Path(sys.executable).is_file():
+        return sys.executable
 
     uv_exe = "uv.exe" if IS_WINDOWS else "uv"
-    # 客户端托管的 uv 位于 $SPIRITAGENT_HOME/bin（client/main/runner/updater.ts）。
-    for uv in (shutil.which("uv"), str(Path(root).parents[1] / "bin" / uv_exe)):
+    # 安装器将 uv 安装到 $SPIRITAGENT_HOME/bin。
+    for uv in (shutil.which("uv"), str(get_spiritagent_home() / "bin" / uv_exe)):
         if not uv or not Path(uv).is_file():
             continue
         try:

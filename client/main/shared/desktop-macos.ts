@@ -74,7 +74,7 @@ export function desktopMacos(): DesktopMacosNative {
       const module: unknown = requireNative(filename)
 
       if (!isNativeModule(module)) {
-        throw new Error('组件接口与当前客户端不兼容。')
+        throw new Error('桌面组件缺少必需的接口。')
       }
 
       loaded = module

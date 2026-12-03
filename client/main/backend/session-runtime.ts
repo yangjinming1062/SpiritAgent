@@ -15,13 +15,11 @@ export interface SessionRuntime {
 
 export interface SessionRuntimeDeps {
   createSession: (options: {
-    appVersion: string
     fetchImpl: (url: string, options?: RequestInit) => Promise<Response>
     log: (chunk: string) => void
     safeStorage: SafeStorage
     userDataDir: string
   }) => BackendSessionPort
-  desktopVersion: () => string
   fetchImpl: (url: string, options?: RequestInit) => Promise<Response>
   log: (chunk: string) => void
   onRestored: (snapshot: null | SessionSnapshotPort) => void
@@ -41,7 +39,6 @@ export function createSessionRuntime(deps: SessionRuntimeDeps): SessionRuntime {
     }
 
     session = deps.createSession({
-      appVersion: deps.desktopVersion(),
       fetchImpl: deps.fetchImpl,
       log: deps.log,
       safeStorage: deps.safeStorage,
@@ -65,11 +62,7 @@ export function createSessionRuntime(deps: SessionRuntimeDeps): SessionRuntime {
   }
 
   return {
-    buildClientContext: () =>
-      buildClientContext({
-        desktopVersion: deps.desktopVersion(),
-        spiritagentHome: deps.spiritagentHome
-      }),
+    buildClientContext: () => buildClientContext(deps.spiritagentHome),
     ensureBackendSession,
     getCurrentAuth: () => {
       const current = ensureBackendSession()

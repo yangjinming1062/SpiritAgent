@@ -90,7 +90,16 @@
     "npmRebuild": false,
     "beforePack": "scripts/before-pack.cjs",
     "afterPack": "scripts/after-pack.cjs",
+    "artifactBuildCompleted": "scripts/runner-artifact.cjs",
     "extraResources": [
+      {
+        "from": "../installer/skills",
+        "to": "skills"
+      },
+      {
+        "from": "build/runner-wheel.sha256",
+        "to": "runner-wheel.sha256"
+      },
       {
         "from": "build/install-stamp.json",
         "to": "install-stamp.json"
@@ -98,10 +107,6 @@
       {
         "from": "assets/icon.ico",
         "to": "icon.ico"
-      },
-      {
-        "from": "../installer/skills",
-        "to": "skills"
       }
     ],
     "asar": true,

@@ -32,9 +32,9 @@ exports.default = async function afterPack(context) {
   const helper = path.join(resources, 'desktop-host.exe')
   const manifest = JSON.parse(fs.readFileSync(path.join(resources, 'desktop-tray-style.json'), 'utf8'))
   if (
-    manifest.version !== 1 ||
-    typeof manifest.file !== 'string' ||
-    !/^desktop-tray-style-[a-f0-9]{32}\.dll$/.test(manifest.file)
+    typeof manifest?.file !== 'string' ||
+    !/^desktop-tray-style-[a-f0-9]{32}\.dll$/.test(manifest.file) ||
+    Object.keys(manifest).length !== 1
   )
     throw new Error('Windows desktop tray style manifest is invalid')
   for (const component of [helper, path.join(resources, manifest.file)]) {

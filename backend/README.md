@@ -21,7 +21,6 @@
 | 供应商和能力链 | [tasks.py](infrastructure/ai/tasks.py)、[providers/base.py](infrastructure/ai/providers/base.py)、[llm_client.py](infrastructure/ai/llm_client.py) |
 | 桌面配置与附件 | [desktop_config.py](features/configuration/desktop_config.py)、[attachments.py](features/conversation/attachments.py)、[media.py](entrypoints/http/routes/media.py) |
 | 共享任务与正式资产 | [任务](features/jobs/README.md)、[资产](features/assets/README.md)、[asset_store.py](infrastructure/assets/asset_store.py) |
-| 后端服务更新 | [服务更新](#服务更新)、[updater](updater/README.md)、[service_updater.py](infrastructure/web/service_updater.py) |
 | 数据库结构与账户维护 | [模型注册](bootstrap/models.py)、[user.py](workflows/maintenance/user.py) |
 | 提示词与恢复装配 | [提示词定位](#提示词定位)、[registrations.py](bootstrap/registrations.py)、[runtime_lifecycle.py](bootstrap/runtime_lifecycle.py) |
 
@@ -55,9 +54,7 @@ ORM 留在数据所有者内部。跨域读取返回 DTO/冻结快照，写入�
 
 [system_settings.py](features/configuration/system_settings.py) 串行合并并校验整批运营参数，数据库提交成功后才更新运行时及相关资源；启动水合覆盖文件中的动态值，非法持久值中止启动，启动专用键不能在管理页修改。用户点键配置统一经 [settings/values.py](features/configuration/settings/values.py) 读写。
 
-启动执行 `alembic upgrade head`，空库从修订 [`001`](alembic/versions/001_initial.py) 初始化，已有数据库沿修订增量升级。[`004`](alembic/versions/004_remove_autonomy_preferences.py) 移除影像和素材的自主偏好，并从账户的禁用工具集中清除图片生成，保留素材、作品和任务进度。旧开关暂停的系统备片按账户逐个从原工作项恢复。手动暂停和提交结果未知的工作项继续等待处理。随此次协议更新一起升级桌面端和手机端。启动后检查 `/health`，在 Backend 容器内执行 `uv run alembic current` 和 `uv run alembic heads`，确认数据库当前修订与部署代码的最新修订一致。
-
-从早于 `001` 的旧结构切换到空库基线时，先停止原 Backend，再配置空 PostgreSQL 数据库和独立的数据目录，然后构建并启动 Backend。默认 Compose 的数据目录对应宿主机 `backend/data`。新建空库后设置模型等运营参数并创建账户。
+启动执行 `alembic upgrade head`。空库依照[数据库修订](alembic/versions/)初始化，已有数据库沿修订更新结构和持久数据。默认 Compose 的数据目录对应宿主机 `backend/data`。新建空库后设置模型等运营参数并创建账户。启动后检查 `/health`，在 Backend 容器内执行 `uv run alembic current` 和 `uv run alembic heads`，确认当前修订与部署代码的最新修订一致。
 
 换用空库且继续使用同一访问地址时，重新激活桌面端前，从系统托盘的「切换账户 → 移除账户」清除原账户的本机数据。手机端关闭旧页面并清除该地址的站点数据，再重新扫码配对。空库会重新分配账户及会话 ID，原设备缓存中的标识可能与新记录重合。
 
@@ -123,13 +120,13 @@ HTTP、调度及清理通过 [user_maintenance.py](runtime/user_maintenance.py) 
 docker compose up -d
 ```
 
-[docker-compose.yml](docker-compose.yml) 使用 PostgreSQL 16/pgvector，Backend、更新器与小红书服务各自运行。会话搜索和证据查询依赖 PostgreSQL 16 的 JSON 校验能力；当前无启动版本检查，低版本会在查询时失败。
+[docker-compose.yml](docker-compose.yml) 运行 Backend、PostgreSQL 16/pgvector 和小红书采集服务。会话搜索和证据查询依赖 PostgreSQL 16 的 JSON 校验能力。
 
 Compose 与后端共用数据库凭据，默认连 `postgres:5432`；显式数据库 URL 优先，未配置时自动构造。已有卷沿用初始化凭据，改 `.env` 不会修改数据库账号，须同步实际数据库。
 
 后端代码和依赖打入镜像，源码变化运行 `docker compose up -d --build backend`；环境变化运行 `docker compose up -d --force-recreate backend`，单独 restart 不更新环境。构建上下文是仓库根，只使用根 `.dockerignore`，产物包含手机页、管理页 HTTP 资源及 FFmpeg，不构建桌面安装包。
 
-宿主机代理地址使用 `http://host.docker.internal:<端口>`，代理需接受 Docker 网桥连接。构建镜像可在 `.env` 设置 `BACKEND_BUILD_DEBIAN_MIRROR`，地址不带 `/debian`，须同时提供 Debian 与安全更新源；留空使用默认源，管理页构建同样生效。
+宿主机代理地址使用 `http://host.docker.internal:<端口>`，代理需接受 Docker 网桥连接。构建镜像可在 `.env` 设置 `BACKEND_BUILD_DEBIAN_MIRROR`，地址不带 `/debian`，须同时提供 Debian 与安全更新源；留空使用默认源。
 
 ### 端口与对外访问
 
@@ -157,15 +154,9 @@ Backend 镜像按固定 SHA-256 安装复核模型并保存许可证。UltraFace
 
 新增平台在 [social_platforms.py](infrastructure/web/social_platforms.py) 登记标识与原文规则，在 [social_sources.py](infrastructure/web/social_sources.py) 登记凭证及采集/登录工厂，再生成共享契约。复用账户存储、请求统计和分享流程，仅新登录交互类型需补客户端表单。
 
-### 服务更新
+### 现有部署切换
 
-管理页经共享 Unix socket 调用独立更新器，更新期间后端进程可被替换。首次在服务器准备：
-
-1. 将部署密钥 `deploy_key` 和 `known_hosts` 放入仓库已忽略的 `deploy/`。
-2. 在 `backend/.env` 设置 `UPDATER_REPO_DIR` 为仓库宿主机绝对路径，容器使用同一路径。
-3. 在 `backend` 执行 `docker compose up -d --build updater`。
-
-管理页分别显示仓库与运行版本。拉取或构建失败时原服务继续运行；代码已推进可重试同版本。启动失败先检查诊断，不自动回退镜像或数据库。仅 `backend` 属于更新范围，小红书服务、更新器和拓扑变化须手工部署。执行检查与中断处理见[更新器](updater/README.md)。
+构建新镜像、收敛在途任务并备份数据库后，停止旧 Backend，移除旧 `spiritagent-updater` 容器，再启动新 Backend。启动时的数据库修订清理废弃的客户端版本和检查点格式标签，保留登录记录和任务进度。检查 `/health` 后同步交付同一提交构建的桌面端。手机页面随 Backend 镜像发布。
 
 ### 本地供应商
 

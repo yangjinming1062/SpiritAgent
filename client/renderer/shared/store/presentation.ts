@@ -18,7 +18,7 @@ export const $presentation = atom<PresentationState>({
   foreground: false,
   stageAvailable: false,
   fullscreen: false,
-  compatibilityWarning: null,
+  hostWarning: null,
   displayId: null,
   workArea: null,
   systemTray: null,

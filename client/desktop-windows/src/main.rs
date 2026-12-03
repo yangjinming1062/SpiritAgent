@@ -240,7 +240,6 @@ fn run() -> Result<()> {
             emit(json!({
                 "event": "runtime_ready",
                 "arch": std::env::consts::ARCH,
-                "version": env!("CARGO_PKG_VERSION"),
             }));
             return Ok(());
         }

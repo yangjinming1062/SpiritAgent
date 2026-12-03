@@ -34,7 +34,7 @@ import { cleanupShortcuts, syncShortcutsFromConfig } from '../ipc/shortcuts'
 import { createVoicePlaybackStore } from '../ipc/voice-playback-store'
 import { installAppQuit } from '../lifecycle/app-quit'
 import { createAudioOutput } from '../lifecycle/audio-output'
-import { syncBundledSkills } from '../lifecycle/bundled-skills'
+import { initializeProfileSkills } from '../lifecycle/bundled-skills'
 import { createDesktopLogger } from '../lifecycle/desktop-log'
 import { createDesktopPresentation, type DesktopPresentation } from '../lifecycle/desktop-presentation'
 import { applyAppIdentity, createMenu } from '../lifecycle/menu'
@@ -60,9 +60,10 @@ import { createZoomPersistence } from '../lifecycle/zoom-persistence'
 import { createRunnerBridge } from '../runner/bridge'
 import { createRunnerProcess } from '../runner/process'
 import { createRunnerWsServer } from '../runner/rpc-ws'
+import { installedRunnerPython } from '../runner/venv'
 import { ASSET_FETCH_TIMEOUT_MS, DEFAULT_CSP_POLICY, DEV_CSP_POLICY } from '../security/hardening'
 import { isSenderWindow } from '../security/ipc-trust'
-import { resolveDesktopHome } from '../security/paths'
+import { resolveDesktopHome, resolveInstallHome } from '../security/paths'
 import type { BackendSessionPort } from '../shared/backend-port'
 import { createConfigSync, uiThemeFromConfig } from '../shared/lib/config-sync'
 import * as runnerConfigStore from '../shared/lib/runner-config-store'
@@ -125,15 +126,16 @@ export function createEntryServices(): EntryServices {
   const desktopLogger = createDesktopLogger({ isPackaged, spiritagentHome })
 
   const { rememberLog } = desktopLogger
-  const audioOutput = createAudioOutput(rememberLog)
 
-  // 须先于会话恢复与 Runner 自动启动，使 Runner 与技能索引读到当前版本的随包技能。
-  syncBundledSkills({
-    app,
-    log: rememberLog,
-    resourcesPath: process.resourcesPath,
-    spiritagentHome
-  })
+  if (isPackaged && process.env.SPIRITAGENT_DESKTOP_USER_DATA_DIR) {
+    try {
+      initializeProfileSkills(spiritagentHome, path.join(process.resourcesPath, 'skills'))
+    } catch (error) {
+      rememberLog(`[skills] profile initialization failed: ${String(error)}`)
+    }
+  }
+
+  const audioOutput = createAudioOutput(rememberLog)
 
   runnerConfigStore.init({ spiritagentHome })
 
@@ -324,7 +326,6 @@ export function createEntryServices(): EntryServices {
 
   sessionRuntime = createSessionRuntime({
     createSession: createBackendSession,
-    desktopVersion: () => app.getVersion(),
     fetchImpl: electronFetch,
     log: rememberLog,
     onRestored: snapshot => authBroadcaster.onSessionRestored(snapshot),
@@ -362,6 +363,7 @@ export function createEntryServices(): EntryServices {
     createRunnerBridge,
     createRunnerProcess,
     createRunnerWsServer,
+    installedPython: isPackaged ? installedRunnerPython(resolveInstallHome(), process.resourcesPath) : null,
     ensureBackendSession,
     fileExists,
     getMainWindow,

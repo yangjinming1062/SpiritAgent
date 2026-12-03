@@ -102,7 +102,7 @@ function assertTrayStyle(file, arch) {
 }
 
 function writeManifest(manifest, file) {
-  const value = `${JSON.stringify({ version: 1, file }, null, 2)}\n`
+  const value = `${JSON.stringify({ file }, null, 2)}\n`
   if (fs.existsSync(manifest) && fs.readFileSync(manifest, 'utf8') === value) return
   const temporary = `${manifest}.${randomUUID()}.tmp`
   try {

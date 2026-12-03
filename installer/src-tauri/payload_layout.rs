@@ -17,7 +17,7 @@ pub fn files(src: &Path, desktop_ext: &str) -> Result<Vec<PathBuf>> {
     }
 
     let mut files = Vec::new();
-    for script in ["install.sh", "install.ps1"] {
+    for script in ["install.sh", "install.ps1", "install_runner.py"] {
         let path = src.join(script);
         if !path.symlink_metadata()?.is_file() {
             return Err(Error::new(

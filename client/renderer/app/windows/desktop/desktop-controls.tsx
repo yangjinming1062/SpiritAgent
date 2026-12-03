@@ -63,7 +63,7 @@ export function DesktopControls({
   const connectionLabel = { offline: t.disconnected, online: t.connected, pending: t.loading }[connectionTone]
 
   const hasIssue =
-    connectionTone === 'offline' || wallpaperError || Boolean(state.compatibilityWarning || state.switchBlockedReason)
+    connectionTone === 'offline' || wallpaperError || Boolean(state.hostWarning || state.switchBlockedReason)
 
   useInteractiveRegion('desktop-control-button', triggerRef)
   useInteractiveRegion('desktop-control-panel', panelRef)
@@ -233,9 +233,9 @@ export function DesktopControls({
               />
             </div>
             <AccountSettings onClose={closePanel} />
-            {state.compatibilityWarning && (
+            {state.hostWarning && (
               <p className={styles.notice} role="status">
-                {state.compatibilityWarning}
+                {state.hostWarning}
               </p>
             )}
             {state.switchBlockedReason && (

@@ -40,9 +40,9 @@ HTTP 受理聊天提交、停止、快照、命令和资源操作；WS 交付事
 
 ### 全双工实时语音通话
 
-实时通话使用独立的 `/api/realtime_voice/{session_id}` WebSocket，不占用 JSON-RPC 网关。连接先使用现有 `gateway.gateway_ticket` 取得一次性票据；JSON 控制帧负责建立、静音、插话、心跳和结束，连续音频使用独立二进制帧。通话按账户互斥，连接使用 `version=3`。服务端先发 `session.ringing`，依据人设、作息、拨号所在会话的近期交流与生活资料决定接听。选择不接听时发送 `session.unanswered`，取消拨号时撤销在途模型调用；模型故障走独立错误事件。接听后发送 `session.ready`，客户端申请麦克风并在设备就绪后发送 `client.ready`。服务端随后占用会话、持久化记录并发出 `session.connected`，客户端从接通开始传送音频。
+实时通话使用独立的 `/api/realtime_voice/{session_id}?ticket=…` WebSocket。连接先使用 `gateway.gateway_ticket` 取得一次性票据；JSON 控制帧负责建立、静音、插话、心跳和结束，连续音频使用独立二进制帧。通话按账户互斥。服务端先发 `session.ringing`，依据人设、作息、拨号所在会话的近期交流与生活资料决定接听。选择不接听时发送 `session.unanswered`，取消拨号时撤销在途模型调用；模型故障走独立错误事件。接听后发送 `session.ready`，客户端申请麦克风并在设备就绪后发送 `client.ready`。服务端随后占用会话、持久化记录并发出 `session.connected`，客户端从接通开始传送音频。
 
-音频传输使用有界 PCM 帧和播放回执；出站积压丢弃过期音频，不结束通话。识别和合成按配置能力选择增量或整段路径，不在不可重放的流中切换供应商。临时识别只显示字幕：快照按回合限次，失败不影响最终识别；发言以静音结束时可复用最后快照，否则识别完整音频。适配器与模型限制见 [Backend](../backend/README.md#供应商与网络错误)。
+音频统一采用 24 kHz 单声道有符号 16 位小端 PCM。出站 `audio.chunk` 携带紧随其后的二进制帧长度和播放序号；出站积压丢弃过期音频，不结束通话。识别和合成按配置能力选择增量或整段路径，不在不可重放的流中切换供应商。临时识别只显示字幕：快照按回合限次，失败不影响最终识别；发言以静音结束时可复用最后快照，否则识别完整音频。适配器与模型限制见 [Backend](../backend/README.md#供应商与网络错误)。
 
 | 内容 | 交付与持久化 |
 |---|---|
@@ -360,7 +360,7 @@ Slash 元动作走 `POST /api/sessions/{session_id}/commands`，由服务端命�
 
 `GET /media/jobs/{job_id}` 查询制作状态；日常媒体只提供最终作品。长期素材的 `POST /media/jobs/{job_id}/manual` 核对任务来源、修订、槽位、内容标识和原业务权限。人工选用保留原模型判断及独立依据，重做使用独立操作身份。读取、入库与预览均不会触发正式播放。
 
-证据绑定不可变媒体、实际参考职责、要求、输入版本和检查策略。交付前核对文件内容及当前身份；提交结果未知时沿原尝试核对。终态的候选与纠偏记录按任务保留期回收，已交付版本的检查依据随作品保存。
+证据绑定不可变媒体、实际参考职责、要求、输入版本和检查策略，由后端持久保管。媒体检查接口返回各维度结论、人工采纳状态及操作所需的摘要。交付前核对文件内容及当前身份；提交结果未知时沿原尝试核对。终态的候选与纠偏记录按任务保留期回收，已交付版本的检查依据随作品保存。
 
 自动业务持久登记依赖和自身等待位置后退出执行，不长期轮询。检查结果和通知同事务保存，通知仅唤醒业务所有者；启动及维护核对补偿漏通知和登记等待的竞态。业务继续使用原操作身份，提交前核对检查依据、目标版本、原授权和当前政策。自主业务原授权仍有效时可自动继续，需要确认的业务保持等待；业务结果及继续完成记录须幂等收敛，客户端 ACK 不证明业务已执行。
 
@@ -427,12 +427,6 @@ sequenceDiagram
 
 工具禁用在清单装配和派发边界生效。Runner 各能力通过 [ToolDefinition](../runner/spirit_agent_runner/contracts/tooling.py) 显式提供工具及所属工具集，普通调用与代码子调用共用执行器；新增或删除工具集 id 时同步 [Client 索引](../client/main/shared/lib/toolset-index.ts)、Runner 所属能力的定义与[目录过滤](../runner/spirit_agent_runner/runtime/tools.py)、[Backend 过滤](../backend/runtime/tools/toolsets.py)和[显示图标](../client/renderer/shared/lib/toolset-catalog.ts)，不能只改界面清单。
 
-### 能力与进程代次
-
-能力、健康状态和进程代次的字段定义见 [Runner 契约](../runner/spirit_agent_runner/contracts/rpc.py)。`run_generation` 每次进程启动变化，进程内重连不变；`reconnect_streak` 只统计连续失败重连，成功握手即归零。
-
-当前 Client 不消费运行期能力通知，握手能力快照与进程代次也不参与门控；新派发资格取决于桥状态、WS 连接及成功同步的工具清单。
-
 ### 调用日志与未知结果
 
 `call_id` 由 Backend 生成并贯穿历史、Client 去重、Runner 执行和结果，RPC `id` 仅关联传输。Runner 日志按设备隔离，执行前原子认领，同标识不同工具、参数或学习域拒绝执行/重放。
@@ -465,7 +459,7 @@ sequenceDiagram
 
 ### Skills 平台过滤
 
-技能使用 `platforms` 声明系统，规范值为 macos / windows，接受 darwin / win32 别名；未声明或空列表不额外限制平台。Client 索引与 Runner 执行入口分别过滤，Installer 与 Client 随包同步都保留完整技能文件。
+技能使用 `platforms` 声明系统，规范值为 macos / windows，接受 darwin / win32 别名；未声明或空列表不额外限制平台。Client 索引与 Runner 执行入口分别过滤。
 
 平台过滤与用户 / 预设隔离分别生效，不扩大产品支持平台。解析入口见 [Client 索引](../client/main/shared/lib/skill-index.ts) 与 [Runner 技能入口](../runner/spirit_agent_runner/features/skills/skills_tool.py)。
 
@@ -622,7 +616,7 @@ Runner 只持工具所需本机配置。终端、SSH 密码及凭据文件不上
 
 ### 随包技能
 
-技能随桌面包交付，首装释放，版本变化后在 Runner 启动前同步；同名覆盖、保留自装、跳过标记生效，全成功才记版本，失败重试。
+安装器向默认配置目录释放完整技能，覆盖同名文件并保留用户自装技能。使用独立桌面数据目录时，Client 首次从随包资源补齐该目录缺少的技能，保留已有同名技能。两种入口均遵守目录内的 `.no-bundled-skills`。
 
 ### 账户维护
 
@@ -650,7 +644,7 @@ HTTP 错误为 `{error:{code,message,details,request_id}}`，校验细节仅含�
 | `request_id`、`call_id`、`play_id` | 请求、工具业务调用和播放指令的不透明身份，各自按其业务作用域去重 |
 | `provider_task_id` / 供应商 `task_id` | 外部供应商句柄，必须结合账户、供应商和原请求解释，不能当作数据库主键 |
 | `seq` | 当前网关重放流位置，跨聊天会话共享，可随网关生命周期重置；保持数值类型 |
-| 气泡索引、修订号、`presentation_epoch`、`run_generation` | 索引、并发修订与运行代次，保持数值类型，不按资源 ID 编码 |
+| 气泡索引、修订号、`presentation_epoch` | 索引、并发修订与运行代次，保持数值类型，不按资源 ID 编码 |
 
 传输去重、业务消息去重与副作用去重分别使用适当标识，不能互相替代。计数、尺寸、时间间隔和分页条数也保持数值类型。
 

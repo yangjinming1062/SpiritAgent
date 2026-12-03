@@ -16,7 +16,6 @@ from features.conversation.call_records import finish_call_record, observe_call,
 from features.conversation.session_operations import ConversationNotFoundError, get_conversation
 from features.realtime_voice.contracts import (
     MAX_AUDIO_FRAME_BYTES,
-    PROTOCOL_VERSION,
     SAMPLE_RATE,
     EventPayload,
     VoiceControl,
@@ -97,7 +96,6 @@ async def realtime_voice_websocket(
     websocket: WebSocket,
     session_id: str,
     identity: Annotated[GatewayIdentity, Depends(realtime_voice_identity)],
-    version: int | None = Query(default=None),
 ) -> None:
     try:
         session_id = str(parse_resource_id(session_id))
@@ -115,11 +113,6 @@ async def realtime_voice_websocket(
             await websocket.send_bytes(audio)
 
     session = CallSession(identity.user_id, session_id, send)
-    if version != PROTOCOL_VERSION:
-        await websocket.accept()
-        await session.emit("error", {"message": "通话版本不匹配，请更新应用后重试", "fatal": True})
-        await websocket.close(code=1002)
-        return
     try:
         CALL_MANAGER.add(session)
     except CallAlreadyActiveError:
@@ -191,9 +184,7 @@ async def realtime_voice_websocket(
                     identity.client_context,
                     MANAGER.desktop_client_context(identity.user_id) if remote else identity.client_context,
                 )
-                await session.emit(
-                    "session.ready", {"version": PROTOCOL_VERSION, "sample_rate": SAMPLE_RATE, "codec": "pcm_s16le"}
-                )
+                await session.emit("session.ready")
                 async with asyncio.timeout(60):
                     raw = await websocket.receive_text()
                 if len(raw) > 4096:

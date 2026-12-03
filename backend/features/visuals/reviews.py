@@ -16,7 +16,7 @@ from features.media.manual_reviews import (
     ManualAction,
     approve_candidate,
     manual_candidate_id,
-    manual_candidate_views,
+    manual_candidate_options,
     regenerate_image_chain,
 )
 from features.media.review_contracts import (
@@ -63,20 +63,20 @@ async def visual_review_view(user_id: int, job_id: int) -> MediaJobView:
                 slots=[],
             )
         media_type, candidates = visual_quality_candidates(progress)
-        options = await manual_candidate_views(candidates, media_type=media_type)
-        first = next(iter(options), None)
+        options = await manual_candidate_options(candidates, media_type=media_type)
+        first, preview = options[0] if options else (None, None)
         review = first.review if first else None
         candidate_key = candidate_review_key(progress.generation_id)
-        basis = review_basis(review, None, candidate_key if first else None)
+        basis = review_basis(review, None, candidate_key if options else None)
         return single_slot_review_view(
             row,
             media_id=str(row.id),
             review=review,
             basis_id=basis,
             candidate_key=candidate_key,
-            preview_url=first.preview_url if first else None,
-            can_review=bool(first),
-            candidates=options,
+            preview_url=preview.preview_url if preview else None,
+            can_review=bool(options),
+            candidates=[view for _, view in options],
             error=row.error,
             can_regenerate=bool(options),
         )

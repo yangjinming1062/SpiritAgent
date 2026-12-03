@@ -14,7 +14,7 @@ export interface ApiSchemas {
   "ActionMediaListResponse": { "media": Array<ApiSchemas["ActionMediaEntry"]>; "has_more": boolean; "next_cursor": (string | null); "limit": number }
   "ActionReviewRequest": { "expected_updated_at": string }
   "ActionUpdateRequest": { "design": { [key: string]: unknown }; "expected_updated_at": string }
-  "ActivateRequest": { "code": string; "client_version"?: string; "client_context"?: (ApiSchemas["ChatRequestClientContext"] | null) }
+  "ActivateRequest": { "code": string; "client_context"?: (ApiSchemas["ChatRequestClientContext"] | null) }
   "ActiveTurnView": { "reply_to": (ApiSchemas["MessageQuote"] | null); "request_id": string; "message_ids": Array<string>; "assistant_message_id": (string | null); "messages": Array<ApiSchemas["SessionMessageView"]>; "text": string; "reasoning": string; "bubbles": Array<ApiSchemas["ReplyBubbleView"]>; "tools": Array<ApiSchemas["ToolSnapshot"]>; "running": boolean; "replace_reply_message_id": (string | null) }
   "ActorClipBody": { "mask_path": (string | null); "first_frame_path": (string | null); "last_frame_path": (string | null); "foot_anchor": ([number, number] | null); "head_anchor": ([number, number] | null); "body_bounds": ([number, number, number, number] | null); "hit_bounds": ([number, number, number, number] | null); "continuity_key": (string | null) }
   "ActorClipRef": { "visual_id": string; "version": number }
@@ -80,7 +80,6 @@ export interface ApiSchemas {
   "DiarySearchResponse": { "entries": Array<ApiSchemas["DiaryEntryResponse"]>; "search": ApiSchemas["SearchStatus"] }
   "DiaryUnreadResponse": { "has_unread": boolean; "unread_diary_ids": Array<string> }
   "ExchangeRequest": { "token": string; "device_name"?: string }
-  "FramedOpeningReview": { "verdict": "pass" | "review" | "fail"; "reason": string; "requirement": string; "correction_instruction": string; "framing_requirement": string; "required_extent": "whole" | "partial" | "free"; "visible_extent": "whole" | "partial" | "unclear" }
   "FullbodyAdoptRequest": { "image": string; "content_type"?: (string | null) }
   "FullbodyCandidateResponse": { "review_job_id": (string | null); "id": string; "avatar_id": string; "image_url": string; "status": "pending" | "ready" | "failed" | "accepted" | "rejected"; "error": (string | null) }
   "FullbodyConfirmRequest": { "expected_url": string }
@@ -115,12 +114,13 @@ export interface ApiSchemas {
   "LifeTrajectorySearchResponse": { "items": Array<ApiSchemas["LifeTrajectoryEntry"]>; "search": ApiSchemas["SearchStatus"] }
   "LinkBubble": { "type": "link"; "topic_id": string; "title": string; "platform": "x" | "xiaohongshu" | "bilibili"; "url": string; "published_at": string }
   "LocalVisualReceipt": { "visual_id"?: (string | null); "visual_version"?: (number | null); "scene_hash"?: (string | null); "presentation_epoch": number; "state_revision": number; "target_surface": "desktop" | "life"; "receipt_kind": "image" | "video" | "empty" }
-  "MediaCandidateView": { "id": string; "preview_url": string; "media_type": "image" | "video"; "review": (ApiSchemas["VisualReview"] | null); "can_approve": boolean }
+  "MediaCandidateView": { "id": string; "preview_url": string; "media_type": "image" | "video"; "review": (ApiSchemas["MediaReviewView"] | null); "can_approve": boolean }
   "MediaContinueRequest": { "action": "save_outfit"; "expected_revision": number }
   "MediaJobView": { "id": string; "kind": string; "state": string; "stage": string; "revision": number; "slots": Array<ApiSchemas["MediaSlotView"]>; "required_slots": number; "ready_slots": number; "complete": boolean; "continuation_actions": Array<"save_outfit">; "image_request": (ApiSchemas["ImageJobParams"] | null); "user_id": (string | null); "session_id": (string | null); "source_message_id": (string | null); "bindings": { [key: string]: string } }
   "MediaManualRequest": { "request_id": string; "slot"?: number; "expected_revision": number; "action": "approve" | "regenerate"; "candidate_id"?: (string | null) }
+  "MediaReviewView": { "verdict": "pass" | "review" | "fail"; "required": Array<"identity" | "goal" | "quality" | "opening" | "motion" | "face">; "identity": (ApiSchemas["ReviewDecision"] | null); "goal": (ApiSchemas["ReviewDecision"] | null); "quality": (ApiSchemas["ReviewDecision"] | null); "opening": (ApiSchemas["ReviewDecision"] | null); "motion": (ApiSchemas["ReviewDecision"] | null); "face": (ApiSchemas["ReviewDecision"] | null); "human_approval": (ApiSchemas["HumanReviewApproval"] | null) }
   "MediaSemantics": { "activity_type": "idle" | "reading" | "working" | "creating" | "thinking" | "resting" | "organizing" | "socializing"; "semantic_tags": Array<"idle" | "attention" | "interaction" | "reading" | "working" | "creating" | "thinking" | "resting" | "sleeping" | "waking" | "organizing" | "socializing" | "stretching" | "grooming" | "drinking" | "dancing">; "motion_intensity": "subtle" | "normal" | "expressive"; "day_phase": ("dawn" | "day" | "dusk" | "night" | null); "auto_selectable": boolean; "scene_tags": Array<"indoor" | "outdoor" | "desk" | "seat" | "bed" | "open_space" | "book" | "computer" | "cup" | "tools">; "avoid_activity_types": Array<"idle" | "reading" | "working" | "creating" | "thinking" | "resting" | "organizing" | "socializing">; "avoid_scene_tags": Array<"indoor" | "outdoor" | "desk" | "seat" | "bed" | "open_space" | "book" | "computer" | "cup" | "tools"> }
-  "MediaSlotView": { "slot": number; "media_id": string; "label": string; "status": string; "media_revision": number; "url": (string | null); "preview_url": (string | null); "review": (ApiSchemas["VisualReview"] | null); "basis_id": (string | null); "candidate_basis_id": (string | null); "can_review": boolean; "error": (string | null); "candidates": Array<ApiSchemas["MediaCandidateView"]>; "can_regenerate": boolean; "delivered": boolean }
+  "MediaSlotView": { "slot": number; "media_id": string; "label": string; "status": string; "media_revision": number; "url": (string | null); "preview_url": (string | null); "review": (ApiSchemas["MediaReviewView"] | null); "basis_id": (string | null); "candidate_basis_id": (string | null); "can_review": boolean; "error": (string | null); "candidates": Array<ApiSchemas["MediaCandidateView"]>; "can_regenerate": boolean; "delivered": boolean }
   "MemoryDeleteResponse": { "deleted": boolean }
   "MemoryDetail": { "id": string; "content_version": number; "content": string; "context": string; "kind": string; "slot_key": (string | null); "category": (string | null); "tags": Array<string>; "basis": "explicit" | "inferred" | "observed" | "system"; "status": "active" | "candidate" | "invalidated" | "forgotten"; "usage": "contextual" | "background"; "reason": string; "source_kind": string; "updated_at": string; "expires_at": (string | null); "reviewed_at": (string | null); "system_preset_id": string; "importance": number; "created_at": string; "evidence": Array<ApiSchemas["MemoryEvidence"]>; "revisions": Array<{ [key: string]: unknown }> }
   "MemoryEvidence": { "fingerprint": string; "message_id"?: (string | null); "quote"?: (string | null); "stance"?: ("supports" | "opposes" | null); "created_at"?: (string | null); "source_unavailable"?: (boolean | null) }
@@ -142,7 +142,6 @@ export interface ApiSchemas {
   "OnboardingPatchRequest": { "field": string; "value"?: (string | null) }
   "OnboardingProfileRequest": { "decision": "save" | "skip"; "changes"?: Array<ApiSchemas["MemoryProfileChange"]> }
   "OnboardingStateResponse": { "answers": { [key: string]: string }; "next_field": (string | null); "complete": boolean; "persona_complete": boolean; "profile_outcome": ("saved" | "skipped" | null) }
-  "OpeningStateReview": { "verdict": "pass" | "review" | "fail"; "reason": string; "requirement": string; "correction_instruction": string }
   "OutfitAdoptRequest": { "source": "analysis"; "description"?: (string | null); "image": string; "content_type"?: (string | null) }
   "OutfitCreateRequest": { "source": "generate"; "description"?: (string | null); "image"?: (string | null); "content_type"?: (string | null) }
   "OutfitImageImportRequest": { "image": string; "source": "analysis"; "content_type"?: (string | null) }
@@ -169,7 +168,7 @@ export interface ApiSchemas {
   "ReactionVisual": { "visual_id": string; "version": number }
   "ReadingResultView": { "sources": Array<ApiSchemas["ReadingSourceView"]>; "notes": string }
   "ReadingSourceView": { "url": string; "title": string; "retrieved_at": string; "content_kind": "extracted_text" | "summary"; "excerpted": boolean }
-  "RefreshRequest": { "client_version"?: string; "client_context"?: (ApiSchemas["ChatRequestClientContext"] | null) }
+  "RefreshRequest": { "client_context"?: (ApiSchemas["ChatRequestClientContext"] | null) }
   "RegenerateActivationRequest": { "base_url"?: (string | null) }
   "RememberCommandResult": { "memory_id": string; "content": string }
   "RemoteSessionResponse": { "user": ApiSchemas["RemoteUserResponse"]; "device": ApiSchemas["DeviceResponse"]; "csrf_token": string }
@@ -177,8 +176,6 @@ export interface ApiSchemas {
   "ReplyAudio": { "url": string; "duration": number }
   "ReplyBubbleView": (ApiSchemas["TextBubble"] | ApiSchemas["VoiceBubbleView"] | ApiSchemas["ClientMediaBubble"] | ApiSchemas["LinkBubble"])
   "ReviewDecision": { "verdict": "pass" | "review" | "fail"; "reason": string }
-  "ReviewEvidence": { "input_revision": number; "media_hash": (string | null); "policy_hash": string; "policy_prompt": string; "policy_version": 1; "schema_version": 1; "context_json": string; "images": Array<ApiSchemas["ReviewImage"]> }
-  "ReviewImage": { "path": string; "sha256": string; "role": string }
   "RhythmView": { "state": "awake" | "asleep"; "timezone": (string | null); "next_change_at": (string | null); "revision": number; "wake": (ApiSchemas["WakeTransition"] | null); "interacting": boolean; "night_activity_type": ("idle" | "reading" | "working" | "creating" | "thinking" | "resting" | "organizing" | "socializing" | null); "night_activity": (string | null) }
   "RpcActorClipBody": { "mask_path": (string | null); "first_frame_path": (string | null); "last_frame_path": (string | null); "foot_anchor": ([number, number] | null); "head_anchor": ([number, number] | null); "body_bounds": ([number, number, number, number] | null); "hit_bounds": ([number, number, number, number] | null); "continuity_key": (string | null) }
   "RpcActorClipRef": { "visual_id": string; "version": number }
@@ -208,7 +205,7 @@ export interface ApiSchemas {
   "RpcInputJsonValue": unknown
   "RpcInputRunnerToolSchema": { "name": string; "description"?: string; "parameters"?: { [key: string]: ApiSchemas["RpcInputJsonValue"] }; [key: string]: unknown }
   "RpcInputToolResultRequest": { "call_id": string; "result": ApiSchemas["RpcInputJsonValue"] }
-  "RpcInputToolsSyncRequest": { "skill_scope_version": 1; "tools": Array<ApiSchemas["RpcInputRunnerToolSchema"]> }
+  "RpcInputToolsSyncRequest": { "tools": Array<ApiSchemas["RpcInputRunnerToolSchema"]> }
   "RpcJsonValue": unknown
   "RpcLifeUpdatedEvent": { "revision": (number | null); "pursuit_id": (string | null); "step_id": (string | null); "event_key": (string | null) }
   "RpcLinkBubble": { "type": "link"; "topic_id": string; "title": string; "platform": "x" | "xiaohongshu" | "bilibili"; "url": string; "published_at": string }
@@ -281,11 +278,8 @@ export interface ApiSchemas {
   "RunnerJsonValue": unknown
   "RunnerRunnerCallResult": { "call_id": string; "status": "claimed" | "completed" | "failed" | "unknown" | "not_found"; "result": ApiSchemas["RunnerJsonValue"]; "error": (string | null); "claimed_at": (number | number | null); "finished_at": (number | number | null) }
   "RunnerRunnerCancelResult": { "ok": boolean }
-  "RunnerRunnerCapabilitiesChangedPayload": { "run_generation": string; "capabilities": ApiSchemas["RunnerRunnerCapabilitiesPayload"]; "probe_failed": boolean }
-  "RunnerRunnerCapabilitiesPayload": { "microphone": (boolean | null); "screen_capture": (boolean | null); "system_activity": (boolean | null); "platform": (string | null); "python": (string | null) }
-  "RunnerRunnerCapabilityHealth": { "available": boolean; "reason": (string | null) }
   "RunnerRunnerConfigResult": { "ok": true }
-  "RunnerRunnerReadyPayload": { "version": string; "run_generation": string; "pid": number; "capabilities": ApiSchemas["RunnerRunnerCapabilitiesPayload"]; "capabilities_health": { [key: string]: ApiSchemas["RunnerRunnerCapabilityHealth"] }; "probe_failed": boolean; "reconnect_streak": number }
+  "RunnerRunnerReadyPayload": Record<string, never>
   "RunnerRunnerToolResult": ApiSchemas["RunnerJsonValue"]
   "RunnerRunnerToolSchema": { "name": string; "description": string; "parameters": { [key: string]: ApiSchemas["RunnerJsonValue"] } }
   "RunnerRunnerToolsResult": { "tools": Array<ApiSchemas["RunnerRunnerToolSchema"]> }
@@ -305,19 +299,6 @@ export interface ApiSchemas {
   "SceneStateResponse": { "materials": Array<ApiSchemas["SceneResponse"]>; "generation_pending": boolean }
   "SceneStatus": "pending" | "paused" | "ready" | "description_failed" | "failed" | "cancelled"
   "SearchStatus": { "mode": "hybrid" | "keyword" | "timeline"; "indexing": boolean }
-  "ServiceCheckResultView": { "repo": ApiSchemas["ServiceRepoView"]; "incoming": Array<ApiSchemas["ServiceCommitInfo"]>; "issues": Array<ApiSchemas["ServicePreflightIssue"]> }
-  "ServiceCommitInfo": { "sha": string; "short_sha": string; "subject": string; "author": string; "committed_at": (string | null) }
-  "ServicePreflightIssue": { "check": "git" | "ssh" | "docker" | "compose" | "repository" | "upstream" | "worktree" | "divergence"; "message": string }
-  "ServiceRepoView": { "branch": string; "upstream": string; "current_commit": string; "ahead": number; "behind": number; "dirty": boolean; "remote_commit": string }
-  "ServiceRuntimeView": { "name": string; "state": string; "health": string; "image_id": string; "running_commit": string }
-  "ServiceUpdateApplyRequest": { "request_id"?: string; "target_commit": string }
-  "ServiceUpdateCheckRequest": { "request_id"?: string }
-  "ServiceUpdateLogChunk": { "task_id": string; "offset": number; "total_bytes": number; "truncated": boolean; "lines": Array<string> }
-  "ServiceUpdateTaskAccepted": { "task_id": string; "existing": boolean }
-  "ServiceUpdateTaskError": { "stage": ("preflight" | "fetch" | "fast_forward" | "build" | "restart" | "verify" | "done" | "failed" | "interrupted" | null); "reason": string; "message": string }
-  "ServiceUpdateTaskList": { "tasks": Array<ApiSchemas["ServiceUpdateTaskView"]> }
-  "ServiceUpdateTaskView": { "task_id": string; "request_id": string; "kind": "check" | "update"; "state": "running" | "done" | "failed" | "interrupted"; "stage": "preflight" | "fetch" | "fast_forward" | "build" | "restart" | "verify" | "done" | "failed" | "interrupted"; "target_commit": string; "created_at": string; "updated_at": string; "error": (ApiSchemas["ServiceUpdateTaskError"] | null); "log_offset": number; "log_truncated": boolean; "check": (ApiSchemas["ServiceCheckResultView"] | null) }
-  "ServiceUpdaterStatus": { "updater_ready": boolean; "version": string; "repo": ApiSchemas["ServiceRepoView"]; "runtime": (ApiSchemas["ServiceRuntimeView"] | null); "preflight_issues": Array<ApiSchemas["ServicePreflightIssue"]>; "active_task": (ApiSchemas["ServiceUpdateTaskView"] | null); "latest_task": (ApiSchemas["ServiceUpdateTaskView"] | null); "enabled": boolean }
   "SessionClearResult": { "session_id": string; "cleared_count": number; "messages": Array<ApiSchemas["SessionMessageView"]> }
   "SessionCompressionResult": { "session_id": string; "compressed": boolean; "reason": (string | null); "usage": ApiSchemas["CompressionUsage"]; "replaced_count": (number | null); "summary": (string | null); "messages": (Array<ApiSchemas["SessionMessageView"]> | null) }
   "SessionCreateRequest": { "system_preset_id": string }
@@ -378,7 +359,7 @@ export interface ApiSchemas {
   "VisualClaimResponse": { "claimed": boolean }
   "VisualCreateRequest": { "request_id": string; "draft": { [key: string]: unknown } }
   "VisualCreationPlan": { "activity": string; "opening_description": string; "required_props": Array<string>; "motion_requirements": string }
-  "VisualDetailView": { "id": string; "media_kind": "image" | "video"; "asset_kind": "actor" | "scene" | "cinematic"; "clip_kind": ("once" | "loop" | null); "title": string; "status": string; "media_url": string; "poster_url": (string | null); "width": number; "height": number; "duration_ms": (number | null); "version": number; "description": string; "outfit_id": (string | null); "outfit_name": string; "scene_id": (string | null); "scene_title": string; "action_id": (string | null); "action_name": (string | null); "input_image_hash": (string | null); "created_at": string; "updated_at": string; "body": (ApiSchemas["ActorClipBody"] | null); "auto_playable": boolean; "analysis_state": ("queued" | "running" | "paused" | "succeeded" | "failed" | "cancelled" | "unknown" | "awaiting_input" | null); "original_url": (string | null); "snapshot": ApiSchemas["VisualSnapshot"]; "is_opening_image": boolean; "input_image_url": (string | null); "image_upgrade_state": ("available" | "analysis_required" | "animated" | "image_unavailable" | null); "jobs": Array<ApiSchemas["VisualJobView"]>; "analysis": (ApiSchemas["ImportAnalysisView"] | null); "auto_play_blocks": Array<ApiSchemas["VisualAutoPlayBlock"]> }
+  "VisualDetailView": { "id": string; "media_kind": "image" | "video"; "asset_kind": "actor" | "scene" | "cinematic"; "clip_kind": ("once" | "loop" | null); "title": string; "status": string; "media_url": string; "poster_url": (string | null); "width": number; "height": number; "duration_ms": (number | null); "version": number; "description": string; "outfit_id": (string | null); "outfit_name": string; "scene_id": (string | null); "scene_title": string; "action_id": (string | null); "action_name": (string | null); "input_image_hash": (string | null); "created_at": string; "updated_at": string; "body": (ApiSchemas["ActorClipBody"] | null); "auto_playable": boolean; "analysis_state": ("queued" | "running" | "paused" | "succeeded" | "failed" | "cancelled" | "unknown" | "awaiting_input" | null); "original_url": (string | null); "snapshot": ApiSchemas["VisualSnapshotView"]; "is_opening_image": boolean; "input_image_url": (string | null); "image_upgrade_state": ("available" | "analysis_required" | "animated" | "image_unavailable" | null); "jobs": Array<ApiSchemas["VisualJobView"]>; "analysis": (ApiSchemas["ImportAnalysisView"] | null); "auto_play_blocks": Array<ApiSchemas["VisualAutoPlayBlock"]> }
   "VisualFrameRef": { "path": string; "content_hash": string }
   "VisualIdentitySnapshot": { "avatar_id": string; "revision": number }
   "VisualImageUpgradeRequest": { "request_id": string; "expected_version": number; "description"?: string }
@@ -396,8 +377,7 @@ export interface ApiSchemas {
   "VisualReceiptRequest": { "status": "started" | "finished" | "failed" | "interrupted"; "client_id": string; "receipt_kind"?: ("image" | "video" | "window_static" | null); "error"?: (string | null) }
   "VisualReceiptResponse": { "ok": boolean }
   "VisualRegenerateRequest": { "expected_version": number; "feedback"?: (string | null); "video_feedback"?: (string | null) }
-  "VisualReview": { "reference_basis": (string | null); "required": Array<"identity" | "goal" | "quality" | "opening" | "motion" | "face">; "identity": (ApiSchemas["ReviewDecision"] | null); "goal": (ApiSchemas["ReviewDecision"] | null); "quality": (ApiSchemas["ReviewDecision"] | null); "opening": (ApiSchemas["FramedOpeningReview"] | ApiSchemas["OpeningStateReview"] | null); "motion": (ApiSchemas["ReviewDecision"] | null); "face": (ApiSchemas["ReviewDecision"] | null); "steps_before_stop": (number | null); "step_requirement": (string | null); "correction_instruction": string; "opening_frame_instruction": (string | null); "fixed_ambient_scene": boolean; "status": "complete" | "unavailable" | "invalid" | "blocked"; "evidence": (ApiSchemas["ReviewEvidence"] | null); "human_approval": (ApiSchemas["HumanReviewApproval"] | null) }
-  "VisualSnapshot": { "source": (ApiSchemas["ActorClipSource"] | ApiSchemas["SceneMediaSource"] | ApiSchemas["CinematicSource"] | ApiSchemas["AnalyzingVisualSource"]); "target_width": number; "target_height": number; "review_reason": string; "review_result": (ApiSchemas["VisualReview"] | null) }
+  "VisualSnapshotView": { "source": (ApiSchemas["ActorClipSource"] | ApiSchemas["SceneMediaSource"] | ApiSchemas["CinematicSource"] | ApiSchemas["AnalyzingVisualSource"]); "target_width": number; "target_height": number; "review_reason": string }
   "VisualUpgradeImageRef": { "path": string; "content_hash": string; "version_id": string; "usage"?: (ApiSchemas["MediaSemantics"] | null) }
   "VoiceBubbleView": { "type": "voice"; "text": string; "audio": (ApiSchemas["ReplyAudio"] | null) }
   "VoiceCancelResponse": { "cancelled": boolean }
@@ -583,12 +563,6 @@ export interface ApiOperations {
   "social_accounts.get_social_login": { path: { "platform": "x" | "xiaohongshu" | "bilibili"; "session_id": string }; query: Record<string, never>; body: undefined; input: { path: { "platform": "x" | "xiaohongshu" | "bilibili"; "session_id": string }; query?: never; body?: never }; response: ApiSchemas["SocialLoginStatus"] }
   "social_accounts.cancel_social_login": { path: { "platform": "x" | "xiaohongshu" | "bilibili"; "session_id": string }; query: Record<string, never>; body: undefined; input: { path: { "platform": "x" | "xiaohongshu" | "bilibili"; "session_id": string }; query?: never; body?: never }; response: ApiSchemas["SocialAccountView"] }
   "social_accounts.verify_social_login": { path: { "platform": "x" | "xiaohongshu" | "bilibili"; "session_id": string }; query: Record<string, never>; body: ApiSchemas["SocialVerificationRequest"]; input: { path: { "platform": "x" | "xiaohongshu" | "bilibili"; "session_id": string }; query?: never; body: ApiSchemas["SocialVerificationRequest"] }; response: ApiSchemas["SocialLoginStatus"] }
-  "update.get_service_updater_status": { path: Record<string, never>; query: Record<string, never>; body: undefined; input: { path?: never; query?: never; body?: never }; response: ApiSchemas["ServiceUpdaterStatus"] }
-  "update.start_service_update_check": { path: Record<string, never>; query: Record<string, never>; body: ApiSchemas["ServiceUpdateCheckRequest"]; input: { path?: never; query?: never; body: ApiSchemas["ServiceUpdateCheckRequest"] }; response: ApiSchemas["ServiceUpdateTaskAccepted"] }
-  "update.apply_service_update": { path: Record<string, never>; query: Record<string, never>; body: ApiSchemas["ServiceUpdateApplyRequest"]; input: { path?: never; query?: never; body: ApiSchemas["ServiceUpdateApplyRequest"] }; response: ApiSchemas["ServiceUpdateTaskAccepted"] }
-  "update.list_service_update_tasks": { path: Record<string, never>; query: Record<string, never>; body: undefined; input: { path?: never; query?: never; body?: never }; response: ApiSchemas["ServiceUpdateTaskList"] }
-  "update.get_service_update_task": { path: { "task_id": string }; query: Record<string, never>; body: undefined; input: { path: { "task_id": string }; query?: never; body?: never }; response: ApiSchemas["ServiceUpdateTaskView"] }
-  "update.get_service_update_task_log": { path: { "task_id": string }; query: { "offset"?: number }; body: undefined; input: { path: { "task_id": string }; query?: { "offset"?: number }; body?: never }; response: ApiSchemas["ServiceUpdateLogChunk"] }
   "user.activate": { path: Record<string, never>; query: Record<string, never>; body: ApiSchemas["ActivateRequest"]; input: { path?: never; query?: never; body: ApiSchemas["ActivateRequest"] }; response: ApiSchemas["TokenResponse"] }
   "user.refresh_session": { path: Record<string, never>; query: Record<string, never>; body: ApiSchemas["RefreshRequest"]; input: { path?: never; query?: never; body: ApiSchemas["RefreshRequest"] }; response: ApiSchemas["TokenResponse"] }
   "user.logout": { path: Record<string, never>; query: Record<string, never>; body: undefined; input: { path?: never; query?: never; body?: never }; response: ApiSchemas["MessageResponse"] }
@@ -663,7 +637,6 @@ export interface RunnerOperations {
 }
 
 export interface RunnerEventPayloads {
-  "runner.capabilities_changed": ApiSchemas["RunnerRunnerCapabilitiesChangedPayload"]
   "runner.ready": ApiSchemas["RunnerRunnerReadyPayload"]
 }
 
@@ -2563,72 +2536,6 @@ export const API_OPERATIONS = {
     ],
     "wait_for_model": false,
     "ipc": true
-  },
-  "update.get_service_updater_status": {
-    "path": "/api/admin/updates/service/status",
-    "method": "GET",
-    "encoding": "json",
-    "response": "json",
-    "identities": [
-      "admin"
-    ],
-    "wait_for_model": false,
-    "ipc": false
-  },
-  "update.start_service_update_check": {
-    "path": "/api/admin/updates/service/check",
-    "method": "POST",
-    "encoding": "json",
-    "response": "json",
-    "identities": [
-      "admin"
-    ],
-    "wait_for_model": false,
-    "ipc": false
-  },
-  "update.apply_service_update": {
-    "path": "/api/admin/updates/service/apply",
-    "method": "POST",
-    "encoding": "json",
-    "response": "json",
-    "identities": [
-      "admin"
-    ],
-    "wait_for_model": false,
-    "ipc": false
-  },
-  "update.list_service_update_tasks": {
-    "path": "/api/admin/updates/service/tasks",
-    "method": "GET",
-    "encoding": "json",
-    "response": "json",
-    "identities": [
-      "admin"
-    ],
-    "wait_for_model": false,
-    "ipc": false
-  },
-  "update.get_service_update_task": {
-    "path": "/api/admin/updates/service/tasks/{task_id}",
-    "method": "GET",
-    "encoding": "json",
-    "response": "json",
-    "identities": [
-      "admin"
-    ],
-    "wait_for_model": false,
-    "ipc": false
-  },
-  "update.get_service_update_task_log": {
-    "path": "/api/admin/updates/service/tasks/{task_id}/log",
-    "method": "GET",
-    "encoding": "json",
-    "response": "json",
-    "identities": [
-      "admin"
-    ],
-    "wait_for_model": false,
-    "ipc": false
   },
   "user.activate": {
     "path": "/api/user/activate",

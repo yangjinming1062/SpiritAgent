@@ -21,13 +21,13 @@ pub struct ScriptResult {
     pub stdout: String,
     pub stderr: String,
     pub exit_code: Option<i32>,
-    pub killed: bool,
+    pub cancelled: bool,
 }
 
-/// 取消信号：`cancel_tx.send(()).await` 中止脚本。
+/// 各阶段共用的安装取消通道。
 pub type CancelRx = mpsc::Receiver<()>;
 
-/// 启动 install 脚本并流式返回输出；各阶段共用取消通道，触发后终止整棵进程树。
+/// 启动阶段脚本并流式返回输出，NSIS 文件替换期间延后处理取消。
 pub async fn run_script(
     script_path: &Path,
     args: &[&str],
@@ -85,17 +85,22 @@ pub async fn run_script(
         child.stdout.take().expect("stdout was piped"),
         child.stderr.take().expect("stderr was piped"),
     );
-    let mut killed = false;
+    let mut cancelled = false;
 
     let status = loop {
         tokio::select! {
             () = output.read_line(&sink) => {}
             exit = child.wait() => break exit.context("waiting for install script to exit")?,
             _ = recv_cancel(cancel_rx) => {
-                tracing::warn!("cancellation received — terminating install script process tree");
-                killed = true;
+                cancelled = true;
                 *cancel_rx = None;
-                process_tree.kill(&mut child);
+                // NSIS 原位替换文件；等它完成，保证桌面入口可启动后再响应取消。
+                if cfg!(target_os = "windows") && args == ["-Stage", "unpack-desktop"] {
+                    (sink.on_stdout_line)("正在完成桌面应用替换，完成后将停止安装。");
+                } else {
+                    tracing::warn!("cancellation received — terminating install script process tree");
+                    process_tree.kill(&mut child);
+                }
             }
         }
     };
@@ -126,7 +131,7 @@ pub async fn run_script(
         stdout: output.stdout_text,
         stderr: output.stderr_text,
         exit_code: status.code(),
-        killed,
+        cancelled,
     })
 }
 
@@ -330,21 +335,13 @@ fn interpreter_label() -> String {
 }
 
 pub const MANIFEST_SENTINEL: &str = "__SPIRITAGENT_MANIFEST__:";
-const INSTALL_PROTOCOL_VERSION: u32 = 2;
 
 /// `-Manifest` 负载解析：找由 sentinel 前缀标记的单行 NDJSON 负载。
 pub fn parse_manifest(stdout: &str) -> Option<crate::events::Manifest> {
-    for line in stdout.lines().rev() {
-        let trimmed = line.trim();
-        if let Some(payload_str) = trimmed.strip_prefix(MANIFEST_SENTINEL) {
-            if let Ok(parsed) = serde_json::from_str::<crate::events::Manifest>(payload_str.trim()) {
-                if parsed.protocol_version == INSTALL_PROTOCOL_VERSION {
-                    return Some(parsed);
-                }
-            }
-        }
-    }
-    None
+    stdout.lines().rev().find_map(|line| {
+        let payload = line.trim().strip_prefix(MANIFEST_SENTINEL)?;
+        serde_json::from_str(payload.trim()).ok()
+    })
 }
 
 #[cfg(test)]
@@ -355,20 +352,19 @@ mod tests {
     fn parse_manifest_with_sentinel_finds_stages_array() {
         let stdout = r#"
 info line
-__SPIRITAGENT_MANIFEST__:{"stages": [{"name": "install-python", "title": "Python"}], "protocol_version": 2}
+__SPIRITAGENT_MANIFEST__:{"stages": [{"name": "install-python", "title": "Python"}]}
 trailing info
 "#;
         let m = parse_manifest(stdout).unwrap();
         assert_eq!(m.stages.len(), 1);
         assert_eq!(m.stages[0].name, "install-python");
-        assert_eq!(m.protocol_version, INSTALL_PROTOCOL_VERSION);
     }
 
     #[test]
     fn parse_manifest_rejects_bare_json_without_sentinel() {
         let stdout = r#"
 info line
-{"stages": [{"name": "install-python", "title": "Python"}], "protocol_version": 2}
+{"stages": [{"name": "install-python", "title": "Python"}]}
 "#;
         assert!(parse_manifest(stdout).is_none(), "bare JSON without sentinel must not match");
     }

@@ -1,31 +1,22 @@
+import fs from 'node:fs'
 import path from 'node:path'
 
-function venvPythonFor(spiritagentHome: string, platform: NodeJS.Platform = process.platform): string {
-  return platform === 'win32'
-    ? path.join(spiritagentHome, 'runner', '.venv', 'Scripts', 'python.exe')
-    : path.join(spiritagentHome, 'runner', '.venv', 'bin', 'python')
-}
+export function installedRunnerPython(home: string, resources: string): null | string {
+  const marker = path.join(resources, 'runner-wheel.sha256')
 
-interface ResolveVenvPythonOptions {
-  spiritagentHome?: null | string
-  fileExists?: (p: string) => boolean
-  platform?: NodeJS.Platform
-}
+  let digest: string
 
-export function resolveVenvPython(
-  opts: ResolveVenvPythonOptions = {}
-): null | { args: string[]; command: string; kind: string } {
-  const { spiritagentHome, fileExists, platform } = opts
-
-  if (!spiritagentHome || typeof fileExists !== 'function') {
+  try {
+    digest = fs.readFileSync(marker, 'utf8').trim()
+  } catch {
     return null
   }
 
-  const venvPython = venvPythonFor(spiritagentHome, platform)
-
-  if (fileExists(venvPython)) {
-    return { args: ['-I', '-X', 'utf8', '-m', 'spirit_agent_runner'], command: venvPython, kind: 'venv-python' }
+  if (!/^[0-9a-f]{64}$/.test(digest)) {
+    return null
   }
 
-  return null
+  const executable = process.platform === 'win32' ? ['Scripts', 'python.exe'] : ['bin', 'python']
+
+  return path.join(home, 'runner', 'envs', digest, ...executable)
 }

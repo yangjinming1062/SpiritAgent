@@ -220,6 +220,18 @@ async fn run_bootstrap(
     let kind = ScriptKind::for_current_os();
     tracing::info!(?kind, "bootstrap starting");
 
+    // 同一安装目录只允许一个安装器准备、切换和回收环境；进程结束时由系统解锁。
+    let home = crate::paths::spiritagent_home();
+    std::fs::create_dir_all(&home).map_err(|e| fail_bootstrap(&on_event, format!("无法创建安装目录：{e}")))?;
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.join(".install.lock"))
+        .map_err(|e| fail_bootstrap(&on_event, format!("无法打开安装锁：{e}")))?;
+    lock.try_lock()
+        .map_err(|e| fail_bootstrap(&on_event, format!("无法独占安装目录：{e}")))?;
+
     let resources = app.path().resource_dir().ok();
     let (script, payload) = tokio::task::spawn_blocking(move || install_script::resolve(resources.as_deref(), kind))
         .await
@@ -231,7 +243,7 @@ async fn run_bootstrap(
     let manifest_result =
         run_install_script(&on_event, &script, &["-Manifest"], payload.path(), &mut cancel_rx).await;
     let manifest: Manifest = match manifest_result {
-        Ok(result) if result.exit_code == Some(0) && !result.killed => {
+        Ok(result) if result.exit_code == Some(0) && !result.cancelled => {
             powershell::parse_manifest(&result.stdout).ok_or_else(|| {
                 anyhow!(
                     "{} -Manifest produced no parseable JSON payload\n{}",
@@ -275,7 +287,7 @@ async fn run_bootstrap(
         .await
         .map_err(|e| fail_bootstrap(&on_event, e.to_string()))?;
 
-        let (state, error) = if stage_result.killed {
+        let (state, error) = if stage_result.cancelled {
             (StageState::Failed, Some("cancelled by user".into()))
         } else if stage_result.exit_code == Some(0) {
             (StageState::Succeeded, None)

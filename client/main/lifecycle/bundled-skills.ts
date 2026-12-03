@@ -1,98 +1,56 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
-import type { App } from 'electron'
+/** 为独立数据目录补齐随包技能。每份技能完整复制后才可见，已有同名目录归用户所有。 */
+export function initializeProfileSkills(home: string, source: string): void {
+  const marker = path.join(home, '.bundled-skills-initialized')
 
-import { errorMessage } from '@runtime'
-
-/** 与安装器 install-skills 阶段共用的退出标记：存在时不释放随包技能。 */
-const OPT_OUT_MARKER = '.no-bundled-skills'
-/** 最近一次完整同步随包技能的桌面版本；复制全部成功后才写入，失败时下次启动重试。 */
-const SYNCED_VERSION_MARKER = '.bundled-skills-version'
-const MAX_LOGGED_FAILURES = 5
-
-interface BundledSkillsSyncOptions {
-  app: Pick<App, 'getVersion' | 'isPackaged'>
-  log: (chunk: string) => void
-  /** 打包后的 resources 目录，随包技能由 electron-builder extraResources 放在其下 `skills/`。 */
-  resourcesPath: string
-  spiritagentHome: string
-}
-
-/** 桌面版本与上次同步不同时把随包技能复制到 `$SPIRITAGENT_HOME/skills`：同名覆盖、其余保留，存在退出标记时跳过；未打包运行不同步。同步执行，须在 Runner 自动启动与技能索引读取前调用；失败只记日志，不阻断启动。 */
-export function syncBundledSkills({ app, log, resourcesPath, spiritagentHome }: BundledSkillsSyncOptions): void {
-  if (!app.isPackaged) {
+  if (fs.existsSync(marker) || fs.existsSync(path.join(home, '.no-bundled-skills'))) {
     return
   }
 
-  if (fs.existsSync(path.join(spiritagentHome, OPT_OUT_MARKER))) {
-    log(`[skills] bundled skills sync skipped: ${OPT_OUT_MARKER} present`)
-
-    return
-  }
-
-  const version = app.getVersion()
-  const markerPath = path.join(spiritagentHome, SYNCED_VERSION_MARKER)
-
-  if (readSyncedVersion(markerPath) === version) {
-    return
-  }
-
-  const failures: string[] = []
-  copyTree(path.join(resourcesPath, 'skills'), path.join(spiritagentHome, 'skills'), failures)
-
-  if (failures.length > 0) {
-    log(
-      `[skills] bundled skills sync for ${version} incomplete, will retry on next start ` +
-        `(${failures.length} failed): ${failures.slice(0, MAX_LOGGED_FAILURES).join('; ')}`
-    )
-
-    return
-  }
+  const root = path.join(home, 'skills')
+  const staging = fs.mkdtempSync(path.join(home, '.skills-'))
 
   try {
-    fs.writeFileSync(markerPath, version)
-    log(`[skills] bundled skills synced for ${version}`)
-  } catch (error) {
-    log(`[skills] bundled skills copied but ${SYNCED_VERSION_MARKER} not saved: ${errorMessage(error)}`)
-  }
-}
+    fs.mkdirSync(root, { recursive: true })
 
-function readSyncedVersion(markerPath: string): null | string {
-  try {
-    return fs.readFileSync(markerPath, 'utf8').trim()
-  } catch {
-    return null
-  }
-}
-
-/** 逐项复制并收集失败，单项失败不中断其余文件；不删除目标中多出的内容。 */
-function copyTree(source: string, target: string, failures: string[]): void {
-  let entries: fs.Dirent[]
-
-  try {
-    entries = fs.readdirSync(source, { withFileTypes: true })
-    fs.mkdirSync(target, { recursive: true })
-  } catch (error) {
-    failures.push(errorMessage(error))
-
-    return
-  }
-
-  for (const entry of entries) {
-    const from = path.join(source, entry.name)
-    const to = path.join(target, entry.name)
-
-    if (entry.isDirectory()) {
-      copyTree(from, to, failures)
-
-      continue
+    if (!fs.lstatSync(root).isDirectory()) {
+      throw new Error(`Expected a profile skill directory at ${root}`)
     }
 
-    try {
-      fs.copyFileSync(from, to)
-    } catch (error) {
-      failures.push(errorMessage(error))
+    for (const category of fs.readdirSync(source, { withFileTypes: true })) {
+      if (!category.isDirectory()) {
+        continue
+      }
+
+      const from = path.join(source, category.name)
+      const to = path.join(root, category.name)
+
+      const existing = fs.lstatSync(to, { throwIfNoEntry: false })
+
+      if (existing && !existing.isDirectory()) {
+        continue
+      }
+
+      fs.mkdirSync(to, { recursive: true })
+
+      for (const skill of fs.readdirSync(from, { withFileTypes: true })) {
+        const target = path.join(to, skill.name)
+
+        if (!skill.isDirectory() || fs.lstatSync(target, { throwIfNoEntry: false })) {
+          continue
+        }
+
+        const staged = path.join(staging, skill.name)
+
+        fs.cpSync(path.join(from, skill.name), staged, { recursive: true })
+        fs.renameSync(staged, target)
+      }
     }
+
+    fs.writeFileSync(marker, '')
+  } finally {
+    fs.rmSync(staging, { force: true, recursive: true })
   }
 }

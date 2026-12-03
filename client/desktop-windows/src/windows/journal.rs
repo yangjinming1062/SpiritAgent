@@ -106,8 +106,8 @@ pub(crate) struct RestoreWindow {
     pub(crate) ex_style: i64,
     pub(crate) bounds: Bounds,
     pub(crate) role: WindowRole,
-    // 旧 journal 未接管该属性，恢复时不改写未知原值。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // 仅记录接管了全屏检测属性的顶层窗口。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) non_rude: Option<u64>,
 }
 

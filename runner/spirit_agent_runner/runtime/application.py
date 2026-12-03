@@ -1,6 +1,5 @@
 import asyncio
 import os
-import uuid
 from typing import Any
 
 from pydantic import ValidationError
@@ -14,11 +13,9 @@ from spirit_agent_runner.contracts.rpc import (
     RpcError,
     ToolExecuteRequest,
 )
-from spirit_agent_runner.version import __version__
 
 from . import journal
 from .calls import CallManager
-from .capabilities import CapabilityProbe
 from .config import ConfigStore
 from .tools import ToolExecutor
 
@@ -28,22 +25,7 @@ class RunnerRuntime:
         self.config = config
         self.executor = executor
         self.calls = CallManager(executor, config)
-        self.capabilities = CapabilityProbe()
         self.config_lock = asyncio.Lock()
-        self.run_generation = uuid.uuid4().hex
-        self.reconnect_streak = 0
-
-    async def ready(self) -> dict[str, Any]:
-        caps, health, failed = await asyncio.to_thread(self.capabilities.snapshot)
-        return {
-            "version": __version__,
-            "run_generation": self.run_generation,
-            "pid": os.getpid(),
-            "capabilities": caps,
-            "capabilities_health": health,
-            "probe_failed": failed,
-            "reconnect_streak": self.reconnect_streak,
-        }
 
     async def handle(self, connection_id: str, req_id: object, method: str, params: object) -> Any:
         contract = RUNNER_CONTRACTS.get(method)

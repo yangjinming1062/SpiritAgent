@@ -17,9 +17,9 @@
 
 ## 启动与退出
 
-启动先取得[单实例锁](lifecycle/single-instance.ts)、设置 [Chromium 策略](lifecycle/platform.ts)，再确定 Home 并设置 `userData`，随后创建日志、配置和会话。`SPIRITAGENT_DESKTOP_USER_DATA_DIR` 覆盖时 Home 为其下的 `spiritagent-home`，具体解析见 [paths.ts](security/paths.ts)。凭据读取须等 `app.whenReady()`，避免提前缓存 safeStorage 解密失败。
+启动先取得[单实例锁](lifecycle/single-instance.ts)、设置 [Chromium 策略](lifecycle/platform.ts)，再确定 Home 并设置 `userData`，随后创建日志、配置和会话。`SPIRITAGENT_DESKTOP_USER_DATA_DIR` 覆盖时 Home 为其下的 `spiritagent-home`，凭据、技能和 Runner 配置均位于此目录。打包应用从安装 Home 运行随包指定的 Python，路径解析见 [paths.ts](security/paths.ts)。凭据读取须等 `app.whenReady()`，避免提前缓存 safeStorage 解密失败。
 
-[随包技能同步](lifecycle/bundled-skills.ts) 位于日志器初始化之后、会话恢复及 Runner 自动启动之前。仅打包版本变化时覆盖同名技能，保留其他内容；`.no-bundled-skills` 跳过同步，全部成功才更新版本标记，失败下次启动再试。默认单实例，验证开关 `SPIRITAGENT_DESKTOP_DISABLE_SINGLE_INSTANCE_LOCK=1` 仅用于隔离测试；转发器就绪前的第二实例事件折叠后兑现一次。
+默认单实例，验证开关 `SPIRITAGENT_DESKTOP_DISABLE_SINGLE_INSTANCE_LOCK=1` 仅用于隔离测试；转发器就绪前的第二实例事件折叠后兑现一次。
 
 关窗与退出分别处理。[app-quit.ts](lifecycle/app-quit.ts) 负责配置、日志、Runner 与收听记录收尾，有界等待不保证残留进程已结束。后台节流全局关闭，renderer 自行管理功耗；远程显示的 GPU／透明回退由 `platform.ts` 决定。
 

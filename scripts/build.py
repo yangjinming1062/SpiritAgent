@@ -8,8 +8,9 @@ import platform
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
+
+from build_runner import build_runner, runner_wheel
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR / "lib"))
@@ -39,22 +40,6 @@ def check_required_tools(tools: list[str]) -> None:
     missing = [t for t in tools if not shutil.which(t)]
     if missing:
         raise RuntimeError(f"Required build dependencies not found in PATH: {', '.join(missing)}")
-
-
-def build_runner(repo_root: Path) -> None:
-    print("==> Building runner (uv build wheel → dist/spirit_agent-*.whl)")
-    runner_dir = repo_root / "runner"
-    # setuptools 会复用 build/lib；使用独立源码副本，确保 wheel 仅包含当前包。
-    with tempfile.TemporaryDirectory(prefix="spiritagent-runner-build-") as tmp:
-        source = Path(tmp)
-        shutil.copy2(runner_dir / "pyproject.toml", source / "pyproject.toml")
-        shutil.copytree(
-            runner_dir / "spirit_agent_runner",
-            source / "spirit_agent_runner",
-            ignore=shutil.ignore_patterns("__pycache__"),
-        )
-        run_cmd(["uv", "build", "--wheel", "--out-dir", str(runner_dir / "dist")], cwd=source)
-    # 隔离安装门禁由 stage_payload 对实际入包的 wheel 执行。
 
 
 def build_desktop(repo_root: Path, target: str) -> None:
@@ -125,11 +110,13 @@ def main() -> int:
     set_version(args.version, repo_root)
 
     if not args.skip_runner:
-        build_runner(repo_root)
+        wheel = build_runner(repo_root)
     else:
         print("==> Skipping runner build (--skip-runner)")
+        wheel = runner_wheel(repo_root)
 
     if not args.skip_desktop:
+        os.environ["SPIRITAGENT_BUILD_RUNNER_WHEEL"] = str(wheel)
         build_desktop(repo_root, target)
     else:
         print("==> Skipping desktop build (--skip-desktop)")
@@ -143,7 +130,7 @@ def main() -> int:
         return 1
     print(f"==> Desktop artifact: {desktop_artifact}")
 
-    stage_payload(repo_root)
+    stage_payload(repo_root, desktop_artifact, wheel)
     dest_desktop_path = repo_root / "installer" / "payload" / "client" / desktop_artifact.name
 
     if target == "mac" and args.sign_identity:
