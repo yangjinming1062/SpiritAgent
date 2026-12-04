@@ -7,8 +7,10 @@ import {
   $portraitSelectedIdx,
   $portraitUrl,
   $regenFeedback,
+  appearanceDrawingInstructions,
   applyPortrait,
   clearPortraitHistory,
+  type DrawingInstructions,
   hydratePortraitHistory,
   pickAvatarImage,
   type PickedImage,
@@ -19,9 +21,10 @@ import {
   selectPortraitEntry
 } from '@/features/character'
 import { loadCreationDraftImage, saveCreationDraftImage } from '@/shared/lib/creation-draft-image'
-import { backendDetailMessage } from '@/shared/lib/ipc-error'
+import { backendDetailMessage, ipcErrorStatus } from '@/shared/lib/ipc-error'
 import { log } from '@/shared/lib/log'
 import { authedResource, requestResource } from '@/shared/lib/resource-request'
+import { getStrings } from '@/shared/strings'
 import type { HistoryGalleryItem } from '@/ui'
 
 import type { ApiSchemas } from '../../../../shared/api.generated'
@@ -49,10 +52,10 @@ export function useOnboardingPortrait({ begin, imageSealed, setHint, setPhase, e
   const [portraitDirectAdopt, setPortraitDirectAdopt] = useState(false)
   const [sealingPortrait, setSealingPortrait] = useState(false)
   const sealingRef = useRef(false)
+  const uploadBaseline = useRef<string | null>(null)
   const [portraitUrl, setPortraitUrl] = useState<string | null>(null)
   const [portraitPreviewId, setPortraitPreviewId] = useState<string | null>(null)
   const [portraitPanelHint, setPortraitPanelHint] = useState<string | null>(null)
-  const [avatarSelfSourceOpen, setAvatarSelfSourceOpen] = useState(false)
   const [refImage, setRefImage] = useState<PickedImage | null>(null)
   // 构图参考仅用于本次重绘，不进入持久草稿。
   const [presentationRef, setPresentationRef] = useState<PickedImage | null>(null)
@@ -180,16 +183,17 @@ export function useOnboardingPortrait({ begin, imageSealed, setHint, setPhase, e
 
   const pickPresentationImage = (): Promise<void> => pickImage('选择光线与构图参考图', setPresentationRef)
 
-  const fetchAvatarPrompt = async (): Promise<string> => {
+  const fetchAvatarPrompt = async (): Promise<DrawingInstructions> => {
     const response = await requestResource('companion.post_avatar_prompt', {
       body: { feedback: $regenFeedback.get().trim() || undefined, has_reference: Boolean(refImage) }
     })
 
-    return response.prompt
+    return appearanceDrawingInstructions(response, refImage)
   }
 
   const adoptAvatarSeed = async (image: PickedImage): Promise<void> => {
     const isLive = begin()
+    uploadBaseline.current = $activeAvatarId.get()
 
     const response = await requestResource('companion.post_avatar_adopt', {
       body: { image: image.base64, content_type: image.contentType }
@@ -218,6 +222,41 @@ export function useOnboardingPortrait({ begin, imageSealed, setHint, setPhase, e
     // 自备图即心仪头像，采纳后直接确认。
     setPortraitDirectAdopt(true)
     await sealPortrait(avatarId)
+  }
+
+  const checkAvatarUpload = async (): Promise<boolean> => {
+    const live = begin()
+
+    try {
+      const avatar = await requestResource('companion.get_avatar')
+
+      if (!live() || !avatar.asset_url || avatar.id === uploadBaseline.current) {
+        return false
+      }
+
+      const preview = await applyLocalPortrait(avatar, live)
+
+      if (!live()) {
+        return false
+      }
+
+      if (!preview) {
+        throw new Error(getStrings().creation.previewFailed)
+      }
+
+      pushPortraitEntry({ assetUrl: avatar.asset_url, avatarId: avatar.id, portraitUrl: preview })
+      setPortraitPanelHint(null)
+      setPortraitDirectAdopt(false)
+      setPhase('portrait-avatar')
+
+      return true
+    } catch (error) {
+      if (ipcErrorStatus(error) === 404) {
+        return false
+      }
+
+      throw error
+    }
   }
 
   // 确认头像并进入全身阶段；失败落到确认步骤展示原因，可原地重试。
@@ -367,8 +406,6 @@ export function useOnboardingPortrait({ begin, imageSealed, setHint, setPhase, e
     portraitPreviewId,
     portraitPanelHint,
     setPortraitPanelHint,
-    avatarSelfSourceOpen,
-    setAvatarSelfSourceOpen,
     refImage,
     presentationRef,
     setPresentationRef,
@@ -383,6 +420,7 @@ export function useOnboardingPortrait({ begin, imageSealed, setHint, setPhase, e
     pickPresentationImage,
     fetchAvatarPrompt,
     adoptAvatarSeed,
+    checkAvatarUpload,
     sealPortrait,
     continueCurrentPortrait,
     confirmFullbody,

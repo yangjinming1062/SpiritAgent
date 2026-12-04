@@ -42,6 +42,7 @@ from features.appearance.avatar_service import (
     get_active_avatar,
     get_avatar_job_lock,
     persist_portrait_bytes,
+    re_sign_bare_path,
     read_portrait_bytes,
     validate_transparent_portrait,
 )
@@ -55,7 +56,7 @@ from features.appearance.outfit_progress import complete_outfit_creation, read_o
 from features.appearance.prompt_assembly import build_image_edit_prompt, build_outfit_prompt, describe_garment_image
 from features.appearance.prompts import EDIT_PRESERVE_OUTFIT, OUTFIT_DESCRIBE_SYSTEM
 from features.appearance.response_builders import outfit_response
-from features.appearance.schemas import ImageReviseMode, OutfitResponse
+from features.appearance.schemas import ImagePromptReference, ImagePromptResponse, ImageReviseMode, OutfitResponse
 from features.assets.lifecycle import cleanup_asset_directories, cleanup_user_assets, enqueue_asset_cleanup
 from features.companion.persona_service import load_persona_definition
 from features.companion.visual_state import ensure_persona_snapshot, persona_snapshot
@@ -781,32 +782,36 @@ async def prepare_outfit_prompt(
     description: str | None,
     image: bytes | None = None,
     content_type: str | None = None,
-) -> str:
+) -> ImagePromptResponse:
     """根据新装设计生成外部制作提示词，不创建草稿。"""
     effective_description = _new_outfit_description(description, image)
 
     context = await _outfit_generation_context(db, user_id)
     avatar, _, _, _ = context
     identity_uri = await _require_fullbody_seed_readable(avatar)
+    identity_path = avatar.seed_fullbody_url
     await commit_appearance(db, user_id)
 
-    return await _outfit_prompt(
+    prompt = await _outfit_prompt(
         user_id,
         context,
         identity_uri,
         requirement=await _new_outfit_requirement(
             user_id,
-            OutfitSource(description=effective_description, identity_reference_path=avatar.seed_fullbody_url),
+            OutfitSource(description=effective_description, identity_reference_path=identity_path),
             image,
             content_type,
         ),
         external=True,
     )
+    return ImagePromptResponse(
+        prompt=prompt, references=[ImagePromptReference(role="fullbody", url=re_sign_bare_path(identity_path))]
+    )
 
 
 async def prepare_outfit_regenerate_prompt(
     db: AsyncSession, user_id: int, outfit_id: int, *, feedback: str | None
-) -> str:
+) -> ImagePromptResponse:
     """根据已有草稿设计与反馈生成外部制作提示词。"""
     outfit = await _require_outfit_draft(db, user_id, outfit_id)
     effective_feedback = (feedback or "").strip()
@@ -814,12 +819,13 @@ async def prepare_outfit_regenerate_prompt(
     context = await _outfit_generation_context(db, user_id)
     avatar, _, _, _ = context
     identity_uri = await _require_fullbody_seed_readable(avatar)
+    identity_path = avatar.seed_fullbody_url
     source = OutfitSource.model_validate(outfit.source_json)
     await commit_appearance(db, user_id)
 
     requirement = await _outfit_requirement(user_id, source)
     _require_outfit_design(requirement, effective_feedback, source.feedback_history)
-    return await _outfit_prompt(
+    prompt = await _outfit_prompt(
         user_id,
         context,
         identity_uri,
@@ -827,6 +833,9 @@ async def prepare_outfit_regenerate_prompt(
         feedback=effective_feedback,
         previous_feedback=source.feedback_history,
         external=True,
+    )
+    return ImagePromptResponse(
+        prompt=prompt, references=[ImagePromptReference(role="fullbody", url=re_sign_bare_path(identity_path))]
     )
 
 

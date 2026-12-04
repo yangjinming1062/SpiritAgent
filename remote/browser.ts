@@ -47,3 +47,48 @@ export async function readImage(
 
   return { base64: url.slice(url.indexOf(',') + 1), type, url }
 }
+
+/** 在点击事件中先发起剪贴板写入，等绘图说明返回后再交付内容。 */
+export async function copyPreparedText(preparation: Promise<string>): Promise<boolean> {
+  let write: Promise<boolean> | undefined
+  if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+    try {
+      const contents = preparation.then(text => new Blob([text], { type: 'text/plain' }))
+      // 部分浏览器会在读取数据前拒绝剪贴板权限。
+      void contents.catch(() => undefined)
+      write = navigator.clipboard.write([new ClipboardItem({ 'text/plain': contents })]).then(
+        () => true,
+        () => false
+      )
+    } catch {
+      // 说明准备好后仍可用普通文本剪贴板。
+    }
+  }
+
+  const text = await preparation
+  if (write && (await write)) {
+    return true
+  }
+  try {
+    await copyText(text)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 签名 URL 只用于取回当前参考，选中的会话可继续使用同一张图片。 */
+export async function readReferenceImageUrl(url: string): Promise<string> {
+  const response = await fetch(url, { signal: AbortSignal.timeout(15_000) })
+  if (!response.ok) {
+    throw new Error('暂时无法获取参考图')
+  }
+  const blob = await response.blob()
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () =>
+      typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('暂时无法读取参考图'))
+    reader.onerror = () => reject(new Error('暂时无法读取参考图'))
+    reader.readAsDataURL(blob)
+  })
+}

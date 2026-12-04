@@ -2,7 +2,7 @@ import { useStore } from '@nanostores/react'
 import type React from 'react'
 import { useState } from 'react'
 
-import { pickAvatarImage } from '@/features/character'
+import { ExternalImageGuidance, useFinishedImage } from '@/features/character'
 import { MediaReviewButton } from '@/features/media-review'
 import { RENDERER_LIMITS } from '@/shared/constants'
 import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
@@ -279,12 +279,17 @@ export function SceneDetailView({
 
   const runAction = async (
     action: (isLive: () => boolean) => Promise<void>,
-    kind: NonNullable<typeof actionKind> = 'save'
+    kind: NonNullable<typeof actionKind> = 'save',
+    propagateFailure = false
   ): Promise<void> => {
     const currentIssue = detail ? $sceneMutationIssues.get()[detail.id] : null
     const scope = captureAuthScope()
 
     if (!scope || actionBusy || currentIssue?.pending || (currentIssue && kind !== 'refresh')) {
+      if (propagateFailure) {
+        throw new Error(tToasts.sceneStatusRefreshFailed)
+      }
+
       return
     }
 
@@ -320,13 +325,17 @@ export function SceneDetailView({
       } else {
         settle(null)
 
-        if (isLive()) {
+        if (isLive() && !propagateFailure) {
           setActionError(message)
 
           if (kind === 'refresh') {
             setUncertain(current => (current ? { ...current, inspected: false } : null))
           }
         }
+      }
+
+      if (propagateFailure) {
+        throw error
       }
     } finally {
       if (isLive()) {
@@ -355,6 +364,24 @@ export function SceneDetailView({
         setUncertain(current => (current === uncertain ? { ...current, inspected: false } : current))
       }
     }, 'refresh')
+
+  const waitingUpload = detail?.status === 'pending' && detail.stage === 'waiting_upload'
+
+  const finished = useFinishedImage({
+    adopt: image =>
+      runAction(
+        async () => {
+          if (detail) {
+            await adoptSceneImage(image, detail.id)
+          }
+        },
+        'upload',
+        true
+      ),
+    confirmLabel: strings.selfSource.uploadEnvironment,
+    disabled: !waitingUpload || actionBusy || Boolean(uncertain),
+    hint: strings.selfSource.envUploadHint
+  })
 
   if (!detail) {
     return (
@@ -451,7 +478,9 @@ export function SceneDetailView({
                         : t.statuses[detail.status]
                   })
 
-  const feedback = showFeedback && (
+  const quietWaiting = waitingUpload && !detail.error && !actionError && !loadError && !uncertain && !actionBusy
+
+  const feedback = showFeedback && !quietWaiting && (
     <CreationFeedback
       {...feedbackStatus}
       actions={
@@ -502,7 +531,10 @@ export function SceneDetailView({
         <span>{t.backToLibrary}</span>
       </button>
       <div className="min-w-0 flex-1">
-        <h2 className="truncate text-sm font-semibold text-strong">{detail.title || t.untitled}</h2>
+        <h2 className="truncate text-sm font-semibold text-strong">
+          {waitingUpload ? strings.selfSource.envWaiting : detail.title || t.untitled}
+        </h2>
+        {waitingUpload && detail.requirements && <p className="truncate text-xs text-muted">{detail.requirements}</p>}
       </div>
     </div>
   )
@@ -510,6 +542,7 @@ export function SceneDetailView({
   const footer = (
     <div className="space-y-2">
       {feedback}
+      {!uncertain && finished.error}
       <CreationActionBar>
         {detail?.review_job_id ? <MediaReviewButton jobId={detail.review_job_id} /> : null}
         {canRetryGeneration ? (
@@ -537,36 +570,14 @@ export function SceneDetailView({
           <>
             <button
               className={BTN_SUBTLE}
-              disabled={actionBusy || Boolean(uncertain)}
+              disabled={actionBusy || finished.working || Boolean(uncertain)}
               onClick={() => void runAction(() => onCancelTask(detail.id), 'cancel')}
               type="button"
             >
               {t.cancelTask}
             </button>
-            {detail.status === 'pending' && detail.stage === 'waiting_upload' ? (
-              <button
-                className={BTN_PRIMARY}
-                disabled={actionBusy || Boolean(uncertain)}
-                onClick={() =>
-                  void runAction(async isLive => {
-                    const result = await pickAvatarImage(t.chooseReference)
-
-                    if (!isLive()) {
-                      return
-                    }
-
-                    if (result && 'image' in result) {
-                      await adoptSceneImage(result.image, detail.id)
-                    } else if (result && 'error' in result) {
-                      setActionError(result.error)
-                    }
-                  }, 'upload')
-                }
-                type="button"
-              >
-                {t.waitingUploadAction}
-              </button>
-            ) : null}
+            {waitingUpload && !finished.selected && finished.pickButton(strings.selfSource.waitingPicker, true)}
+            {waitingUpload && finished.selected && finished.actions}
           </>
         ) : null}
         {canMakeMotion ? (
@@ -654,144 +665,168 @@ export function SceneDetailView({
               {hasDraft ? t.saveAndRegenerate : t.imageRegenerate}
             </button>
           ) : null}
-          <button
-            className={cn(BTN_SUBTLE, 'text-danger-fg')}
-            disabled={actionBusy || unfinished || Boolean(uncertain)}
-            onClick={() => onDelete(detail)}
-            type="button"
-          >
-            {t.historyDeleteLabel}
-          </button>
+          {!waitingUpload && (
+            <button
+              className={cn(BTN_SUBTLE, 'text-danger-fg')}
+              disabled={actionBusy || unfinished || Boolean(uncertain)}
+              onClick={() => onDelete(detail)}
+              type="button"
+            >
+              {t.historyDeleteLabel}
+            </button>
+          )}
         </div>
       </CreationActionBar>
     </div>
   )
 
   return (
-    <CreationWorkspace className="mx-auto w-full max-w-6xl" footer={footer} header={header}>
-      <SettingCard className="min-w-0" divided={false}>
-        <div className="border-b border-line-hairline">
-          {detail.url ? (
-            <button
-              aria-label={t.viewOriginal}
-              className="group relative block w-full cursor-zoom-in bg-fill-trough"
-              onClick={() => onZoom(detail.url, detail.title || t.historyAltFallback)}
-              type="button"
-            >
-              <img
-                alt={detail.title || t.historyAltFallback}
-                className="block h-auto max-h-[65vh] w-full object-contain"
-                key={`${detail.url}:${previewAttempt}`}
-                onError={() => {
-                  setFailedImage(detail.url)
-                }}
-                onLoad={() => {
-                  setFailedImage(null)
-                }}
-                src={detail.url}
-              />
-              <span className="absolute bottom-2 right-2 rounded-full bg-black/50 p-1.5 text-white opacity-80 transition group-hover:opacity-100">
-                <ZoomIn className="size-4" />
-              </span>
-            </button>
-          ) : (
-            <div
-              className="grid max-h-[65vh] place-items-center bg-fill-trough text-xs text-faint"
-              style={{
-                aspectRatio: detail.target_size
-                  ? `${detail.target_size.width} / ${detail.target_size.height}`
-                  : '16 / 9'
+    <CreationWorkspace
+      className="mx-auto w-full max-w-6xl"
+      footer={footer}
+      header={header}
+      imageDropTarget={finished.dropTarget}
+    >
+      {waitingUpload ? (
+        <div className="space-y-4">
+          {finished.preview}
+          {finished.pickerHint}
+          <div hidden={finished.selected}>
+            <ExternalImageGuidance
+              busy={actionBusy || finished.working || Boolean(uncertain)}
+              initiallyOpen
+              instructions={{
+                prompt: detail.prompt,
+                references: detail.reference_url ? [{ label: t.referenceLabel, url: detail.reference_url }] : []
               }}
-            >
-              <div className="flex items-center gap-2">
-                {taskFeedback?.state === 'working' ? <Spinner /> : <Sparkles className="size-4" />}
-                {taskFeedback?.title ?? (hasImage && !detail.imageLoadFailed ? strings.common.loading : t.noScene)}
-              </div>
-            </div>
-          )}
-          {detail.imageLoadFailed || (detail.url && failedImage === detail.url) ? (
-            <CreationFeedback
-              actions={
-                <button
-                  aria-atomic="true"
-                  aria-live="polite"
-                  className={BTN_SUBTLE}
-                  disabled={actionBusy || uncertain?.pending}
-                  onClick={() =>
-                    void runAction(async isLive => {
-                      await onRetryImage()
-
-                      if (isLive()) {
-                        setFailedImage(null)
-                        setPreviewAttempt(attempt => attempt + 1)
-                      }
-                    }, 'refresh')
-                  }
-                  type="button"
-                >
-                  {refreshing ? strings.common.loading : t.retryImage}
-                </button>
-              }
-              state="error"
-              title={t.imageLoadFailed}
             />
-          ) : null}
+          </div>
         </div>
-
-        <div className="min-w-0">
-          {detail.image_size || detail.source_size || detail.target_size ? (
-            <Disclosure
-              bodyClassName="flex flex-wrap gap-x-4 gap-y-1 text-[11px]"
-              className="px-4 pt-3 text-xs text-muted sm:px-5"
-              title={strings.common.creationDetails}
-              variant="inline"
-            >
-              <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px]">
-                {detail.image_size ? (
-                  <span>{t.imageSize(detail.image_size.width, detail.image_size.height)}</span>
-                ) : null}
-                {detail.source_size ? (
-                  <span>{t.sourceSize(detail.source_size.width, detail.source_size.height)}</span>
-                ) : null}
-                {detail.target_size ? (
-                  <span>{t.generationTargetSize(detail.target_size.width, detail.target_size.height)}</span>
-                ) : null}
+      ) : (
+        <SettingCard className="min-w-0" divided={false}>
+          <div className="border-b border-line-hairline">
+            {detail.url ? (
+              <button
+                aria-label={t.viewOriginal}
+                className="group relative block w-full cursor-zoom-in bg-fill-trough"
+                onClick={() => onZoom(detail.url, detail.title || t.historyAltFallback)}
+                type="button"
+              >
+                <img
+                  alt={detail.title || t.historyAltFallback}
+                  className="block h-auto max-h-[65vh] w-full object-contain"
+                  key={`${detail.url}:${previewAttempt}`}
+                  onError={() => {
+                    setFailedImage(detail.url)
+                  }}
+                  onLoad={() => {
+                    setFailedImage(null)
+                  }}
+                  src={detail.url}
+                />
+                <span className="absolute bottom-2 right-2 rounded-full bg-black/50 p-1.5 text-white opacity-80 transition group-hover:opacity-100">
+                  <ZoomIn className="size-4" />
+                </span>
+              </button>
+            ) : (
+              <div
+                className="grid max-h-[65vh] place-items-center bg-fill-trough text-xs text-faint"
+                style={{
+                  aspectRatio: detail.target_size
+                    ? `${detail.target_size.width} / ${detail.target_size.height}`
+                    : '16 / 9'
+                }}
+              >
+                <div className="flex items-center gap-2">
+                  {taskFeedback?.state === 'working' ? <Spinner /> : <Sparkles className="size-4" />}
+                  {taskFeedback?.title ?? (hasImage && !detail.imageLoadFailed ? strings.common.loading : t.noScene)}
+                </div>
               </div>
-            </Disclosure>
-          ) : null}
-          {draft ? (
-            <div className="space-y-4 p-4 sm:p-5">
-              <label className="block space-y-1.5 text-xs text-body">
-                <span>{t.titleLabel}</span>
-                <input
-                  className={INPUT_CLASS}
-                  disabled={actionBusy || !canChangeInfo}
-                  maxLength={80}
-                  onChange={event => onChangeDraft({ title: event.target.value })}
-                  value={draft.title}
-                />
-              </label>
-              <label className="block space-y-1.5 text-xs text-body">
-                <span>{t.descriptionLabel}</span>
-                <textarea
-                  className={INPUT_CLASS}
-                  disabled={actionBusy || !canChangeInfo}
-                  maxLength={RENDERER_LIMITS.sceneDescriptionMaxChars}
-                  onChange={event => onChangeDraft({ description: event.target.value })}
-                  rows={7}
-                  value={draft.description}
-                />
-              </label>
-            </div>
-          ) : (
-            <div className="space-y-3 p-4 sm:p-5">
-              <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-muted">
-                {detail.description || t.needsDescription}
-              </p>
-            </div>
-          )}
-        </div>
-      </SettingCard>
+            )}
+            {detail.imageLoadFailed || (detail.url && failedImage === detail.url) ? (
+              <CreationFeedback
+                actions={
+                  <button
+                    aria-atomic="true"
+                    aria-live="polite"
+                    className={BTN_SUBTLE}
+                    disabled={actionBusy || uncertain?.pending}
+                    onClick={() =>
+                      void runAction(async isLive => {
+                        await onRetryImage()
+
+                        if (isLive()) {
+                          setFailedImage(null)
+                          setPreviewAttempt(attempt => attempt + 1)
+                        }
+                      }, 'refresh')
+                    }
+                    type="button"
+                  >
+                    {refreshing ? strings.common.loading : t.retryImage}
+                  </button>
+                }
+                state="error"
+                title={t.imageLoadFailed}
+              />
+            ) : null}
+          </div>
+
+          <div className="min-w-0">
+            {detail.image_size || detail.source_size || detail.target_size ? (
+              <Disclosure
+                bodyClassName="flex flex-wrap gap-x-4 gap-y-1 text-[11px]"
+                className="px-4 pt-3 text-xs text-muted sm:px-5"
+                title={strings.common.creationDetails}
+                variant="inline"
+              >
+                <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px]">
+                  {detail.image_size ? (
+                    <span>{t.imageSize(detail.image_size.width, detail.image_size.height)}</span>
+                  ) : null}
+                  {detail.source_size ? (
+                    <span>{t.sourceSize(detail.source_size.width, detail.source_size.height)}</span>
+                  ) : null}
+                  {detail.target_size ? (
+                    <span>{t.generationTargetSize(detail.target_size.width, detail.target_size.height)}</span>
+                  ) : null}
+                </div>
+              </Disclosure>
+            ) : null}
+            {draft ? (
+              <div className="space-y-4 p-4 sm:p-5">
+                <label className="block space-y-1.5 text-xs text-body">
+                  <span>{t.titleLabel}</span>
+                  <input
+                    className={INPUT_CLASS}
+                    disabled={actionBusy || !canChangeInfo}
+                    maxLength={80}
+                    onChange={event => onChangeDraft({ title: event.target.value })}
+                    value={draft.title}
+                  />
+                </label>
+                <label className="block space-y-1.5 text-xs text-body">
+                  <span>{t.descriptionLabel}</span>
+                  <textarea
+                    className={INPUT_CLASS}
+                    disabled={actionBusy || !canChangeInfo}
+                    maxLength={RENDERER_LIMITS.sceneDescriptionMaxChars}
+                    onChange={event => onChangeDraft({ description: event.target.value })}
+                    rows={7}
+                    value={draft.description}
+                  />
+                </label>
+              </div>
+            ) : (
+              <div className="space-y-3 p-4 sm:p-5">
+                <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-muted">
+                  {detail.description || t.needsDescription}
+                </p>
+              </div>
+            )}
+          </div>
+        </SettingCard>
+      )}
     </CreationWorkspace>
   )
 }

@@ -21,6 +21,7 @@ export interface SceneAsset {
   description: string
   requirements: string
   prompt: string
+  reference_url: string | null
   url: string
   /** 后端原始资产 URL，供受限媒体桥取字节；url 是解析后的可显示 src。 */
   assetUrl: string

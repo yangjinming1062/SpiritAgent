@@ -58,7 +58,12 @@ export {
 } from './prefs'
 export { AccessibilityPermissionButton } from './presentation/accessibility-permission-button'
 export { PresentationModeButton, usePresentationModeSwitch } from './presentation/mode-switch'
-export { SelfSourceImageFlow } from './self-source-image'
+export {
+  appearanceDrawingInstructions,
+  type DrawingInstructions,
+  ExternalImageGuidance,
+  useFinishedImage
+} from './self-source-image'
 export {
   $defaultScale,
   $spatialLocomotion,

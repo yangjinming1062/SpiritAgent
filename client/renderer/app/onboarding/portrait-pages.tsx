@@ -1,8 +1,8 @@
+import { useStore } from '@nanostores/react'
 import { useState } from 'react'
 
 import type { OnboardingAnswers } from '@/features/character'
-import { FullbodyReferencePanel, SelfSourceImageFlow } from '@/features/character'
-import { FolderOpen } from '@/shared/lib/icons'
+import { $regenFeedback, ExternalImageGuidance, FullbodyReferencePanel, useFinishedImage } from '@/features/character'
 import { useStrings } from '@/shared/strings'
 import { BTN_SUBTLE, CreationActionBar, CreationFeedback, CreationWorkspace, Disclosure } from '@/ui'
 
@@ -15,8 +15,6 @@ interface PortraitPagesProps {
   phase: Phase
   answers: OnboardingAnswers
   hint: string | null
-  setHint: (hint: string | null) => void
-  setPhase: (phase: Phase) => void
   onBack: () => void
   portrait: OnboardingPortrait
 }
@@ -25,8 +23,6 @@ export function PortraitPages({
   phase,
   answers,
   hint,
-  setHint,
-  setPhase,
   onBack,
   portrait
 }: PortraitPagesProps): React.JSX.Element | null {
@@ -41,8 +37,6 @@ export function PortraitPages({
     portraitPreviewId,
     portraitPanelHint,
     setPortraitPanelHint,
-    avatarSelfSourceOpen,
-    setAvatarSelfSourceOpen,
     refImage,
     presentationRef,
     setPresentationRef,
@@ -57,6 +51,7 @@ export function PortraitPages({
     pickPresentationImage,
     fetchAvatarPrompt,
     adoptAvatarSeed,
+    checkAvatarUpload,
     sealPortrait,
     continueCurrentPortrait,
     confirmFullbody,
@@ -65,6 +60,17 @@ export function PortraitPages({
     reloadAvatarPortrait,
     portraitSelectedIdx
   } = portrait
+
+  const portraitDescription = useStore($regenFeedback)
+  const [preparingGuide, setPreparingGuide] = useState(false)
+
+  const finished = useFinishedImage({
+    adopt: adoptAvatarSeed,
+    confirmLabel: dict.selfSource.confirmAvatar,
+    disabled: phase !== 'portrait-generate' || avatarBusy || sealingPortrait || preparingGuide,
+    hint: t.ownImageHint,
+    recover: checkAvatarUpload
+  })
 
   if (phase === 'fullbody-reference' && activeAvatarId != null) {
     return (
@@ -131,12 +137,14 @@ export function PortraitPages({
     <>
       <CreationWorkspace
         footer={
-          phase === 'portrait-generate' ? (
-            <CreationActionBar description={creationFeedback}>
+          phase === 'portrait-generate' && finished.selected ? (
+            <CreationActionBar description={finished.error}>{finished.actions}</CreationActionBar>
+          ) : phase === 'portrait-generate' ? (
+            <CreationActionBar description={finished.error || creationFeedback}>
               <div className={styles.navigation}>
                 <button
                   className="text-body transition hover:text-strong disabled:opacity-40"
-                  disabled={sealingPortrait}
+                  disabled={sealingPortrait || finished.working || preparingGuide}
                   onClick={onBack}
                   type="button"
                 >
@@ -144,12 +152,13 @@ export function PortraitPages({
                 </button>
                 <button
                   className={`ml-auto ${ONBOARDING_PRIMARY_BUTTON}`}
-                  disabled={sealingPortrait}
+                  disabled={sealingPortrait || finished.working || preparingGuide}
                   onClick={() => void startAiHatching()}
                   type="button"
                 >
-                  {t.portraitTitle}
+                  {dict.selfSource.generateAvatar}
                 </button>
+                {finished.pickButton()}
               </div>
             </CreationActionBar>
           ) : phase === 'portrait-avatar' ? (
@@ -185,9 +194,11 @@ export function PortraitPages({
             <CreationActionBar description={creationFeedback}>{null}</CreationActionBar>
           )
         }
+        imageDropTarget={finished.dropTarget}
       >
         <div className="space-y-4">
-          {phase === 'portrait-generate' && (
+          {phase === 'portrait-generate' && finished.selected && finished.preview}
+          {phase === 'portrait-generate' && !finished.selected && (
             <div>
               <h2 className={styles.questionTitle}>{t.portraitIdeaTitle}</h2>
               <p className="mt-1 text-xs text-body">{t.portraitIdeaHint}</p>
@@ -243,14 +254,16 @@ export function PortraitPages({
                 </p>
               )}
 
-              <button
-                className="mt-3 inline-flex items-center gap-1.5 text-xs text-muted transition hover:text-strong disabled:opacity-40"
-                disabled={avatarBusy || sealingPortrait}
-                onClick={() => setAvatarSelfSourceOpen(true)}
-                type="button"
-              >
-                <FolderOpen className="size-3.5" /> {t.useOwnImage}
-              </button>
+              {finished.pickerHint}
+              <ExternalImageGuidance
+                busy={avatarBusy || sealingPortrait || finished.working}
+                cacheKey="avatar"
+                description={portraitDescription}
+                fetchInstructions={fetchAvatarPrompt}
+                onPreparing={setPreparingGuide}
+                reference={refImage}
+                uploadAction={finished.pickButton(dict.selfSource.chooseFinished)}
+              />
             </div>
           )}
 
@@ -367,21 +380,6 @@ export function PortraitPages({
           )}
         </div>
       </CreationWorkspace>
-      <SelfSourceImageFlow
-        adopt={adoptAvatarSeed}
-        fetchPrompt={fetchAvatarPrompt}
-        hint={t.ownImageHint}
-        onClose={() => setAvatarSelfSourceOpen(false)}
-        onUseAi={() => {
-          setAvatarSelfSourceOpen(false)
-          setHint(null)
-          setPhase('portrait-generate')
-        }}
-        open={avatarSelfSourceOpen}
-        referenceImages={refImage ? [{ label: t.shapeReferenceAlt, url: refImage.previewUrl }] : undefined}
-        referenceRequired={Boolean(refImage)}
-        title={t.ownImageTitle}
-      />
     </>
   )
 }

@@ -37,7 +37,9 @@ async def create_scene(
     return await _scenes.create_scene(user_id=user.id, body=body)
 
 
-@router.post("/scenes/prompt", response_model=SceneResponse, status_code=202)
+@router.post(
+    "/scenes/prompt", response_model=SceneResponse, status_code=202, openapi_extra=operation_policy(upload="image")
+)
 async def post_scene_prompt(user: CurrentUser, body: ScenePromptRequest) -> SceneResponse:
     return await _scenes.post_scene_prompt(user_id=user.id, body=body)
 

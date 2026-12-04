@@ -1,4 +1,4 @@
-import type { ReactNode, Ref } from 'react'
+import type { DOMAttributes, ReactNode, Ref } from 'react'
 import { useEffect, useState } from 'react'
 
 import { AlertCircle, Check, Clock, Info, X } from '@/shared/lib/icons'
@@ -14,16 +14,18 @@ export function CreationWorkspace({
   children,
   footer,
   className,
-  scrollRef
+  scrollRef,
+  imageDropTarget
 }: {
   header?: ReactNode
   children: ReactNode
   footer?: ReactNode
   className?: string
   scrollRef?: Ref<HTMLDivElement>
+  imageDropTarget?: Pick<DOMAttributes<HTMLElement>, 'onDragOver' | 'onDrop' | 'onPaste'>
 }): React.JSX.Element {
   return (
-    <section className={cn(styles.workspace, className)}>
+    <section className={cn(styles.workspace, className)} {...imageDropTarget}>
       {header && <div className={styles.workspaceHeader}>{header}</div>}
       <div className={styles.workspaceBody} ref={scrollRef}>
         {children}

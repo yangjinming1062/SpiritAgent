@@ -58,6 +58,7 @@ class SceneResponse(BaseModel):
     description: str = ""
     requirements: str = ""
     prompt: str = ""
+    reference_url: str | None = None
     url: str = ""
     error: str | None = None
     attempt_count: int = 0
@@ -94,6 +95,7 @@ class ScenePromptRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     notes: str | None = Field(default=None, max_length=500, pattern=r"^[^\x00]*$")
+    image: str | None = Field(default=None, min_length=1, max_length=8 * 1024 * 1024)
 
 
 class SceneDescriptionRequest(BaseModel):

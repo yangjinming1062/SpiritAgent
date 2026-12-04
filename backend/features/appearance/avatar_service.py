@@ -52,7 +52,12 @@ from features.appearance.prompt_assembly import (
 )
 from features.appearance.prompts import EDIT_PRESERVE_AVATAR, EDIT_PRESERVE_FULLBODY
 from features.appearance.queries import initial_outfit_snapshot
-from features.appearance.schemas import FullbodyCandidateResponse, ImageReviseMode
+from features.appearance.schemas import (
+    FullbodyCandidateResponse,
+    ImagePromptReference,
+    ImagePromptResponse,
+    ImageReviseMode,
+)
 from features.assets.lifecycle import cleanup_user_assets, enqueue_asset_cleanup
 from features.companion.persona_service import load_persona_definition
 from features.companion.query_contracts import PersonaSnapshot
@@ -1165,19 +1170,40 @@ async def prepare_initial_fullbody(user_id: int, *, preparation_id: str) -> bool
     return True
 
 
-async def prepare_fullbody_prompt(user_id: int, *, avatar_id: int, feedback: str | None = None) -> str:
+async def prepare_fullbody_prompt(
+    user_id: int,
+    *,
+    avatar_id: int,
+    feedback: str | None = None,
+    reference_image: bytes | None = None,
+    reference_content_type: str | None = None,
+) -> ImagePromptResponse:
     """自备图与 AI 使用相同的视觉判断和全身模板。"""
     asset, persona, identity = await _load_fullbody_target(user_id, avatar_id)
+    secondary = (
+        await asyncio.to_thread(build_data_uri, reference_image, reference_content_type or "image/png")
+        if reference_image
+        else None
+    )
     _, prompt = await _prepare_fullbody_reference(
         user_id,
         asset,
         persona,
         identity,
         feedback=feedback,
+        secondary_reference=secondary,
         canvas_aspect=FULLBODY_ASPECT,
         require_transparent_background=True,
     )
-    return prompt
+    references = [
+        ImagePromptReference(
+            role="fullbody" if identity else "avatar",
+            url=re_sign_bare_path(asset.seed_fullbody_url if identity else asset.asset_url),
+        )
+    ]
+    if secondary:
+        references.append(ImagePromptReference(role="appearance", url=None))
+    return ImagePromptResponse(prompt=prompt, references=references)
 
 
 async def adopt_fullbody_seed(
@@ -1217,13 +1243,17 @@ async def adopt_avatar_seed(user_id: int, *, data: bytes, content_type: str) -> 
         )
 
 
-async def prepare_avatar_prompt(user_id: int, *, feedback: str | None = None, has_reference: bool = False) -> str:
+async def prepare_avatar_prompt(
+    user_id: int, *, feedback: str | None = None, has_reference: bool = False
+) -> ImagePromptResponse:
     """头像自备图提示词；有参考时明确其身份用途，无图时按开放角色描述生成。"""
     persona, _ = await _verified_persona(user_id)
     prompt = await enhance_avatar_prompt(user_id, persona, feedback=feedback, has_reference=has_reference)
-    if not has_reference:
-        return prompt
-    return build_avatar_reference_prompt(personality="", description=prompt, feedback=feedback)
+    references: list[ImagePromptReference] = []
+    if has_reference:
+        prompt = build_avatar_reference_prompt(personality="", description=prompt, feedback=feedback)
+        references.append(ImagePromptReference(role="appearance", url=None))
+    return ImagePromptResponse(prompt=prompt, references=references)
 
 
 async def retry_initial_preparation(

@@ -6,9 +6,16 @@ import type { ApiInput } from '../shared/api'
 import type { ApiSchemas } from '../shared/api.generated'
 
 import { type RemoteApi } from './api'
+import { AssetImageError, AssetImageInput, AssetImagePreview, useAssetImage } from './asset-image'
 import { AssetResultRecovery, useAssetSubmission } from './asset-submission'
 import { AssetCreator } from './AssetCreator'
-import { readImage } from './browser'
+import { copyPreparedText } from './browser'
+import {
+  type DrawingCopyStatus,
+  type DrawingGuide,
+  DrawingInstructions,
+  loadDrawingReferences
+} from './DrawingInstructions'
 import { MediaReviewButton } from './MediaReviewButton'
 import { usePageScroll, usePageState } from './page-state'
 import { requireCurrentRead, useAlive, useTask, useVisiblePolling } from './tasks'
@@ -16,7 +23,6 @@ import type { Outfit } from './types'
 import {
   AssetSteps,
   Empty,
-  FileInput,
   focusAfterRender,
   GridSkeleton,
   LibraryCard,
@@ -187,22 +193,105 @@ function OutfitDetail({
   const [feedback, setFeedback] = usePageState(`outfit.${outfit.id}.feedback`, '')
   const { check, clearSubmission, reconciled, submit, submitted } = useAssetSubmission(`outfit.${outfit.id}`, onUpdate)
   const [loadedImage, setLoadedImage] = useState('')
-  const picker = useRef<HTMLInputElement>(null)
+  const upload = useAssetImage(`outfit.${outfit.id}.finished-image`)
+  const [showUpload, setShowUpload] = usePageState(`outfit.${outfit.id}.upload-preview`, false, false)
+  const [prepared, setPrepared] = usePageState<(DrawingGuide & { inputs: string }) | null>(
+    `outfit.${outfit.id}.drawing-guide`,
+    null,
+    false
+  )
+  const external = useTask()
+  const [copyStatus, setCopyStatus] = useState<DrawingCopyStatus>(null)
+  const previewHeading = useRef<HTMLHeadingElement>(null)
+  const notes = feedback.trim()
+  const promptInputs = JSON.stringify([outfit.fullbody_url.split('?')[0], notes])
+  const guide = prepared?.inputs === promptInputs ? prepared : null
+  const locked = busy || submitted || upload.busy || external.busy
+  const canChange = outfit.status === 'draft'
+  const showSelected = () => {
+    setShowUpload(true)
+    requestAnimationFrame(() => previewHeading.current?.focus())
+  }
+  const prepare = async () => {
+    setCopyStatus(null)
+    const request = api.invoke('companion.post_outfit_prompt', {
+      body: { outfit_id: outfit.id, feedback: notes || undefined }
+    })
+    const clipboard = copyPreparedText(request.then(value => value.prompt)).catch(() => false)
+    const { prompt, references } = await request
+    const [images, copied] = await Promise.all([loadDrawingReferences(references), clipboard])
+    if (alive()) {
+      setPrepared({ prompt, references: images, inputs: promptInputs })
+      setCopyStatus(copied ? 'copied' : 'manual')
+    }
+  }
   const regenerate = (body: ApiInput<'companion.post_outfit_regenerate'>['body']) =>
     submit(
       () => api.invoke('companion.post_outfit_regenerate', { path: { outfit_id: outfit.id }, body }),
       updated => {
         onRegenerated(updated)
-        if (alive() && body.source === 'generate') {
-          setFeedback('')
+        if (alive()) {
+          if (body.source === 'generate') {
+            setFeedback('')
+          } else {
+            upload.clear()
+            setShowUpload(false)
+          }
         }
       }
     )
   const generate = (mode: 'edit' | 'regenerate') =>
     run(() => regenerate({ source: 'generate', feedback: feedback.trim() || undefined, mode }))
 
+  if (canChange && showUpload && upload.image) {
+    const selected = upload.image
+    return (
+      <section className="asset-detail asset-creation-form">
+        <button className="back-link asset-back" onClick={onClose} type="button">
+          ← 返回
+        </button>
+        <h1>{outfit.name || '新的造型'}</h1>
+        <AssetImagePreview
+          disabled={locked}
+          heading={previewHeading}
+          hint="建议选择人物完整入画的图片。"
+          image={selected.url}
+          onReplace={upload.pick}
+        />
+        <AssetImageError error={upload.error} />
+        {error ? <Notice>{error}</Notice> : null}
+        {submitted && !busy ? (
+          <AssetResultRecovery onCheck={() => run(check)} onContinue={clearSubmission} reconciled={reconciled} />
+        ) : null}
+        <div className="creation-footer asset-creation-actions">
+          <button
+            className="primary"
+            disabled={locked}
+            onClick={() =>
+              void run(() => regenerate({ source: 'analysis', image: selected.base64, content_type: selected.type }))
+            }
+            type="button"
+          >
+            {busy ? '正在上传…' : '预览这套造型'}
+          </button>
+          <button
+            disabled={locked}
+            onClick={() => {
+              setShowUpload(false)
+              focusAfterRender('[data-upload-outfit]')
+            }}
+            type="button"
+          >
+            返回调整
+          </button>
+        </div>
+        <AssetImageInput picker={upload} />
+      </section>
+    )
+  }
+
   return (
-    <section className="asset-detail">
+    <section className="asset-detail asset-creation-form">
       <button className="back-link" onClick={onClose} type="button">
         ← 返回
       </button>
@@ -230,7 +319,7 @@ function OutfitDetail({
         <div className="creation-footer">
           <button
             className="primary full"
-            disabled={busy || submitted || !outfit.fullbody_url || loadedImage !== outfit.fullbody_url}
+            disabled={locked || !outfit.fullbody_url || loadedImage !== outfit.fullbody_url}
             onClick={() =>
               run(async () => {
                 await api.invoke('companion.post_outfit_confirm', {
@@ -251,7 +340,7 @@ function OutfitDetail({
           <summary>调整画面</summary>
           <textarea
             aria-label="想调整哪些细节"
-            disabled={busy || submitted}
+            disabled={locked}
             maxLength={500}
             onChange={event => setFeedback(event.target.value)}
             placeholder="例如：毛衣改成浅绿色，其他部分保持不变"
@@ -259,16 +348,38 @@ function OutfitDetail({
             value={feedback}
           />
           <div className="button-row">
-            <button disabled={busy || submitted || !feedback.trim()} onClick={() => generate('edit')} type="button">
+            <button disabled={locked || !notes} onClick={() => generate('edit')} type="button">
               按想法修改
             </button>
-            <button disabled={busy || submitted} onClick={() => generate('regenerate')} type="button">
+            <button disabled={locked} onClick={() => generate('regenerate')} type="button">
               重新生成
             </button>
-            <button disabled={busy || submitted} onClick={() => picker.current?.click()} type="button">
-              使用自己的图片
+            <button data-upload-outfit disabled={locked} onClick={upload.pick} type="button">
+              用已有图片
             </button>
+            {upload.image ? (
+              <button disabled={locked} onClick={showSelected} type="button">
+                继续预览已选图片
+              </button>
+            ) : null}
           </div>
+        </details>
+      ) : null}
+      <AssetImageError error={upload.error} />
+      {canChange ? (
+        <details className="optional-details asset-external-guide">
+          <summary>用其他工具制作</summary>
+          <p className="muted">带上绘图说明和伙伴全身图，画好后回来选图。</p>
+          <DrawingInstructions
+            beforeCopy={external.error ? <Notice>{external.error}</Notice> : undefined}
+            copyStatus={guide ? copyStatus : null}
+            disabled={locked}
+            guide={guide}
+            onCopyStatus={setCopyStatus}
+            onPick={upload.pick}
+            onPrepare={() => void external.run(prepare)}
+            preparing={external.busy}
+          />
         </details>
       ) : null}
       <div className="button-row">
@@ -322,20 +433,7 @@ function OutfitDetail({
           </button>
         </div>
       </details>
-      <FileInput
-        onFiles={([file]) => {
-          if (file) {
-            void run(async () => {
-              const image = await readImage(file)
-
-              if (alive()) {
-                await regenerate({ source: 'analysis', image: image.base64, content_type: image.type })
-              }
-            })
-          }
-        }}
-        ref={picker}
-      />
+      <AssetImageInput onSelected={showSelected} picker={upload} />
     </section>
   )
 }

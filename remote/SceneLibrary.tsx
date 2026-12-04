@@ -13,9 +13,10 @@ import {
 } from '../shared/visuals'
 
 import { ApiError, type RemoteApi } from './api'
+import { AssetImageError, AssetImageInput, AssetImagePreview, useAssetImage } from './asset-image'
 import { AssetResultRecovery, useAssetSubmission } from './asset-submission'
 import { AssetCreator } from './AssetCreator'
-import { copyText, readImage } from './browser'
+import { type DrawingCopyStatus, DrawingInstructions } from './DrawingInstructions'
 import { useLibraryPages } from './library-pages'
 import { MediaReviewButton } from './MediaReviewButton'
 import { usePageScroll, usePageState } from './page-state'
@@ -24,7 +25,6 @@ import type { Scene } from './types'
 import {
   AssetSteps,
   Empty,
-  FileInput,
   focusAfterRender,
   GridSkeleton,
   LibraryCard,
@@ -47,6 +47,9 @@ function sceneWaitHint(scene: Scene): string | null {
 }
 
 function sceneStatusText(scene: Scene): string {
+  if (scene.stage === 'waiting_upload') {
+    return '等待你上传图片'
+  }
   switch (scene.status) {
     case 'ready':
       return '已就绪'
@@ -84,6 +87,12 @@ export function SceneLibrary({ api, refresh }: { api: RemoteApi; refresh: number
   // 详情与创建视图随组件生命周期，切 tab 或分区即回一级列表。
   const [selected, setSelected] = useState<Scene | null>(null)
   const [creating, setCreating] = useState(false)
+  const [sceneCopy, setSceneCopy] = useState<{ id: string; status: DrawingCopyStatus } | null>(null)
+  const [preparedUpload, setPreparedUpload] = usePageState<{ sceneId: string; slot: string } | null>(
+    'scene.prepared-upload',
+    null,
+    false
+  )
   const revision = useRef(0)
   const selectedId = selected?.id
   usePageScroll(`scene.${creating ? 'create' : (selectedId ?? `list.${query}`)}`, loaded)
@@ -128,6 +137,7 @@ export function SceneLibrary({ api, refresh }: { api: RemoteApi; refresh: number
     ? tasks.find(item => item.id === selectedId)
     : (tasks.find(item => item.status !== 'paused') ?? tasks[0])
   const wait = pending && sceneWaitHint(pending)
+  const waitingForUpload = pending?.stage === 'waiting_upload' ? pending : null
 
   useVisiblePolling(Boolean(pending), load, runLatest)
 
@@ -147,26 +157,49 @@ export function SceneLibrary({ api, refresh }: { api: RemoteApi; refresh: number
               type="search"
               value={query}
             />
-            <button
-              className="primary"
-              data-create-asset="scene"
-              onClick={() => {
-                setCreating(true)
-                setSelected(null)
-              }}
-              type="button"
-            >
-              <IconPlus aria-hidden size={17} />
-              新建环境
-            </button>
+            {!waitingForUpload ? (
+              <button
+                className="primary"
+                data-create-asset="scene"
+                onClick={() => {
+                  setCreating(true)
+                  setSelected(null)
+                }}
+                type="button"
+              >
+                <IconPlus aria-hidden size={17} />
+                新建环境
+              </button>
+            ) : null}
             <RefreshButton busy={busy} label="刷新环境" onClick={() => run(load)} />
           </div>
         </>
       ) : null}
-      {pending ? (
+      {waitingForUpload && !selected ? (
+        <section className="card waiting-scene-card">
+          <div>
+            <strong>等待你上传图片</strong>
+            <p className="muted">{waitingForUpload.requirements || '绘图说明已保存，做好后可以回来交图。'}</p>
+          </div>
+          <button
+            className="primary"
+            data-continue-scene={waitingForUpload.id}
+            onClick={() => {
+              revision.current++
+              setSelected(waitingForUpload)
+              setCreating(false)
+              focusAfterRender('[data-scene-upload-status]')
+            }}
+            type="button"
+          >
+            继续上传
+          </button>
+        </section>
+      ) : null}
+      {pending && !waitingForUpload && !selected ? (
         <section className="card">
-          <strong>{wait ? sceneStatusText(pending) : '环境素材正在制作'}</strong>
-          <p className="muted">{wait ?? 'AI 正在准备画面，可以先去聊天，稍后回来查看。'}</p>
+          <strong>{wait ? sceneStatusText(pending) : '环境素材正在准备'}</strong>
+          <p className="muted">{wait ?? '可以先去聊天，稍后回来查看结果。'}</p>
           <button
             disabled={busy}
             onClick={() =>
@@ -194,8 +227,13 @@ export function SceneLibrary({ api, refresh }: { api: RemoteApi; refresh: number
           onCreated={created => {
             if (created.kind === 'scene') {
               revision.current++
+              setSceneCopy({ id: created.value.id, status: created.copyStatus ?? null })
+              setPreparedUpload(created.uploadSlot ? { sceneId: created.value.id, slot: created.uploadSlot } : null)
               setSelected(created.value)
               setCreating(false)
+              if (created.value.stage === 'waiting_upload') {
+                focusAfterRender('[data-scene-upload-status]')
+              }
             }
           }}
         />
@@ -204,13 +242,21 @@ export function SceneLibrary({ api, refresh }: { api: RemoteApi; refresh: number
       {selected ? (
         <SceneDetail
           api={api}
+          copyStatus={sceneCopy?.id === selected.id ? sceneCopy.status : null}
           key={selected.id}
           onClose={() => {
             setSelected(null)
-            focusAfterRender(`[data-card-key="scene-${selected.id}"]`)
+            focusAfterRender(`[data-continue-scene="${selected.id}"], [data-card-key="scene-${selected.id}"]`)
           }}
+          onCopyStatus={status => setSceneCopy({ id: selected.id, status })}
           onUpdate={load}
+          onUploaded={updated => {
+            revision.current++
+            setSelected(previous => (previous?.id === updated.id ? updated : previous))
+            void runLatest(load)
+          }}
           scene={selected}
+          uploadSlot={preparedUpload?.sceneId === selected.id ? preparedUpload.slot : undefined}
         />
       ) : null}
       {!creating && !selected ? (
@@ -232,7 +278,7 @@ export function SceneLibrary({ api, refresh }: { api: RemoteApi; refresh: number
               />
             ))}
           </div>
-          {loaded && rows.length === 0 && !busy ? (
+          {loaded && rows.length === 0 && !busy && !waitingForUpload ? (
             <Empty title="给伙伴一个新的地方">描述想去的地方，AI 会为你制作环境素材。</Empty>
           ) : null}
           {hasMore ? (
@@ -249,13 +295,21 @@ export function SceneLibrary({ api, refresh }: { api: RemoteApi; refresh: number
 function SceneDetail({
   api,
   scene,
+  copyStatus,
+  onCopyStatus,
   onUpdate,
-  onClose
+  onUploaded,
+  onClose,
+  uploadSlot
 }: {
   api: RemoteApi
   scene: Scene
+  copyStatus: DrawingCopyStatus
+  onCopyStatus: (status: DrawingCopyStatus) => void
   onUpdate: () => Promise<void>
+  onUploaded: (updated: Scene) => void
   onClose: () => void
+  uploadSlot?: string
 }): ReactElement {
   const { run, busy, error } = useTask()
   const alive = useAlive()
@@ -284,7 +338,9 @@ function SceneDetail({
   }
   const { check, clearSubmission, reconciled, submit, submitted } = useAssetSubmission(`scene.${scene.id}`, onUpdate)
   const previous = useRef({ title: scene.title, description: scene.description })
-  const picker = useRef<HTMLInputElement>(null)
+  const upload = useAssetImage(uploadSlot ?? `scene.${scene.id}.finished-image`)
+  const previewHeading = useRef<HTMLHeadingElement>(null)
+  const waitingForUpload = scene.stage === 'waiting_upload'
   const wait = sceneWaitHint(scene)
   const generationError = (wait ? null : scene.error) || scene.regeneration?.error
   const canRetryAnalysis =
@@ -302,6 +358,99 @@ function SceneDetail({
     setDescription(value => (value === old.description ? scene.description : value))
     previous.current = { title: scene.title, description: scene.description }
   }, [scene.title, scene.description, setTitle, setDescription])
+
+  if (waitingForUpload) {
+    const locked = busy || submitted || upload.busy
+    const selectedImage = upload.image
+    const size = scene.target_size
+    const targetSize = size ? `（${size.width} × ${size.height}）` : ''
+    return (
+      <section className="creation-screen asset-creation-form">
+        <button className="back-link asset-back" onClick={onClose} type="button">
+          ← 返回
+        </button>
+        <h1 data-scene-upload-status tabIndex={-1}>
+          等待你上传图片
+        </h1>
+        {scene.requirements ? <p className="muted scene-upload-requirements">{scene.requirements}</p> : null}
+        {selectedImage ? (
+          <AssetImagePreview
+            disabled={locked}
+            heading={previewHeading}
+            hint={`环境会适配为 16∶9 横图${targetSize}。`}
+            image={selectedImage.url}
+            onReplace={upload.pick}
+          />
+        ) : null}
+        <AssetImageError error={upload.error} />
+        {error || scene.error ? <Notice>{error || scene.error}</Notice> : null}
+        {submitted && !busy ? (
+          <AssetResultRecovery onCheck={() => run(check)} onContinue={clearSubmission} reconciled={reconciled} />
+        ) : null}
+        <div className="creation-footer asset-creation-actions waiting-upload-actions">
+          {selectedImage ? (
+            <button
+              className="primary"
+              disabled={locked}
+              onClick={() =>
+                void run(() =>
+                  submit(
+                    () =>
+                      api.invoke('companion_scenes.create_scene', {
+                        body: { source: 'analysis', scene_id: scene.id, image: selectedImage.base64 }
+                      }),
+                    updated => {
+                      if (alive()) {
+                        upload.clear()
+                        onUploaded(updated)
+                      }
+                    }
+                  )
+                )
+              }
+              type="button"
+            >
+              {busy ? '正在上传…' : '上传环境图'}
+            </button>
+          ) : (
+            <button className="primary" disabled={locked} onClick={upload.pick} type="button">
+              选择做好的图片
+            </button>
+          )}
+        </div>
+        <DrawingInstructions
+          copyLabel="再次复制说明"
+          copyStatus={copyStatus}
+          disabled={busy || submitted}
+          guide={{
+            prompt: scene.prompt,
+            references: scene.reference_url ? [{ label: '环境参考图', url: scene.reference_url }] : []
+          }}
+          onCopyStatus={onCopyStatus}
+        />
+        <details className="optional-details">
+          <summary>更多操作</summary>
+          <button
+            className="danger"
+            disabled={locked}
+            onClick={() =>
+              run(async () => {
+                await api.invoke('companion_scenes.post_scene_discard', { path: { scene_id: scene.id } })
+                await onUpdate()
+              })
+            }
+            type="button"
+          >
+            取消这次制作
+          </button>
+        </details>
+        <AssetImageInput
+          onSelected={() => requestAnimationFrame(() => previewHeading.current?.focus())}
+          picker={upload}
+        />
+      </section>
+    )
+  }
 
   return (
     <section className="asset-detail">
@@ -507,25 +656,6 @@ function SceneDetail({
       {submitted && !busy ? (
         <AssetResultRecovery onCheck={() => run(check)} onContinue={clearSubmission} reconciled={reconciled} />
       ) : null}
-      {!scene.url && scene.status !== 'pending' && scene.status !== 'paused' ? (
-        <button
-          className="primary full"
-          disabled={busy || submitted}
-          onClick={() => picker.current?.click()}
-          type="button"
-        >
-          上传做好的图片
-        </button>
-      ) : null}
-      {scene.prompt && !scene.url ? (
-        <details className="optional-details" open>
-          <summary>制作参考</summary>
-          <p className="prompt-copy">{scene.prompt}</p>
-          <button onClick={() => run(() => copyText(scene.prompt))} type="button">
-            复制制作说明
-          </button>
-        </details>
-      ) : null}
       <details className="optional-details">
         <summary>更多操作</summary>
         <div className="button-row">
@@ -540,9 +670,6 @@ function SceneDetail({
             type="button"
           >
             重新制作画面
-          </button>
-          <button disabled={busy || submitted} onClick={() => picker.current?.click()} type="button">
-            使用自己的图片
           </button>
           <button
             className="danger"
@@ -567,24 +694,6 @@ function SceneDetail({
           </button>
         </div>
       </details>
-      <FileInput
-        onFiles={([file]) => {
-          if (file) {
-            void run(async () => {
-              const image = await readImage(file)
-
-              if (alive()) {
-                await submit(() =>
-                  api.invoke('companion_scenes.create_scene', {
-                    body: { source: 'analysis', scene_id: scene.id, image: image.base64 }
-                  })
-                )
-              }
-            })
-          }
-        }}
-        ref={picker}
-      />
     </section>
   )
 }

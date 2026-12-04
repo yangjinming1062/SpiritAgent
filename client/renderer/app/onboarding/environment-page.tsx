@@ -1,7 +1,7 @@
 import { useStore } from '@nanostores/react'
 import { useEffect, useState } from 'react'
 
-import { pickAvatarImage } from '@/features/character'
+import { useFinishedImage } from '@/features/character'
 import {
   $sceneCreationIssue,
   $sceneLibrary,
@@ -107,50 +107,41 @@ export function EnvironmentPage({ onBack, onContinue }: EnvironmentPageProps): R
     if (result.kind === 'failed') {
       if (result.outcome === 'rejected') {
         discardSceneCreationIssue()
-        setError(result.message)
       }
 
-      return
+      throw new Error(result.message)
     }
 
     if (result.kind === 'unavailable' && !(await hasScene())) {
-      if (isLive()) {
-        setError(t.environmentCreateFailed)
-      }
-
-      return
+      throw new Error(t.environmentCreateFailed)
     }
 
     await continueAfterChoice(false, isLive)
   }
 
-  const submitUpload = async (isLive: () => boolean): Promise<void> => {
-    const picked = await pickAvatarImage(t.environmentPickTitle)
-
-    if (!picked || !isLive()) {
-      return
-    }
-
-    if ('error' in picked) {
-      setError(picked.error)
-
-      return
-    }
-
-    await submitScene({ source: 'analysis', image: picked.image.base64 }, isLive)
-  }
+  const finished = useFinishedImage({
+    adopt: image => submitScene({ source: 'analysis', image: image.base64 }, begin()),
+    confirmLabel: dict.selfSource.uploadEnvironment,
+    disabled: busy || waiting || existing !== 'absent',
+    hint: dict.selfSource.envUploadHint
+  })
 
   return (
     <CreationWorkspace
       footer={
-        <CreationActionBar>
-          <div className={styles.navigation}>
-            <button className={BTN_SUBTLE} disabled={busy} onClick={onBack} type="button">
-              {t.stepVoice}
-            </button>
-          </div>
+        <CreationActionBar description={waiting ? undefined : finished.error}>
+          {finished.selected && !waiting ? (
+            finished.actions
+          ) : (
+            <div className={styles.navigation}>
+              <button className={BTN_SUBTLE} disabled={busy || finished.working} onClick={onBack} type="button">
+                {t.stepVoice}
+              </button>
+            </div>
+          )}
         </CreationActionBar>
       }
+      imageDropTarget={finished.dropTarget}
     >
       <div className="space-y-4">
         <div className="flex flex-col gap-2">
@@ -206,7 +197,8 @@ export function EnvironmentPage({ onBack, onContinue }: EnvironmentPageProps): R
             </button>
           </div>
         )}
-        {!waiting && existing === 'absent' && (
+        {!waiting && existing === 'absent' && finished.selected && finished.preview}
+        {!waiting && existing === 'absent' && !finished.selected && (
           <div className="space-y-4">
             <label className="block space-y-1.5 text-xs text-body" htmlFor="onboarding-environment-notes">
               <span>{t.environmentNotesLabel}</span>
@@ -230,24 +222,21 @@ export function EnvironmentPage({ onBack, onContinue }: EnvironmentPageProps): R
             <div className={styles.navigation}>
               <button
                 className={`ml-auto ${ONBOARDING_PRIMARY_BUTTON}`}
-                disabled={busy || !notes.trim()}
+                disabled={busy || finished.working || !notes.trim()}
                 onClick={() => void run(live => submitScene({ source: 'generate', notes: notes.trim() }, live))}
                 type="button"
               >
                 {t.environmentGenerate}
               </button>
             </div>
-            <div className={styles.navigation}>
-              <button className={BTN_SUBTLE} disabled={busy} onClick={() => void run(submitUpload)} type="button">
-                {t.environmentUpload}
-              </button>
-            </div>
+            <div className={styles.navigation}>{finished.pickButton()}</div>
+            {finished.pickerHint}
           </div>
         )}
-        {!waiting && (existing === 'absent' || existing === 'failed') && (
+        {!waiting && !finished.selected && (existing === 'absent' || existing === 'failed') && (
           <button
             className={BTN_SUBTLE}
-            disabled={busy}
+            disabled={busy || finished.working}
             onClick={() => void run(live => continueAfterChoice(true, live))}
             type="button"
           >

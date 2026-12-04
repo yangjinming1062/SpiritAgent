@@ -35,7 +35,7 @@ export function sceneTaskFeedback(
   const stage = replacing ? scene.regeneration?.stage : scene.stage
 
   if (stage === 'waiting_upload') {
-    return { state: 'waiting', title: t.waitingUploadOverlay, description: t.waitingUploadHint }
+    return { state: 'waiting', title: strings.selfSource.envWaiting, description: t.waitingUploadHint }
   }
 
   let title = replacing ? t.imageRegenerating : slow ? t.slow : t.pendingOverlay

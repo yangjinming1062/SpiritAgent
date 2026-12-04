@@ -15,10 +15,7 @@ interface GenerationActionsGroupProps {
   editDisabled?: boolean
   /** 微调被禁用的具体原因，随 title 展示。 */
   editReason?: string
-  /** 自备图入口（外部工具生成后回传）；dense 形态下省略，由宿主自带入口。 */
-  onSelfSource?: () => void
-  selfSourceDisabled?: boolean
-  /** 紧凑输入条形态：不渲染分组标题与自备图分组。 */
+  /** 紧凑输入条形态。 */
   dense?: boolean
 }
 
@@ -30,12 +27,9 @@ export function GenerationActionsGroup({
   onEdit,
   editDisabled = false,
   editReason,
-  onSelfSource,
-  selfSourceDisabled = false,
   dense = false
 }: GenerationActionsGroupProps): React.JSX.Element {
   const t = useStrings().generationActions
-  const selfSource = useStrings().selfSource
 
   const editButton = onEdit && (
     <button
@@ -78,19 +72,6 @@ export function GenerationActionsGroup({
           {regenerateButton}
         </div>
       </div>
-      {onSelfSource && (
-        <div>
-          <button
-            className="text-xs text-muted transition hover:text-strong disabled:opacity-40"
-            disabled={selfSourceDisabled}
-            onClick={onSelfSource}
-            title={selfSource.openTitle}
-            type="button"
-          >
-            {selfSource.open}
-          </button>
-        </div>
-      )}
     </div>
   )
 }

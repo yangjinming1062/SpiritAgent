@@ -180,6 +180,7 @@ export function useOutfitDesignSession(
   lastRequest: DesignState['lastRequest']
   tasks: ReadonlyMap<string | null, 'generating' | 'confirming' | 'unknown'>
   send: (text: string, mode: ImageReviseMode) => void
+  adoptImage: (text: string, image: PickedImage) => Promise<void>
   retry: () => void
   confirm: () => Promise<void>
   attachRefImage: () => Promise<void>
@@ -269,7 +270,7 @@ export function useOutfitDesignSession(
   }, [authKind, restoreReference])
 
   const runDesign = useCallback(
-    (text: string, image: PickedImage | null, mode: ImageReviseMode): void => {
+    async (text: string, image: PickedImage | null, mode: ImageReviseMode, finished?: PickedImage): Promise<void> => {
       const scope = captureAuthScope()
       const isLive = begin()
       let id = selectedDraftId
@@ -284,8 +285,22 @@ export function useOutfitDesignSession(
         current.resultUnknown ||
         (id !== null && !withDraft)
       ) {
+        if (finished) {
+          throw new Error(getStrings().selfSource.adoptFailed)
+        }
+
         return
       }
+
+      const knownDraftIds =
+        finished && id === null
+          ? new Set(
+              $outfits
+                .get()
+                .filter(outfit => outfit.status === 'draft')
+                .map(outfit => outfit.id)
+            )
+          : null
 
       const revision = ++nextRevision
       updateSession(id, {
@@ -295,92 +310,112 @@ export function useOutfitDesignSession(
         inspected: false,
         previewError: false,
         lastRequest: null,
-        refImage: null,
-        referenceRevision: ++nextRevision
-      })
-      push(id, {
-        imageUrl: image?.previewUrl,
-        role: 'user',
-        text: text || getStrings().living.outfit.design.byReference
+        ...(!finished ? { refImage: null, referenceRevision: ++nextRevision } : {})
       })
 
-      void (async () => {
-        try {
-          const res = withDraft ? await runRegenerate(withDraft.id, text, mode) : await runCreate(text, image)
+      if (!finished) {
+        push(id, {
+          imageUrl: image?.previewUrl,
+          role: 'user',
+          text: text || getStrings().living.outfit.design.byReference
+        })
+      }
 
-          if (scope()) {
-            void hydrateWardrobe({ force: true })
-          }
+      try {
+        const res = finished
+          ? await runAdopt(text, finished, withDraft?.id)
+          : withDraft
+            ? await runRegenerate(withDraft.id, text, mode)
+            : await runCreate(text, image)
 
-          if (!isCurrent(id, revision, scope)) {
-            return
-          }
-
-          const rawUrl = res?.fullbody_url || null
-
-          if (!res?.id || !rawUrl) {
-            throw new Error('invalid outfit response')
-          }
-
-          // 先绑定服务端 ID，避免列表先显示新草稿时绕过仍在加载图片的任务。
-          if (id === null) {
-            void saveCreationDraftImage('outfit', null)
-            const next = new Map($sessions.get())
-            next.set(res.id, readSession(null))
-            next.delete(null)
-            $sessions.set(next)
-            id = res.id
-          }
-
-          if (isLive()) {
-            onDrafted(res.id, text)
-          }
-
-          const resolved = await resolvePortraitUrl(rawUrl)
-
-          if (!isCurrent(id, revision, scope)) {
-            return
-          }
-
-          updateSession(id, {
-            draft: {
-              id: res.id,
-              previewUrl: resolved ?? withDraft?.previewUrl ?? '',
-              sourcePath: rawUrl.split('?')[0]
-            },
-            previewError: !resolved
-          })
-          push(id, {
-            role: 'system',
-            text: !resolved
-              ? getStrings().living.outfit.design.previewFailed
-              : withDraft && mode === 'edit'
-                ? getStrings().living.outfit.design.refined
-                : getStrings().living.outfit.design.drafted,
-            tone: 'info'
-          })
-        } catch (err) {
-          if (!isCurrent(id, revision, scope)) {
-            return
-          }
-
-          const timedOut = err instanceof ApiError && err.code === 'timeout'
-          const unknown = resultUnknown(err)
-          updateSession(id, { resultUnknown: unknown, inspected: false, lastRequest: { image, text, mode } })
-          push(id, {
-            role: 'system',
-            text: unknown
-              ? getStrings().living.outfit.design.timedOut
-              : backendDetailMessage(err, getStrings().living.outfit.design.generateFailed),
-            tone: unknown ? 'info' : 'error'
-          })
-          log.warn('wardrobe-design', timedOut ? 'generation result timed out' : 'generation failed', err)
-        } finally {
-          if (isCurrent(id, revision, scope)) {
-            updateSession(id, { stage: null })
-          }
+        if (scope()) {
+          void hydrateWardrobe({ force: true })
         }
-      })()
+
+        if (!isCurrent(id, revision, scope)) {
+          return
+        }
+
+        const rawUrl = res?.fullbody_url || null
+
+        if (!res?.id || !rawUrl) {
+          throw new Error('invalid outfit response')
+        }
+
+        // 先绑定服务端 ID，避免列表先显示新草稿时绕过仍在加载图片的任务。
+        if (id === null) {
+          void saveCreationDraftImage('outfit', null)
+          const next = new Map($sessions.get())
+          next.set(res.id, { ...readSession(null), refImage: null })
+          next.delete(null)
+          $sessions.set(next)
+          id = res.id
+        }
+
+        if (isLive()) {
+          onDrafted(res.id, text)
+        }
+
+        const resolved = await resolvePortraitUrl(rawUrl)
+
+        if (!isCurrent(id, revision, scope)) {
+          return
+        }
+
+        updateSession(id, {
+          draft: {
+            id: res.id,
+            previewUrl: resolved ?? withDraft?.previewUrl ?? '',
+            sourcePath: rawUrl.split('?')[0]
+          },
+          previewError: !resolved
+        })
+        push(id, {
+          role: 'system',
+          text: !resolved
+            ? getStrings().living.outfit.design.previewFailed
+            : withDraft && mode === 'edit'
+              ? getStrings().living.outfit.design.refined
+              : getStrings().living.outfit.design.drafted,
+          tone: 'info'
+        })
+      } catch (err) {
+        if (!isCurrent(id, revision, scope)) {
+          return
+        }
+
+        const timedOut = err instanceof ApiError && err.code === 'timeout'
+        const unknown = resultUnknown(err)
+
+        if (unknown && knownDraftIds && id === null) {
+          sessionBases.set(null, { knownDraftIds })
+        }
+
+        updateSession(id, {
+          resultUnknown: unknown,
+          inspected: false,
+          lastRequest: finished ? null : { image, text, mode }
+        })
+        push(id, {
+          role: 'system',
+          text: unknown
+            ? getStrings().living.outfit.design.timedOut
+            : backendDetailMessage(
+                err,
+                finished ? getStrings().selfSource.adoptFailed : getStrings().living.outfit.design.generateFailed
+              ),
+          tone: unknown ? 'info' : 'error'
+        })
+        log.warn('wardrobe-design', timedOut ? 'generation result timed out' : 'generation failed', err)
+
+        if (finished) {
+          throw err
+        }
+      } finally {
+        if (isCurrent(id, revision, scope)) {
+          updateSession(id, { stage: null })
+        }
+      }
     },
     [begin, onDrafted, selectedDraftId]
   )
@@ -394,7 +429,7 @@ export function useOutfitDesignSession(
         return
       }
 
-      runDesign(trimmed, current.refImage, current.draft ? mode : 'edit')
+      void runDesign(trimmed, current.refImage, current.draft ? mode : 'edit')
     },
     [runDesign, selectedDraftId]
   )
@@ -403,7 +438,7 @@ export function useOutfitDesignSession(
     const { lastRequest } = readSession(selectedDraftId)
 
     if (lastRequest) {
-      runDesign(lastRequest.text, lastRequest.image, lastRequest.mode)
+      void runDesign(lastRequest.text, lastRequest.image, lastRequest.mode)
     }
   }, [runDesign, selectedDraftId])
 
@@ -569,6 +604,7 @@ export function useOutfitDesignSession(
     lastRequest: state.lastRequest,
     tasks,
     send,
+    adoptImage: (text, image) => runDesign(text.trim(), null, 'regenerate', image),
     retry,
     confirm,
     attachRefImage,
@@ -600,4 +636,16 @@ async function runRegenerate(
     path: { outfit_id: id },
     body: { source: 'generate', feedback: feedback || undefined, mode }
   })
+}
+
+async function runAdopt(
+  description: string,
+  image: PickedImage,
+  draftId?: string
+): Promise<ApiSchemas['OutfitResponse']> {
+  const body = { source: 'analysis' as const, image: image.base64, content_type: image.contentType }
+
+  return draftId
+    ? requestResource('companion.post_outfit_regenerate', { path: { outfit_id: draftId }, body })
+    : requestResource('companion.post_outfit', { body: { ...body, description: description || undefined } })
 }

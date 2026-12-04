@@ -83,14 +83,15 @@ export interface ApiSchemas {
   "FullbodyAdoptRequest": { "image": string; "content_type"?: (string | null) }
   "FullbodyCandidateResponse": { "review_job_id": (string | null); "id": string; "avatar_id": string; "image_url": string; "status": "pending" | "ready" | "failed" | "accepted" | "rejected"; "error": (string | null) }
   "FullbodyConfirmRequest": { "expected_url": string }
-  "FullbodyPromptRequest": { "feedback"?: (string | null) }
+  "FullbodyPromptRequest": { "feedback"?: (string | null); "image"?: (string | null); "content_type"?: (string | null) }
   "FullbodyReferenceGenerateRequest": { "feedback"?: (string | null); "image"?: (string | null); "content_type"?: (string | null); "mode": "edit" | "regenerate"; "candidate_id"?: (string | null) }
   "GatewayTicketRequest": { "stream_id"?: (string | null) }
   "GatewayTicketResponse": { "ticket": string; "expires_in": number }
   "GestureReactionResponse": { "visual": (ApiSchemas["ReactionVisual"] | null) }
   "HumanReviewApproval": { "request_id": string; "approved_at": string; "content_basis_id": string; "dimensions": Array<"identity" | "goal" | "quality"> }
   "ImageJobParams": { "request": string; "request_scope": string; "goal": string; "pose_goal": (string | null); "performance_context": string; "prompt": string; "size": string; "subject": ("self" | null); "reference_image": (string | null); "secondary_reference_image": (string | null); "identity_json": (string | null); "identity_reference_mode": "primary" | "portrait_and_outfit"; "task": ApiSchemas["AiTaskKey"]; "directory": string; "media_ids": Array<string>; "goal_ids": Array<string>; "parent_media_id": (string | null); "edit_reference": (string | null) }
-  "ImagePromptResponse": { "prompt": string }
+  "ImagePromptReference": { "role": "appearance" | "avatar" | "fullbody"; "url": (string | null) }
+  "ImagePromptResponse": { "prompt": string; "references": Array<ApiSchemas["ImagePromptReference"]> }
   "ImportAnalysisRequest": { "expected_revision"?: (number | null); "command"?: "retry" | "cancel" | "apply" | "apply_result" | "reanalyze"; "selections"?: Array<ApiSchemas["ImportSelection"]>; "notes"?: (string | null) }
   "ImportAnalysisResultView": { "understanding": ApiSchemas["ImportUnderstanding"]; "components": Array<ApiSchemas["ImportComponentView"]>; "presentation_verdict": ("pass" | "review" | "fail" | null); "blocking_reasons": Array<ApiSchemas["ImportPlaybackBlock"]> }
   "ImportAnalysisView": { "id": string; "state": ("queued" | "running" | "paused" | "succeeded" | "failed" | "cancelled" | "unknown" | "awaiting_input"); "stage": string; "revision": number; "error": (string | null); "result": (ApiSchemas["ImportAnalysisResultView"] | null); "manual_review_available": boolean; "updated_at": string }
@@ -292,9 +293,9 @@ export interface ApiSchemas {
   "SceneMediaRef": { "scene_id": (string | null); "title": string; "path": string; "content_hash": string; "description": string; "revision": (string | null) }
   "SceneMediaSource": { "original_filename": (string | null); "original_path": (string | null); "original_content_hash": (string | null); "original_width": (number | null); "original_height": (number | null); "original_duration_ms": (number | null); "analysis_job_id": (string | null); "analysis_revision": (number | null); "analysis_pending": boolean; "presentation_approved": boolean; "identity_reason": string; "image_upgrade"?: (ApiSchemas["VisualUpgradeImageRef"] | null); "kind": "scene"; "scene": ApiSchemas["SceneMediaRef"]; "clip_kind"?: "once" | "loop"; "day_phase": ("dawn" | "day" | "dusk" | "night" | null); "requirements": string; "feedback": string; "video_feedback": string; "persona": { [key: string]: string } }
   "SceneOrigin": "onboarding" | "llm" | "nightly" | "user_request"
-  "ScenePromptRequest": { "notes"?: (string | null) }
+  "ScenePromptRequest": { "notes"?: (string | null); "image"?: (string | null) }
   "SceneRegenerationResponse": { "task_id": string; "status": "pending" | "ready" | "failed" | "cancelled"; "stage": string; "error": (string | null) }
-  "SceneResponse": { "review_job_id": (string | null); "id": string; "status": ApiSchemas["SceneStatus"]; "stage": string; "can_retry_generation": boolean; "origin": ApiSchemas["SceneOrigin"]; "source": ApiSchemas["SceneSource"]; "target_size": (ApiSchemas["SceneImageSize"] | null); "source_size": (ApiSchemas["SceneImageDimensions"] | null); "image_size": (ApiSchemas["SceneImageDimensions"] | null); "title": string; "description": string; "requirements": string; "prompt": string; "url": string; "error": (string | null); "attempt_count": number; "requested_at": (string | null); "ready_at": (string | null); "regeneration": (ApiSchemas["SceneRegenerationResponse"] | null) }
+  "SceneResponse": { "review_job_id": (string | null); "id": string; "status": ApiSchemas["SceneStatus"]; "stage": string; "can_retry_generation": boolean; "origin": ApiSchemas["SceneOrigin"]; "source": ApiSchemas["SceneSource"]; "target_size": (ApiSchemas["SceneImageSize"] | null); "source_size": (ApiSchemas["SceneImageDimensions"] | null); "image_size": (ApiSchemas["SceneImageDimensions"] | null); "title": string; "description": string; "requirements": string; "prompt": string; "reference_url": (string | null); "url": string; "error": (string | null); "attempt_count": number; "requested_at": (string | null); "ready_at": (string | null); "regeneration": (ApiSchemas["SceneRegenerationResponse"] | null) }
   "SceneSource": "generated" | "user_upload"
   "SceneStateResponse": { "materials": Array<ApiSchemas["SceneResponse"]>; "generation_pending": boolean }
   "SceneStatus": "pending" | "paused" | "ready" | "description_failed" | "failed" | "cancelled"

@@ -3,7 +3,7 @@ import type React from 'react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { useNavigationDetail } from '@/app/navigation/navigation-detail'
-import type { PickedImage } from '@/features/character'
+import type { DrawingInstructions, PickedImage } from '@/features/character'
 import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
 import { useCreationSubmit } from '@/shared/hooks/use-creation-submit'
 import { usePanelAction } from '@/shared/hooks/use-panel-action'
@@ -17,7 +17,7 @@ import { triggerHaptic } from '@/shared/lib/haptics'
 import { failureText } from '@/shared/lib/ipc-error'
 import { registerStorageClearHandler, registerStorageRestoreHandler } from '@/shared/lib/storage'
 import { $auth } from '@/shared/store/auth'
-import { notify, notifyError } from '@/shared/store/notifications'
+import { notify } from '@/shared/store/notifications'
 import { useStrings } from '@/shared/strings'
 import { PortraitLightbox } from '@/ui'
 import { confirmAction, SettingsContent } from '@/ui'
@@ -36,7 +36,6 @@ import {
   $sceneTaskSlow,
   $sceneTaskStatus,
   $sceneTotal,
-  adoptSceneImage,
   analyzeScene,
   cancelSceneTask,
   createScene,
@@ -111,7 +110,7 @@ export function ScenePage(): React.JSX.Element {
   viewRef.current = view
   const begin = useAsyncGuard()
   const { run } = usePanelAction()
-  const submitGuard = useCreationSubmit()
+  const { beginSubmit, bumpRevision, currentRevision, endSubmit, submitting } = useCreationSubmit()
   const detail = view.kind === 'detail' ? (details[view.sceneId] ?? null) : null
 
   const restoreReference = useCallback((): void => {
@@ -134,7 +133,7 @@ export function ScenePage(): React.JSX.Element {
     const restore = registerStorageRestoreHandler(restoreReference)
 
     const changed = subscribeCreationDraftImage('background', () => {
-      submitGuard.bumpRevision()
+      bumpRevision()
       setReferenceImportRevision(revision => revision + 1)
       restoreReference()
     })
@@ -143,10 +142,10 @@ export function ScenePage(): React.JSX.Element {
       restore()
       changed()
     }
-  }, [authKind, restoreReference, submitGuard])
+  }, [authKind, bumpRevision, restoreReference])
 
   const changeCreateDraft = (next: Partial<SceneCreateDraft>): void => {
-    submitGuard.bumpRevision()
+    bumpRevision()
 
     if (next.notes !== undefined) {
       updateSceneUi({ notes: next.notes })
@@ -207,7 +206,7 @@ export function ScenePage(): React.JSX.Element {
   }, [begin, tToasts.sceneStatusRefreshFailed, view])
 
   const openView = (next: ScenePageView): void => {
-    submitGuard.bumpRevision()
+    bumpRevision()
     setView(next)
   }
 
@@ -253,7 +252,7 @@ export function ScenePage(): React.JSX.Element {
   const saveAndRegenerate = async (sceneId: string): Promise<void> => {
     const isLive = begin()
     const draft = $sceneUi.get().editDrafts[sceneId]
-    const revision = submitGuard.currentRevision()
+    const revision = currentRevision()
 
     if (!draft) {
       return
@@ -261,7 +260,7 @@ export function ScenePage(): React.JSX.Element {
 
     const saved = await saveInfo(sceneId)
 
-    if (!saved || !isLive() || revision !== submitGuard.currentRevision()) {
+    if (!saved || !isLive() || revision !== currentRevision()) {
       return
     }
 
@@ -269,8 +268,8 @@ export function ScenePage(): React.JSX.Element {
   }
 
   // 创建提交：createScene 自身持有提交互斥与失败呈现（creationIssue），页面只管跳转与草稿清理。
-  const startCreation = async (input = createDraft, revision = submitGuard.currentRevision()): Promise<void> => {
-    if (revision !== submitGuard.currentRevision() || !submitGuard.beginSubmit(() => referenceLoading)) {
+  const startCreation = async (input = createDraft, revision = currentRevision()): Promise<void> => {
+    if (revision !== currentRevision() || !beginSubmit(() => referenceLoading)) {
       return
     }
 
@@ -284,55 +283,36 @@ export function ScenePage(): React.JSX.Element {
         ...(input.reference ? { image: input.reference.base64 } : {})
       })
 
-      if (result.kind === 'created' && isLive() && revision === submitGuard.currentRevision()) {
+      if (result.kind === 'created' && isLive() && revision === currentRevision()) {
         changeCreateDraft(INITIAL_CREATE_DRAFT)
         openDetail(result.sceneId)
       }
     } finally {
-      submitGuard.endSubmit(revision)
+      endSubmit(revision)
     }
   }
 
   const adoptCreatedImage = async (image: PickedImage, sceneId?: string): Promise<void> => {
-    if (!submitGuard.beginSubmit()) {
-      return
+    if (!beginSubmit()) {
+      throw new Error(tToasts.sceneRegenerateFailed)
     }
 
     const isLive = begin()
-    const revision = submitGuard.currentRevision()
+    const revision = currentRevision()
 
     try {
-      const createdId = await adoptSceneImage(image, sceneId)
+      const result = await createScene({ source: 'analysis', scene_id: sceneId, image: image.base64 })
 
-      if (createdId && isLive() && revision === submitGuard.currentRevision()) {
+      if (result.kind !== 'created') {
+        throw new Error(result.kind === 'failed' ? result.message : tToasts.sceneRegenerateFailed)
+      }
+
+      if (isLive() && revision === currentRevision()) {
         changeCreateDraft(INITIAL_CREATE_DRAFT)
-        openDetail(createdId)
+        openDetail(result.sceneId)
       }
     } finally {
-      submitGuard.endSubmit(revision)
-    }
-  }
-
-  const startAiForNewScene = async (): Promise<void> => {
-    const isLive = begin()
-    const input = createDraft
-    const revision = submitGuard.currentRevision()
-    const waitingUpload = $pendingScene.get()
-
-    try {
-      if (waitingUpload?.stage === 'waiting_upload') {
-        await cancelSceneTask(waitingUpload.id)
-      }
-
-      if (!isLive() || revision !== submitGuard.currentRevision()) {
-        return
-      }
-
-      await startCreation(input, revision)
-    } catch (error) {
-      if (isLive()) {
-        notifyError(error, tToasts.sceneRegenerateFailed)
-      }
+      endSubmit(revision)
     }
   }
 
@@ -348,8 +328,17 @@ export function ScenePage(): React.JSX.Element {
     )
   }
 
-  const handleCreatePrompt = (): Promise<{ id: string; prompt: string }> =>
-    prepareScenePrompt({ notes: createDraft.notes.trim() || undefined })
+  const handleCreatePrompt = async (): Promise<DrawingInstructions> => {
+    const row = await prepareScenePrompt({
+      notes: createDraft.notes.trim() || undefined,
+      image: createDraft.reference?.base64
+    })
+
+    return {
+      prompt: row.prompt,
+      references: row.reference_url ? [{ label: dict.living.scene.referenceLabel, url: row.reference_url }] : []
+    }
+  }
 
   const changeEditDraft = (sceneId: string, next: Partial<SceneEditDraft>): void => {
     const current = $sceneUi.get().editDrafts
@@ -443,7 +432,7 @@ export function ScenePage(): React.JSX.Element {
         />
       ) : (
         <SceneCreateView
-          busy={busy || referenceLoading || submitGuard.submitting}
+          busy={busy || referenceLoading || submitting}
           draft={createDraft}
           key={referenceImportRevision}
           onAdopt={adoptCreatedImage}
@@ -453,13 +442,20 @@ export function ScenePage(): React.JSX.Element {
           }}
           onChange={changeCreateDraft}
           onCheckStatus={async () => {
-            await inspectSceneCreationIssue()
-            setQueryDraft('')
-            returnToLibrary()
+            const isLive = begin()
+            const revision = currentRevision()
+
+            if (!(await inspectSceneCreationIssue())) {
+              throw new Error(tToasts.sceneStatusRefreshFailed)
+            }
+
+            if (isLive() && revision === currentRevision()) {
+              setQueryDraft('')
+              returnToLibrary()
+            }
           }}
           onCreate={() => void startCreation()}
           onFetchPrompt={handleCreatePrompt}
-          onUseAi={() => void startAiForNewScene()}
         />
       )}
       {zoom ? <PortraitLightbox name={zoom.name} onClose={() => setZoom(null)} url={zoom.url} /> : null}

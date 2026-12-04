@@ -105,12 +105,12 @@ export const living: Pick<Dictionary, 'living'> = {
       checking: 'Checking the generation result…',
       checkStatus: 'Refresh creation status',
       inspectLibrary: 'Inspect the scene library',
+      uploadTargetChanged: 'The upload target has changed. Check the current environment and select the image again.',
       submissionUnknown:
         'The creation request has not been confirmed. Refresh its status and check the background library first. No duplicate request will be submitted while it is unresolved.',
       intro:
         'Describe a place you would enjoy. AI creates a background for your chat window, and you choose when to use it.',
-      referenceHint:
-        'A reference guides the environment and composition. Your companion’s own appearance is not repeated in the scene image.',
+      referenceHint: 'AI draws a new image using this reference for the setting and composition.',
       referenceLabel: 'Scene reference',
       chooseReference: 'Choose reference',
       replaceReference: 'Replace reference',
@@ -140,7 +140,7 @@ export const living: Pick<Dictionary, 'living'> = {
       detailLoadFailed: 'Scene details are unavailable. The scene may have been deleted.',
       openDetails: 'View scene details',
       backToLibrary: 'Back',
-      newSceneTitle: 'Create background',
+      newSceneTitle: 'New environment',
       imageRegenerate: 'Regenerate image',
       saveAndRegenerate: 'Save and regenerate',
       imageRegenerating: 'Regenerating the environment image. The current material stays available.',

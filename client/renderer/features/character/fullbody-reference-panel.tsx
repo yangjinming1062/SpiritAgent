@@ -3,7 +3,6 @@ import type React from 'react'
 import { useEffect, useRef, useState } from 'react'
 
 import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
-import { FolderOpen } from '@/shared/lib/icons'
 import { failureText, ipcErrorStatus } from '@/shared/lib/ipc-error'
 import { authedResource, requestResource } from '@/shared/lib/resource-request'
 import { useStrings } from '@/shared/strings'
@@ -25,7 +24,7 @@ import { ReferenceImageField } from '@/ui/reference-image-field'
 import type { ImageReviseMode } from '@protocol'
 
 import { pickAvatarImage, type PickedImage } from './avatar-image'
-import { $avatarSeeds, hydrateAvatarSeeds } from './avatar-seeds-store'
+import { hydrateAvatarSeeds } from './avatar-seeds-store'
 import {
   $fullbodyReference,
   acceptFullbodyCandidate,
@@ -36,8 +35,12 @@ import {
 } from './fullbody-reference-store'
 import { GenerationActionsGroup } from './generation-actions'
 import { MAX_IMAGE_DESCRIPTION } from './persona'
-import { $portraitUrl } from './portrait-store'
-import { SelfSourceImageFlow, type SelfSourceReferenceImage } from './self-source-image'
+import {
+  appearanceDrawingInstructions,
+  type DrawingInstructions,
+  ExternalImageGuidance,
+  useFinishedImage
+} from './self-source-image'
 
 interface FullbodyReferencePanelProps {
   avatarId: string
@@ -56,19 +59,19 @@ export function FullbodyReferencePanel({
   const selfSource = dict.selfSource
   const state = useStore($fullbodyReference)
   const begin = useAsyncGuard()
-  const portraitUrl = useStore($portraitUrl)
-  const avatarSeeds = useStore($avatarSeeds)
   const [feedback, setFeedback] = useState('')
   const [reference, setReference] = useState<PickedImage | null>(null)
   const [referenceError, setReferenceError] = useState(false)
   const [selecting, setSelecting] = useState(false)
   const [confirming, setConfirming] = useState(false)
   const [confirmError, setConfirmError] = useState<string | null>(null)
-  const [selfSourceOpen, setSelfSourceOpen] = useState(false)
+  const [preparingGuide, setPreparingGuide] = useState(false)
   const [selectedHistoryId, setSelectedHistoryId] = useState<string | null>(null)
   const [failedPreview, setFailedPreview] = useState<string | null>(null)
   const [previewRevision, setPreviewRevision] = useState(0)
   const [loadedPreviewKey, setLoadedPreviewKey] = useState<string | null>(null)
+
+  const uploadBaseline = useRef<string | null>(null)
 
   const adoptedImageRef = useRef<{
     avatarId: string
@@ -220,13 +223,13 @@ export function FullbodyReferencePanel({
     }
   }
 
-  const fetchSelfSourcePrompt = async (): Promise<string> => {
+  const fetchSelfSourcePrompt = async (): Promise<DrawingInstructions> => {
     const res = await requestResource('companion.post_fullbody_prompt', {
       path: { avatar_id: avatarId },
-      body: { feedback: feedback.trim() || undefined }
+      body: { feedback: feedback.trim() || undefined, image: reference?.base64, content_type: reference?.contentType }
     })
 
-    return res.prompt
+    return appearanceDrawingInstructions(res, reference)
   }
 
   const adoptSelfSourceImage = async (image: PickedImage): Promise<void> => {
@@ -237,6 +240,8 @@ export function FullbodyReferencePanel({
       adopted?.avatarId === avatarId && adopted.image === image && adopted.isCurrent() ? adopted.url : undefined
 
     if (!onContinue || !expectedUrl) {
+      uploadBaseline.current = $fullbodyReference.get().rawUrl?.split('?')[0] ?? null
+
       const result = await authedResource('companion.post_fullbody_adopt', {
         path: { avatar_id: avatarId },
         body: { image: image.base64, content_type: image.contentType }
@@ -303,17 +308,23 @@ export function FullbodyReferencePanel({
     setFeedback('')
   }
 
-  // 独立全身参考以头像为身份锚点（与 AI 生图同源）；优先读种子缓存，回落到当前头像。
-  const selfSourceAvatarUrl = avatarSeeds.avatarUrl || portraitUrl
+  const checkFullbodyUpload = async (): Promise<boolean> => {
+    if (!(await hydrateFullbodyReference(avatarId))) {
+      throw new Error(dict.creation.previewFailed)
+    }
 
-  const selfSourceReferences: SelfSourceReferenceImage[] | undefined = selfSourceAvatarUrl
-    ? [{ label: selfSource.refs.avatarSeed, url: selfSourceAvatarUrl }]
-    : undefined
+    const currentUrl = $fullbodyReference.get().rawUrl?.split('?')[0]
 
-  const openSelfSource = (): void => {
-    // 头像为独立全身参考身份锚点：打开前确保种子缓存已水合。
-    void hydrateAvatarSeeds().finally(() => setSelfSourceOpen(true))
+    return Boolean(currentUrl && currentUrl !== uploadBaseline.current)
   }
+
+  const finished = useFinishedImage({
+    adopt: adoptSelfSourceImage,
+    confirmLabel: onboarding ? selfSource.confirmFullbody : selfSource.reviewFullbody,
+    disabled: generationBlocked || preparingGuide || Boolean(state.candidateId),
+    hint: onboarding ? t.adoptHint : undefined,
+    recover: checkFullbodyUpload
+  })
 
   const generationActions = (
     <GenerationActionsGroup
@@ -326,10 +337,8 @@ export function FullbodyReferencePanel({
       }
       onEdit={!state.candidateId && current && state.rawUrl ? () => void submit('edit') : undefined}
       onRegenerate={() => void submit('regenerate')}
-      onSelfSource={onboarding || state.candidateId ? undefined : openSelfSource}
-      regenerateDisabled={generationBlocked}
+      regenerateDisabled={generationBlocked || finished.working || preparingGuide}
       regenerateLabel={current && state.rawUrl ? undefined : genActions.generate}
-      selfSourceDisabled={generationBlocked}
     />
   )
 
@@ -418,61 +427,67 @@ export function FullbodyReferencePanel({
       <CreationWorkspace
         className="gap-3"
         footer={
-          <CreationActionBar description={creationFeedback}>
-            {!onboarding && generationActions}
-            {!onboarding && current && state.candidateId && (
-              <button
-                className={BTN_PRIMARY}
-                disabled={busy || currentImageUnavailable || !previewReady}
-                onClick={() => void acceptFullbodyCandidate(avatarId)}
-                type="button"
-              >
-                {t.acceptCandidate}
-              </button>
-            )}
-            {(onBack || onContinue) && (
-              <div
-                className={
-                  onboarding
-                    ? 'flex w-full flex-wrap items-center justify-between gap-3'
-                    : 'flex flex-wrap items-center gap-2'
-                }
-              >
-                {onBack && (
-                  <button className={BTN_SUBTLE} disabled={busy} onClick={onBack} type="button">
-                    {t.back}
-                  </button>
-                )}
-                {onContinue &&
-                  (displayedPreview ? (
-                    <button
-                      className={`${BTN_PRIMARY} ml-auto`}
-                      disabled={
-                        busy ||
-                        previewFailed ||
-                        !previewReady ||
-                        (!selectedHistory && (!state.rawUrl || state.error !== null))
-                      }
-                      onClick={() => void confirm()}
-                      type="button"
-                    >
-                      {t.continue}
+          finished.selected ? (
+            <CreationActionBar description={finished.error}>{finished.actions}</CreationActionBar>
+          ) : (
+            <CreationActionBar description={finished.error || creationFeedback}>
+              {!onboarding && generationActions}
+              {!onboarding && !state.candidateId && finished.pickButton()}
+              {!onboarding && current && state.candidateId && (
+                <button
+                  className={BTN_PRIMARY}
+                  disabled={busy || currentImageUnavailable || !previewReady}
+                  onClick={() => void acceptFullbodyCandidate(avatarId)}
+                  type="button"
+                >
+                  {t.acceptCandidate}
+                </button>
+              )}
+              {(onBack || onContinue) && (
+                <div
+                  className={
+                    onboarding
+                      ? 'flex w-full flex-wrap items-center justify-between gap-3'
+                      : 'flex flex-wrap items-center gap-2'
+                  }
+                >
+                  {onBack && (
+                    <button className={BTN_SUBTLE} disabled={busy} onClick={onBack} type="button">
+                      {t.back}
                     </button>
-                  ) : (
-                    <button
-                      aria-atomic="true"
-                      aria-live="polite"
-                      className={`${BTN_PRIMARY} ml-auto`}
-                      disabled={generationBlocked}
-                      onClick={() => void submit('regenerate')}
-                      type="button"
-                    >
-                      {busy ? dict.creation.working : currentRawUrl ? t.regenerate : t.generate}
-                    </button>
-                  ))}
-              </div>
-            )}
-          </CreationActionBar>
+                  )}
+                  {onContinue &&
+                    (displayedPreview ? (
+                      <button
+                        className={`${BTN_PRIMARY} ml-auto`}
+                        disabled={
+                          busy ||
+                          previewFailed ||
+                          !previewReady ||
+                          (!selectedHistory && (!state.rawUrl || state.error !== null))
+                        }
+                        onClick={() => void confirm()}
+                        type="button"
+                      >
+                        {t.continue}
+                      </button>
+                    ) : (
+                      <button
+                        aria-atomic="true"
+                        aria-live="polite"
+                        className={`${BTN_PRIMARY} ml-auto`}
+                        disabled={generationBlocked || finished.working || preparingGuide}
+                        onClick={() => void submit('regenerate')}
+                        type="button"
+                      >
+                        {busy ? dict.creation.working : currentRawUrl ? t.regenerate : selfSource.generateFullbody}
+                      </button>
+                    ))}
+                  {onboarding && finished.pickButton()}
+                </div>
+              )}
+            </CreationActionBar>
+          )
         }
         header={
           <div>
@@ -482,111 +497,109 @@ export function FullbodyReferencePanel({
             <p className={HINT_TEXT}>{t.hint}</p>
           </div>
         }
+        imageDropTarget={finished.dropTarget}
       >
         <div className="space-y-3">
-          {displayedPreview ? (
-            <ImageLightboxButton
-              ariaLabel={t.enlarge}
-              className="mx-auto block w-full cursor-zoom-in overflow-hidden rounded-xl border border-line-hairline bg-fill-trough"
-              name={t.title}
-              url={displayedPreview}
-            >
-              <img
-                alt={t.title}
-                className="mx-auto max-h-64 max-w-full object-contain"
-                key={previewKey}
-                onError={() => setFailedPreview(displayedPreview)}
-                onLoad={() => setLoadedPreviewKey(previewKey)}
-                src={displayedPreview}
-              />
-            </ImageLightboxButton>
+          {finished.selected ? (
+            finished.preview
           ) : (
-            (!onboarding || history.length > 0) && (
-              <Placeholder>{busy ? t.loading : history.length > 0 ? t.historyCurrentUnavailable : t.empty}</Placeholder>
-            )
-          )}
-          {onboarding && current && history.length > 0 && (
-            <div className="space-y-2">
-              <p className={FIELD_LABEL}>{t.historyTitle}</p>
-              <div className="flex flex-wrap gap-2">
-                {thumbnails.map(item => {
-                  const selected = item.id === (selectedHistory?.id ?? null)
-
-                  return (
-                    <button
-                      aria-label={item.label}
-                      aria-pressed={selected}
-                      className={`overflow-hidden rounded-lg border bg-fill-trough text-left transition ${
-                        selected ? 'border-accent ring-1 ring-accent' : 'border-line-hairline hover:border-line-strong'
-                      }`}
-                      disabled={busy}
-                      key={item.id ?? 'current'}
-                      onClick={() => setSelectedHistoryId(item.id)}
-                      type="button"
-                    >
-                      <img alt="" className="h-16 w-16 object-contain" src={item.url} />
-                      <span className="block px-1 pb-1 text-center text-[10px] text-muted">{item.label}</span>
-                    </button>
-                  )
-                })}
-              </div>
-              {selectedHistory && (
+            <>
+              {displayedPreview ? (
+                <ImageLightboxButton
+                  ariaLabel={t.enlarge}
+                  className="mx-auto block w-full cursor-zoom-in overflow-hidden rounded-xl border border-line-hairline bg-fill-trough"
+                  name={t.title}
+                  url={displayedPreview}
+                >
+                  <img
+                    alt={t.title}
+                    className="mx-auto max-h-64 max-w-full object-contain"
+                    key={previewKey}
+                    onError={() => setFailedPreview(displayedPreview)}
+                    onLoad={() => setLoadedPreviewKey(previewKey)}
+                    src={displayedPreview}
+                  />
+                </ImageLightboxButton>
+              ) : (
+                (!onboarding || history.length > 0) && (
+                  <Placeholder>
+                    {busy ? t.loading : history.length > 0 ? t.historyCurrentUnavailable : t.empty}
+                  </Placeholder>
+                )
+              )}
+              {onboarding && current && history.length > 0 && (
                 <div className="space-y-2">
-                  <p className={HINT_TEXT}>{t.historySelectedHint}</p>
-                  <button
-                    className={BTN_SUBTLE}
-                    disabled={busy}
-                    onClick={() => void restoreSelectedHistory()}
-                    type="button"
-                  >
-                    {t.restoreVersion}
-                  </button>
+                  <p className={FIELD_LABEL}>{t.historyTitle}</p>
+                  <div className="flex flex-wrap gap-2">
+                    {thumbnails.map(item => {
+                      const selected = item.id === (selectedHistory?.id ?? null)
+
+                      return (
+                        <button
+                          aria-label={item.label}
+                          aria-pressed={selected}
+                          className={`overflow-hidden rounded-lg border bg-fill-trough text-left transition ${
+                            selected
+                              ? 'border-accent ring-1 ring-accent'
+                              : 'border-line-hairline hover:border-line-strong'
+                          }`}
+                          disabled={busy}
+                          key={item.id ?? 'current'}
+                          onClick={() => setSelectedHistoryId(item.id)}
+                          type="button"
+                        >
+                          <img alt="" className="h-16 w-16 object-contain" src={item.url} />
+                          <span className="block px-1 pb-1 text-center text-[10px] text-muted">{item.label}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                  {selectedHistory && (
+                    <div className="space-y-2">
+                      <p className={HINT_TEXT}>{t.historySelectedHint}</p>
+                      <button
+                        className={BTN_SUBTLE}
+                        disabled={busy}
+                        onClick={() => void restoreSelectedHistory()}
+                        type="button"
+                      >
+                        {t.restoreVersion}
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
-            </div>
-          )}
-          {onboarding && !displayedPreview ? (
-            <div className="space-y-4">{adjustmentFields}</div>
-          ) : (
-            <Disclosure
-              bodyClassName="space-y-3"
-              className="space-y-3 rounded-xl border border-line-hairline p-3"
-              open={!displayedPreview ? true : undefined}
-              summaryClassName="text-xs text-body"
-              title={displayedPreview ? genActions.aiTitle : t.descriptionLabel}
-              variant="bordered"
-            >
-              {adjustmentFields}
-              {onboarding && generationActions}
-            </Disclosure>
-          )}
-          {onboarding && (
-            <button
-              className="inline-flex items-center gap-1.5 text-xs text-muted transition hover:text-strong disabled:opacity-40"
-              disabled={generationBlocked}
-              onClick={openSelfSource}
-              title={selfSource.openTitle}
-              type="button"
-            >
-              <FolderOpen className="size-3.5" />
-              {selfSource.open}
-            </button>
+              {onboarding && !displayedPreview ? (
+                <div className="space-y-4">{adjustmentFields}</div>
+              ) : (
+                <Disclosure
+                  bodyClassName="space-y-3"
+                  className="space-y-3 rounded-xl border border-line-hairline p-3"
+                  open={!displayedPreview ? true : undefined}
+                  summaryClassName="text-xs text-body"
+                  title={displayedPreview ? genActions.aiTitle : t.descriptionLabel}
+                  variant="bordered"
+                >
+                  {adjustmentFields}
+                  {onboarding && generationActions}
+                </Disclosure>
+              )}
+              {finished.pickerHint}
+              {!state.candidateId && (
+                <ExternalImageGuidance
+                  busy={generationBlocked || finished.working}
+                  cacheKey={`fullbody:${avatarId}:${onboarding ? 'initial' : (state.rawUrl?.split('?')[0] ?? '')}`}
+                  description={feedback}
+                  fetchInstructions={fetchSelfSourcePrompt}
+                  onPreparing={setPreparingGuide}
+                  reference={reference}
+                  uploadAction={finished.pickButton(selfSource.chooseFinished)}
+                />
+              )}
+            </>
           )}
         </div>
       </CreationWorkspace>
-      <SelfSourceImageFlow
-        adopt={adoptSelfSourceImage}
-        fetchPrompt={fetchSelfSourcePrompt}
-        hint={onboarding ? t.adoptHint : undefined}
-        onClose={() => setSelfSourceOpen(false)}
-        onUseAi={() => {
-          setSelfSourceOpen(false)
-        }}
-        open={selfSourceOpen}
-        referenceImages={selfSourceReferences}
-        title={selfSource.open}
-        waitForPromptBeforeAdopt={false}
-      />
     </>
   )
 }

@@ -23,7 +23,7 @@ import {
   type SceneWire,
   toScene
 } from './state'
-import { $sceneRegenerating, $sceneTaskStatus, hydrateScene, updateSceneTask } from './sync'
+import { $pendingScene, $sceneRegenerating, $sceneTaskStatus, hydrateScene, updateSceneTask } from './sync'
 
 // 写操作回包后先登记详情顺序，再由同步服务刷新任务与列表；换号后丢弃迟到结果。
 async function mutateSceneRow(request: () => Promise<SceneWire>): Promise<SceneWire> {
@@ -137,10 +137,19 @@ export function updateSceneMutationIssue(
 
 export type SceneCreateInput = ApiOperation<'companion_scenes.create_scene'>['body']
 
-export async function createScene(body: SceneCreateInput): Promise<SceneCreationResult> {
+async function submitSceneCreation(
+  send: () => Promise<SceneWire>,
+  waitingSceneId?: string
+): Promise<Exclude<SceneCreationResult, { kind: 'created' }> | { kind: 'created'; sceneId: string; row: SceneWire }> {
+  const status = $sceneTaskStatus.get()
+
+  const canSubmitToTarget = waitingSceneId
+    ? status === 'waiting_upload' && $pendingScene.get()?.id === waitingSceneId
+    : status === 'none'
+
   if (
     sceneIO.submitting ||
-    $sceneTaskStatus.get() !== 'none' ||
+    !canSubmitToTarget ||
     $sceneRegenerating.get() !== null ||
     $sceneCreationIssue.get()?.outcome === 'unknown'
   ) {
@@ -152,7 +161,7 @@ export async function createScene(body: SceneCreateInput): Promise<SceneCreation
   $sceneCreationIssue.set(null)
 
   try {
-    const row = await sceneRequest('companion_scenes.create_scene', { body })
+    const row = await send()
 
     if (epoch === currentClearEpoch()) {
       updateSceneTask(toScene(row, row.url || ''))
@@ -164,7 +173,7 @@ export async function createScene(body: SceneCreateInput): Promise<SceneCreation
       return { kind: 'unavailable' }
     }
 
-    return { kind: 'created', sceneId: row.id }
+    return { kind: 'created', sceneId: row.id, row }
   } catch (error) {
     if (epoch === currentClearEpoch()) {
       const issue: SceneCreationIssue = {
@@ -187,12 +196,23 @@ export async function createScene(body: SceneCreateInput): Promise<SceneCreation
   }
 }
 
+export function createScene(body: SceneCreateInput): Promise<SceneCreationResult> {
+  return submitSceneCreation(
+    () => sceneRequest('companion_scenes.create_scene', { body }),
+    body.source === 'analysis' ? (body.scene_id ?? undefined) : undefined
+  )
+}
+
 export async function prepareScenePrompt(
   input: ApiOperation<'companion_scenes.post_scene_prompt'>['body']
-): Promise<{ id: string; prompt: string }> {
-  const row = await mutate('companion_scenes.post_scene_prompt', { body: input })
+): Promise<SceneWire> {
+  const result = await submitSceneCreation(() => sceneRequest('companion_scenes.post_scene_prompt', { body: input }))
 
-  return { id: row.id, prompt: row.prompt }
+  if (result.kind !== 'created') {
+    throw new Error(result.kind === 'failed' ? result.message : getStrings().living.toasts.sceneRegenerateFailed)
+  }
+
+  return result.row
 }
 
 export async function adoptSceneImage(image: { base64: string }, sceneId?: string): Promise<string | null> {

@@ -414,15 +414,7 @@ export function OnboardingFlow({ onCompleted }: OnboardingFlowProps): React.JSX.
             onReviewConflict={reviewPersonaConflict}
           />
         )}
-        <PortraitPages
-          answers={answers}
-          hint={hint}
-          onBack={onBack}
-          phase={phase}
-          portrait={portrait}
-          setHint={setHint}
-          setPhase={phase => setStage(current => ({ ...current, phase }))}
-        />
+        <PortraitPages answers={answers} hint={hint} onBack={onBack} phase={phase} portrait={portrait} />
         {phase === 'voice' && voiceStage === 'catalog' && (
           <VoicePage
             confirming={voiceSaving}

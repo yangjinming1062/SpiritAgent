@@ -258,7 +258,7 @@ async def _decode_optional_image(image_b64: str | None, content_type: str | None
 @limiter.limit(lambda: f"{SETTINGS.companion_avatar_generate_rate_limit_per_minute}/minute")
 async def post_avatar_prompt(request: Request, body: AvatarPromptRequest, user: CurrentUser) -> ImagePromptResponse:
     try:
-        prompt = await prepare_avatar_prompt(user.id, feedback=body.feedback, has_reference=body.has_reference)
+        return await prepare_avatar_prompt(user.id, feedback=body.feedback, has_reference=body.has_reference)
     except AvatarGenerationError as exc:
         raise _avatar_request_error(exc)
     except MissingLlmConfigError as exc:
@@ -266,7 +266,6 @@ async def post_avatar_prompt(request: Request, body: AvatarPromptRequest, user: 
     except (LLMRuntimeError, RuntimeError, ValidationError):
         logger.warning("avatar prompt failed", extra={"user_id": user.id}, exc_info=True)
         raise RequestError(status_code=502, message="提示词暂时无法生成，请稍后重试；仍可直接上传准备好的图片")
-    return ImagePromptResponse(prompt=prompt)
 
 
 @router.post(
@@ -395,7 +394,7 @@ def _avatar_request_error(exc: AvatarGenerationError | VisualReasoningError) -> 
 @router.post(
     "/avatar/{avatar_id}/fullbody/reference/prompt",
     response_model=ImagePromptResponse,
-    openapi_extra=operation_policy(wait_for_model=True),
+    openapi_extra=operation_policy(upload="image", wait_for_model=True),
 )
 @limiter.limit(lambda: f"{SETTINGS.companion_avatar_generate_rate_limit_per_minute}/minute")
 async def post_fullbody_prompt(
@@ -405,14 +404,20 @@ async def post_fullbody_prompt(
     body: FullbodyPromptRequest = Body(default_factory=FullbodyPromptRequest),
 ) -> ImagePromptResponse:
     """自备图提示词：按种子参考图锚定组装，种子缺失与 AI 路径同样失败，不做生图。"""
+    raw, content_type = await _decode_optional_image(body.image, body.content_type)
     try:
-        prompt = await prepare_fullbody_prompt(user_id=user.id, avatar_id=avatar_id, feedback=body.feedback)
+        return await prepare_fullbody_prompt(
+            user_id=user.id,
+            avatar_id=avatar_id,
+            feedback=body.feedback,
+            reference_image=raw,
+            reference_content_type=content_type,
+        )
     except (AvatarGenerationError, VisualReasoningError) as exc:
         raise _avatar_request_error(exc)
     except MissingLlmConfigError as exc:
         logger.warning("fullbody prompt missing config", extra={"user_id": user.id, "error": str(exc)})
         raise missing_config_error() from exc
-    return ImagePromptResponse(prompt=prompt)
 
 
 @router.post(
@@ -492,15 +497,14 @@ async def post_outfit(
 async def post_outfit_prompt(body: OutfitPromptRequest, user: CurrentUser, db: DbSession) -> ImagePromptResponse:
     if body.outfit_id is not None:
         try:
-            prompt = await prepare_outfit_regenerate_prompt(db, user.id, body.outfit_id, feedback=body.feedback)
+            return await prepare_outfit_regenerate_prompt(db, user.id, body.outfit_id, feedback=body.feedback)
         except (OutfitError, VisualReasoningError) as exc:
             raise _outfit_request_error(exc) from exc
         except AvatarGenerationError as exc:
             raise RequestError(status_code=502, message=str(exc), code="generation_failed") from exc
-        return ImagePromptResponse(prompt=prompt)
     raw, content_type = await _decode_optional_image(body.image, body.content_type)
     try:
-        prompt = await prepare_outfit_prompt(
+        return await prepare_outfit_prompt(
             db, user.id, description=body.description, image=raw, content_type=content_type
         )
     except (OutfitError, VisualReasoningError) as exc:
@@ -508,7 +512,6 @@ async def post_outfit_prompt(body: OutfitPromptRequest, user: CurrentUser, db: D
     except AvatarGenerationError as exc:
         logger.warning("outfit prompt failed", extra={"user_id": user.id, "error": exc.internal})
         raise RequestError(status_code=502, message=str(exc), code="generation_failed")
-    return ImagePromptResponse(prompt=prompt)
 
 
 @router.post(

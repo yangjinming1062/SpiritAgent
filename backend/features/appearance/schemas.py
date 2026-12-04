@@ -52,6 +52,8 @@ class FullbodyPromptRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     feedback: str | None = Field(default=None, max_length=500)
+    image: str | None = Field(default=None, min_length=1, max_length=8 * 1024 * 1024)
+    content_type: str | None = Field(default=None, max_length=64)
 
 
 class FullbodyAdoptRequest(BaseModel):
@@ -61,8 +63,15 @@ class FullbodyAdoptRequest(BaseModel):
     content_type: str | None = Field(default=None, max_length=64)
 
 
+class ImagePromptReference(BaseModel):
+    role: Literal["appearance", "avatar", "fullbody"]
+    # 由请求方提供的本地参考无需回传字节或写入正式素材。
+    url: str | None
+
+
 class ImagePromptResponse(BaseModel):
     prompt: str
+    references: list[ImagePromptReference]
 
 
 class ImageAdoptRequest(BaseModel):

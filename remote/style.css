@@ -2129,3 +2129,179 @@ dd {
   background: var(--surface-page);
   border-radius: var(--radius-md);
 }
+
+.asset-creation-form > .asset-back {
+  justify-self: start;
+  min-height: 44px;
+}
+.asset-creation-form h1,
+.asset-upload-preview h2 {
+  margin: 0;
+}
+.asset-creation-form h1 {
+  margin-bottom: var(--sp-2);
+}
+.asset-reference-input {
+  margin-block: var(--sp-3) 0;
+}
+.asset-reference-input > p,
+.asset-external-guide > p {
+  margin: 0 0 var(--sp-3);
+}
+.asset-creation-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-2);
+}
+.asset-creation-actions > button {
+  gap: var(--sp-2);
+  min-height: 48px;
+  margin: 0;
+}
+.asset-creation-actions > button:only-child,
+.asset-creation-actions > .resume-image-preview {
+  grid-column: 1 / -1;
+}
+.waiting-upload-actions {
+  margin-bottom: var(--sp-4);
+}
+.asset-external-guide {
+  margin-block: var(--sp-2) 0;
+  border-top: 0;
+}
+.asset-upload-preview {
+  display: grid;
+  gap: var(--sp-3);
+  min-width: 0;
+  margin-block: var(--sp-3) 0;
+}
+.asset-upload-preview h2 {
+  font-size: var(--fs-body-lg);
+}
+.asset-upload-image {
+  display: grid;
+  place-items: center;
+  min-height: 170px;
+  padding: var(--sp-2);
+  background: var(--surface-sunken);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+}
+.asset-upload-image img {
+  display: block;
+  max-width: 100%;
+  max-height: min(320px, 45dvh);
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+}
+.asset-upload-caption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+}
+.asset-upload-caption p,
+.scene-upload-requirements {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.asset-upload-caption button {
+  flex-shrink: 0;
+}
+.drawing-instructions {
+  min-width: 0;
+}
+.drawing-instructions-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-2);
+}
+.drawing-instructions-actions button,
+.drawing-reference-save,
+.drawing-instructions .text-button {
+  gap: var(--sp-2);
+  min-height: 44px;
+}
+.drawing-instructions .text-button {
+  margin-inline: 0;
+}
+.asset-copy-status {
+  margin: var(--sp-2) 0 0;
+  color: var(--accent-soft-text);
+  font-size: var(--fs-meta);
+}
+.drawing-references {
+  display: grid;
+  gap: var(--sp-2);
+  margin: var(--sp-3) 0;
+  padding: 0;
+  list-style: none;
+}
+.drawing-references li {
+  display: grid;
+  grid-template-columns: 74px minmax(0, 1fr);
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-2);
+  background: var(--surface-card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+}
+.drawing-reference-preview {
+  position: relative;
+  display: block;
+  height: 68px;
+  padding: 0;
+  overflow: hidden;
+  color: var(--accent-soft-text);
+  background: var(--surface-sunken);
+  border-radius: var(--radius-sm);
+}
+.drawing-reference-preview img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.drawing-reference-preview svg {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  padding: 1px;
+  background: var(--surface-card);
+  border-radius: 3px;
+}
+.drawing-reference-save {
+  display: flex;
+  align-items: center;
+  width: fit-content;
+  color: var(--accent-soft-text);
+}
+.drawing-instructions .prompt-copy {
+  margin-bottom: var(--sp-2);
+  padding: var(--sp-3);
+  overflow-wrap: anywhere;
+  background: var(--surface-sunken);
+  border-radius: var(--radius-md);
+  max-block-size: min(232px, 34dvh);
+  overflow: auto;
+  user-select: text;
+}
+.waiting-scene-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-4);
+}
+.waiting-scene-card p {
+  margin: var(--sp-1) 0 0;
+  overflow-wrap: anywhere;
+}
+.waiting-scene-card button {
+  flex-shrink: 0;
+}
+@media (max-width: 379px) {
+  .drawing-instructions-actions {
+    grid-template-columns: 1fr;
+  }
+}

@@ -59,7 +59,9 @@ async def create_scene(user_id: int, body: SceneGenerateRequest | SceneImportReq
 
 
 async def post_scene_prompt(user_id: int, body: ScenePromptRequest) -> SceneResponse:
-    row = await schedule_scene_prompt(user_id, notes=body.notes)
+    row = await schedule_scene_prompt(
+        user_id, notes=body.notes, reference_image=_decode_image(body.image) if body.image is not None else None
+    )
     return response_for_scene(row)
 
 

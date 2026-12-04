@@ -170,6 +170,7 @@ async def _new_scene(
     notes: str,
     source: str,
     reference_image: str | None = None,
+    uploading: bool = False,
     life_step: LifeStepRequest | None = None,
     request_id: str | None = None,
 ) -> CompanionScene:
@@ -210,16 +211,15 @@ async def _new_scene(
             origin=origin,
             source=source,
             requirements=notes,
-            prompt=build_scene_prompt(notes=notes, has_reference_image=bool(reference_image)),
+            prompt="" if uploading else build_scene_prompt(notes=notes, has_reference_image=bool(reference_image)),
             target_size_json=SCENE_IMAGE_SIZE.model_dump(mode="json"),
-            reference_image=reference_image or "",
         )
         if provider_reason or busy:
             row.status, row.initial_job.state = "paused", "paused"
             row.initial_job.stage = "provider_wait" if provider_reason else "resume_waiting"
             row.initial_job.error = provider_reason or _RESUME_WAIT_REASON
         elif source == SceneSource.USER_UPLOAD.value:
-            row.initial_job.stage = "waiting_upload"
+            row.initial_job.stage = "store" if uploading else "waiting_upload"
         generation = SceneGenerationState(prompt=row.prompt, target_size=SCENE_IMAGE_SIZE)
         row.initial_job.checkpoint = generation.model_dump(mode="json")
         db.add(row)
@@ -266,9 +266,15 @@ async def schedule_scene_generation(
     )
 
 
-async def schedule_scene_prompt(user_id: int, *, notes: str | None = None) -> CompanionScene:
+async def schedule_scene_prompt(
+    user_id: int, *, notes: str | None = None, reference_image: bytes | None = None
+) -> CompanionScene:
     return await _new_scene(
-        user_id, origin=SceneOrigin.USER_REQUEST.value, notes=notes or "", source=SceneSource.USER_UPLOAD.value
+        user_id,
+        origin=SceneOrigin.USER_REQUEST.value,
+        notes=notes or "",
+        source=SceneSource.USER_UPLOAD.value,
+        reference_image=await _prepare_reference_image(reference_image) if reference_image is not None else None,
     )
 
 
@@ -354,25 +360,64 @@ async def adopt_scene(user_id: int, scene_id: int | None, *, data: bytes) -> Com
     except Exception as exc:
         raise SceneError("图片无法读取，请换一张有效的 PNG / JPEG / WebP / GIF 图片") from exc
     if scene_id is None:
-        row = await schedule_scene_prompt(user_id)
+        row = await _new_scene(
+            user_id,
+            origin=SceneOrigin.USER_REQUEST.value,
+            notes="",
+            source=SceneSource.USER_UPLOAD.value,
+            uploading=True,
+        )
         scene_id = row.id
-    async with _scene_lock(user_id), SESSION_LOCAL() as db:
-        row = await _require_scene(db, user_id, scene_id)
-        if row.status != "pending" or row.initial_job.stage != "waiting_upload":
-            raise SceneStateError("该场景不在等待上传状态")
-        target = SceneImageSize.model_validate(row.target_size_json) if row.target_size_json else SCENE_IMAGE_SIZE
-        row.initial_job.stage = "store"
-        await _scene_updated(db, user_id, scene_id)
-        await db.commit()
+    else:
+        async with _scene_lock(user_id), SESSION_LOCAL() as db:
+            row = await _require_scene(db, user_id, scene_id)
+            if row.status != "pending" or row.initial_job.stage != "waiting_upload":
+                raise SceneStateError("该场景不在等待上传状态")
+            row.initial_job.stage, row.initial_job.error = "store", None
+            await _scene_updated(db, user_id, scene_id)
+            await db.commit()
+    target = SceneImageSize.model_validate(row.target_size_json) if row.target_size_json else SCENE_IMAGE_SIZE
     try:
         saved = await _save_image(user_id, scene_id, data, target=target)
-    except (Exception, asyncio.CancelledError):
-        await _mark_failed(user_id, scene_id, "图片保存失败，请重新上传")
+    except asyncio.CancelledError:
+        await _recover_scene_upload(user_id, scene_id, "上传已中断，请重新上传")
         raise
-    _launch_task(scene_id, user_id)
+    except Exception as exc:
+        message = "图片保存失败，请重新上传"
+        if await _recover_scene_upload(user_id, scene_id, message):
+            logger.warning("Scene image storage failed", extra={"scene_id": scene_id}, exc_info=True)
+            raise SceneError(message) from exc
+        raise
     if saved is None:
         raise SceneNotFoundError("找不到对应场景")
+    if saved.status != SceneStatus.PENDING or saved.initial_job is None or saved.initial_job.stage != "analyze":
+        raise SceneStateError("此环境已不在等待上传，请查看当前状态")
+    _launch_task(scene_id, user_id)
     return saved
+
+
+async def _recover_scene_upload(user_id: int, scene_id: int, error: str) -> bool:
+    async with _scene_lock(user_id), SESSION_LOCAL() as db:
+        row = await get_scene(db, user_id, scene_id)
+        if (
+            row is None
+            or row.initial_job is None
+            or row.status != SceneStatus.PENDING
+            or row.source != SceneSource.USER_UPLOAD
+            or row.media_path
+            or row.initial_job.stage != "store"
+        ):
+            return False
+        if row.prompt:
+            row.initial_job.stage = "waiting_upload"
+        else:
+            row.status = SceneStatus.FAILED.value
+            row.initial_job.state = "failed"
+            row.initial_job.checkpoint = None
+        row.initial_job.error = error
+        await _scene_updated(db, user_id, scene_id)
+        await db.commit()
+        return True
 
 
 async def discard_scene(user_id: int, scene_id: int) -> CompanionScene:
@@ -418,7 +463,7 @@ async def delete_scene(user_id: int, scene_id: int) -> None:
             emit_ws_event(
                 db, user_id=user_id, event_type="companion.life.presentation_requested", payload={"force": True}
             )
-        paths = {row.media_path, row.upload_source_path} - {""}
+        paths = {row.media_path, row.upload_source_path, row.reference_image} - {""}
         paths |= scene_chain_paths(row.initial_job) | scene_chain_paths(row.replacement_job)
         for job in (row.initial_job, row.replacement_job):
             if job is not None and job.state == "paused" and job.stage == "review_pending":
@@ -454,6 +499,9 @@ async def edit_scene_description(user_id: int, scene_id: int, description: Scene
         row.initial_job.stage = "complete"
         row.ready_at = row.ready_at or utc_now()
         row.initial_job.error = None
+        if row.reference_image:
+            cleanup_paths.add(row.reference_image)
+            row.reference_image = ""
         await _scene_updated(db, user_id, scene_id)
         await enqueue_asset_cleanup(db, user_id, cleanup_paths)
         await db.commit()
@@ -601,7 +649,9 @@ async def _analyze(user_id: int, scene_id: int, *, before_submit: Callable[[], A
         if row.initial_job.checkpoint:
             cleanup_paths = scene_chain_paths(row.initial_job)
             row.initial_job.checkpoint = None
-        row.reference_image = ""
+        if row.reference_image:
+            cleanup_paths.add(row.reference_image)
+            row.reference_image = ""
         persona = await _persona(db, user_id)
         await _scene_updated(db, persona.user_id, scene_id)
         await enqueue_asset_cleanup(db, user_id, cleanup_paths)
@@ -1068,7 +1118,9 @@ def _launch_task(scene_id: int, user_id: int, *, regeneration_task_id: str | Non
     )
 
 
-async def resume_scene_jobs(user_id: int | None = None, *, paused_only: bool = False) -> None:
+async def resume_scene_jobs(
+    user_id: int | None = None, *, paused_only: bool = False, recover_uploads: bool = False
+) -> None:
     """恢复未完成的场景任务，日常核对只重试暂停的新建任务。"""
 
     async with SESSION_LOCAL() as db:
@@ -1097,7 +1149,10 @@ async def resume_scene_jobs(user_id: int | None = None, *, paused_only: bool = F
             if replacement is not None and replacement.state in {"queued", "running"}:
                 _launch_task(row.id, row.user_id, regeneration_task_id=replacement.token)
             elif row.initial_job and row.initial_job.stage != "waiting_upload":
-                _launch_task(row.id, row.user_id)
+                if recover_uploads and row.source == SceneSource.USER_UPLOAD and row.initial_job.stage == "store":
+                    await _recover_scene_upload(row.user_id, row.id, "上传已中断，请重新上传")
+                else:
+                    _launch_task(row.id, row.user_id)
 
 
 _INITIAL_SCENE_DEFAULT_NOTES = "整洁宁静的日常起居空间，光线柔和，桌椅、床铺与少量个人物品摆放合理。"

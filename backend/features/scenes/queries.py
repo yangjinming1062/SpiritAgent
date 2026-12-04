@@ -274,6 +274,9 @@ def response_for_scene(row: CompanionScene | SceneSnapshot) -> SceneResponse:
             "description": row.description,
             "requirements": row.requirements,
             "prompt": row.prompt,
+            "reference_url": asset_store.signed_companion_asset_url(row.reference_image)
+            if row.stage == "waiting_upload" and row.reference_image
+            else None,
             "url": (asset_store.signed_companion_asset_url(row.media_path) or "") if row.media_path else "",
             "error": row.error,
             "attempt_count": row.attempt_count,

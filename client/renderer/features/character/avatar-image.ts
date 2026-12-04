@@ -37,7 +37,7 @@ export async function pickAvatarImage(title: string): Promise<{ image: PickedIma
     const image = parseImageDataUrl(await fileApi().readFileDataUrl(path))
 
     if (!image) {
-      return null
+      return { error: getStrings().common.imagePick.readFailed }
     }
 
     return image.base64.length > MAX_IMAGE_BASE64 ? { error: getStrings().common.imagePick.tooLarge } : { image }
@@ -45,6 +45,37 @@ export async function pickAvatarImage(title: string): Promise<{ image: PickedIma
     log.warn('avatar-image', 'Could not read picked image', error)
 
     return { error: getStrings().common.imagePick.readFailed }
+  }
+}
+
+/** Reads drag-and-drop and clipboard image data through the same upload size limit. */
+export async function readPickedImageFile(file: File): ReturnType<typeof pickAvatarImage> {
+  const t = getStrings().common.imagePick
+
+  if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type)) {
+    return { error: t.readFailed }
+  }
+
+  if (file.size > (MAX_IMAGE_BASE64 * 3) / 4) {
+    return { error: t.tooLarge }
+  }
+
+  try {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onerror = () => reject(reader.error)
+      reader.onload = () =>
+        typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('Invalid image data'))
+      reader.readAsDataURL(file)
+    })
+
+    const image = parseImageDataUrl(dataUrl)
+
+    return image ? { image } : { error: t.readFailed }
+  } catch (error) {
+    log.warn('avatar-image', 'Could not read image file', error)
+
+    return { error: t.readFailed }
   }
 }
 
