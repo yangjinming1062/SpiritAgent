@@ -64,7 +64,7 @@ export interface ApiSchemas {
   "CurrentVoiceRequest": { "voice_id": string }
   "CurrentVoiceResponse": { "voice_id": string }
   "CustomVoiceSummary": { "candidate_id": string; "kind": "design" | "clone"; "voice_id": string; "prompt": string; "preview_audio_url": string; "reference_audio_url": (string | null); "provider": string; "model": string; "version": number; "available": boolean }
-  "DefaultWallpaperView": { "visual": ApiSchemas["VisualItemView"]; "composition": ApiSchemas["StageComposition"]; "can_display_original": boolean; "cinematic_variants": Array<ApiSchemas["AmbientCatalogEntry"]> }
+  "DefaultWallpaperView": { "visual": ApiSchemas["VisualItemView"]; "composition": ApiSchemas["StageComposition"] }
   "DescribedDetail": { "label": string; "value": string }
   "DesktopConfigPutRequest": { "config": { [key: string]: ApiSchemas["JsonValueInput"] } }
   "DesktopConfigResponse": { "config": { [key: string]: ApiSchemas["JsonValue"] } }
@@ -323,7 +323,7 @@ export interface ApiSchemas {
   "StageFallbackImage": { "version": number; "media_url": string; "width": number; "height": number }
   "StageIntent": { "activity": string; "scene_title": string; "mood": string; "focus": string; "activity_kind": "intent" | "virtual_activity" | "execution" | "result"; "activity_type": "idle" | "reading" | "working" | "creating" | "thinking" | "resting" | "organizing" | "socializing"; "scene_tags": Array<"indoor" | "outdoor" | "desk" | "seat" | "bed" | "open_space" | "book" | "computer" | "cup" | "tools">; "visual_tags": Array<"idle" | "attention" | "interaction" | "reading" | "working" | "creating" | "thinking" | "resting" | "sleeping" | "waking" | "organizing" | "socializing" | "stretching" | "grooming" | "drinking" | "dancing">; "life_revision": number }
   "StageLayerMedia": { "visual_id": string; "version": number; "media_kind": "image" | "video"; "asset_kind": "actor" | "scene" | "cinematic"; "clip_kind": ("once" | "loop" | null); "media_url": string; "fallback_image": (ApiSchemas["StageFallbackImage"] | null); "poster_url": (string | null); "width": number; "height": number; "duration_ms": (number | null); "description": string; "body": (ApiSchemas["ActorClipBody"] | null); "day_phase": ("dawn" | "day" | "dusk" | "night" | null); "scene_content_hash": (string | null) }
-  "StagePlaybackPlan": { "activity_type": "idle" | "reading" | "working" | "creating" | "thinking" | "resting" | "organizing" | "socializing"; "life_revision": number; "day_phase": "dawn" | "day" | "dusk" | "night"; "next_phase_at": (string | null); "scene": (ApiSchemas["SceneMediaRef"] | null); "scene_media": (ApiSchemas["StageLayerMedia"] | null); "actor_variants": Array<ApiSchemas["AmbientCatalogEntry"]>; "fallback_actor_variants": Array<ApiSchemas["AmbientCatalogEntry"]>; "cinematic_variants": Array<ApiSchemas["AmbientCatalogEntry"]>; "actor_still_url": (string | null); "wake_actor": (ApiSchemas["AmbientCatalogEntry"] | null); "wake_cinematic": (ApiSchemas["AmbientCatalogEntry"] | null); "wake_cinematic_from": (ApiSchemas["ActorClipRef"] | null); "wake_scene": (ApiSchemas["SceneMediaRef"] | null); "wake_scene_media": (ApiSchemas["StageLayerMedia"] | null) }
+  "StagePlaybackPlan": { "activity_type": "idle" | "reading" | "working" | "creating" | "thinking" | "resting" | "organizing" | "socializing"; "desktop_activity": boolean; "life_revision": number; "day_phase": "dawn" | "day" | "dusk" | "night"; "next_phase_at": (string | null); "scene": (ApiSchemas["SceneMediaRef"] | null); "scene_media": (ApiSchemas["StageLayerMedia"] | null); "actor_variants": Array<ApiSchemas["AmbientCatalogEntry"]>; "fallback_actor_variants": Array<ApiSchemas["AmbientCatalogEntry"]>; "cinematic_variants": Array<ApiSchemas["AmbientCatalogEntry"]>; "actor_still_url": (string | null); "wake_actor": (ApiSchemas["AmbientCatalogEntry"] | null); "wake_cinematic": (ApiSchemas["AmbientCatalogEntry"] | null); "wake_cinematic_from": (ApiSchemas["ActorClipRef"] | null); "wake_scene": (ApiSchemas["SceneMediaRef"] | null); "wake_scene_media": (ApiSchemas["StageLayerMedia"] | null) }
   "StagePresentation": { "request_id": string; "presentation_epoch": number; "state_revision": number; "life_revision": number; "outfit": (ApiSchemas["ComboMaterialRef"] | null); "scene": (ApiSchemas["SceneMediaRef"] | null); "identity_path": (string | null); "identity_hash": (string | null); "receipt_kind": ("window_static" | "desktop_static" | null); "error": (string | null); "retry_at": (string | null) }
   "StageReceipt": { "request_id": string; "presentation_epoch": number; "state_revision": number; "receipt_kind": "window_static" | "desktop_static"; "status": "started" | "failed"; "error"?: (string | null) }
   "TapReactionRequest": { "request_id": string; "occurred_at": string; "count"?: number }
@@ -372,7 +372,8 @@ export interface ApiSchemas {
   "VisualMaterialView": { "role": "outfit" | "scene" | "action"; "id": string; "name": string; "preview_url": (string | null) }
   "VisualPlayCommand": { "play_id": string; "target_surface": "desktop" | "life" | "sprite"; "status": "queued"; "asset_kind": "actor" | "scene" | "cinematic"; "visual_id": string; "visual_version": number; "media_kind": "image" | "video"; "media_path": string; "poster_path": (string | null); "input_image_hash": (string | null); "clip_kind": ("once" | "loop" | null); "loop": boolean; "transition": "natural" | "fade"; "presentation_epoch": number; "state_revision": number; "source": "manual" | "autonomous" | "life" | "restore"; "origin": "user" | "life" | "restore"; "expires_at": string; "composition": (ApiSchemas["StageComposition"] | null); "outfit": (ApiSchemas["ComboMaterialRef"] | null); "scene": (ApiSchemas["SceneMediaRef"] | null); "body": (ApiSchemas["ActorClipBody"] | null); "day_phase": ("dawn" | "day" | "dusk" | "night" | null) }
   "VisualPreferencesRequest": { "default_visual_id"?: (string | null); "target_width"?: (number | null); "target_height"?: (number | null) }
-  "VisualPresentationResponse": { "composition": (ApiSchemas["StageComposition"] | null); "ambient_catalog": Array<ApiSchemas["AmbientCatalogEntry"]>; "intent": (ApiSchemas["StageIntent"] | null); "rhythm": (ApiSchemas["RhythmView"] | null); "stage_plan": (ApiSchemas["StagePlaybackPlan"] | null); "current_visual": (ApiSchemas["VisualItemView"] | null); "loop_visual": (ApiSchemas["VisualItemView"] | null); "default_wallpaper": (ApiSchemas["DefaultWallpaperView"] | null); "target_width": (number | null); "target_height": (number | null); "presentation_epoch": number; "state_revision": number; "pending_play": (ApiSchemas["VisualPlayCommand"] | null); "static_presentation": (ApiSchemas["StagePresentation"] | null); "can_skip_static": boolean; "actual": ApiSchemas["ActualPresentationSnapshot"] }
+  "VisualPresentationMarkers": { "current_visual_id": (string | null) }
+  "VisualPresentationResponse": { "composition": (ApiSchemas["StageComposition"] | null); "ambient_catalog": Array<ApiSchemas["AmbientCatalogEntry"]>; "intent": (ApiSchemas["StageIntent"] | null); "rhythm": (ApiSchemas["RhythmView"] | null); "stage_plan": (ApiSchemas["StagePlaybackPlan"] | null); "current_visual": (ApiSchemas["VisualItemView"] | null); "loop_visual": (ApiSchemas["VisualItemView"] | null); "default_visual_id": (string | null); "default_wallpaper": (ApiSchemas["DefaultWallpaperView"] | null); "target_width": (number | null); "target_height": (number | null); "presentation_epoch": number; "state_revision": number; "pending_play": (ApiSchemas["VisualPlayCommand"] | null); "static_presentation": (ApiSchemas["StagePresentation"] | null); "can_skip_static": boolean; "actual": ApiSchemas["ActualPresentationSnapshot"] }
   "VisualReceiptRequest": { "status": "started" | "finished" | "failed" | "interrupted"; "client_id": string; "receipt_kind"?: ("image" | "video" | "window_static" | null); "error"?: (string | null) }
   "VisualReceiptResponse": { "ok": boolean }
   "VisualRegenerateRequest": { "expected_version": number; "feedback"?: (string | null); "video_feedback"?: (string | null) }
@@ -457,9 +458,10 @@ export interface ApiOperations {
   "companion_visuals.list_action_media": { path: { "action_id": string }; query: { "cursor"?: (string | null); "limit"?: number }; body: undefined; input: { path: { "action_id": string }; query?: { "cursor"?: (string | null); "limit"?: number }; body?: never }; response: ApiSchemas["ActionMediaListResponse"] }
   "companion_visuals.get_presentation": { path: Record<string, never>; query: Record<string, never>; body: undefined; input: { path?: never; query?: never; body?: never }; response: ApiSchemas["VisualPresentationResponse"] }
   "companion_visuals.put_presentation": { path: Record<string, never>; query: Record<string, never>; body: ApiSchemas["VisualPreferencesRequest"]; input: { path?: never; query?: never; body: ApiSchemas["VisualPreferencesRequest"] }; response: ApiSchemas["VisualPresentationResponse"] }
+  "companion_visuals.get_presentation_markers": { path: Record<string, never>; query: Record<string, never>; body: undefined; input: { path?: never; query?: never; body?: never }; response: ApiSchemas["VisualPresentationMarkers"] }
   "companion_visuals.local_receipt": { path: Record<string, never>; query: Record<string, never>; body: ApiSchemas["LocalVisualReceipt"]; input: { path?: never; query?: never; body: ApiSchemas["LocalVisualReceipt"] }; response: ApiSchemas["VisualReceiptResponse"] }
   "companion_visuals.static_receipt": { path: Record<string, never>; query: Record<string, never>; body: ApiSchemas["StageReceipt"]; input: { path?: never; query?: never; body: ApiSchemas["StageReceipt"] }; response: ApiSchemas["VisualReceiptResponse"] }
-  "companion_visuals.play_visual": { path: { "visual_id": string }; query: { "version": number; "origin"?: "user" | "life"; "life_revision"?: (number | null) }; body: undefined; input: { path: { "visual_id": string }; query: { "version": number; "origin"?: "user" | "life"; "life_revision"?: (number | null) }; body?: never }; response: ApiSchemas["VisualPlayCommand"] }
+  "companion_visuals.play_visual": { path: { "visual_id": string }; query: { "version": number; "origin"?: "user" | "life"; "life_revision"?: (number | null); "play_once"?: boolean }; body: undefined; input: { path: { "visual_id": string }; query: { "version": number; "origin"?: "user" | "life"; "life_revision"?: (number | null); "play_once"?: boolean }; body?: never }; response: ApiSchemas["VisualPlayCommand"] }
   "companion_visuals.restore_presentation": { path: Record<string, never>; query: Record<string, never>; body: undefined; input: { path?: never; query?: never; body?: never }; response: (ApiSchemas["VisualPlayCommand"] | null) }
   "companion_visuals.interpret_visual": { path: Record<string, never>; query: Record<string, never>; body: ApiSchemas["VisualInterpretRequest"]; input: { path?: never; query?: never; body: ApiSchemas["VisualInterpretRequest"] }; response: ApiSchemas["VisualInterpretation"] }
   "companion_visuals.upload_visual": { path: Record<string, never>; query: { "filename": string; "title"?: string; "description"?: string }; body: Uint8Array; input: { path?: never; query: { "filename": string; "title"?: string; "description"?: string }; body: Uint8Array }; response: ApiSchemas["VisualDetailView"] }
@@ -593,6 +595,7 @@ export interface GatewayEventPayloads {
   "companion.visual.initial_requested": ApiSchemas["RpcEmptyResult"]
   "companion.visual.play": ApiSchemas["RpcVisualPlayCommand"]
   "companion.visual.playback": ApiSchemas["RpcVisualPlaybackEvent"]
+  "companion.visual.presentation_updated": ApiSchemas["RpcEmptyResult"]
   "companion.visual.updated": ApiSchemas["RpcVisualUpdatedEvent"]
   "companion.visual_identity.updated": ApiSchemas["RpcVisualIdentityEvent"]
   "companion.voice.updated": ApiSchemas["RpcVoiceUpdatedEvent"]
@@ -1297,6 +1300,18 @@ export const API_OPERATIONS = {
   "companion_visuals.put_presentation": {
     "path": "/api/companion/visuals/presentation",
     "method": "PUT",
+    "encoding": "json",
+    "response": "json",
+    "identities": [
+      "desktop",
+      "remote"
+    ],
+    "wait_for_model": false,
+    "ipc": true
+  },
+  "companion_visuals.get_presentation_markers": {
+    "path": "/api/companion/visuals/presentation/markers",
+    "method": "GET",
     "encoding": "json",
     "response": "json",
     "identities": [
@@ -2688,6 +2703,12 @@ export const EVENT_POLICIES = {
     "baseline": false
   },
   "companion.visual.playback": {
+    "audience": "all",
+    "snapshot": false,
+    "recovery": "resource",
+    "baseline": false
+  },
+  "companion.visual.presentation_updated": {
     "audience": "all",
     "snapshot": false,
     "recovery": "resource",

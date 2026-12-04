@@ -270,6 +270,8 @@ export function handleGatewayEvent(event: GatewayEvent): void {
       break
 
     case 'companion.rhythm.updated':
+
+    case 'companion.visual.presentation_updated':
       void refreshVisualPresentation()
 
       break

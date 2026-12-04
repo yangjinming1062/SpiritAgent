@@ -945,8 +945,6 @@ class DefaultWallpaperView(BaseModel):
 
     visual: VisualItemView
     composition: StageComposition
-    can_display_original: bool = True
-    cinematic_variants: list["AmbientCatalogEntry"] = Field(default_factory=list)
 
 
 class StageReceipt(BaseModel):
@@ -1010,6 +1008,8 @@ class StagePlaybackPlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     activity_type: ActivityType
+    # 整景候选可以用当前活动或安睡画面临时接替桌面壁纸。
+    desktop_activity: bool = False
     life_revision: int
     day_phase: DayPhase
     next_phase_at: datetime | None = None
@@ -1038,6 +1038,7 @@ class VisualPresentationView(BaseModel):
     stage_plan: StagePlaybackPlan | None = None
     current_visual: VisualItemView | None = None
     loop_visual: VisualItemView | None = None
+    default_visual_id: ResourceId | None = None
     default_wallpaper: DefaultWallpaperView | None = None
     target_width: int | None = None
     target_height: int | None = None
@@ -1191,6 +1192,10 @@ class ActualPresentationSnapshot(BaseModel):
 
 class ActualPresentationDetails(ActualPresentationSnapshot):
     displayed_outfit: DisplayedOutfit | None = Field(default=None, exclude=True)
+
+
+class VisualPresentationMarkers(BaseModel):
+    current_visual_id: ResourceId | None
 
 
 class VisualPresentationResponse(VisualPresentationView):

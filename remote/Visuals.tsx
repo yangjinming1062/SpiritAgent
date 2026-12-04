@@ -18,8 +18,8 @@ import {
   type VisualLibrarySection
 } from '../shared/visuals'
 
-import type { RemoteApi } from './api'
-import { ApiError } from './api'
+import type { RemoteApi, RemoteGateway } from './api'
+import { ApiError, errorText } from './api'
 import { AssetResultRecovery, useAssetSubmission } from './asset-submission'
 import { useLibraryPages } from './library-pages'
 import { usePageScroll, usePageState } from './page-state'
@@ -76,11 +76,15 @@ interface VisualFilters {
 const EMPTY_FILTERS: VisualFilters = { query: '', source: '', mediaKind: 'all' }
 
 /** 卡片状态标记：只标需要用户知道的身份与待办，至多两个；媒体与来源事实进详情。 */
-function cardMarks(row: VisualItem, currentVisualId: string | null): string[] {
+function cardMarks(row: VisualItem, currentVisualId: string | null, defaultVisualId: string | null): string[] {
   const marks: string[] = []
 
   if (currentVisualId === row.id) {
     marks.push('当前呈现')
+  }
+
+  if (defaultVisualId === row.id) {
+    marks.push('默认壁纸')
   }
 
   if (isPendingVisualState(row.analysis_state)) {
@@ -174,6 +178,7 @@ function VisualJobRow({
 function VisualDetailPanel({
   api,
   currentVisualId,
+  defaultVisualId,
   onChanged,
   onClose,
   onRefresh,
@@ -181,6 +186,7 @@ function VisualDetailPanel({
 }: {
   api: RemoteApi
   currentVisualId: string | null
+  defaultVisualId: string | null
   onChanged: () => Promise<void>
   onClose: () => void
   onRefresh: () => Promise<void>
@@ -255,6 +261,7 @@ function VisualDetailPanel({
         {upgraded ? (visual.clip_kind === 'once' ? ' · 短片' : ' · 循环') : ''}
         {durationText(shownDurationMs) ? ` · ${durationText(shownDurationMs)}` : ''} · 第 {visual.version} 版
         {currentVisualId === visual.id ? ' · 当前呈现' : ''}
+        {defaultVisualId === visual.id ? ' · 默认壁纸' : ''}
       </p>
       {visual.input_image_url && !upgraded ? (
         <details className="optional-details">
@@ -515,6 +522,7 @@ export function VisualJobProgress({
 
 export function Visuals({
   api,
+  gateway,
   initialVisual,
   onBack,
   onDetailClosed,
@@ -522,6 +530,7 @@ export function Visuals({
   refresh
 }: {
   api: RemoteApi
+  gateway: RemoteGateway
   initialVisual?: VisualDetail
   onBack: () => void
   onDetailClosed: () => void
@@ -532,6 +541,8 @@ export function Visuals({
   const { run, runLatest, busy, error } = useTask()
   const [jobPage, setJobPage] = useState<{ section: VisualLibrarySection; jobs: VisualJob[] } | null>(null)
   const [currentVisualId, setCurrentVisualId] = useState<string | null>(null)
+  const markerReads = useRef({ started: 0, applied: 0 })
+  const [defaultVisualId, setDefaultVisualId] = useState<string | null>(null)
   // 详情随组件生命周期，切 tab 即回列表；筛选与会话级草稿保留在 usePageState。
   const [selected, setSelected] = useState<VisualDetail | null>(initialVisual ?? null)
   const [section, setSection] = usePageState<VisualLibrarySection>('visuals.section', 'complete')
@@ -554,6 +565,36 @@ export function Visuals({
   } | null>(null)
   const selectedId = selected?.id
   usePageScroll(`visuals.${selectedId ?? `list.${section}.${filterKey}`}`, loaded)
+
+  const applyCurrentVisualId = useCallback(
+    (request: number, visualId: string | null) => {
+      if (alive() && request > markerReads.current.applied) {
+        markerReads.current.applied = request
+        setCurrentVisualId(visualId)
+      }
+    },
+    [alive]
+  )
+
+  useEffect(
+    () =>
+      gateway.subscribeEvent(event => {
+        if (event.type !== 'companion.visual.presentation_updated') {
+          return
+        }
+
+        const request = ++markerReads.current.started
+        void api
+          .invoke('companion_visuals.get_presentation_markers')
+          .then(result => applyCurrentVisualId(request, result.current_visual_id))
+          .catch((failure: unknown) => {
+            if (alive() && request === markerReads.current.started) {
+              console.warn('影像呈现标识刷新失败', errorText(failure))
+            }
+          })
+      }),
+    [alive, api, applyCurrentVisualId, gateway]
+  )
 
   const invalidateRead = (): void => {
     activeRead.current = null
@@ -581,6 +622,7 @@ export function Visuals({
         return
       }
       const version = ++revision.current
+      const markerRequest = ++markerReads.current.started
       const result = await Promise.all([
         read(append, async (cursor, limit) => {
           const { visuals: rows, next_cursor } = await api.invoke('companion_visuals.list_visuals', {
@@ -618,11 +660,12 @@ export function Visuals({
         const [list, jobList, presentation, detail] = result
         save(list)
         setJobPage({ section, jobs: jobList.jobs.filter(showVisualJobRecord) })
-        setCurrentVisualId(presentation.current_visual?.id ?? null)
+        applyCurrentVisualId(markerRequest, presentation.current_visual?.id ?? null)
+        setDefaultVisualId(presentation.default_visual_id)
         setSelected(previous => (previous?.id === selectedId ? detail : previous))
       }
     },
-    [alive, api, mediaKind, query, read, save, section, selectedId, source]
+    [alive, api, applyCurrentVisualId, mediaKind, query, read, save, section, selectedId, source]
   )
 
   useLayoutEffect(() => {
@@ -782,7 +825,7 @@ export function Visuals({
                 imageAlt={row.title || '影像'}
                 imageUrl={row.poster_url || (row.media_kind === 'image' ? row.media_url : '')}
                 key={row.id}
-                meta={cardMarks(row, currentVisualId).join(' · ') || undefined}
+                meta={cardMarks(row, currentVisualId, defaultVisualId).join(' · ') || undefined}
                 onSelect={() => {
                   const version = revision.current
                   void run(async () => {
@@ -822,6 +865,7 @@ export function Visuals({
         <VisualDetailPanel
           api={api}
           currentVisualId={currentVisualId}
+          defaultVisualId={defaultVisualId}
           key={`${selected.id}:${selected.media_kind}`}
           onChanged={load}
           onClose={() => {

@@ -31,12 +31,10 @@ export function visualPerformancePorts(surface: VisualTargetSurface): Omit<Perfo
         throw new Error('Performance account changed')
       }
 
-      const command = await visualsApi.playVisual(
-        request.visualId,
-        request.visualVersion,
-        request.source === 'life' ? 'life' : 'user',
-        request.source === 'life' ? (request.intentRevision ?? undefined) : undefined
-      )
+      const command = await visualsApi.playVisual(request.visualId, request.visualVersion, {
+        origin: request.source === 'life' ? 'life' : 'user',
+        life_revision: request.source === 'life' ? (request.intentRevision ?? undefined) : undefined
+      })
 
       if (scope()) {
         await refreshVisualPresentation()
@@ -138,7 +136,7 @@ export async function sendVisualReceipt(playId: string, body: Omit<VisualReceipt
       try {
         await visualsApi.receiptPlay(playId, { ...body, client_id: clientId })
 
-        // 循环和图片只结算本次切换，之后由基础舞台继续播放，不逐圈建账。
+        // 持续媒体只结算本次切换，之后由基础舞台继续播放。
         if (body.status === 'started' && command?.play_id === playId && command.loop && scope()) {
           await visualsApi.receiptPlay(playId, {
             status: 'finished',

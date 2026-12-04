@@ -11,7 +11,7 @@ import type { ReactElement } from 'react'
 import { useState } from 'react'
 
 import { Actions } from './Actions'
-import type { RemoteApi } from './api'
+import type { RemoteApi, RemoteGateway } from './api'
 import { usePageScroll, usePageState } from './page-state'
 import { SceneLibrary } from './SceneLibrary'
 import { focusAfterRender } from './ui'
@@ -40,11 +40,13 @@ export function useCreationSection() {
 
 export function Creation({
   api,
+  gateway,
   refresh,
   section,
   onSelect
 }: {
   api: RemoteApi
+  gateway: RemoteGateway
   refresh: number
   section: CreationSection
   onSelect: (section: CreationSection) => void
@@ -199,6 +201,7 @@ export function Creation({
       {section === 'visuals' ? (
         <Visuals
           api={api}
+          gateway={gateway}
           initialVisual={result?.kind === 'visual' ? result.visual : undefined}
           onBack={() => backToEntry('visuals')}
           onDetailClosed={() => setResult(null)}

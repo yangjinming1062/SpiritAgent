@@ -177,7 +177,9 @@ export async function setVisualPreferences(body: VisualPresentationUpdate): Prom
   const response = await visualsApi.updatePresentation(body)
 
   if (scope?.()) {
+    // 壁纸偏好可在演出期间修改，同一呈现修订的在途读取不能覆盖保存结果。
     publishPresentation(response)
+    void refreshVisualPresentation()
   }
 }
 
@@ -315,7 +317,7 @@ function publishPlayCommand(command: VisualPlayCommand): void {
 
 export async function playVisualOnce(visualId: string, version: number): Promise<void> {
   const scope = captureAuthScope()
-  const command = await visualsApi.playVisual(visualId, version)
+  const command = await visualsApi.playVisual(visualId, version, { play_once: true })
 
   if (scope?.() === true) {
     publishPlayCommand(command)

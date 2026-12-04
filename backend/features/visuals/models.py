@@ -406,7 +406,7 @@ class VisualPlayback(ModelBase, TimestampMixin):
     presentation_epoch: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
     state_revision: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
     source: Mapped[str] = mapped_column(String(24))
-    # outfit 是生活换装指令，开播后保留采用的造型，并由舞台重新选择持续画面。
+    # outfit 确认采用新造型，temporary 只显示本次桌面点播。
     selection: Mapped[str] = mapped_column(String(16), default="base", server_default=text("'base'"))
     # 生活驱动播放在选择时的生活修订与活动类别；用于核对持续画面是否仍与当前生活相符。
     life_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)

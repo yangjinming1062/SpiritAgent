@@ -53,7 +53,6 @@ from .schemas import (
     ComboMaterialRef,
     PresentedVisual,
     SceneMediaRef,
-    SceneMediaSource,
     StageIntent,
     StagePresentation,
 )
@@ -133,29 +132,7 @@ async def _context(db: AsyncSession, state: VisualPresentation) -> _Context | No
     static = StagePresentation.model_validate(state.current_static_json) if state.current_static_json else None
     composition = stage_composition(state)
     scene = (static.scene if static else None) or (composition.scene_material if composition else None)
-    wallpaper_id = None
-    if presence.surface == "desktop" and activity == "idle" and state.default_visual_id is not None:
-        wallpaper = await db.get(VisualItem, state.default_visual_id)
-        if (
-            wallpaper is not None
-            and wallpaper.user_id == user_id
-            and wallpaper.status == "ready"
-            and wallpaper.current_version is not None
-            and existing_asset(wallpaper.media_path)
-        ):
-            source = visual_snapshot(wallpaper).source
-            if (
-                isinstance(source, (SceneMediaSource, CinematicSource))
-                and source.presentation_approved
-                and await scene_reference_usable(db, user_id, source.scene)
-            ):
-                if wallpaper.media_kind == "image":
-                    scene, wallpaper_id = source.scene, wallpaper.id
-                elif isinstance(source, SceneMediaSource) or (
-                    source.identity_hash == identity_hash and source.outfit.content_hash == outfit.content_hash
-                ):
-                    return None
-    if wallpaper_id is None and intent.scene_title.strip():
+    if intent.scene_title.strip():
         scene = await read_stage_scene(db, user_id, intent.scene_title)
     if scene is None or not await scene_reference_usable(db, user_id, scene):
         return None

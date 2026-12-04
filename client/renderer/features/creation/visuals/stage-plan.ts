@@ -116,11 +116,7 @@ export function ambientCandidates(
   if (surface !== 'sprite') {
     const wallpaper = surface === 'desktop' ? desktopStandbyWallpaper(presentation, failed) : null
 
-    if (wallpaper?.visual.media_kind === 'video') {
-      return []
-    }
-
-    return (wallpaper?.cinematic_variants ?? plan.cinematic_variants).filter(
+    return cinematicVariants(plan, Boolean(wallpaper)).filter(
       entry =>
         entry.asset_kind === 'cinematic' && entry.media_kind === 'video' && entry.clip_kind === 'loop' && usable(entry)
     )
@@ -158,42 +154,14 @@ function displayableLayer(media: LayerMedia | null | undefined, failed?: Readonl
 }
 
 export function desktopStandbyWallpaper(presentation: VisualsPresentation | null, failed?: ReadonlySet<string>) {
-  const wallpaper = presentation?.default_wallpaper
-  const plan = presentation?.stage_plan
+  const composition = presentation?.default_wallpaper?.composition
+  const media = displayableLayer(composition?.media?.cinematic ?? composition?.media?.scene, failed)
 
-  if (!presentation || !wallpaper) {
-    return null
-  }
+  return composition && media ? { composition, media } : null
+}
 
-  const media = wallpaper.composition.media
-
-  if (wallpaper.visual.media_kind === 'video' && !displayableLayer(media?.cinematic ?? media?.scene, failed)) {
-    return null
-  }
-
-  if (presentation.rhythm?.state === 'asleep') {
-    return null
-  }
-
-  if (plan && plan.activity_type !== 'idle') {
-    const wallpaperScene = wallpaper.composition.scene_material
-
-    const differentPlace =
-      presentation.intent?.scene_title.trim() && plan.scene?.content_hash !== wallpaperScene?.content_hash
-
-    const playingActivity = plan.cinematic_variants.some(
-      entry =>
-        entry.media_semantics?.activity_type === plan.activity_type &&
-        displayableLayer(entry, failed) &&
-        (entry.media_kind === 'image' || canAutoSelect(entry))
-    )
-
-    if (differentPlace || playingActivity) {
-      return null
-    }
-  }
-
-  return wallpaper
+function cinematicVariants(plan: VisualsPresentation['stage_plan'] | undefined, hasWallpaper: boolean): CatalogEntry[] {
+  return plan && (!hasWallpaper || plan.desktop_activity) ? plan.cinematic_variants : []
 }
 
 export function sceneForStage(
@@ -259,8 +227,6 @@ export function deriveStagePlan(
   const fallbackMaterial = staticTarget?.scene ?? composition?.scene_material
   const full = surface !== 'sprite'
   const wallpaper = surface === 'desktop' ? desktopStandbyWallpaper(presentation, failedMedia) : null
-  const wallpaperComposition = wallpaper?.composition
-  const favorite = wallpaper?.can_display_original ? wallpaperComposition?.media : null
   const candidates = presentation ? ambientCandidates(presentation, failedMedia, surface) : []
   const selected = candidates.find(entry => ambient && mediaKey(entry) === `${ambient.visualId}:${ambient.version}`)
   const choice = selected ?? candidates[0]
@@ -273,30 +239,30 @@ export function deriveStagePlan(
     dayPhase
   )
 
-  const favoriteScene = displayableLayer(favorite?.scene, failedMedia)
-
-  const regularScene = wallpaperComposition
-    ? sceneForStage(favoriteScene, wallpaperComposition.scene_material, dayPhase, false)
-    : scene
-
-  const fullCandidates = wallpaper?.cinematic_variants ?? target?.cinematic_variants ?? []
-
   const still =
-    full && !favoriteScene
-      ? fullCandidates.map(entry => displayableLayer(entry, failedMedia)).find(entry => entry?.media_kind === 'image')
+    full && !choice
+      ? cinematicVariants(target, Boolean(wallpaper))
+          .map(entry => displayableLayer(entry, failedMedia))
+          .find(entry => entry?.media_kind === 'image')
       : null
 
-  const favoriteCinematic = displayableLayer(favorite?.cinematic, failedMedia)
+  const showWallpaper = wallpaper !== null && !choice && !still
 
-  const cinematic = full ? (choice ?? favoriteCinematic ?? still) : null
+  const regularScene =
+    showWallpaper && wallpaper.media.asset_kind === 'scene'
+      ? sceneForStage(wallpaper.media, wallpaper.composition.scene_material, dayPhase, false)
+      : scene
 
-  const layout = cinematic
-    ? ((cinematic === favoriteCinematic
-        ? wallpaperComposition?.layout
-        : composition?.mode === 'cinematic'
-          ? composition.layout
-          : null) ?? DEFAULT_LAYOUT)
-    : ((composition?.mode === 'layered' ? composition.layout : null) ?? DEFAULT_LAYOUT)
+  const cinematic = full
+    ? (choice ?? still ?? (showWallpaper && wallpaper.media.asset_kind === 'cinematic' ? wallpaper.media : null))
+    : null
+
+  const layout =
+    (showWallpaper
+      ? wallpaper.composition.layout
+      : composition?.mode === (cinematic ? 'cinematic' : 'layered')
+        ? composition.layout
+        : null) ?? DEFAULT_LAYOUT
 
   const actorStillUrl = full ? null : (regularActor?.posterUrl ?? target?.actor_still_url ?? null)
 
@@ -338,6 +304,7 @@ export function deriveStagePlan(
     return {
       ...base,
       cinematic: null,
+      layout: composition?.mode === 'layered' ? composition.layout : DEFAULT_LAYOUT,
       scene: {
         visualId: command.visual_id,
         version: command.visual_version,
@@ -352,7 +319,7 @@ export function deriveStagePlan(
   }
 
   if (command?.asset_kind === 'cinematic') {
-    return { ...base, actor: null }
+    return { ...base, actor: null, layout: composition?.mode === 'cinematic' ? composition.layout : DEFAULT_LAYOUT }
   }
 
   if (wake && wake.clip.asset_kind === (full ? 'cinematic' : 'actor')) {

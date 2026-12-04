@@ -94,6 +94,7 @@ from .schemas import (
     VisualListResponse,
     VisualMediaKind,
     VisualPlayOption,
+    VisualPresentationMarkers,
     VisualPresentationView,
     VisualSnapshot,
     VisualSource,
@@ -116,6 +117,7 @@ from .stage_selection import (
     stage_day_phase,
     stage_scene_alias,
 )
+from .wallpaper import confirmed_stage_reference
 
 _STAGE_PREFERENCE_WINDOW_SECONDS = 4.0
 _STAGE_CINEMATIC_LIMIT = 6
@@ -995,91 +997,44 @@ async def _existing_composition(
     return (composition.model_copy(update=update), True) if update else (composition, False)
 
 
-async def _wallpaper_item(
-    db: AsyncSession, user_id: int, visual_id: int | None, *, stage: VisualPresentation | None = None
-) -> VisualItem | PresentedVisual | None:
-    if visual_id is None:
-        return None
-    item = await db.scalar(select(VisualItem).where(VisualItem.id == visual_id, VisualItem.user_id == user_id))
-    if item is None or item.current_version is None or item.status != "ready":
-        return None
-    snapshot = visual_snapshot(item)
-    if upgrade := snapshot.source.image_upgrade:
-        matches_stage = True
-        if stage is not None and snapshot.source.kind == "cinematic":
-            outfit, identity_hash = frozen_stage_reference(stage)
-            matches_stage = _source_matches_stage(
-                snapshot.source.model_dump(mode="json"), outfit=outfit, identity_hash=identity_hash
-            )
-        if not matches_stage or not visual_playable(item):
-            original = await presented_version(db, user_id, upgrade.version_id)
-            if (
-                original is None
-                or original.id != item.id
-                or original.media_kind != "image"
-                or asset_file_hash(original.media_path) != upgrade.content_hash
-            ):
-                return None
-            item, snapshot = original, visual_snapshot(original)
-    source = snapshot.source
-    if (
-        item.asset_kind not in {"scene", "cinematic"}
-        or not visual_playable(item)
-        or not source.presentation_approved
-        or not (source.image_upgrade or visual_plays_as_loop(item, snapshot))
-    ):
-        return None
-    scene = getattr(source, "scene", None)
-    if not await scene_reference_usable(db, user_id, scene):
-        return None
-    return item
-
-
-async def read_preparation_wallpaper_scene(db: AsyncSession, user_id: int) -> SceneMediaRef | None:
-    """沿用所选壁纸照片的备片地点，原位升级后仍适用。"""
-    visual_id = await db.scalar(
-        select(VisualPresentation.default_visual_id).where(VisualPresentation.user_id == user_id)
-    )
-    item = await _wallpaper_item(db, user_id, visual_id)
-    if item is None:
-        return None
-    source = visual_snapshot(item).source
-    if item.media_kind == "video" and not source.image_upgrade:
-        return None
-    return source.scene if carries_scene(source) else None
-
-
 async def _default_wallpaper(
     db: AsyncSession,
-    user_id: int,
     state: VisualPresentation,
     base_composition: StageComposition | None,
-    plan: StagePlaybackPlan,
-    catalog: list[StageMediaCandidate],
-    rhythm: RhythmView,
 ) -> DefaultWallpaperView | None:
-    """稳定成品跟随当前版本，静态壁纸的环境在换装后仍可用于备片和呈现。"""
-    item = await _wallpaper_item(db, user_id, state.default_visual_id, stage=state)
-    if item is None:
+    """跟随所选成品的当前版本，人物画面须匹配已确认的身份与造型。"""
+    if state.default_visual_id is None:
+        return None
+    item = await db.scalar(
+        select(VisualItem).where(VisualItem.id == state.default_visual_id, VisualItem.user_id == state.user_id)
+    )
+    if item is None or item.current_version is None or item.status != "ready" or item.asset_kind == "actor":
         return None
     snapshot = visual_snapshot(item)
-    source = snapshot.source
-    if not carries_scene(source):
-        return None
-    can_display_original = True
-    if item.asset_kind == "cinematic":
-        outfit, identity_hash = frozen_stage_reference(state)
-        source_outfit = getattr(source, "outfit", None)
-        source_identity_hash = getattr(source, "identity_hash", None)
-        source_identity_path = getattr(source, "identity_path", None)
-        if source_outfit is None or source_identity_hash is None or source_identity_path is None:
+    selected: VisualItem | PresentedVisual = item
+    if (upgrade := snapshot.source.image_upgrade) is not None and not visual_playable(item):
+        original = await presented_version(db, state.user_id, upgrade.version_id)
+        if (
+            original is None
+            or original.id != item.id
+            or original.media_kind != "image"
+            or asset_file_hash(original.media_path) != upgrade.content_hash
+        ):
             return None
-        can_display_original = (
-            outfit is not None
-            and identity_hash == source_identity_hash
-            and source_outfit.content_hash == outfit.content_hash
-        )
-        if item.media_kind == "video" and not can_display_original:
+        selected, snapshot = original, visual_snapshot(original)
+    source = snapshot.source
+    if (
+        source.kind not in {"scene", "cinematic"}
+        or not visual_playable(selected)
+        or not source.presentation_approved
+        or not (source.image_upgrade or visual_plays_as_loop(selected, snapshot))
+    ):
+        return None
+    if not await scene_reference_usable(db, state.user_id, source.scene):
+        return None
+    if source.kind == "cinematic":
+        outfit, identity_hash = confirmed_stage_reference(state)
+        if outfit is None or identity_hash != source.identity_hash or outfit.content_hash != source.outfit.content_hash:
             return None
         layout = (
             base_composition.layout
@@ -1088,57 +1043,35 @@ async def _default_wallpaper(
         )
         composition = StageComposition(
             mode="cinematic",
-            cinematic=ActorClipRef(visual_id=item.id, version=item.version),
-            outfit_material=source_outfit,
+            cinematic=ActorClipRef(visual_id=selected.id, version=selected.version),
+            outfit_material=source.outfit,
             scene_material=source.scene,
-            identity_path=source_identity_path,
-            identity_hash=source_identity_hash,
+            identity_path=source.identity_path,
+            identity_hash=source.identity_hash,
             layout=layout,
             selection_source="user",
         )
     else:
-        base = base_composition if base_composition is not None and base_composition.mode == "layered" else None
-        composition = (
-            base.model_copy(
-                update={
-                    "scene_visual_id": item.id,
-                    "scene_version": item.version,
-                    "scene_material": source.scene,
-                    "selection_source": "user",
-                    "life_revision": None,
-                    "life_activity_type": None,
-                }
-            )
-            if base is not None
-            else StageComposition(
-                mode="layered",
-                scene_visual_id=item.id,
-                scene_version=item.version,
-                scene_material=source.scene,
-                layout=StageCompositionLayout(),
-                selection_source="user",
-            )
+        layout = (
+            base_composition.layout
+            if base_composition is not None and base_composition.mode == "layered"
+            else StageCompositionLayout()
         )
-    projected = await composition_with_media(db, user_id, composition)
+        composition = StageComposition(
+            mode="layered",
+            scene_visual_id=selected.id,
+            scene_version=selected.version,
+            scene_material=source.scene,
+            layout=layout,
+            selection_source="user",
+        )
+    projected = await composition_with_media(db, state.user_id, composition)
     if projected is None or projected.media is None:
         return None
     media = projected.media.cinematic if projected.mode == "cinematic" else projected.media.scene
     if media is None:
         return None
-    variants = []
-    if item.media_kind == "image" and rhythm.state == "awake":
-        variants = [
-            candidate.entry
-            for candidate in await _awake_cinematics(
-                db, user_id, catalog, "idle", plan.day_phase, None, scene=source.scene
-            )
-        ]
-    return DefaultWallpaperView(
-        visual=item_view(item, snapshot),
-        composition=projected,
-        can_display_original=can_display_original,
-        cinematic_variants=variants,
-    )
+    return DefaultWallpaperView(visual=item_view(selected, snapshot), composition=projected)
 
 
 @dataclass(frozen=True)
@@ -1220,6 +1153,13 @@ async def stage_recovery_view(db: AsyncSession, user_id: int) -> StageRecoveryVi
     )
 
 
+async def presentation_markers(user_id: int) -> VisualPresentationMarkers:
+    async with SESSION_LOCAL() as db:
+        row = await db.get(VisualPresentation, user_id)
+        frame = presented_frame(row, get_presentation_snapshot(user_id))
+        return VisualPresentationMarkers(current_visual_id=frame.id if isinstance(frame, PresentedVisual) else None)
+
+
 async def presentation_state(user_id: int) -> VisualPresentationView:
     event_loop = asyncio.get_running_loop()
     preference_deadline = event_loop.time() + _STAGE_PREFERENCE_WINDOW_SECONDS
@@ -1252,7 +1192,8 @@ async def presentation_state(user_id: int) -> VisualPresentationView:
             stage_plan=plan,
             current_visual=item_view(shown) if shown is not None else None,
             loop_visual=item_view(loop) if loop is not None and loop.user_id == user_id else None,
-            default_wallpaper=await _default_wallpaper(db, user_id, row, composition, plan, catalog, rhythm),
+            default_visual_id=row.default_visual_id,
+            default_wallpaper=await _default_wallpaper(db, row, composition),
             target_width=row.target_width,
             target_height=row.target_height,
             presentation_epoch=presence.revision if presence is not None else row.presentation_epoch,
@@ -1266,9 +1207,9 @@ async def presentation_state(user_id: int) -> VisualPresentationView:
             ),
         )
     if current is not None:
-        wallpaper_variants = view.default_wallpaper.cinematic_variants if view.default_wallpaper else []
-        for entries in (plan.cinematic_variants, wallpaper_variants):
-            entries.sort(key=lambda entry: (entry.media_kind != "video", (entry.visual_id, entry.version) != current))
+        plan.cinematic_variants.sort(
+            key=lambda entry: (entry.media_kind != "video", (entry.visual_id, entry.version) != current)
+        )
     if view.stage_plan is not None and decision_enabled() and event_loop.time() < preference_deadline:
         preference_window = asyncio.timeout_at(preference_deadline)
         try:
@@ -1292,22 +1233,8 @@ async def presentation_state(user_id: int) -> VisualPresentationView:
     return view
 
 
-def standby_wallpaper(view: VisualPresentationView) -> DefaultWallpaperView | None:
-    wallpaper = view.default_wallpaper
-    stage = view.stage_plan
-    if wallpaper is None:
-        return None
-    if view.rhythm is not None and view.rhythm.state == "asleep":
-        return None
-    if stage and stage.activity_type != "idle" and view.intent and view.intent.scene_title.strip():
-        wallpaper_scene = wallpaper.composition.scene_material
-        if stage.scene is None or wallpaper_scene is None or stage.scene.content_hash != wallpaper_scene.content_hash:
-            return None
-    return wallpaper
-
-
 def presentation_scene_hashes(view: VisualPresentationView, *, desktop: bool) -> set[str]:
-    wallpaper = standby_wallpaper(view) if desktop else None
+    wallpaper = view.default_wallpaper if desktop else None
     scene = view.stage_plan.scene if view.stage_plan else None
     wallpaper_scene = wallpaper.composition.scene_material if wallpaper is not None else None
     return {reference.content_hash for reference in (scene, wallpaper_scene) if reference is not None}
@@ -1979,6 +1906,15 @@ async def _stage_playback_plan(
         cinematics = await _awake_cinematics(db, user_id, catalog, activity, phase, matching_intent, scene=scene)
         if scene is None and cinematics:
             scene = cinematics[0].scene
+    desktop_activity = bool(
+        cinematics
+        and activity != "idle"
+        and (
+            asleep
+            or rhythm.night_activity_type is not None
+            or (intent is not None and intent.activity_kind in {"virtual_activity", "execution"})
+        )
+    )
     if not cinematics and not asleep and not scene_title and scene is not None and activity != "idle":
         cinematics = await _awake_cinematics(db, user_id, catalog, "idle", phase, None, scene=scene)
     tags = set(intent.scene_tags) if intent is not None and scene_matches(scene, scene_title) else set()
@@ -2006,6 +1942,7 @@ async def _stage_playback_plan(
     pose = next((entry.body.first_frame_path for entry in (actors or fallback) if entry.body is not None), None)
     plan = StagePlaybackPlan(
         activity_type=activity,
+        desktop_activity=desktop_activity,
         life_revision=intent.life_revision if intent is not None else 0,
         day_phase=phase,
         next_phase_at=next_phase,

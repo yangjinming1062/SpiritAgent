@@ -18,6 +18,7 @@ from .models import VisualItem, VisualPlayback, VisualPresentation
 from .ports import request_base_motion_preparation
 from .repository import (
     active_pending_command,
+    cancel_pending_command,
     clear_presented_pointers,
     emit_playback_receipt,
     notify_visuals_updated,
@@ -37,6 +38,7 @@ from .schemas import (
     StageReceipt,
     VisualPlayCommand,
 )
+from .wallpaper import clear_incompatible_wallpaper
 
 
 async def record_stage_intent(db: AsyncSession, user_id: int, intent: StageIntent) -> None:
@@ -52,28 +54,13 @@ async def record_stage_intent(db: AsyncSession, user_id: int, intent: StageInten
         if state.pending_command_json:
             pending = VisualPlayCommand.model_validate(state.pending_command_json)
             if pending.source == "life" or (
-                pending.composition is not None and pending.composition.selection_source == "life"
+                pending.source == "restore"
+                and pending.composition is not None
+                and pending.composition.selection_source == "life"
             ):
                 await cancel_pending_command(db, state)
         state.intent_json = payload
         await notify_visuals_updated(db, user_id)
-
-
-async def cancel_pending_command(db: AsyncSession, state: VisualPresentation) -> None:
-    if not state.pending_command_json:
-        return
-    command = VisualPlayCommand.model_validate(state.pending_command_json)
-    await db.execute(
-        update(VisualPlayback)
-        .where(
-            VisualPlayback.user_id == state.user_id,
-            VisualPlayback.play_id == command.play_id,
-            VisualPlayback.status.in_(("queued", "claimed")),
-        )
-        .values(status="expired", error="已按最新活动更新画面", updated_at=utc_now())
-    )
-    emit_playback_receipt(db, state.user_id, command.play_id, "expired", None)
-    state.pending_command_json = None
 
 
 async def present_static(user_id: int, snapshot: StagePresentation, *, expected_state_revision: int) -> bool:
@@ -91,22 +78,6 @@ async def present_static(user_id: int, snapshot: StagePresentation, *, expected_
         await touch_presentation(db, user_id)
         state.presentation_epoch = presence.revision
         await cancel_pending_command(db, state)
-        if state.default_visual_id is not None:
-            default_item = await db.scalar(
-                select(VisualItem).where(VisualItem.id == state.default_visual_id, VisualItem.user_id == user_id)
-            )
-            if (
-                default_item is not None
-                and default_item.media_kind == "video"
-                and default_item.current_version is not None
-            ):
-                default_source = visual_snapshot(default_item).source
-                if default_source.kind == "cinematic" and (
-                    snapshot.identity_hash != default_source.identity_hash
-                    or snapshot.outfit is None
-                    or snapshot.outfit.content_hash != default_source.outfit.content_hash
-                ):
-                    state.default_visual_id = None
         state.pending_static_json = snapshot.model_copy(update={"state_revision": state.state_revision}).model_dump(
             mode="json"
         )
@@ -348,6 +319,7 @@ async def record_static_receipt(user_id: int, body: StageReceipt) -> None:
             ).model_dump(mode="json")
         else:
             outfit_changed = snapshot.outfit is not None and presentation_outfit(state) != snapshot.outfit
+            await clear_incompatible_wallpaper(db, state, outfit=snapshot.outfit, identity_hash=snapshot.identity_hash)
             state.current_static_json = snapshot.model_copy(
                 update={
                     "receipt_kind": body.receipt_kind,

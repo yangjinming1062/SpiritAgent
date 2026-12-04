@@ -41,11 +41,12 @@ from .outfit_transition import confirm_outfit_decision, outfit_playback_is_curre
 from .policy import visual_autonomous_block_reason
 from .ports import request_base_motion_preparation, scene_reference_exists
 from .queries import frozen_stage_reference as _frozen_stage_reference
-from .queries import image_upgrade_state, job_view, presentation_state, scene_reference_usable, standby_wallpaper
+from .queries import image_upgrade_state, job_view, presentation_state, scene_reference_usable
 from .repository import (
     VisualCapabilityError,
     VisualStateError,
     active_pending_command,
+    cancel_pending_command,
     clear_pending_command,
     clear_presented_pointers,
     discard_job_draft,
@@ -74,6 +75,7 @@ from .repository import (
 )
 from .schemas import (
     ActorClipRef,
+    ComboMaterialRef,
     LocalVisualReceipt,
     PlaybackReceiptKind,
     PlaybackSource,
@@ -101,7 +103,8 @@ from .schemas import (
     video_generation_kind,
     visual_snapshot_hash,
 )
-from .static_presentation import cancel_pending_command, restore_static_presentation
+from .static_presentation import restore_static_presentation
+from .wallpaper import clear_incompatible_wallpaper, confirmed_stage_reference
 
 _LOCKS = KeyedLocks[int]()
 
@@ -662,9 +665,12 @@ async def play_visual(
     source: PlaybackSource,
     origin: Literal["user", "life"] | None = None,
     version: int | None = None,
+    play_once: bool = False,
     expected_state_revision: int | None = None,
     expected_life_revision: int | None = None,
 ) -> VisualPlayCommand:
+    if play_once and source != "manual":
+        raise VisualStateError("播放一次仅用于用户点播")
     async with SESSION_LOCAL() as db:
         state = await require_presentation_row(db, user_id, lock=True)
         if (expected_state_revision is not None and state.state_revision != expected_state_revision) or (
@@ -720,7 +726,7 @@ async def play_visual(
             if blocked is not None:
                 raise VisualStateError(f"当前不适合自主播放：{blocked}")
         if source in ("manual", "autonomous", "life"):
-            await _require_stage_media_match(state, snapshot)
+            _require_stage_media_match(snapshot, _frozen_stage_reference(state))
         if source in ("autonomous", "life"):
             media_source = snapshot.source
             semantics = getattr(media_source, "media_semantics", None)
@@ -750,6 +756,7 @@ async def play_visual(
             version_id=version_id,
             snapshot=snapshot,
             selection=selection,
+            play_once=play_once,
             life_revision=intent_revision,
             life_activity_type=intent_activity,
         )
@@ -780,17 +787,17 @@ async def _validate_default_wallpaper(db: AsyncSession, state: VisualPresentatio
     if scene.scene_id is not None and not await scene_reference_exists(db, state.user_id, scene.scene_id):
         raise VisualStateError("默认壁纸引用的环境已失效")
     if item.asset_kind == "cinematic":
-        await _require_stage_media_match(state, snapshot)
+        _require_stage_media_match(snapshot, confirmed_stage_reference(state))
     return snapshot
 
 
-async def _require_stage_media_match(state: VisualPresentation, snapshot: VisualSnapshot) -> None:
+def _require_stage_media_match(snapshot: VisualSnapshot, reference: tuple[ComboMaterialRef | None, str | None]) -> None:
     """客户端导演点播只允许当前舞台身份与造型的媒体，避免旧造型画面混入当前呈现。"""
 
     source = snapshot.source
     if source.kind == "scene" or (source.kind == "analysis" and source.asset_kind == "scene"):
         return
-    outfit, identity_hash = _frozen_stage_reference(state)
+    outfit, identity_hash = reference
     if outfit is None or identity_hash is None:
         raise VisualStateError("当前舞台尚未准备好，请稍后再试")
     if source.identity_hash != identity_hash:
@@ -813,6 +820,7 @@ async def _playback_is_current(
         and visual_surface_accepts(presentation.surface, item.asset_kind)
         and bool(play.snapshot_json)
         and play.snapshot_json.get("target_surface") == presentation.surface
+        and (presentation.surface != "desktop" or state.default_visual_id is None or play.source != "restore")
         and await _life_playback_is_current(db, state.user_id, state, play)
     )
 
@@ -862,6 +870,7 @@ async def restore_presentation(user_id: int) -> VisualPlayCommand | None:
         state = await db.get(VisualPresentation, user_id, with_for_update=True, populate_existing=True)
         if state is None:
             return None
+        wallpaper_configured = presence.surface == "desktop" and state.default_visual_id is not None
         if state.pending_command_json:
             pending = active_pending_command(state)
             if (
@@ -870,6 +879,7 @@ async def restore_presentation(user_id: int) -> VisualPlayCommand | None:
                 and pending.target_surface == presence.surface
                 and pending.presentation_epoch == presence.revision
                 and pending.state_revision == state.state_revision
+                and (not wallpaper_configured or pending.source != "restore")
             ):
                 pending_is_life = pending.source == "life" or (
                     pending.composition is not None and pending.composition.selection_source == "life"
@@ -886,6 +896,11 @@ async def restore_presentation(user_id: int) -> VisualPlayCommand | None:
                 ):
                     return pending
             await cancel_pending_command(db, state)
+        if wallpaper_configured:
+            if state.pending_static_json is not None:
+                await restore_static_presentation(db, user_id, state, presentation_epoch=presence.revision)
+            await db.commit()
+            return None
         if await restore_static_presentation(db, user_id, state, presentation_epoch=presence.revision):
             await db.commit()
             return None
@@ -1011,7 +1026,7 @@ async def record_playback(
             )
             snapshot = visual_snapshot(frozen)
             source = snapshot.source
-            continuous = visual_plays_as_loop(frozen, snapshot)
+            continuous = play.selection != "temporary" and visual_plays_as_loop(frozen, snapshot)
             outfit_changed = (
                 continuous and source.kind in ("actor", "cinematic") and source.outfit != presentation_outfit(state)
             )
@@ -1025,6 +1040,10 @@ async def record_playback(
                 )
                 if play.selection == "outfit":
                     confirm_outfit_decision(state)
+                if source.kind in ("actor", "cinematic"):
+                    await clear_incompatible_wallpaper(
+                        db, state, outfit=source.outfit, identity_hash=source.identity_hash
+                    )
             state.current_visual_id = item.id
             state.local_snapshot_json = None
             if continuous:
@@ -1065,7 +1084,8 @@ async def record_playback(
         play.receipt_kind = receipt_kind or play.receipt_kind
         play.error = error
         clear_pending_command(state, play_id)
-        if _settle_short_play(state, play):
+        # 结束回执只结算本次画面，较新的待播指令仍使用它受理时的修订。
+        if _settle_short_play(state, play) and active_pending_command(state) is None:
             await touch_presentation(db, user_id)
         emit_playback_receipt(db, user_id, play_id, terminal, receipt_kind)
         await db.commit()
@@ -1084,6 +1104,7 @@ async def record_local_playback(user_id: int, body: LocalVisualReceipt) -> None:
             or view.presentation_epoch != body.presentation_epoch
             or state.state_revision != body.state_revision
             or view.state_revision != body.state_revision
+            or view.default_visual_id != state.default_visual_id
             or (body.receipt_kind != "empty" and active_pending_command(state) is not None)
             or (plan is not None and not await presentation_revision_matches(db, user_id, plan.life_revision))
         ):
@@ -1107,13 +1128,14 @@ async def record_local_playback(user_id: int, body: LocalVisualReceipt) -> None:
         if state.pending_command_json is not None and active_pending_command(state) is None:
             await cancel_pending_command(db, state)
         state.local_snapshot_json = frame.model_dump(mode="json")
+        emit_ws_event(db, user_id=user_id, event_type="companion.visual.presentation_updated", payload={})
         await db.commit()
 
 
 async def _local_scene(
     db: AsyncSession, user_id: int, view: VisualPresentationView, body: LocalVisualReceipt
 ) -> SceneMediaRef:
-    wallpaper = standby_wallpaper(view) if body.target_surface == "desktop" else None
+    wallpaper = view.default_wallpaper if body.target_surface == "desktop" else None
     for scene in (
         view.stage_plan.scene if view.stage_plan else None,
         view.static_presentation.scene if view.static_presentation else None,
@@ -1135,12 +1157,9 @@ async def _local_visual(
     plan = view.stage_plan
     layers = [*plan.cinematic_variants, plan.wake_cinematic, plan.scene_media] if plan else []
     allowed: set[tuple[int, int]] = set()
-    if body.target_surface == "desktop" and (wallpaper := standby_wallpaper(view)) is not None:
-        if wallpaper.can_display_original:
-            allowed.add((wallpaper.visual.id, wallpaper.visual.version))
-            if media := wallpaper.composition.media:
-                layers.extend((media.cinematic, media.scene))
-        layers.extend(wallpaper.cinematic_variants)
+    wallpaper = view.default_wallpaper if body.target_surface == "desktop" else None
+    if wallpaper is not None and (media := wallpaper.composition.media) is not None:
+        layers.extend((media.cinematic, media.scene))
     for layer in layers:
         if layer is not None:
             allowed.add((layer.visual_id, layer.version))
@@ -1199,10 +1218,13 @@ def _settle_short_play(state: VisualPresentation, play: VisualPlayback) -> bool:
     if (
         current is None
         or current.play_id != play.play_id
-        or not visual_is_short_action(current)
+        or (play.selection != "temporary" and not visual_is_short_action(current))
         or current.receipt_kind == "window_static"
     ):
         return False
+    if current.target_surface == "desktop" and state.local_snapshot_json is None:
+        # 结束回执先结算指令，桌面仍保留末帧，直到下一次实际显示反馈。
+        state.local_snapshot_json = current.model_dump(mode="json")
     state.current_visual_id = state.loop_visual_id
     state.current_version_id = state.loop_version_id
     state.current_snapshot_json = state.loop_snapshot_json
@@ -1374,7 +1396,7 @@ async def update_presentation_preferences(
     async with _lock(user_id), SESSION_LOCAL() as db:
         state = await require_presentation_row(db, user_id, lock=True)
         changed = False
-        creation_changed = False
+        size_changed = False
         if set_default_visual:
             if default_visual_id is not None:
                 item = await visual_item(db, user_id, default_visual_id)
@@ -1384,7 +1406,15 @@ async def update_presentation_preferences(
                     changed = True
             if state.default_visual_id != default_visual_id:
                 state.default_visual_id = default_visual_id
-                changed = creation_changed = True
+                changed = True
+                pending = active_pending_command(state)
+                if (
+                    default_visual_id is not None
+                    and pending
+                    and pending.target_surface == "desktop"
+                    and pending.source == "restore"
+                ):
+                    await cancel_pending_command(db, state)
         if (target_width is None) != (target_height is None):
             raise VisualStateError("目标画幅须同时给出宽和高")
         if (
@@ -1394,10 +1424,11 @@ async def update_presentation_preferences(
         ):
             state.target_width = target_width
             state.target_height = target_height
-            changed = creation_changed = True
-        if changed:
+            size_changed = True
+        if size_changed:
             await touch_presentation(db, user_id)
-        if creation_changed:
             emit_ws_event(db, user_id=user_id, event_type="companion.visual.preparation_requested", payload={})
+        elif changed:
+            await notify_visuals_updated(db, user_id)
         await db.commit()
     return await presentation_state(user_id)

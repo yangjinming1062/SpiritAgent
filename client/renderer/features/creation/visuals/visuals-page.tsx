@@ -12,6 +12,7 @@ import { log } from '@/shared/lib/log'
 import { currentClearEpoch } from '@/shared/lib/storage'
 import { cn } from '@/shared/lib/utils'
 import { $auth } from '@/shared/store/auth'
+import { $presentation } from '@/shared/store/presentation'
 import { useStrings } from '@/shared/strings'
 import {
   Badge,
@@ -95,6 +96,7 @@ export function VisualsPage(): React.JSX.Element {
   const detailState = useStore($visualsDetail)
   const detailError = useStore($visualsDetailError)
   const projection = useStore($visualsPresentation)
+  const { effectiveMode, stageAvailable, status } = useStore($presentation)
   const [draftQuery, setDraftQuery] = useState(ui.query)
   const [draftSource, setDraftSource] = useState(ui.source)
   const [recordsOpen, setRecordsOpen] = useState(false)
@@ -219,7 +221,7 @@ export function VisualsPage(): React.JSX.Element {
 
   const detail = detailState?.id === selectedId ? detailState.detail : null
   const currentVisualId = projection?.current_visual?.id ?? null
-  const defaultVisualId = projection?.default_wallpaper?.visual.id ?? null
+  const defaultVisualId = projection?.default_visual_id ?? null
   const jobs = new Map(recentJobs.map(job => [job.id, job]))
 
   for (const job of page?.jobs ?? []) {
@@ -382,6 +384,9 @@ export function VisualsPage(): React.JSX.Element {
       <SettingsContent scrollRef={scrollRef}>
         <VisualDetailView
           busy={busy}
+          canPlayDesktopVideoOnce={
+            defaultVisualId !== null && effectiveMode === 'desktop' && stageAvailable && status === 'active'
+          }
           current={currentVisualId === selectedId}
           defaultWallpaper={defaultVisualId === selectedId}
           detail={detail}

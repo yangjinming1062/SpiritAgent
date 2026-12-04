@@ -28,6 +28,7 @@ from features.visuals.schemas import (
     VisualPlanDraft,
     VisualPlayCommand,
     VisualPreferencesRequest,
+    VisualPresentationMarkers,
     VisualPresentationResponse,
     VisualReceiptRequest,
     VisualReceiptResponse,
@@ -110,6 +111,11 @@ async def get_presentation(user: CurrentUser) -> VisualPresentationResponse:
     return await _visuals.presentation_state(user_id=user.id)
 
 
+@router.get("/presentation/markers", response_model=VisualPresentationMarkers)
+async def get_presentation_markers(user: CurrentUser) -> VisualPresentationMarkers:
+    return await _visual_queries.presentation_markers(user_id=user.id)
+
+
 @router.post(
     "/presentation/local-receipt",
     response_model=VisualReceiptResponse,
@@ -143,6 +149,7 @@ async def play_visual(
     version: Annotated[int, Query(gt=0, le=2**31 - 1)],
     origin: Annotated[Literal["user", "life"], Query()] = "user",
     life_revision: Annotated[int | None, Query(ge=0)] = None,
+    play_once: Annotated[bool, Query()] = False,
 ) -> VisualPlayCommand:
     """客户端导演请求播放已有成品；受理即派发待播指令，实际呈现以回执为准。
 
@@ -152,7 +159,12 @@ async def play_visual(
     """
 
     return await _visuals.play_visual(
-        user_id=user.id, visual_id=visual_id, version=version, origin=origin, life_revision=life_revision
+        user_id=user.id,
+        visual_id=visual_id,
+        version=version,
+        origin=origin,
+        life_revision=life_revision,
+        play_once=play_once,
     )
 
 

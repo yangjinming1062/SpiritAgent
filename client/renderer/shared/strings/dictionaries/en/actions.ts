@@ -186,9 +186,9 @@ export const actions: Pick<Dictionary, 'actions' | 'visuals'> = {
     defaultWallpaperMark: 'Default wallpaper',
     defaultWallpaperTitle: 'Default desktop wallpaper',
     defaultWallpaperHint:
-      'The desktop prefers this visual when idle. It returns to the idle background after an activity or performance.',
+      'This video loops while the desktop is idle. The idle background returns after an activity or performance.',
     defaultWallpaperImageHint:
-      'When idle, the desktop prefers a loop set here with the current outfit. It shows a still of this setting when a suitable video is unavailable.',
+      'This image appears while the desktop is idle. The idle background returns after an activity or performance.',
     defaultWallpaperUnavailable: 'This visual has not passed presentation review or cannot be shown continuously.',
     setDefaultWallpaper: 'Set as default wallpaper',
     clearDefaultWallpaper: 'Clear default wallpaper',

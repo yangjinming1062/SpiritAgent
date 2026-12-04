@@ -577,7 +577,6 @@ export function bindPresentationDirector(
     const layers = [
       ...(plan?.cinematic_variants ?? []),
       plan?.scene_media,
-      ...(wallpaper?.cinematic_variants ?? []),
       wallpaper?.composition.media?.cinematic,
       wallpaper?.composition.media?.scene
     ]

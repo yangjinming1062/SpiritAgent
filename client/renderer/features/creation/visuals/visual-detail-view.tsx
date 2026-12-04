@@ -39,6 +39,7 @@ import { VISUAL_BODY, VISUAL_SECTION } from './visual-text'
 
 export function VisualDetailView({
   busy,
+  canPlayDesktopVideoOnce,
   current,
   defaultWallpaper,
   detail,
@@ -53,6 +54,7 @@ export function VisualDetailView({
   onUpgrade
 }: {
   busy: boolean
+  canPlayDesktopVideoOnce: boolean
   current: boolean
   defaultWallpaper: boolean
   detail: VisualDetail | null
@@ -107,6 +109,7 @@ export function VisualDetailView({
       {detail ? (
         <VisualDetailContent
           busy={busy}
+          canPlayDesktopVideoOnce={canPlayDesktopVideoOnce}
           current={current}
           defaultWallpaper={defaultWallpaper}
           detail={detail}
@@ -128,6 +131,7 @@ export function VisualDetailView({
 
 function VisualDetailContent({
   busy,
+  canPlayDesktopVideoOnce,
   current,
   defaultWallpaper,
   detail,
@@ -138,6 +142,7 @@ function VisualDetailContent({
   onUpgrade
 }: {
   busy: boolean
+  canPlayDesktopVideoOnce: boolean
   current: boolean
   defaultWallpaper: boolean
   detail: VisualDetail
@@ -165,12 +170,17 @@ function VisualDetailContent({
   const activeUpgrade = Boolean(upgradeJob && activeImageUpgrade(upgradeJob))
   const history = detail.jobs.filter(job => job.id !== upgradeJob?.id)
 
-  const canSetDefaultWallpaper =
+  const canShowOnDesktop =
     !analysisPending &&
     source.kind !== 'analysis' &&
     (detail.asset_kind === 'scene' || detail.asset_kind === 'cinematic') &&
-    source.presentation_approved &&
-    (upgraded || detail.clip_kind !== 'once')
+    source.presentation_approved
+
+  const canSetDefaultWallpaper = canShowOnDesktop && (upgraded || detail.clip_kind !== 'once')
+
+  const canPlayOnce =
+    (isUpgradedShort && source.presentation_approved) ||
+    (canPlayDesktopVideoOnce && canShowOnDesktop && detail.media_kind === 'video')
 
   const wallpaperHint = detail.media_kind === 'image' ? t.defaultWallpaperImageHint : t.defaultWallpaperHint
   const originalUrl = upgraded ? null : detail.original_url
@@ -298,7 +308,7 @@ function VisualDetailContent({
               {showOriginal ? t.showProcessed : t.showOriginal}
             </button>
           ) : null}
-          {isUpgradedShort && source.presentation_approved ? (
+          {canPlayOnce ? (
             <button className={BTN_SUBTLE} disabled={busy} onClick={onPlayOnce} type="button">
               {t.playOnce}
             </button>

@@ -128,6 +128,7 @@ async def play_visual(
     version: int,
     origin: Literal["user", "life"] = "user",
     life_revision: int | None = None,
+    play_once: bool = False,
 ) -> VisualPlayCommand:
     source: PlaybackSource = "life" if origin == "life" else "manual"
     command = await service.play_visual(
@@ -136,6 +137,7 @@ async def play_visual(
         source=source,
         origin=origin,
         version=version,
+        play_once=play_once,
         expected_life_revision=life_revision if origin == "life" else None,
     )
     return client_play_command(command)

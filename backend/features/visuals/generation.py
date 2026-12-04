@@ -1702,7 +1702,11 @@ async def _finish_job(
         )
         if job.purpose in {"regenerate", "upgrade"} and not presentation.pending_command_json:
             presence = get_presentation_snapshot(user_id)
-            if presence is not None and visual_surface_accepts(presence.surface, published.asset_kind):
+            if (
+                presence is not None
+                and visual_surface_accepts(presence.surface, published.asset_kind)
+                and (presence.surface != "desktop" or presentation.default_visual_id is None)
+            ):
                 if frozen.source.image_upgrade:
                     shown = presented_frame(presentation, presence)
                     composition = stage_composition(presentation)
@@ -1721,7 +1725,10 @@ async def _finish_job(
                             life_revision=composition.life_revision if composition else None,
                             life_activity_type=composition.life_activity_type if composition else None,
                         )
-                elif presentation.current_visual_id == published.id:
+                elif (
+                    presentation.current_visual_id == published.id
+                    and presentation.current_version_id == presentation.loop_version_id
+                ):
                     await dispatch_play_command(db, user_id, published, source="restore")
         if published.asset_kind == "cinematic" and published.media_kind == "video":
             emit_ws_event(db, user_id=user_id, event_type="companion.visual.preparation_requested", payload={})

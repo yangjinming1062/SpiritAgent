@@ -40,10 +40,9 @@ async def visual_autonomous_block_reason(
         return "unavailable"
     if item.asset_kind in ("cinematic", "scene") and await full_stage_rest_in_progress(db, presentation, presence):
         return "rest_transition_in_progress"
-    if presentation.current_visual_id == item.id and presentation.current_snapshot_json:
-        current = PresentedVisual.model_validate(presentation.current_snapshot_json)
-        if current.version == item.version:
-            return "already_current"
+    current = presented_frame(presentation, presence)
+    if isinstance(current, PresentedVisual) and (current.id, current.version) == (item.id, item.version):
+        return "already_current"
     commands = select(VisualPlayback.snapshot_json).where(
         VisualPlayback.user_id == presentation.user_id,
         or_(

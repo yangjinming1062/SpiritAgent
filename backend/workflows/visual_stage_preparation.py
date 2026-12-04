@@ -28,11 +28,7 @@ from features.media.image_generation import resolve_image_gen_chain
 from features.scenes.queries import ScenePlanningMaterial, ready_scene_planning_materials
 from features.visuals.eligibility import existing_asset
 from features.visuals.generation import schedule_visual_job
-from features.visuals.queries import (
-    creation_preferences,
-    read_current_outfit_reference,
-    read_preparation_wallpaper_scene,
-)
+from features.visuals.queries import creation_preferences, read_current_outfit_reference
 from features.visuals.repository import VisualCapabilityError
 from features.visuals.schemas import (
     ActorOpeningFrame,
@@ -144,7 +140,6 @@ class _Context:
     upcoming: list[dict[str, str]]
     scenes: list[ScenePlanningMaterial]
     idle_scene: ScenePlanningMaterial | None
-    idle_wallpaper: SceneMediaRef | None
     idle_action_id: int | None
     actions: list[ActionPlanningMaterial]
     data: dict[str, JsonValue]
@@ -199,16 +194,8 @@ async def _context(db: AsyncSession, user_id: int) -> _Context | None:
     idle = await action_by_preset_key(db, user_id, "idle")
     idle_action_id = idle.id if idle and idle.status == "approved" else None
     named = [scene for scene in scenes if scene.title.strip().casefold() == intent.scene_title.strip().casefold()]
-    wallpaper = await read_preparation_wallpaper_scene(db, user_id)
-    wallpaper_material = next((scene for scene in scenes if wallpaper and scene.id == wallpaper.scene_id), None)
-    idle_wallpaper = wallpaper if wallpaper_material else None
     base = await preparation_base_scene(db, user_id) if scenes else None
-    idle_scene = (
-        (replace(wallpaper_material, media_path=idle_wallpaper.path) if wallpaper_material and idle_wallpaper else None)
-        or (named[0] if len(named) == 1 else None)
-        or _find_scene(scenes, base)
-        or (scenes[0] if scenes else None)
-    )
+    idle_scene = (named[0] if len(named) == 1 else None) or _find_scene(scenes, base) or (scenes[0] if scenes else None)
     target = (prefs.target_width, prefs.target_height) if prefs.target_width and prefs.target_height else DEFAULT_TARGET
     data = {
         "character": {
@@ -238,7 +225,6 @@ async def _context(db: AsyncSession, user_id: int) -> _Context | None:
             "identity": identity.model_dump(mode="json"),
             "outfits": [(str(outfit.id), outfit.fullbody_url) for outfit in outfits],
             "idle_scene_id": data["idle_scene_id"],
-            "idle_wallpaper": (idle_wallpaper.path, idle_wallpaper.content_hash) if idle_wallpaper else None,
             "scenes": [(scene.prompt_data(), scene.media_path) for scene in scenes],
             "actions": [(action.id, action.updated_at.isoformat()) for action in actions],
             "target": target,
@@ -256,7 +242,6 @@ async def _context(db: AsyncSession, user_id: int) -> _Context | None:
         upcoming,
         scenes,
         idle_scene,
-        idle_wallpaper,
         idle_action_id,
         actions,
         {
@@ -285,8 +270,6 @@ async def _stock(
         version_number=opening.version if opening else None,
     )
     current_paths = {(scene.id, scene.media_path) for scene in context.scenes}
-    if context.idle_wallpaper is not None and context.idle_wallpaper.scene_id is not None:
-        current_paths.add((context.idle_wallpaper.scene_id, context.idle_wallpaper.path))
     return [
         row
         for row in rows
@@ -324,12 +307,10 @@ def _fit(groups: dict[str, list[dict[str, JsonValue]]], budget: int) -> dict[str
     return selected
 
 
-async def _snapshot(
-    db: AsyncSession, user_id: int, context: _Context, item: PreparationRequest, *, coverage: bool = False
-) -> VisualSnapshot:
+async def _snapshot(db: AsyncSession, user_id: int, context: _Context, item: PreparationRequest) -> VisualSnapshot:
     if item.outfit_id is None:
         raise ComboAssemblyError("影像准备缺少造型")
-    snapshot = await load_visual_snapshot(
+    return await load_visual_snapshot(
         db,
         user_id,
         outfit_id=item.outfit_id,
@@ -339,10 +320,6 @@ async def _snapshot(
         target_width=context.target[0],
         target_height=context.target[1],
     )
-    wallpaper = context.idle_wallpaper
-    if coverage and wallpaper and wallpaper.scene_id == item.scene_id and isinstance(snapshot.source, CinematicSource):
-        return snapshot.model_copy(update={"source": snapshot.source.model_copy(update={"scene": wallpaper})})
-    return snapshot
 
 
 async def _coverage(
@@ -363,7 +340,6 @@ async def _coverage(
         target=context.target,
     )
     scene_paths = {material.media_path for material in context.scenes}
-    scene_paths.add(scene.media_path)
     pending_outfits = {outfit_path for outfit_path, scene_path in pending if scene_path in scene_paths}
     for index, outfit in enumerate(context.outfits):
         pair = (outfit.fullbody_url, scene.media_path)
@@ -382,7 +358,7 @@ async def _coverage(
             media_kind="video",
             requirements=_IDLE_REQUIREMENTS,
         )
-        snapshot = await _snapshot(db, user_id, context, request, coverage=True)
+        snapshot = await _snapshot(db, user_id, context, request)
         request_id = "stage-idle:" + _digest(_material_basis(snapshot))
         if await requested_job_id(db, user_id, request_id) is None:
             return PreparationItem(request=request, snapshot=snapshot, request_id=request_id)
@@ -629,7 +605,7 @@ async def _submit(
 
     try:
         async with user_asset_lock(user_id), SESSION_LOCAL() as db:
-            current = await _snapshot(db, user_id, context, item.request, coverage=item.request_id is not None)
+            current = await _snapshot(db, user_id, context, item.request)
             if _material_basis(current) != _material_basis(item.snapshot):
                 item.skipped = True
                 return "stale"

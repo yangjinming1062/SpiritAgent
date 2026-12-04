@@ -28,6 +28,7 @@ import { prepareStaticPoster } from './static-poster'
 import { createTransitionLayer } from './transition'
 
 const FALLBACK_BACKGROUND = 'radial-gradient(circle at center, var(--ui-fill-hover), var(--ui-app-bg) 72%)'
+const IMAGE_DISPLAY_MS = 5_000
 
 function isStaticTarget(media: DesktopBackground): boolean {
   return media.playId?.startsWith('static:') === true
@@ -43,6 +44,12 @@ export interface DesktopPlayerElements {
   actorSecond: HTMLVideoElement
   actorPoster: HTMLImageElement
   actorRoot: HTMLDivElement
+}
+
+interface ImagePlayback {
+  playId: string
+  remainingMs: number
+  running: { timer: ReturnType<typeof setTimeout>; endsAt: number } | null
 }
 
 /**
@@ -87,6 +94,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
   let emptyTarget: DesktopBackground | null = null
   let staticMedia: DesktopBackground | null = null
   let waitingImage: DesktopBackground | null = null
+  let imagePlayback: ImagePlayback | null = null
   let actorLayout: DesktopStageLayout = DEFAULT_STAGE_LAYOUT
 
   const receipts = createReceiptLog(bridge, () => disposed)
@@ -162,23 +170,78 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     status: DesktopBackgroundPlayback['status'],
     error?: string
   ): void {
+    if (!media.playId || receipts.has(media.playId)) {
+      return
+    }
+
     if (
       status === 'started' &&
-      !isStaticTarget(media) &&
-      (media.actor || (media.backgroundKind === 'scene' && media.outfit)) &&
-      !actor.isVisible() &&
-      !actor.hasPoster()
+      ((media.kind === 'once' && paused) ||
+        (!isStaticTarget(media) &&
+          (media.actor || (media.backgroundKind === 'scene' && media.outfit)) &&
+          !actor.isVisible() &&
+          !actor.hasPoster()))
     ) {
       waitingImage = media
 
       return
     }
 
-    if (!media.playId || receipts.has(media.playId)) {
-      return
+    if (status === 'started') {
+      if (media.kind === 'once') {
+        if (media.expiresAt && Date.parse(media.expiresAt) <= Date.now()) {
+          acknowledgeImage(media, 'failed', 'Image request expired before display')
+
+          return
+        }
+
+        imagePlayback = { playId: media.playId, remainingMs: IMAGE_DISPLAY_MS, running: null }
+        syncImagePlayback()
+      }
+    } else {
+      if (waitingImage?.playId === media.playId) {
+        waitingImage = null
+      }
+
+      if (imagePlayback?.playId === media.playId) {
+        if (imagePlayback.running) {
+          clearTimeout(imagePlayback.running.timer)
+        }
+
+        imagePlayback = null
+      }
     }
 
     receipts.send(media, status, error, 'Image acknowledgment failed')
+  }
+
+  function syncImagePlayback(): void {
+    const playback = imagePlayback
+
+    if (!playback) {
+      return
+    }
+
+    if (paused) {
+      if (playback.running) {
+        clearTimeout(playback.running.timer)
+        playback.remainingMs = Math.max(0, playback.running.endsAt - performance.now())
+        playback.running = null
+      }
+
+      return
+    }
+
+    if (!playback.running) {
+      playback.running = {
+        endsAt: performance.now() + playback.remainingMs,
+        timer: setTimeout(() => {
+          if (imagePlayback === playback && active === null && staticMedia?.playId === playback.playId) {
+            acknowledgeImage(staticMedia, 'completed')
+          }
+        }, playback.remainingMs)
+      }
+    }
   }
 
   function flushWaitingImage(): void {
@@ -189,22 +252,30 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     }
 
     waitingImage = null
-    acknowledgeImage(media, 'started')
+
+    if (active === null && staticMedia?.playId === media.playId) {
+      acknowledgeImage(staticMedia, 'started')
+    }
   }
 
   async function confirmImageFrame(media: DesktopBackground): Promise<void> {
-    const isCurrent = (): boolean => !disposed && active === null && staticMedia?.playId === media.playId
+    const displayed = (): DesktopBackground | null =>
+      !disposed && active === null && staticMedia?.playId === media.playId ? staticMedia : null
 
     try {
       await still.decode()
       await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
 
-      if (isCurrent()) {
-        acknowledgeImage(media, 'started')
+      const current = displayed()
+
+      if (current) {
+        acknowledgeImage(current, 'started')
       }
     } catch (error) {
-      if (isCurrent()) {
-        acknowledgeImage(media, 'failed', String(error))
+      const current = displayed()
+
+      if (current) {
+        acknowledgeImage(current, 'failed', String(error))
       }
     }
   }
@@ -256,7 +327,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     }
 
     if (!slot.started && slot.media?.expiresAt && Date.parse(slot.media.expiresAt) <= Date.now()) {
-      acknowledgeSlot(slot, 'failed', 'Playback request expired before playback started', receipts)
+      failSlot(slot, 'Playback request expired before playback started')
 
       return
     }
@@ -265,13 +336,26 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
 
     void slot.element.play().catch(error => {
       if (!paused && slot.generation === generation && slot.ready && !slot.terminal) {
-        acknowledgeSlot(slot, 'failed', String(error), receipts)
+        failSlot(slot, String(error))
       }
     })
   }
 
+  function failSlot(slot: VideoSlot, error: string): void {
+    acknowledgeSlot(slot, 'failed', error, receipts)
+    slot.terminal = true
+
+    if (active !== null && slots[active] === slot) {
+      if (pending !== null) {
+        activate(pending)
+      }
+    } else {
+      reset(slot)
+    }
+  }
+
   function captureSlot(slot: VideoSlot): void {
-    if (paused || !slot.ready || !slot.element.videoWidth) {
+    if (paused || !slot.ready || slot.element.error || !slot.element.videoWidth) {
       return
     }
 
@@ -282,7 +366,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     const slot = slots[index]
     const previous = active === null ? null : slots[active]
 
-    if (slot.media?.kind === 'loop' && staticMedia) {
+    if (staticMedia && (slot.media?.kind === 'loop' || staticMedia.kind === 'once')) {
       acknowledgeImage(staticMedia, 'interrupted')
       staticMedia = null
     }
@@ -435,6 +519,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     if (
       slot.media.kind === 'once' &&
       previous !== null &&
+      !slots[previous].terminal &&
       slots[previous].media?.kind === 'loop' &&
       slots[previous].media?.presentationEpoch === slot.media.presentationEpoch
     ) {
@@ -482,7 +567,14 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
       slot.media.playId?.startsWith('render:wake:') &&
       previous.presentationEpoch === slot.media.presentationEpoch
 
-    if (active !== null && ((slot.media.kind === 'once' && sharesBase(previous, slot.media)) || rotate || pairedWake)) {
+    if (
+      active !== null &&
+      previous?.kind === 'loop' &&
+      !slots[active].terminal &&
+      !slots[active].element.error &&
+      !slots[active].element.ended &&
+      ((slot.media.kind === 'once' && sharesBase(previous, slot.media)) || rotate || pairedWake)
+    ) {
       pending = index
       // 保底循环继续到自然结束，已解码的短动作从共同基础画面开始。
       slots[active].element.loop = false
@@ -535,11 +627,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
       },
       failed: () => {
         if (slot.media && !slot.terminal && slot.element.error) {
-          acknowledgeSlot(slot, 'failed', slot.element.error?.message || 'Video could not be decoded', receipts)
-
-          if (active !== index) {
-            reset(slot)
-          }
+          failSlot(slot, slot.element.error.message || 'Video could not be decoded')
         }
       }
     })
@@ -607,6 +695,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     applyOrder(actorLayout)
     const nextImageGeneration = ++imageGeneration
     paused = media.paused
+    syncImagePlayback()
     document.documentElement.dataset.theme = media.theme
     document.documentElement.dataset.palette = media.theme.startsWith('night') ? 'night' : 'day'
 
@@ -733,6 +822,10 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     if (!media.video) {
       if (!media.poster) {
         if (media.actor || (media.backgroundKind === 'scene' && media.outfit)) {
+          if (staticMedia) {
+            acknowledgeImage(staticMedia, 'interrupted')
+          }
+
           for (const slot of slots) {
             reset(slot)
           }
@@ -762,6 +855,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
         staticMedia = media
         actor.allow(layered && Boolean(media.actor || media.outfit))
         syncPhaseFilter()
+        flushWaitingImage()
 
         return
       }

@@ -1,4 +1,9 @@
-import { deriveStagePlan, reportLocalFrame, staticPresentationKey } from '@/features/creation/visuals'
+import {
+  deriveStagePlan,
+  desktopStandbyWallpaper,
+  reportLocalFrame,
+  staticPresentationKey
+} from '@/features/creation/visuals'
 import type {
   $ambientLoopChoice,
   $failedStageMedia,
@@ -64,11 +69,13 @@ export function deriveFullPresentationTarget({
   })
 
   const hasSameSceneCinematic =
-    projection?.can_skip_static &&
-    plan.cinematic &&
-    (!staticTarget?.scene || staticTarget.scene.content_hash === plan.cinematic.scene_content_hash)
+    plan.cinematic && (!staticTarget?.scene || staticTarget.scene.content_hash === plan.cinematic.scene_content_hash)
 
-  if (staticTarget && !activeCommand && !hasSameSceneCinematic) {
+  const canSkipStatic =
+    projection?.can_skip_static &&
+    (hasSameSceneCinematic || (surface === 'desktop' && desktopStandbyWallpaper(projection, failedMedia)))
+
+  if (staticTarget && !activeCommand && !canSkipStatic) {
     return {
       video: null,
       poster: staticTarget.scene?.path ?? null,

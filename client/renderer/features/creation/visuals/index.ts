@@ -36,6 +36,7 @@ export { $performance } from './performance-scheduler'
 export {
   $stagePlan,
   deriveStagePlan,
+  desktopStandbyWallpaper,
   pendingStaticPresentation,
   type StagePlan,
   type StageScenePlan

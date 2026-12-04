@@ -79,6 +79,8 @@
 | 后台恢复 | 两端展示后台修正、原结果核对和等待条件恢复的状态。用户可以暂停、继续自己暂停的任务或取消制作。自动恢复沿原任务接续，审核全部通过后入库 | [影像 schema](../backend/features/visuals/schemas.py) · [制作完成与恢复](../backend/features/visuals/generation.py) |
 | 摆放与呈现 | 窗口精灵使用透明主体或静态形象，桌面与生活区可使用完整场景或环境。正式播放绑定账户、版本、宿主和呈现代次，以实际开播回执确认。预览与本地轮换独立 | [呈现运行态](../backend/runtime/presentation.py) · [客户端消费](../client/renderer/app/workflows/visual-presentation.ts) · [静态呈现](../backend/features/visuals/static_presentation.py) |
 
+桌面待机显示所选默认壁纸的有效版本，图片静止显示，视频循环播放。已有默认壁纸时，单独点播的视频播放一遍，临时展示的图片在首帧确认后停留五秒。「播放一次」指令保存本次播放意图。进行中的生活活动可使用匹配画面，安睡和起身依照实际显示的素材接续。演出结束或桌面恢复后按当前活动和壁纸重新选择。已确认采用的新造型与人物壁纸失配时清除该选择。影像库按实际显示的首帧更新“当前呈现”。
+
 ### 媒体检查与发布
 
 文件、身份、用途和画质按任务需要独立校验。支持人工采纳的业务保留原检查判断和版本限制。影像制作候选由后台复查和修正。原件收藏和自动呈现资格分别结算。分槽制作保留各自结果。[检查契约](../backend/features/media/review_contracts.py) · [人工采纳](../backend/features/media/manual_reviews.py)

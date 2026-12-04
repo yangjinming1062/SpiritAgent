@@ -342,6 +342,7 @@ async def dispatch_play_command(
     version_id: int | None = None,
     snapshot: VisualSnapshot | None = None,
     selection: str = "base",
+    play_once: bool = False,
     life_revision: int | None = None,
     life_activity_type: str | None = None,
 ) -> tuple[VisualPlayback, VisualPlayCommand]:
@@ -352,12 +353,22 @@ async def dispatch_play_command(
     if presentation is None or not visual_surface_accepts(presentation.surface, item.asset_kind):
         raise VisualStateError("请在对应的呈现界面播放此影像")
     state = await require_presentation_row(db, user_id)
+    desktop = presentation.surface == "desktop"
+    if (play_once and (desktop or item.media_kind == "video")) or (
+        source in ("manual", "autonomous") and desktop and state.default_visual_id is not None
+    ):
+        selection = "temporary"
     revision = state.state_revision + 1
     now = utc_now()
     media_kind: VisualMediaKind = "image" if item.media_kind == "image" else "video"
     play_id = uuid4().hex
     expires_at = now + timedelta(seconds=DEFERRED_PLAY_INTENT_TTL_SECONDS)
-    clip_kind = "loop" if source == "restore" and snapshot.source.image_upgrade else visual_clip_kind(item, snapshot)
+    clip_kind = visual_clip_kind(item, snapshot)
+    if media_kind == "video":
+        if selection == "temporary":
+            clip_kind = "once"
+        elif source == "restore" and snapshot.source.image_upgrade:
+            clip_kind = "loop"
     payload = item.model_dump(include=set(PresentedVisual.model_fields)) if isinstance(item, PresentedVisual) else item
     frozen = PresentedVisual.model_validate(payload).model_copy(
         update={"play_id": play_id, "target_surface": presentation.surface, "playback_clip_kind": clip_kind}
@@ -383,7 +394,7 @@ async def dispatch_play_command(
         input_image_hash=item.input_image_hash,
         transition="natural" if natural else "fade",
         clip_kind=clip_kind,
-        loop=media_kind == "image" or clip_kind != "once",
+        loop=selection != "temporary" and (media_kind == "image" or clip_kind != "once"),
         presentation_epoch=presentation.revision,
         state_revision=revision,
         source=source,
@@ -441,6 +452,7 @@ async def dispatch_play_command(
     )
     if play is None:
         raise VisualStateError("呈现状态已变化，请重新播放")
+    await cancel_pending_command(db, state, reason="已由新的播放指令接替")
     for key, value in {
         "state_revision": revision,
         "presentation_epoch": presentation.revision,
@@ -480,6 +492,27 @@ def clear_pending_command(state: VisualPresentation, play_id: str) -> None:
     pending = VisualPlayCommand.model_validate(state.pending_command_json)
     if pending.play_id == play_id:
         state.pending_command_json = None
+
+
+async def cancel_pending_command(
+    db: AsyncSession, state: VisualPresentation, *, reason: str = "已按最新活动更新画面"
+) -> None:
+    if not state.pending_command_json:
+        return
+    command = VisualPlayCommand.model_validate(state.pending_command_json)
+    canceled = await db.scalar(
+        update(VisualPlayback)
+        .where(
+            VisualPlayback.user_id == state.user_id,
+            VisualPlayback.play_id == command.play_id,
+            VisualPlayback.status.in_(("queued", "claimed")),
+        )
+        .values(status="expired", error=reason, updated_at=utc_now())
+        .returning(VisualPlayback.play_id)
+    )
+    if canceled is not None:
+        emit_playback_receipt(db, state.user_id, canceled, "expired", None)
+    state.pending_command_json = None
 
 
 def active_pending_command(state: VisualPresentation) -> VisualPlayCommand | None:

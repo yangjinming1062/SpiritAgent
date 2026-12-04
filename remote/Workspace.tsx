@@ -309,7 +309,7 @@ export function Workspace({
             refresh={refresh}
           />
         ) : tab === 'creation' ? (
-          <Creation api={api} onSelect={setSection} refresh={refresh} section={section} />
+          <Creation api={api} gateway={gateway} onSelect={setSection} refresh={refresh} section={section} />
         ) : tab === 'companion' ? (
           <Companion api={api} refresh={refresh} />
         ) : (

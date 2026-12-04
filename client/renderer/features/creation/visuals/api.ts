@@ -86,11 +86,10 @@ export const visualsApi = {
   playVisual: (
     visualId: string,
     version: number,
-    origin: 'user' | 'life' = 'user',
-    lifeRevision?: number
+    options?: Omit<ApiOperation<'companion_visuals.play_visual'>['query'], 'version'>
   ): Promise<VisualPlayCommand> =>
     requestResource('companion_visuals.play_visual', {
       path: { visual_id: visualId },
-      query: { version, origin, ...(lifeRevision !== undefined ? { life_revision: lifeRevision } : {}) }
+      query: { ...options, version }
     })
 }
