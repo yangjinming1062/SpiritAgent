@@ -69,6 +69,21 @@ def _split_guides(data: bytes, count: int) -> tuple[bytes, ...]:
         return tuple(result)
 
 
+def _face_anchor_repair_observation(chain: MediaChainState, index: int) -> str | None:
+    if not chain.is_correction_attempt(index):
+        return None
+    for candidate in reversed(chain.candidates):
+        if candidate.attempt != index - 1 or candidate.review is None:
+            continue
+        face = candidate.review.face
+        if face is not None and face.verdict != "pass":
+            return (
+                "核对上一候选的局部面部观察，仅修正当前画格仍可见的五官、轮廓或固有标记缺陷。"
+                "头部角度、眼睑、视线、嘴形、焦点与遮挡以当前画格为准。面部观察：" + face.reason
+            )
+    return None
+
+
 async def store_performance_video(
     source_url: str,
     *,
@@ -77,7 +92,6 @@ async def store_performance_video(
     generation_id: str,
     directory: str,
     portrait: str | None,
-    goal: str,
     duration: int,
     keep_first: bool,
     keep_last: bool,
@@ -159,17 +173,6 @@ async def store_performance_video(
             raise VideoToolUnavailableError("无法恢复已登记的面部轨迹")
         return await save_draft()
 
-    face_feedback = ""
-    if chain.is_correction_attempt(index):
-        for candidate in reversed(chain.candidates):
-            previous = candidate.review
-            if candidate.attempt == index - 1 and previous and previous.face and previous.face.verdict != "pass":
-                face_feedback = (
-                    "依据原头像与当前画格核对上一版的面部观察。仅修正此角度可见的问题，当前表演以本段底片为准。"
-                    + previous.face.reason
-                )
-                break
-
     async def receive(
         stage: Literal["anchors", "motion"], slot: int, token: str | None, references: tuple[str, ...]
     ) -> tuple[str, str] | None:
@@ -177,10 +180,8 @@ async def store_performance_video(
             await (before_submit or guard)()
             require_new_generation_call(owner.user_id)
             request = VideoGenRequest(
-                prompt="根据导引画面连续拍摄同一角色的面部局部。按实拍画格中的视线、眼睑开合、嘴形和头部角度衔接，"
-                "保持原有的焦点、光照和透视。以下是这个局部所属的全景活动："
-                + goal
-                + ("\n" + face_feedback if face_feedback else ""),
+                prompt="根据导引画格连续呈现同一角色的面部局部。沿导引画格的时间顺序衔接头部角度、视线、"
+                "眼睑开合、嘴形与表情节奏。保持各画格的焦点、光照、透视与遮挡，让可见的五官边界清晰连续。",
                 duration=duration,
                 resolution="768P",
                 aspect_ratio="1:1",
@@ -188,7 +189,7 @@ async def store_performance_video(
                 reference_images=references,
                 face_guide_frames=track.frames,
                 face_stage=stage,
-                face_repair_observation=face_feedback or None,
+                face_repair_observation=_face_anchor_repair_observation(chain, index) if stage == "anchors" else None,
             )
             token = await enqueue_video_attempt(owner, frozen, slot, request)
         chain.face_request_id = token

@@ -10,7 +10,13 @@ from .creation import VisualCreationError, begin_opening_repair, can_edit_openin
 from .models import VisualJob
 from .quality import quality_failure_message
 from .repository import visual_snapshot
-from .schemas import VISUAL_CORRECTION_LIMIT, VisualJobProgress, VisualSource
+from .schemas import (
+    VISUAL_CORRECTION_LIMIT,
+    VisualJobProgress,
+    VisualMotionDurationReplan,
+    VisualMotionOpeningReplan,
+    VisualSource,
+)
 
 
 def record_visual_image_correction(
@@ -59,8 +65,10 @@ def _correction_instruction(review: VisualReview | None, fallback: str) -> str:
         review.opening.correction_instruction if review.opening and review.opening.verdict != "pass" else "",
         review.correction_instruction,
     ]
-    parts = [part.strip(" 。") for part in [observations[:780], *instructions]]
-    return "。".join(dict.fromkeys(filter(None, parts)))[:1600]
+    explicit = list(dict.fromkeys(part for text in instructions if (part := text.strip(" 。"))))
+    available = 1600 - sum(len(part) + 1 for part in explicit)
+    parts = [observations[:available].strip(" 。"), *explicit]
+    return "。".join(dict.fromkeys(filter(None, parts)))
 
 
 def video_correction_instruction(review: VisualReview | None, fallback: str) -> str:
@@ -86,6 +94,7 @@ def needs_opening_correction(
         or source.image_upgrade
         or progress.fixed_redo_opening
         or (source.kind != "scene" and source.opening_frame)
+        or isinstance(progress.motion_replan, VisualMotionDurationReplan)
     ):
         return False
     if (
@@ -107,33 +116,37 @@ def plan_visual_correction(job: VisualJob, progress: VisualJobProgress) -> Liter
         return None
     reason = progress.failure_reason
     alignment = reason == "reference_unsuitable"
+    motion_replan = progress.motion_replan
     video_review = _video_review(progress)
     weak_video_identity = video_review is not None and video_review.needs_new_portrait_candidate
     if needs_opening_correction(job, progress, source, video_review):
         if source.kind == "scene" and source.day_phase is None:
             return None
-        chain_json = progress.reference_alignment_chain_json if alignment else progress.image_chain_json
-        path, image_review = _failed_review(chain_json, image=True)
-        if not alignment and progress.opening_review and progress.opening_review.report.model_verdict != "pass":
-            path, image_review = progress.pose_path, progress.opening_review.report
-        review = video_review if weak_video_identity else image_review
-        notes = _correction_instruction(review, progress.repair_reason or job.error or "")
-        if weak_video_identity:
-            notes = ("让首帧中主体的固有辨识特征在目标景别下清晰可见。保留原定活动、服装、环境和用户要求。" + notes)[
-                :1600
-            ]
-        if source.kind == "scene":
-            progress.correction_rounds += 1
-            progress.pose_path, progress.image_chain_json = "", None
-            progress.image_confirmed, progress.motion_prompt = False, ""
-            progress.failure_reason = ""
+        if isinstance(motion_replan, VisualMotionOpeningReplan):
+            notes, edit_path, portrait_edit = motion_replan.reason, progress.pose_path, False
         else:
+            chain_json = progress.reference_alignment_chain_json if alignment else progress.image_chain_json
+            path, image_review = _failed_review(chain_json, image=True)
+            if not alignment and progress.opening_review and progress.opening_review.report.model_verdict != "pass":
+                path, image_review = progress.pose_path, progress.opening_review.report
+            review = video_review if weak_video_identity else image_review
+            notes = _correction_instruction(review, progress.repair_reason or job.error or "")
+            if weak_video_identity:
+                notes = (
+                    "让首帧中主体的固有辨识特征在目标景别下清晰可见。保留原定活动、服装、环境和用户要求。" + notes
+                )[:1600]
             portrait_edit = source.kind == "cinematic" and can_repair_portrait(image_review)
             edit_path = (
                 path
                 if not alignment and not weak_video_identity and (can_edit_opening(image_review) or portrait_edit)
                 else None
             )
+        if source.kind == "scene":
+            progress.correction_rounds += 1
+            progress.pose_path, progress.image_chain_json = "", None
+            progress.image_confirmed, progress.motion_prompt = False, ""
+            progress.failure_reason = ""
+        else:
             begin_opening_repair(
                 job,
                 progress,
@@ -148,6 +161,7 @@ def plan_visual_correction(job: VisualJob, progress: VisualJobProgress) -> Liter
             progress.aligned_outfit_path = None
             progress.aligned_outfit_hash = None
         progress.correction_instruction = notes if alignment or source.kind == "scene" or weak_video_identity else ""
+        progress.motion_replan = None
         progress.preferred_opening = None
         progress.pending_video_correction = False
         progress.source_path = None
@@ -161,10 +175,9 @@ def plan_visual_correction(job: VisualJob, progress: VisualJobProgress) -> Liter
     if video_review is None and progress.rejected_video_sources:
         fallback = progress.rejected_video_sources[-1].reason
     reserve_visual_correction(progress)
-    progress.correction_instruction = video_correction_instruction(video_review, fallback)
-    if video_review and any(
-        decision and decision.verdict != "pass"
-        for decision in (video_review.goal, video_review.motion, video_review.opening)
-    ):
-        progress.motion_prompt = ""
+    notes = video_correction_instruction(video_review, fallback)
+    if isinstance(motion_replan, VisualMotionDurationReplan) and motion_replan.reason not in notes:
+        notes = f"{motion_replan.reason.rstrip('。')}。{notes}".rstrip("。")[:1600]
+    progress.correction_instruction = notes
+    progress.motion_observation_hash = None
     return "video"

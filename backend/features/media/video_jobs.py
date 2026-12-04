@@ -1338,7 +1338,6 @@ async def _download_and_store(
         directory=params.asset_directory,
         portrait=(params.portrait_reference or params.reference_images[0]) if params.identity_snapshot else None,
         portrait_hash=params.portrait_hash,
-        goal=personal_performance_goal(params.goal, params.performance_context),
         duration=params.duration,
         keep_first=False,
         keep_last=False,

@@ -96,6 +96,24 @@ def subject_horizontal_span(frames: tuple[bytes, ...]) -> tuple[float, float]:
         return 0.0, 1.0
 
 
+def upper_body_region(x: float, y: float, width: float, height: float, size: tuple[int, int]) -> FaceBox:
+    """由已确认的面部区域确定头肩取景。"""
+    image_width, image_height = size
+    left = max(0, round(x - width * 0.45))
+    top = max(0, round(y - height * 0.35))
+    right = min(image_width, round(x + width * 1.45))
+    bottom = min(image_height, round(y + height * 1.35))
+    face_width, face_height = right - left, bottom - top
+    half_width = max(image_width // 8, face_width * 3 // 2)
+    center = (left + right) // 2
+    return (
+        max(0, center - half_width),
+        max(0, top - face_height // 3),
+        min(image_width, center + half_width),
+        min(image_height, top + 3 * face_height),
+    )
+
+
 def _native_face_crop(
     source: Path,
     index: int,

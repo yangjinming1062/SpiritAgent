@@ -643,6 +643,24 @@ class RejectedVisualVideo(BaseModel):
     reason: str
 
 
+class VisualMotionOpeningReplan(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["opening"] = "opening"
+    reason: str = Field(min_length=1)
+
+
+class VisualMotionDurationReplan(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["duration"] = "duration"
+    reason: str = Field(min_length=1)
+    minimum_duration_seconds: int = Field(gt=0, le=15, strict=True)
+
+
+type VisualMotionReplan = Annotated[VisualMotionOpeningReplan | VisualMotionDurationReplan, Field(discriminator="kind")]
+
+
 class VisualJobProgress(BaseModel):
     """制作工作项的持久化进度；恢复沿冻结输入继续，不重置预算。"""
 
@@ -685,7 +703,11 @@ class VisualJobProgress(BaseModel):
     pending_video_correction: bool = False
     recovery_failures: int = Field(default=0, ge=0, strict=True)
     motion_replan_count: int = Field(default=0, ge=0, le=1, strict=True)
+    motion_replan: VisualMotionReplan | None = Field(default=None, exclude_if=lambda value: value is None)
     motion_prompt: str = ""
+    motion_observation_hash: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
+    )
     pose_path: str = ""
     reference_alignment_chain_json: str | None = None
     reference_alignment_source_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
