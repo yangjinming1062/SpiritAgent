@@ -30,7 +30,6 @@ import { ShortcutsPage } from './shortcuts-page'
 import { SocialAccountsSection } from './social-accounts-section'
 import { InferencePage } from './station/inference-page'
 import { RunnerPage } from './station/runner-page'
-import { SkillsPage } from './station/skills-page'
 import { ToolsetsPage } from './station/toolsets-page'
 import { ThemePage } from './theme-page'
 
@@ -66,8 +65,7 @@ export function AppSettings(_props: AppPageProps): React.JSX.Element {
       case 'advanced':
         return [
           { value: 'general', label: strings.settings.application.generalTitle, icon: SlidersHorizontal },
-          { value: 'skills', label: strings.skills.tabSkills, icon: Sparkles },
-          { value: 'toolsets', label: strings.skills.tabToolsets, icon: Command },
+          { value: 'toolsets', label: strings.settings.toolsets.tab, icon: Command },
           { value: 'shortcuts', label: strings.settings.application.shortcutsTitle, icon: Keyboard },
           { value: 'about', label: strings.settings.nav.about, icon: Info }
         ]
@@ -101,10 +99,6 @@ export function AppSettings(_props: AppPageProps): React.JSX.Element {
         return <RemotePage />
 
       case 'advanced':
-        if (activeTab === 'skills') {
-          return <SkillsPage />
-        }
-
         if (activeTab === 'toolsets') {
           return <ToolsetsPage />
         }

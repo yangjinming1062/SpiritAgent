@@ -11,9 +11,7 @@ from infrastructure.logger import get_logger
 logger = get_logger(__name__)
 
 # 无共享可变会话状态的只读工具。
-_PARALLEL_SAFE_TOOLS = frozenset(
-    {"read_file", "search_files", "skill_view", "skills_list", "web_extract", "web_search"}
-)
+_PARALLEL_SAFE_TOOLS = frozenset({"read_file", "search_files", "web_extract", "web_search"})
 
 # 文件类工具在目标路径互不重叠时可并发。
 _PATH_SCOPED_TOOLS = frozenset({"read_file", "write_file", "patch"})

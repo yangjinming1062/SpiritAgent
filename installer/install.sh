@@ -15,12 +15,11 @@ fi
 SPIRITAGENT_HOME="${SPIRITAGENT_HOME:-$DEFAULT_SPIRITAGENT_HOME}"
 BUNDLED_RUNNER_DIR="${SPIRITAGENT_BUNDLED_RUNNER_DIR:-}"
 BUNDLED_DESKTOP_DIR="${SPIRITAGENT_BUNDLED_DESKTOP_DIR:-}"
-BUNDLED_SKILLS_DIR="${SPIRITAGENT_BUNDLED_SKILLS_DIR:-}"
 DESKTOP_FORMAT="${SPIRITAGENT_INSTALLER_FORMAT:-dmg}"
 UV_CMD="${UV_CMD:-}"
 
 emit_manifest() {
-  printf '__SPIRITAGENT_MANIFEST__:{"stages": [{"name": "welcome", "title": "准备安装"}, {"name": "install-python", "title": "准备运行环境"}, {"name": "unpack-runner", "title": "安装电脑助手"}, {"name": "unpack-desktop", "title": "安装唤生应用"}, {"name": "install-skills", "title": "准备常用功能"}, {"name": "finalize", "title": "完成安装设置"}]}\n'
+  printf '__SPIRITAGENT_MANIFEST__:{"stages": [{"name": "welcome", "title": "准备安装"}, {"name": "install-python", "title": "准备运行环境"}, {"name": "unpack-runner", "title": "安装电脑助手"}, {"name": "unpack-desktop", "title": "安装唤生应用"}, {"name": "finalize", "title": "完成安装设置"}]}\n'
 }
 
 install_uv() {
@@ -37,23 +36,6 @@ install_uv() {
   fi
 
   [[ -f "$managed_uv" ]] && UV_CMD="$managed_uv"
-}
-
-install_officecli() {
-  command -v officecli >/dev/null 2>&1 && return 0
-  local managed_officecli="$SPIRITAGENT_HOME/bin/officecli"
-  [[ -f "$managed_officecli" ]] && return 0
-
-  mkdir -p "$SPIRITAGENT_HOME/bin"
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL https://d.officecli.ai/install.sh | bash 2>/dev/null || true
-  elif command -v wget >/dev/null 2>&1; then
-    wget -qO- https://d.officecli.ai/install.sh | bash 2>/dev/null || true
-  fi
-
-  if [[ -f "$HOME/.local/bin/officecli" && ! -f "$managed_officecli" ]]; then
-    cp "$HOME/.local/bin/officecli" "$managed_officecli" 2>/dev/null || true
-  fi
 }
 
 test_python() {
@@ -79,7 +61,7 @@ test_python() {
 # 阶段 1：welcome
 stage_welcome() {
   rm -f "$SPIRITAGENT_HOME/.spiritagent-bootstrap-complete"
-  mkdir -p "$SPIRITAGENT_HOME/bin" "$SPIRITAGENT_HOME/skills" "$SPIRITAGENT_HOME/logs"
+  mkdir -p "$SPIRITAGENT_HOME/bin" "$SPIRITAGENT_HOME/logs"
   if [[ ! -w "$SPIRITAGENT_HOME" ]]; then
     echo "SPIRITAGENT_HOME not writable: $SPIRITAGENT_HOME" >&2
     return 1
@@ -206,34 +188,7 @@ stage_unpack_desktop() (
   install_desktop_bundle "$mount_point/SpiritAgent.app" /Applications/SpiritAgent.app
 )
 
-# 阶段 5：安装技能
-stage_install_skills() {
-  if [[ -z "$BUNDLED_SKILLS_DIR" ]]; then
-    echo "SPIRITAGENT_BUNDLED_SKILLS_DIR is required" >&2
-    return 1
-  fi
-  if [[ ! -d "$BUNDLED_SKILLS_DIR" ]]; then
-    echo "bundled skills dir not found: $BUNDLED_SKILLS_DIR" >&2
-    return 1
-  fi
-
-  if [[ -f "$SPIRITAGENT_HOME/.no-bundled-skills" ]]; then
-    return 0
-  fi
-
-  # 不加 --delete，保留用户自装 skills
-  mkdir -p "$SPIRITAGENT_HOME/skills"
-  if command -v rsync >/dev/null 2>&1; then
-    rsync -a "$BUNDLED_SKILLS_DIR/" "$SPIRITAGENT_HOME/skills/"
-  else
-    cp -R "$BUNDLED_SKILLS_DIR/." "$SPIRITAGENT_HOME/skills/"
-  fi
-
-  # OfficeCLI 尽力安装
-  install_officecli || true
-}
-
-# 阶段 6：收尾
+# 阶段 5：收尾
 stage_finalize() {
   runner_package --finalize /Applications/SpiritAgent.app/Contents/Resources
   : > "$SPIRITAGENT_HOME/.spiritagent-bootstrap-complete"
@@ -253,7 +208,6 @@ case "$2" in
   install-python)  stage_install_python ;;
   unpack-runner)   stage_unpack_runner ;;
   unpack-desktop)  stage_unpack_desktop ;;
-  install-skills)  stage_install_skills ;;
   finalize)        stage_finalize ;;
   *)               echo "unknown stage: $2" >&2; exit 1 ;;
 esac

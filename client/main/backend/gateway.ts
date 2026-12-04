@@ -1,15 +1,8 @@
 import { net } from 'electron'
 
-import type {
-  DesktopGatewaySnapshot,
-  DesktopGatewayState,
-  MemoryToolScope,
-  RunnerCallOutcome,
-  RunnerCallRequest
-} from '@ipc/contracts'
+import type { DesktopGatewaySnapshot, DesktopGatewayState, RunnerCallOutcome, RunnerCallRequest } from '@ipc/contracts'
 import { errorMessage } from '@runtime'
 
-import { SYSTEM_PRESET_IDS } from '../../../shared/api.generated'
 import { ApiError } from '../../../shared/errors'
 import {
   GatewayConnection,
@@ -19,7 +12,6 @@ import {
   type RpcRequest,
   type SessionSnapshot
 } from '../../../shared/gateway'
-import { isResourceId } from '../../../shared/resource-id'
 import type { RunnerResponse, RunnerTools } from '../../../shared/runner'
 import { CLIENT_LIMITS } from '../../shared/constants'
 import type { BackendConnection } from '../shared/backend-port'
@@ -37,11 +29,6 @@ interface GatewayOptions {
   onState: (snapshot: DesktopGatewaySnapshot, authSessionId: string) => void
   onExpired: (authSessionId: string) => void
   log: (message: string) => void
-}
-
-/** 技能作用域只接受预设目录内的 id；清单由后端目录生成，目录与 Runner 契约的漏同步在生成阶段失败。 */
-function isSystemPresetId(value: string): value is MemoryToolScope['system_preset_id'] {
-  return (SYSTEM_PRESET_IDS as readonly string[]).includes(value)
 }
 
 function callResult(outcome: RunnerCallOutcome): JsonValue {
@@ -319,21 +306,6 @@ export function createDesktopGateway(options: GatewayOptions) {
       return
     }
 
-    let skillScope: MemoryToolScope | undefined
-
-    if (payload.skill_scope) {
-      const scope = payload.skill_scope
-
-      if (!isResourceId(scope.user_id) || !isSystemPresetId(scope.system_preset_id)) {
-        receipts.set(callId, { ok: false, error: 'Invalid server-controlled skill scope' })
-        void deliver(callId, epoch)
-
-        return
-      }
-
-      skillScope = { user_id: scope.user_id, system_preset_id: scope.system_preset_id }
-    }
-
     const call = { cancelled: false, headless: payload.headless }
     active.set(callId, call)
     publish(snapshot.state)
@@ -343,8 +315,7 @@ export function createDesktopGateway(options: GatewayOptions) {
         const outcome = await options.dispatchCall({
           callId,
           name: payload.name,
-          args: payload.args,
-          ...(skillScope ? { skillScope } : {})
+          args: payload.args
         })
 
         if (isCurrent(epoch)) {

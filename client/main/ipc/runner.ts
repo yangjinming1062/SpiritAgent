@@ -242,8 +242,7 @@ export function createRunnerHost(options: RunnerHostOptions): RunnerHost {
         {
           name,
           args,
-          call_id: callId,
-          ...(request.skillScope ? { skill_scope: request.skillScope } : {})
+          call_id: callId
         },
         dispatchOptions
       )

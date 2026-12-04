@@ -182,10 +182,6 @@ export function createDesktopBridge(
       read: request(IPC.invoke.runnerConfigRead),
       patch: request(IPC.invoke.runnerConfigPatch)
     },
-    skills: {
-      list: request(IPC.invoke.skillsList),
-      setEnabled: request(IPC.invoke.skillSetEnabled)
-    },
     toolsets: {
       list: request(IPC.invoke.toolsetsList),
       setEnabled: request(IPC.invoke.toolsetSetEnabled)

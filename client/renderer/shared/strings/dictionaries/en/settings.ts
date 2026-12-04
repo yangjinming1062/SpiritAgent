@@ -1,5 +1,5 @@
 import type { Dictionary } from '../zh'
-export const settings: Pick<Dictionary, 'settings' | 'skills' | 'toolsets'> = {
+export const settings: Pick<Dictionary, 'settings' | 'toolsets'> = {
   settings: {
     nav: {
       about: 'About',
@@ -104,21 +104,18 @@ export const settings: Pick<Dictionary, 'settings' | 'skills' | 'toolsets'> = {
       browser: 'Browser settings',
       browserAllowPrivateUrls: 'Allow intranet access'
     },
-    skills: {
-      title: 'Skills',
-      toolsetsTitle: 'Toolsets',
-      toolsetsIntro: 'Choose the toolsets your companion can call. Changes take effect immediately.',
-      intro:
-        'Each entry is a group of installed local skills. Changes apply immediately; the model only sees skills that are enabled and available.',
-      loading: 'Loading skills…',
-      loadError: 'Could not read the skill list from disk.',
-      saveError: 'Could not save the skill toggle.',
-      refreshError: "Saved, but the current conversation hasn't picked up the change yet — toggle again.",
-      emptyTitle: 'No skills installed',
-      emptyDesc: (brandName: string) => `Reinstall ${brandName} to restore the built-in skills.`,
-      hiddenByPlatformTitle: 'No skills available for this OS',
-      hiddenByPlatformDesc: (brandName: string) =>
-        `The skills bundled with this ${brandName} build target other operating systems. Reinstall ${brandName} on a supported OS to enable them.`
+    toolsets: {
+      tab: 'Toolsets',
+      title: 'Toolsets',
+      intro: 'Choose the toolsets your companion can call. Changes take effect immediately.',
+      search: 'Search toolsets…',
+      loading: 'Loading toolsets…',
+      emptyTitle: 'No toolsets found',
+      emptyDescription: 'Try a broader search term.',
+      enabledCount: (enabled: number, total: number) => `${enabled}/${total} toolsets enabled`,
+      loadFailed: "Couldn't load toolsets",
+      loadFailedDescription: 'Try again.',
+      saveFailed: "Couldn't save the toolset toggle"
     },
     inference: {
       heading: 'Inference & chat',
@@ -476,25 +473,6 @@ export const settings: Pick<Dictionary, 'settings' | 'skills' | 'toolsets'> = {
         'Use this display while it is connected; otherwise use the current display. Other displays keep their existing desktop.'
     }
   },
-  skills: {
-    tabSkills: 'Skills',
-    tabToolsets: 'Toolsets',
-    all: 'All',
-    searchSkills: 'Search skills…',
-    searchToolsets: 'Search toolsets…',
-    loading: 'Loading capabilities…',
-    noSkillsTitle: 'No skills found',
-    noSkillsDesc: 'Try a broader search or another category.',
-    loadFailedTitle: 'Failed to load skill list',
-    loadFailedDesc: 'Try again.; if it keeps failing, reinstall the app to restore the built-in skills.',
-    noToolsetsTitle: 'No toolsets found',
-    noToolsetsDesc: 'Try a broader search term.',
-    noDescription: 'No description available.',
-    toolsetsEnabled: (enabled: number, total: number) => `${enabled}/${total} toolsets enabled`,
-    toolsetsLoadFailed: "Couldn't load toolsets",
-    toolsetsLoadFailedDesc: 'Try again.',
-    toolsetsSaveFailed: "Couldn't save the toolset toggle"
-  },
   toolsets: {
     browser_automation: {
       label: 'Browser automation',
@@ -504,7 +482,6 @@ export const settings: Pick<Dictionary, 'settings' | 'skills' | 'toolsets'> = {
     terminal: { label: 'Terminal', description: 'Run shell commands locally or on an SSH host.' },
     code_execution: { label: 'Code execution', description: 'Sandboxed Python execution with restricted calls.' },
     process_management: { label: 'Process management', description: 'Background process startup and tracking.' },
-    skills_system: { label: 'Skill system', description: 'List, view and manage Skill contents.' },
     memory: { label: 'Memory', description: 'Write, retrieve and delete long-term memories.' },
     web_tools: { label: 'Web tools', description: 'Web search and page content extraction.' },
     messaging: { label: 'Messaging', description: 'Send messages via Webhook.' },

@@ -1,21 +1,20 @@
 import contextlib
+import hashlib
 import logging
 import os
-import posixpath
 import shlex
 import shutil
 import subprocess
+import tarfile
 import tempfile
 from pathlib import Path
+from typing import BinaryIO
 
 from spirit_agent_runner.features.execution.environments._env_base import BaseEnvironment, _popen_bash
 from spirit_agent_runner.features.execution.environments._env_file_sync import (
+    CACHE_DIRS,
     FileSyncManager,
-    _sha256_file,
-    iter_sync_files,
-    quoted_mkdir_command,
-    quoted_rm_command,
-    unique_parent_dirs,
+    is_cache_file,
 )
 from spirit_agent_runner.infrastructure.constants import CREATE_NO_WINDOW, IS_WINDOWS
 
@@ -53,15 +52,15 @@ class SSHEnvironment(BaseEnvironment):
             if created.returncode:
                 raise RuntimeError(f"SSH temporary directory creation failed: {created.stderr.strip()}")
             self._owns_temp_dir = True
-            self._remote_home = self._detect_remote_home()
+            self._remote_base = f"{self._detect_remote_home()}/.spiritagent"
             self._ensure_remote_dirs()
             self._sync_manager = FileSyncManager(
-                get_files_fn=lambda: iter_sync_files(f"{self._remote_home}/.spiritagent"),
                 bulk_upload_fn=self._ssh_bulk_upload,
                 bulk_download_fn=self._ssh_bulk_download,
                 delete_fn=self._ssh_delete,
+                cache_snapshot_fn=self._cache_snapshot,
             )
-            self._sync_manager.sync(force=True)
+            self._sync_manager.start()
             self.init_session()
         except BaseException:
             self._closed = True
@@ -143,113 +142,126 @@ class SSHEnvironment(BaseEnvironment):
             raise RuntimeError(res.stderr.strip() or res.stdout.strip())
 
     def _detect_remote_home(self) -> str:
-        res = self._run_ssh("echo $HOME", timeout=10)
+        res = self._run_ssh('printf "%s" "$HOME"', timeout=10)
         if res.returncode != 0 or not (home := res.stdout.strip()):
             raise RuntimeError(f"Could not determine remote $HOME: {res.stderr.strip() or 'empty output'}")
         return home
 
     def _ensure_remote_dirs(self) -> None:
-        base = f"{self._remote_home}/.spiritagent"
-        res = self._run_ssh(
-            quoted_mkdir_command([base, f"{base}/skills", f"{base}/credentials", f"{base}/cache"]), timeout=10
-        )
+        dirs = [f"{self._remote_base}/credentials", f"{self._remote_base}/cache"]
+        res = self._run_ssh(f"mkdir -p {shlex.join(dirs)}", timeout=10)
         if res.returncode != 0:
             logger.warning("SSH: creating remote sync directories failed: %s", res.stderr.strip())
 
-    def _ssh_bulk_upload(self, files: list[tuple[str, str]]) -> dict[str, str]:
-        if not files:
-            return {}
-        base = f"{self._remote_home}/.spiritagent"
-        if (parents := unique_parent_dirs(files)) and self._run_ssh(
-            quoted_mkdir_command(parents), timeout=30
-        ).returncode != 0:
-            raise RuntimeError("remote mkdir failed")
-        with tempfile.TemporaryDirectory(prefix="spiritagent-ssh-bulk-") as staging:
-            uploaded_hashes: dict[str, str] = {}
-            for host_path, remote_path in files:
-                # 远端路径用 posixpath，防反斜杠。
-                rel_remote = posixpath.relpath(remote_path, base)
-                if rel_remote == "." or rel_remote == ".." or rel_remote.startswith("../"):
-                    raise RuntimeError(f"remote path {remote_path!r} escapes sync base {base!r}")
-                staged = os.path.join(staging, rel_remote)
-                os.makedirs(os.path.dirname(staged), exist_ok=True)
-                shutil.copy2(host_path, staged)
-                uploaded_hashes[remote_path] = _sha256_file(staged)
-            tar_cmd = ["tar", "-cf", "-", "-C", staging, "."]
-            ssh_cmd = self._build_ssh_command()
-            ssh_cmd.append(f"tar xf - --no-overwrite-dir -C {shlex.quote(base)}")
-            tar_proc = subprocess.Popen(
-                tar_cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
+    def _ssh_bulk_upload(self, files: dict[str, Path]) -> dict[str, str]:
+        # 只归档实际文件，远端 tar 会创建父目录。校验值取自发出的归档，宿主文件可在上传期间继续编辑。
+        # stdin 交给 SSH 的是底层描述符，归档回卷必须同时移动描述符的位置。
+        with tempfile.TemporaryFile(buffering=0) as payload:
+            with tarfile.open(fileobj=payload, mode="w", dereference=True) as tar:
+                for name, path in files.items():
+                    tar.add(path, arcname=name, recursive=False)
+            payload.seek(0)
+            hashes: dict[str, str] = {}
+            with tarfile.open(fileobj=payload, mode="r:") as tar:
+                for member in tar:
+                    if not member.isfile():
+                        raise ValueError(f"Expected a regular file for SSH sync: {member.name!r}")
+                    with tar.extractfile(member) as source:
+                        hashes[member.name] = hashlib.file_digest(source, "sha256").hexdigest()
+            payload.seek(0)
+            result = subprocess.run(
+                [*self._build_ssh_command(), f"tar -xf - -C {shlex.quote(self._remote_base)}"],
+                stdin=payload,
+                stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
+                timeout=120,
+                env=self._ssh_env(),
                 creationflags=CREATE_NO_WINDOW,
             )
-            try:
-                ssh_proc = subprocess.Popen(
-                    ssh_cmd,
-                    stdin=tar_proc.stdout,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    env=self._ssh_env(),
-                    creationflags=CREATE_NO_WINDOW,
-                )
-            except Exception:
-                tar_proc.kill()
-                tar_proc.wait()
-                raise
-            tar_proc.stdout.close()
-            try:
-                _, ssh_stderr = ssh_proc.communicate(timeout=120)
-                tar_stderr_raw = (
-                    tar_proc.communicate(timeout=10)[1]
-                    if tar_proc.poll() is None
-                    else (tar_proc.stderr.read() if tar_proc.stderr else b"")
-                )
-            except subprocess.TimeoutExpired:
-                for p in (tar_proc, ssh_proc):
-                    p.kill()
-                    p.wait()
-                raise RuntimeError("SSH bulk upload timed out") from None
-            if tar_proc.returncode != 0:
-                raise RuntimeError(
-                    f"tar create failed (rc={tar_proc.returncode}): {tar_stderr_raw.decode(errors='replace').strip()}"
-                )
-            if ssh_proc.returncode != 0:
-                raise RuntimeError(
-                    f"tar extract over SSH failed (rc={ssh_proc.returncode}): {ssh_stderr.decode(errors='replace').strip()}"
-                )
-            return uploaded_hashes
+        if result.returncode:
+            raise RuntimeError(f"SSH bulk upload failed: {result.stderr.decode(errors='replace').strip()}")
+        return hashes
 
-    def _ssh_bulk_download(self, dest: Path) -> None:
-        ssh_cmd = self._build_ssh_command()
-        ssh_cmd.append(f"tar cf - -C / {shlex.quote(f'{self._remote_home}/.spiritagent'.lstrip('/'))}")
-        with open(dest, "wb") as f:
-            if (
-                subprocess.run(
-                    ssh_cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=f,
-                    stderr=subprocess.PIPE,
-                    timeout=120,
-                    env=self._ssh_env(),
-                    creationflags=CREATE_NO_WINDOW,
-                ).returncode
-                != 0
-            ):
-                raise RuntimeError("SSH bulk download failed")
+    def _run_sync_script(self, script: str, *, output: BinaryIO | int = subprocess.PIPE) -> bytes:
+        # SSH 登录 shell 只负责启动 Bash；脚本和带换行的文件名经标准输入传入。
+        script = f"set -e -o pipefail\ncd {shlex.quote(self._remote_base)}\n{script}"
+        result = subprocess.run(
+            [*self._build_ssh_command(), "bash -s"],
+            input=os.fsencode(script),
+            stdout=output,
+            stderr=subprocess.PIPE,
+            timeout=120,
+            env=self._ssh_env(),
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if result.returncode:
+            raise RuntimeError(f"SSH file sync failed: {result.stderr.decode(errors='replace').strip()}")
+        return result.stdout or b""
 
-    def _ssh_delete(self, remote_paths: list[str]) -> None:
-        if self._run_ssh(quoted_rm_command(remote_paths), timeout=10).returncode != 0:
-            raise RuntimeError("remote rm failed")
+    def _cache_snapshot(self) -> dict[str, bytes] | None:
+        # POSIX cksum 从标准输入计算校验值和字节数，文件名始终以 NUL 分隔。
+        script = f"""[[ ! -L cache ]] || exit 0
+for dir in {shlex.join(CACHE_DIRS)}; do
+    if [[ -d $dir && ! -L $dir ]]; then find "$dir" -type f -print0; fi
+done | while IFS= read -r -d '' file; do
+    if digest=$(LC_ALL=C cksum < "$file"); then
+        printf '%s\\0%s\\0' "$file" "$digest"
+    elif [[ -f $file && ! -L $file ]]; then
+        exit 1
+    fi
+done
+"""
+        try:
+            fields = self._run_sync_script(script).split(b"\0")
+            if fields.pop() or len(fields) % 2:
+                raise ValueError("incomplete remote cache manifest")
+            snapshot: dict[str, bytes] = {}
+            for raw_name, digest in zip(fields[::2], fields[1::2], strict=True):
+                name = os.fsdecode(raw_name)
+                numbers = digest.split()
+                if (
+                    not is_cache_file(name)
+                    or name in snapshot
+                    or len(numbers) != 2
+                    or not all(n.isdigit() for n in numbers)
+                ):
+                    raise ValueError("invalid remote cache manifest")
+                snapshot[name] = digest
+            return snapshot
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+            logger.warning("SSH cache snapshot unavailable; only uploaded files can be recovered: %s", error)
+            return None
+
+    def _ssh_bulk_download(self, dest: Path, names: list[str]) -> None:
+        script = f"""for file in {shlex.join(names)}; do
+    [[ -f $file && ! -L $file ]] || continue
+    parent=$file
+    while [[ $parent == */* ]]; do
+        parent=${{parent%/*}}
+        [[ ! -L $parent ]] || continue 2
+    done
+    printf '%s\\0' "./$file"
+done | COPYFILE_DISABLE=1 tar -cf - --null -T -
+"""
+        with dest.open("wb") as output:
+            self._run_sync_script(script, output=output)
+
+    def _ssh_delete(self, names: list[str]) -> None:
+        paths = shlex.join(f"./{name}" for name in names)
+        self._run_sync_script(f"rm -f {paths}", output=subprocess.DEVNULL)
 
     def _before_execute(self) -> None:
         self._sync_manager.sync()
 
     def _run_bash(self, cmd_string: str, *, login: bool = False, stdin_data: str | None = None) -> subprocess.Popen:
-        cmd = self._build_ssh_command()
-        cmd.append(("bash -l -c " if login else "bash -c ") + shlex.quote(cmd_string))
-        return _popen_bash(cmd, stdin_data, self._ssh_env())
+        if "\x00" in cmd_string:
+            raise ValueError("a shell command cannot contain NUL")
+        # 登录 shell 只解析这一行。Bash 读完 NUL 分隔的脚本后，剩余 stdin 完整交给命令。
+        bootstrap = 'IFS= read -r -d "" __spiritagent_command || exit 1; eval "$__spiritagent_command"'
+        remote = ("bash -l -c " if login else "bash -c ") + shlex.quote(bootstrap)
+        return _popen_bash(
+            [*self._build_ssh_command(), remote], cmd_string + "\0" + (stdin_data or ""), self._ssh_env()
+        )
 
     def _close_connection(self) -> None:
         """关闭主连接并删除控制套接字与 askpass 脚本。"""

@@ -23,7 +23,6 @@ from workflows.chat.prompts import (
     COMPANION_PROACTIVE_GUIDANCES,
     COMPANION_PROACTIVE_WAIT_GUIDANCES,
     COMPANION_SELF_MEDIA_GUIDANCES,
-    COMPANION_SKILL_GUIDANCES,
     COMPANION_TOOL_GUIDANCES,
     COMPANION_WAIT_GUIDANCES,
     ENVIRONMENT_HINTS_LABELS,
@@ -44,7 +43,6 @@ from workflows.chat.prompts import (
     VOLATILE_TIMEZONE_NOTES,
     VOLATILE_UTC_NOTES,
     WORK_GUIDANCES,
-    WORK_SKILLS_GUIDANCES,
     WORK_TOOL_GUIDANCES,
 )
 
@@ -107,8 +105,6 @@ def _companion_tool_guidance_block(config: AgentPromptConfig) -> str:
     parts = [resolve_prompt_text(COMPANION_TOOL_GUIDANCES, config.language)]
     if "companion_wait" in config.valid_tool_names:
         parts.append(resolve_prompt_text(COMPANION_WAIT_GUIDANCES, config.language))
-    if "skills_list" in config.valid_tool_names:
-        parts.append(resolve_prompt_text(COMPANION_SKILL_GUIDANCES, config.language))
     if {"scene_list", "scene_create"}.issubset(config.valid_tool_names):
         parts.append(resolve_prompt_text(SCENE_TOOL_GUIDANCES, config.language))
     if "outfit_list" in config.valid_tool_names:
@@ -146,14 +142,6 @@ def _memory_tool_guidance_block(config: AgentPromptConfig) -> str | None:
 
 def _automation_guidance_block(config: AgentPromptConfig) -> str:
     return resolve_prompt_text(AUTOMATION_GUIDANCES, config.language)
-
-
-def _work_skills_guidance_block(config: AgentPromptConfig) -> str | None:
-    return (
-        resolve_prompt_text(WORK_SKILLS_GUIDANCES, config.language)
-        if _has_any_tool(config, ("skills_list", "skill_view", "skill_manage"))
-        else None
-    )
 
 
 def _media_guidance_block(config: AgentPromptConfig) -> str | None:
@@ -267,7 +255,6 @@ BLOCK_RENDERERS: dict[str, Callable[[AgentPromptConfig], str | None]] = {
     "LANGUAGE_DIRECTIVE": _language_directive_block,
     "WORK_GUIDANCE": _work_guidance_block,
     "WORK_TOOL_GUIDANCE": _work_tool_guidance_block,
-    "WORK_SKILLS_GUIDANCE": _work_skills_guidance_block,
     "COMPANION_PERSONA": _persona_block,
     "COMPANION_CHAT_GUIDANCE": _companion_chat_guidance_block,
     "COMPANION_CONTEXT_GUIDANCE": _companion_context_guidance_block,

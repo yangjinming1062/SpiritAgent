@@ -31,7 +31,7 @@ type GatewayPort = Pick<
 >
 type RunnerPort = Pick<
   DesktopBridge,
-  'runnerInvoke' | 'runnerGetState' | 'onRunnerStatus' | 'runnerConfig' | 'skills' | 'toolsets'
+  'runnerInvoke' | 'runnerGetState' | 'onRunnerStatus' | 'runnerConfig' | 'toolsets'
 >
 type FileBridgePort = Pick<
   DesktopBridge,

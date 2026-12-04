@@ -101,20 +101,18 @@ export const settings = {
       browser: '浏览器设置',
       browserAllowPrivateUrls: '允许内网访问'
     },
-    skills: {
-      title: '可用技能',
-      intro: '选择伙伴可以使用的技能，修改后立即生效。',
-      toolsetsTitle: '可用工具集',
-      toolsetsIntro: '选择伙伴可以调用的工具集，修改后立即生效。',
-      loading: '加载技能中…',
-      loadError: '无法从磁盘读取技能列表。',
-      saveError: '无法保存技能开关。',
-      refreshError: '已保存，但当前对话尚未更新技能列表，请再切换一次。',
-      emptyTitle: '未安装任何技能',
-      emptyDesc: (brandName: string) => `请重新安装 ${brandName} 以恢复内置技能。`,
-      hiddenByPlatformTitle: '当前操作系统没有可用技能',
-      hiddenByPlatformDesc: (brandName: string) =>
-        `本版本 ${brandName} 内置的技能面向其他操作系统。请在支持的操作系统上重新安装 ${brandName} 后再启用。`
+    toolsets: {
+      tab: '工具集',
+      title: '可用工具集',
+      intro: '选择伙伴可以调用的工具集，修改后立即生效。',
+      search: '搜索工具集…',
+      loading: '加载工具集中…',
+      emptyTitle: '没有找到匹配的工具集',
+      emptyDescription: '尝试更宽泛的搜索词。',
+      enabledCount: (enabled: number, total: number) => `已启用 ${enabled}/${total} 个工具集`,
+      loadFailed: '工具集加载失败',
+      loadFailedDescription: '请重试。',
+      saveFailed: '无法保存工具集开关'
     },
     inference: {
       heading: '推理与对话',
@@ -442,32 +440,12 @@ export const settings = {
       displayDescription: '优先使用所选屏幕，未连接时自动使用当前屏幕。其他屏幕保持原有桌面。'
     }
   },
-  skills: {
-    tabSkills: '技能',
-    tabToolsets: '工具集',
-    all: '全部',
-    searchSkills: '搜索技能…',
-    searchToolsets: '搜索工具集…',
-    loading: '加载能力中…',
-    noSkillsTitle: '没有找到匹配的技能',
-    noSkillsDesc: '尝试更宽泛的搜索或其他分类。',
-    loadFailedTitle: '技能列表加载失败',
-    loadFailedDesc: '请重试；如仍失败，请重新安装应用以恢复内置技能。',
-    noToolsetsTitle: '没有找到匹配的工具集',
-    noToolsetsDesc: '尝试更宽泛的搜索词。',
-    noDescription: '暂无描述。',
-    toolsetsEnabled: (enabled: number, total: number) => `已启用 ${enabled}/${total} 个工具集`,
-    toolsetsLoadFailed: '工具集加载失败',
-    toolsetsLoadFailedDesc: '请重试。',
-    toolsetsSaveFailed: '无法保存工具集开关'
-  },
   toolsets: {
     browser_automation: { label: '操作浏览器', description: '打开网页、查找内容，协助完成网页上的操作。' },
     file_operations: { label: '文件操作', description: '读写、补丁、目录与文件搜索。' },
     terminal: { label: '终端', description: '在本机或 SSH 远程主机上执行命令行。' },
     code_execution: { label: '代码执行', description: '沙箱 Python 执行与受限调用。' },
     process_management: { label: '进程管理', description: '后台进程的启动与跟踪。' },
-    skills_system: { label: '技能系统', description: '列出、查看与管理 Skill 内容。' },
     memory: { label: '记忆', description: '长期记忆的写入、检索与删除。' },
     web_tools: { label: '联网工具', description: '网络搜索与网页内容抽取。' },
     messaging: { label: '消息', description: '通过 Webhook 发送消息。' },

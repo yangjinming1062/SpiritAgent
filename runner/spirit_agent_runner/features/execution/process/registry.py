@@ -107,7 +107,7 @@ class ProcessRegistry:
         with self._lock:
             self._prune_if_needed()
             self._running[session.id] = session
-        context = replace(current_context(), cancel_event=session._stop_event, call_id=None)
+        context = replace(current_context(), cancel_event=session._stop_event)
 
         def run_reader() -> None:
             # 后台进程独立于启动请求的取消信号，保留目标配置和服务作用域。

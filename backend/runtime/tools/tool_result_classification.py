@@ -25,8 +25,6 @@ _READ_ONLY_TOOLS: frozenset[str] = frozenset(
         "read_file",
         "list_directory",
         "search_files",
-        "skills_list",
-        "skill_view",
         "web_search",
         "web_extract",
         "system.snapshot",

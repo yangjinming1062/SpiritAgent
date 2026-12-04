@@ -34,7 +34,3 @@ def get_subprocess_home() -> Path:
 def get_spiritagent_dir(subpath: str) -> Path:
     """解析 $SPIRITAGENT_HOME 下的固定子目录路径；不隐式创建目录，由写入方按需 mkdir。"""
     return get_spiritagent_home() / subpath
-
-
-def get_skills_dir() -> Path:
-    return get_spiritagent_home() / "skills"

@@ -11,7 +11,6 @@ import {
   Monitor,
   Search,
   Send,
-  Sparkles,
   Terminal,
   Users
 } from './icons'
@@ -29,7 +28,6 @@ export const TOOLSET_CATALOG: readonly ToolsetCatalogEntry[] = [
   { id: 'terminal', icon: Terminal },
   { id: 'code_execution', icon: Command },
   { id: 'process_management', icon: Cpu },
-  { id: 'skills_system', icon: Sparkles },
   { id: 'memory', icon: Brain },
   { id: 'web_tools', icon: Search },
   { id: 'messaging', icon: Send },

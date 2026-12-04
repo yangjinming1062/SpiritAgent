@@ -247,11 +247,10 @@ export interface ApiSchemas {
   "RpcSystemNotificationEvent": { "kind": "error" | "success"; "title": string; "message": string; "session_id": string }
   "RpcTextBubble": { "type": "text"; "text": string }
   "RpcTokenUsage": { "prompt_tokens": (number | null); "completion_tokens": (number | null); "total_tokens": (number | null); "input_tokens": (number | null); "output_tokens": (number | null); "reasoning_tokens": (number | null); "context_window": (number | null) }
-  "RpcToolCallEvent": { "call_id": string; "name": string; "args": { [key: string]: ApiSchemas["RpcJsonValue"] }; "session_id": (string | null); "headless": boolean; "skill_scope": (ApiSchemas["RpcToolScope"] | null) }
+  "RpcToolCallEvent": { "call_id": string; "name": string; "args": { [key: string]: ApiSchemas["RpcJsonValue"] }; "session_id": (string | null); "headless": boolean }
   "RpcToolCancelEvent": { "call_id": string }
   "RpcToolProgressEvent": { "request_id": (string | null); "replace_reply_message_id": (string | null); "name": (string | null); "call_id": (string | null); "status": "running" | "complete" }
   "RpcToolResultResult": { "status": "accepted" | "no_longer_pending" }
-  "RpcToolScope": { "user_id": string; "system_preset_id": string }
   "RpcToolsSyncResult": { "count": number }
   "RpcTopicFeedbackSnapshot": { "topic_id": string; "value": ("like" | "less" | null); "updated_at": (string | null) }
   "RpcTurnEvent": { "request_id": (string | null); "replace_reply_message_id": (string | null) }
@@ -274,8 +273,7 @@ export interface ApiSchemas {
   "RunnerInputConfigReplaceRequest": { "config": { [key: string]: ApiSchemas["RunnerInputJsonValue"] } }
   "RunnerInputJsonValue": unknown
   "RunnerInputRunnerEmptyRequest": Record<string, never>
-  "RunnerInputSkillScopeRequest": { "user_id": string; "system_preset_id": "companion" | "copywriter" | "language_teacher" | "general" }
-  "RunnerInputToolExecuteRequest": { "name": string; "args"?: { [key: string]: ApiSchemas["RunnerInputJsonValue"] }; "call_id"?: (string | null); "skill_scope"?: (ApiSchemas["RunnerInputSkillScopeRequest"] | null) }
+  "RunnerInputToolExecuteRequest": { "name": string; "args"?: { [key: string]: ApiSchemas["RunnerInputJsonValue"] }; "call_id"?: (string | null) }
   "RunnerJsonValue": unknown
   "RunnerRunnerCallResult": { "call_id": string; "status": "claimed" | "completed" | "failed" | "unknown" | "not_found"; "result": ApiSchemas["RunnerJsonValue"]; "error": (string | null); "claimed_at": (number | number | null); "finished_at": (number | number | null) }
   "RunnerRunnerCancelResult": { "ok": boolean }
@@ -2888,7 +2886,6 @@ export const EVENT_POLICIES = {
     "baseline": false
   }
 } as const
-export const SYSTEM_PRESET_IDS = ["companion", "copywriter", "language_teacher", "general"] as const
 export const SOCIAL_PLATFORMS = {
   "x": {
     "auth_kind": "cookie",

@@ -1,178 +1,105 @@
-import functools
-import os
+import ntpath
+import posixpath
 import re
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 
-# SpiritAgent 控制面文件：供应商凭据、OAuth token、HMAC 密钥、网关配置。按 basename 列入，~/.spiritagent/<name> 与 ~/.spiritagent/profiles/<profile>/<name> 都被拦截
-SPIRITAGENT_CONTROL_FILE_BASENAMES: tuple[str, ...] = ("auth.json", "auth.lock", "desktop-settings.json", ".env")
+_CONTROL_FILES = ("auth.json", "auth.lock", "desktop-settings.json", ".env")
+_PROJECT_ENV_FILES = {
+    ".env",
+    ".env.local",
+    ".env.development",
+    ".env.production",
+    ".env.test",
+    ".env.staging",
+    ".envrc",
+}
 
-# .env.example 故意不在此列——它是带文档结构的占位文件
-BLOCKED_PROJECT_ENV_BASENAMES: frozenset[str] = frozenset(
-    {".env", ".env.local", ".env.development", ".env.production", ".env.test", ".env.staging", ".envrc"}
+_HOME_WRITE_FILES = (
+    # 单列的 SSH 文件也可能是指向目录外的链接。
+    ".ssh/authorized_keys",
+    ".ssh/id_rsa",
+    ".ssh/id_ed25519",
+    ".ssh/config",
+    ".bashrc",
+    ".zshrc",
+    ".profile",
+    ".bash_profile",
+    ".zprofile",
+    ".netrc",
+    ".pgpass",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
 )
-
-_WRITE_DENIED_RELATIVE_PATHS: tuple[tuple[str, ...], ...] = (
-    (".ssh", "authorized_keys"),
-    (".ssh", "id_rsa"),
-    (".ssh", "id_ed25519"),
-    (".ssh", "config"),
-    (".bashrc",),
-    (".zshrc",),
-    (".profile",),
-    (".bash_profile",),
-    (".zprofile",),
-    (".netrc",),
-    (".pgpass",),
-    (".npmrc",),
-    (".pypirc",),
-    (".git-credentials",),
-)
-
-_WRITE_DENIED_ABSOLUTE_PATHS: tuple[str, ...] = ("/etc/sudoers", "/etc/passwd", "/etc/shadow")
-
-_WRITE_DENIED_PREFIXES_RELATIVE: tuple[tuple[str, ...], ...] = (
-    (".ssh",),
-    (".aws",),
-    (".gnupg",),
-    (".kube",),
-    (".docker",),
-    (".azure",),
-    (".config", "gh"),
-    (".config", "gcloud"),
-)
-
-_WRITE_DENIED_PREFIXES_ABSOLUTE: tuple[str, ...] = ("/etc/sudoers.d", "/etc/systemd")
-_WRITE_DENIED_SPIRITAGENT_PREFIXES: tuple[str, ...] = ("pairing", "skills/.hub")
-
-# 本进程跑在 Linux，而文件操作发生在 runner 机器（Windows 为主）：Windows 绝对路径在本机 realpath 解析不出敏感段，需按盘符+用户目录切出尾部路径段比对
-_WINDOWS_PATH = re.compile(r"^[A-Za-z]:[\\/]")
-_WINDOWS_PROFILE_PATH = re.compile(r"^[A-Za-z]:[\\/](?:users|documents and settings)[\\/][^\\/]+[\\/]", re.IGNORECASE)
+_HOME_WRITE_DIRS = (".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".config/gh", ".config/gcloud")
+_SYSTEM_WRITE_FILES = ("/etc/sudoers", "/etc/passwd", "/etc/shadow")
+_SYSTEM_WRITE_DIRS = ("/etc/sudoers.d", "/etc/systemd")
 
 
-def _windows_profile_tail(path: str) -> tuple[str, ...] | None:
-    """Windows 用户目录内路径返回小写尾部路径段（去掉盘符与 Users/<name>）；其余返回 None。"""
-    if not _WINDOWS_PATH.match(path):
-        return None
-    normalized = path.replace("\\", "/")
-    if not _WINDOWS_PROFILE_PATH.match(normalized):
-        return ()
-    parts = tuple(p.lower() for p in normalized.split("/") if p)
-    return parts[3:]
-
-
-def _spiritagent_tail_denied(tail: tuple[str, ...]) -> bool:
-    if tail[0] != ".spiritagent" or len(tail) < 2:
-        return False
-    if len(tail) == 2 and tail[1] in SPIRITAGENT_CONTROL_FILE_BASENAMES:
-        return True
-    return tail[1] == "pairing" or tail[1:3] == ("skills", ".hub")
-
-
-@functools.lru_cache(maxsize=1)
-def _spiritagent_home() -> str:
-    """规范化的 ~/.spiritagent 路径，模块加载时缓存——home 运行时极少变动。"""
-    return os.path.realpath(os.path.expanduser("~/.spiritagent"))
-
-
-def _join_real(base: str, *parts: str) -> str:
-    return os.path.realpath(os.path.join(base, *parts))
-
-
-@functools.lru_cache(maxsize=4)
-def _write_denied_paths(home: str) -> frozenset[str]:
-    """绝不允许写入的精确敏感路径集合。"""
-    home_real = os.path.realpath(home)
-    spiritagent_home = _spiritagent_home()
-    return frozenset(
-        {
-            *(_join_real(home_real, *parts) for parts in _WRITE_DENIED_RELATIVE_PATHS),
-            *(_join_real(spiritagent_home, name) for name in SPIRITAGENT_CONTROL_FILE_BASENAMES),
-            *(os.path.realpath(p) for p in _WRITE_DENIED_ABSOLUTE_PATHS),
-        }
-    )
-
-
-@functools.lru_cache(maxsize=4)
-def _write_denied_prefixes(home: str) -> tuple[str, ...]:
-    """绝不允许写入的敏感目录前缀集合。"""
-    home_real = os.path.realpath(home)
-    spiritagent_home = _spiritagent_home()
-    return tuple(
-        p + os.sep
-        for p in (
-            *(_join_real(home_real, *parts) for parts in _WRITE_DENIED_PREFIXES_RELATIVE),
-            *_WRITE_DENIED_PREFIXES_ABSOLUTE,
-            *(_join_real(spiritagent_home, sub) for sub in _WRITE_DENIED_SPIRITAGENT_PREFIXES),
+def _target_and_home(path: str) -> tuple[PurePath, PurePath | None]:
+    if path.startswith("~"):
+        # 用户名由设备解析；后端只比较该用户目录内的路径片段。
+        home_name = re.split(r"[/\\]", path, maxsplit=1)[0]
+        if "\\" in path:
+            return PureWindowsPath(ntpath.normpath(path)), PureWindowsPath(home_name)
+        if home_name != "~":
+            return PurePosixPath(posixpath.normpath(path)), PurePosixPath(home_name)
+    # Backend 在 POSIX 运行。Windows 盘符路径使用设备的路径语义，链接由 Runner 在本机解析。
+    if re.match(r"^[A-Za-z]:[\\/]", path):
+        target = PureWindowsPath(ntpath.normpath(path))
+        parts = target.parts
+        home = (
+            PureWindowsPath(*parts[:3])
+            if len(parts) >= 3 and parts[1].lower() in {"users", "documents and settings"}
+            else None
         )
+        return target, home
+    return Path(path).expanduser().resolve(), Path.home()
+
+
+def _rule_path(path: PurePath) -> PurePath:
+    return path.resolve() if isinstance(path, Path) else path
+
+
+def _credential_error(target: PurePath, home: PurePath) -> str | None:
+    root = home / ".spiritagent"
+    if target.is_relative_to(_rule_path(root / "pairing")):
+        return "Blocked: cannot access the SpiritAgent pairing directory."
+    for name in _CONTROL_FILES:
+        if target == _rule_path(root / name):
+            return f"Blocked: cannot access SpiritAgent credential file ({name})."
+    return None
+
+
+def _write_denied(target: PurePath, home: PurePath) -> bool:
+    if any(target == _rule_path(home / name) for name in _HOME_WRITE_FILES):
+        return True
+    if any(target.is_relative_to(_rule_path(home / name)) for name in _HOME_WRITE_DIRS):
+        return True
+    return isinstance(target, Path) and (
+        any(target == _rule_path(Path(name)) for name in _SYSTEM_WRITE_FILES)
+        or any(target.is_relative_to(_rule_path(Path(name))) for name in _SYSTEM_WRITE_DIRS)
     )
 
 
-def is_write_denied(path: str) -> bool:
-    """路径（解析符号链接后）命中写入黑名单时返回 True。"""
-    text = str(path)
-    if "\x00" in text:
-        return True
-    if _WINDOWS_PATH.match(text):
-        tail = _windows_profile_tail(text)
-        if not tail:
-            return False
-        if tail in _WRITE_DENIED_RELATIVE_PATHS:
-            return True
-        if any(tail[: len(prefix)] == prefix for prefix in _WRITE_DENIED_PREFIXES_RELATIVE):
-            return True
-        return _spiritagent_tail_denied(tail)
+def file_access_error(path: str, *, write: bool) -> tuple[str, str] | None:
+    """派发前按目标路径判断读写准入，返回供工具结果使用的错误码和原因。"""
+    code = "write_denied" if write else "read_denied"
     try:
-        resolved = os.path.realpath(os.path.expanduser(text))
-    except (ValueError, OSError):
-        # 嵌入 null 字节或非法路径字符永远无法合法写入，直接拒绝
-        return True
-    if resolved in _write_denied_paths(os.path.expanduser("~")):
-        return True
-    return any(resolved.startswith(prefix) for prefix in _write_denied_prefixes(os.path.expanduser("~")))
+        if "\x00" in path:
+            raise ValueError("embedded null byte")
+        target, home = _target_and_home(path)
+    except (OSError, ValueError, RuntimeError):
+        return code, "Blocked: invalid file path."
 
-
-@functools.lru_cache(maxsize=4)
-def _read_block_messages() -> tuple[tuple[str, str], ...]:
-    """预解析的 (real_path, error_message) 凭据文件对。"""
-    return tuple(
-        (_join_real(_spiritagent_home(), name), f"Blocked: cannot read SpiritAgent credential file ({name}).")
-        for name in SPIRITAGENT_CONTROL_FILE_BASENAMES
-    )
-
-
-@functools.lru_cache(maxsize=4)
-def _read_block_prefixes() -> tuple[tuple[str, str], ...]:
-    spiritagent_home = _spiritagent_home()
-    return (
-        (
-            _join_real(spiritagent_home, "pairing") + os.sep,
-            "Blocked: cannot read SpiritAgent credential directory (~/.spiritagent/pairing/).",
-        ),
-    )
-
-
-def get_read_block_error(path: str) -> str | None:
-    """拒绝读取目标时返回错误消息，路径可用时返回 None——仅为纵深防御，终端工具同用户运行 shell，决心攻击者仍可 cat auth.json；黑名单旨在让守规矩的模型止步于错误消息。"""
-    text = str(path)
-    if _WINDOWS_PATH.match(text):
-        tail = _windows_profile_tail(text)
-        if tail and _spiritagent_tail_denied(tail):
-            return "Blocked: cannot read SpiritAgent credential file."
-        basename = tail[-1] if tail else text.replace("\\", "/").rsplit("/", 1)[-1].lower()
-    else:
-        try:
-            resolved = os.path.realpath(os.path.expanduser(text))
-        except Exception:
-            return None
-
-        for real_path, message in _read_block_messages():
-            if resolved == real_path:
-                return message
-        for prefix, message in _read_block_prefixes():
-            if resolved.startswith(prefix):
-                return message
-
-        basename = os.path.basename(resolved).lower()
-    if basename in BLOCKED_PROJECT_ENV_BASENAMES:
-        return f"Blocked: cannot read project-local environment file ({basename}). Use a redacted substitute (e.g. .env.example) when working with config."
-
+    if home is not None:
+        if credential := _credential_error(target, home):
+            return code, credential
+        if write and _write_denied(target, home):
+            return "write_denied", f"Blocked: cannot write to protected path ({path})."
+    if (name := target.name.lower()) in _PROJECT_ENV_FILES:
+        return (
+            "read_denied",
+            f"Blocked: cannot read project-local environment file ({name}). Use a redacted substitute (e.g. .env.example) when working with config.",
+        )
     return None

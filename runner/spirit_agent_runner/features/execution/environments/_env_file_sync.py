@@ -1,9 +1,6 @@
-import contextlib
 import hashlib
 import logging
 import os
-import posixpath
-import shlex
 import shutil
 import signal
 import sys
@@ -12,15 +9,11 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-from spirit_agent_runner.contracts.config import load_config
+from spirit_agent_runner.contracts.config import cfg_get, load_config
 from spirit_agent_runner.infrastructure.constants import get_spiritagent_home
-from spirit_agent_runner.infrastructure.credential_files import (
-    iter_cache_files,
-    iter_credential_files,
-    iter_skills_files,
-)
+from spirit_agent_runner.infrastructure.file_io import replace_credential_contents
 
 # 同步锁在 POSIX 使用 flock，在 Windows 使用 msvcrt。
 if sys.platform == "win32":
@@ -32,50 +25,67 @@ logger = logging.getLogger(__name__)
 
 _SYNC_INTERVAL_SECONDS = 5.0
 
-type BulkUploadFn = Callable[[list[tuple[str, str]]], dict[str, str]]
-type BulkDownloadFn = Callable[[Path], None]
+type BulkUploadFn = Callable[[dict[str, Path]], dict[str, str]]
+type BulkDownloadFn = Callable[[Path, list[str]], None]
 type DeleteFn = Callable[[list[str]], None]
-type GetFilesFn = Callable[[], list[tuple[str, str]]]
+type CacheSnapshotFn = Callable[[], dict[str, bytes] | None]
 
 
-def _file_mtime_key(host_path: str) -> tuple[float, int] | None:
+def _file_mtime_key(host_path: Path) -> tuple[float, int] | None:
     try:
-        return ((st := Path(host_path).stat()).st_mtime, st.st_size)
+        return ((st := host_path.stat()).st_mtime, st.st_size)
     except OSError:
         return None
 
 
-def iter_sync_files(remote_base: str) -> list[tuple[str, str]]:
-    """枚举需要同步到远端的凭据、技能和缓存文件。"""
-    files = (
-        iter_credential_files(remote_base, config=load_config())
-        + iter_skills_files(remote_base, config=load_config())
-        + iter_cache_files(remote_base)
-    )
-    return [(item["host_path"], item["remote_path"]) for item in files]
+# 只有这些缓存目录允许从远端接收新文件；凭据按配置的单个文件同步。
+CACHE_DIRS = ("cache/documents", "cache/images", "cache/audio", "cache/screenshots")
 
 
-def quoted_rm_command(remote_paths: list[str]) -> str:
-    """拼接一条 `rm -f ...` 命令串，路径自动 shlex 转义。"""
-    return "rm -f " + shlex.join(remote_paths)
+def is_cache_file(name: str) -> bool:
+    path = PurePosixPath(name)
+    return ".." not in path.parts and any(PurePosixPath(directory) in path.parents for directory in CACHE_DIRS)
 
 
-def quoted_mkdir_command(dirs: list[str]) -> str:
-    """拼接一条 `mkdir -p ...` 命令串，路径自动 shlex 转义。"""
-    return "mkdir -p " + shlex.join(dirs)
+def _credential_files(home: Path) -> dict[str, Path]:
+    entries = cfg_get(load_config(), "terminal", "credential_files")
+    files: dict[str, Path] = {}
+    for entry in entries if isinstance(entries, list) else ():
+        if not isinstance(entry, str) or not entry.strip():
+            continue
+        path = Path(entry.strip())
+        relative = Path(os.path.normpath(path))
+        if relative.anchor or ".." in relative.parts:
+            logger.warning("credential_files: expected a relative path inside SpiritAgent home: %r", entry)
+            continue
+        try:
+            host = (home / path).resolve()
+        except (OSError, ValueError) as error:
+            logger.warning("credential_files: invalid path %r: %s", entry, error)
+            continue
+        if not host.is_relative_to(home):
+            logger.warning("credential_files: path leaves SpiritAgent home: %r", entry)
+        elif host.is_file():
+            files[relative.as_posix()] = host
+    return files
 
 
-def unique_parent_dirs(files: list[tuple[str, str]]) -> list[str]:
-    """从 (host, remote) 列表中提取所有不重复的 remote 父目录（POSIX 风格）。"""
-    return sorted({posixpath.dirname(remote) for _, remote in files})
+def _sync_files(home: Path) -> dict[str, Path]:
+    files = _credential_files(home)
+    for directory in CACHE_DIRS:
+        root = home / directory
+        if root.resolve() == root:
+            files.update(
+                (item.relative_to(home).as_posix(), item)
+                for item in root.rglob("*")
+                if item.is_file() and item.resolve() == item
+            )
+    return files
 
 
-def _sha256_file(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while chunk := f.read(65536):
-            h.update(chunk)
-    return h.hexdigest()
+def _sha256_file(path: Path) -> str:
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 _SYNC_BACK_MAX_RETRIES = 3
@@ -88,31 +98,42 @@ class FileSyncManager:
 
     def __init__(
         self,
-        get_files_fn: GetFilesFn,
         bulk_upload_fn: BulkUploadFn,
         bulk_download_fn: BulkDownloadFn,
         delete_fn: DeleteFn,
+        cache_snapshot_fn: CacheSnapshotFn,
     ) -> None:
-        self._get_files_fn = get_files_fn
+        self._home = get_spiritagent_home().resolve()
+        self._upload_lock = threading.Lock()
         self._bulk_upload_fn = bulk_upload_fn
         self._bulk_download_fn = bulk_download_fn
         self._delete_fn = delete_fn
+        self._cache_snapshot_fn = cache_snapshot_fn
+        self._initial_cache: dict[str, bytes] | None = None
         self._synced_files: dict[str, tuple[float, int]] = {}
         self._pushed_hashes: dict[str, str] = {}
         self._last_sync_time: float = 0.0
 
+    def start(self) -> None:
+        self.sync(force=True)
+        # 首次上传之后、执行第一条命令之前，记录这台主机已有的缓存。
+        self._initial_cache = self._cache_snapshot_fn()
+
     def sync(self, *, force: bool = False) -> None:
+        with self._upload_lock:
+            self._sync_upload(force)
+
+    def _sync_upload(self, force: bool) -> None:
         if not force and time.monotonic() - self._last_sync_time < _SYNC_INTERVAL_SECONDS:
             return
-        current_files = self._get_files_fn()
-        current_remote_paths = {remote for _, remote in current_files}
-        current_versions = {rp: fk for hp, rp in current_files if (fk := _file_mtime_key(hp)) is not None}
-        to_upload = [
-            (hp, rp)
-            for hp, rp in current_files
-            if rp in current_versions and self._synced_files.get(rp) != current_versions[rp]
-        ]
-        to_delete = [p for p in self._synced_files if p not in current_remote_paths]
+        files = _sync_files(self._home)
+        current_versions = {
+            name: version for name, path in files.items() if (version := _file_mtime_key(path)) is not None
+        }
+        to_upload = {
+            name: files[name] for name, version in current_versions.items() if self._synced_files.get(name) != version
+        }
+        to_delete = sorted(self._synced_files.keys() - files.keys())
         if not to_upload and not to_delete:
             self._last_sync_time = time.monotonic()
             return
@@ -125,16 +146,17 @@ class FileSyncManager:
             for p in to_delete:
                 pushed_hashes.pop(p, None)
             self._synced_files, self._pushed_hashes = current_versions, pushed_hashes
+            if self._initial_cache is not None:
+                for name in (*to_upload, *to_delete):
+                    self._initial_cache.pop(name, None)
         except Exception as exc:
             logger.warning("file_sync: sync failed, kept previous state: %s", exc)
         self._last_sync_time = time.monotonic()
 
     def sync_back(self) -> None:
-        if not self._pushed_hashes and not self._synced_files:
-            return
         for attempt in range(_SYNC_BACK_MAX_RETRIES):
             try:
-                self._sync_back_once(get_spiritagent_home() / ".sync.lock")
+                self._sync_back_once(self._home / ".sync.lock")
                 return
             except Exception as exc:
                 if attempt == _SYNC_BACK_MAX_RETRIES - 1:
@@ -164,10 +186,11 @@ class FileSyncManager:
     def _sync_back_locked(self, lock_path: Path) -> None:
         # Windows msvcrt.locking 须已有字节；0 字节会 Errno 22。写 1 字节占位，已有占位勿再写。
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(lock_path, "w+b") as f:
-            if f.read(1) != b"\x00":
+        with open(lock_path, "a+b") as f:
+            if sys.platform == "win32" and f.tell() == 0:
                 f.write(b"\x00")
                 f.flush()
+            f.seek(0)
             try:
                 if sys.platform == "win32":
                     msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
@@ -184,54 +207,62 @@ class FileSyncManager:
                     logger.debug("file_sync: unlock failed for %s: %s", lock_path, e)
 
     def _sync_back_impl(self) -> None:
-        mapping = list(self._get_files_fn())
-        # mkstemp 后显式关闭：Windows 下子进程写不了我们仍持有的文件。
-        fd, tar_name = tempfile.mkstemp(suffix=".tar")
-        os.close(fd)
-        try:
-            self._bulk_download_fn(Path(tar_name))
-            if (tar_size := os.path.getsize(tar_name)) > _SYNC_BACK_MAX_BYTES:
-                logger.warning("sync_back: remote tar %d bytes exceeds cap", tar_size)
+        credentials = {
+            name: path for name, path in _credential_files(self._home).items() if name in self._pushed_hashes
+        }
+        names = set(credentials)
+        current = self._cache_snapshot_fn() if self._initial_cache is not None else None
+        if self._initial_cache is not None and current is not None:
+            names.update(name for name, digest in current.items() if self._initial_cache.get(name) != digest)
+        else:
+            # 无法比较会话前后状态时，只取已经从本机上传的文件。
+            names.update(name for name in self._pushed_hashes if is_cache_file(name))
+        if not names:
+            return
+        with tempfile.TemporaryDirectory(prefix="spiritagent-sync-back-") as tmp:
+            archive = Path(tmp) / "remote.tar"
+            self._bulk_download_fn(archive, sorted(names))
+            if (size := archive.stat().st_size) > _SYNC_BACK_MAX_BYTES:
+                logger.warning("sync_back: remote tar %d bytes exceeds cap", size)
                 return
-            with tempfile.TemporaryDirectory(prefix="spiritagent-sync-back-") as staging:
-                with tarfile.open(tar_name) as tar:
-                    tar.extractall(staging, filter="data")
-                applied = 0
-                for dp, _, fnames in os.walk(staging):
-                    for fn in fnames:
-                        staged = os.path.join(dp, fn)
-                        # 远端路径用 posixpath，Windows relpath 会出反斜杠。
-                        remote = "/" + os.path.relpath(staged, staging).replace(os.sep, "/")
-                        if (pushed := self._pushed_hashes.get(remote)) is not None and _sha256_file(staged) == pushed:
-                            continue
-                        if not (
-                            host := self._resolve_host_path(remote, mapping) or self._infer_host_path(remote, mapping)
-                        ):
-                            logger.debug("sync_back: skipping %s (no host mapping)", remote)
-                            continue
-                        if os.path.exists(host) and pushed is not None and _sha256_file(host) != pushed:
-                            logger.warning(
-                                "sync_back: conflict on %s — applying remote version (last-write-wins).", remote
-                            )
-                        os.makedirs(os.path.dirname(host), exist_ok=True)
-                        shutil.copy2(staged, host)
-                        applied += 1
-                if applied:
-                    logger.info("sync_back: applied %d changed file(s)", applied)
-        finally:
-            with contextlib.suppress(OSError):
-                os.unlink(tar_name)
-
-    def _resolve_host_path(self, remote_path: str, mapping: list[tuple[str, str]]) -> str | None:
-        return next((h for h, r in mapping if r == remote_path), None)
-
-    def _infer_host_path(self, remote_path: str, mapping: list[tuple[str, str]]) -> str | None:
-        # 用 posixpath.dirname 保留 POSIX 前缀。
-        return next(
-            (
-                str(Path(host).parent) + remote_path[len(r_dir) :]
-                for host, remote in mapping
-                if remote_path.startswith((r_dir := posixpath.dirname(remote)) + "/")
-            ),
-            None,
-        )
+            staging = Path(tmp) / "files"
+            with tarfile.open(archive) as tar:
+                members = (
+                    member
+                    for member in tar
+                    if (member.isfile() or member.islnk()) and PurePosixPath(member.name).as_posix() in names
+                )
+                tar.extractall(staging, members=members, filter="data")
+            applied = 0
+            for staged in staging.rglob("*"):
+                if not staged.is_file():
+                    continue
+                relative = staged.relative_to(staging)
+                name = relative.as_posix()
+                if name not in names:
+                    continue
+                host = credentials.get(name)
+                if host is None:
+                    host = self._home / relative
+                    if host.resolve() != host:
+                        continue
+                pushed = self._pushed_hashes.get(name)
+                if pushed is None and host.exists():
+                    # 两端独立新建的同名文件没有共同基线。
+                    continue
+                if pushed is not None:
+                    if _sha256_file(staged) == pushed:
+                        continue
+                    if host.is_file() and _sha256_file(host) != pushed:
+                        logger.warning("sync_back: conflict on %s — applying remote version (last-write-wins).", name)
+                host.parent.mkdir(parents=True, exist_ok=True)
+                if name in credentials:
+                    replace_credential_contents(staged, host)
+                else:
+                    with tempfile.NamedTemporaryFile(dir=host.parent, delete_on_close=False) as pending:
+                        pending.close()
+                        shutil.copy2(staged, pending.name)
+                        os.replace(pending.name, host)
+                applied += 1
+            if applied:
+                logger.info("sync_back: applied %d changed file(s)", applied)

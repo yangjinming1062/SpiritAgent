@@ -238,7 +238,7 @@ export const SETTINGS_SECTIONS = ['companionship', 'appearance', 'sources', 'dev
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number]
 export const SETTINGS_TABS = {
   companionship: ['together', 'voice'],
-  advanced: ['general', 'skills', 'toolsets', 'shortcuts', 'about']
+  advanced: ['general', 'toolsets', 'shortcuts', 'about']
 } as const
 export type SettingsTab = (typeof SETTINGS_TABS)[keyof typeof SETTINGS_TABS][number]
 

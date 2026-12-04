@@ -6,7 +6,7 @@ from infrastructure.ai.decision import DecisionOption, choose_decision, decision
 from infrastructure.hashing import sha256_hex
 from infrastructure.text import safe_json_loads
 
-from runtime.tools.file_safety import get_read_block_error, is_write_denied
+from runtime.tools.file_safety import file_access_error
 
 # 只读工具：同参数反复得到相同结果即视为无进展。
 _IDEMPOTENT_TOOL_NAMES = frozenset(
@@ -53,14 +53,8 @@ def check_file_safety(tool_name: str, args: dict[str, Any]) -> str | None:
         path = args.get(arg_name)
         if not (isinstance(path, str) and path):
             continue
-        if tool_name in _WRITE_DENIED_TOOLS and is_write_denied(path):
-            return _blocked_result(
-                tool_name,
-                "write_denied",
-                f"Blocked {tool_name}: {path} is in the write denylist (SSH credentials, SpiritAgent control plane, .env files). This is a backend-side safety check before runner dispatch.",
-            )
-        if (read_err := get_read_block_error(path)) is not None:
-            return _blocked_result(tool_name, "read_denied", read_err)
+        if error := file_access_error(path, write=tool_name in _WRITE_DENIED_TOOLS):
+            return _blocked_result(tool_name, *error)
     return None
 
 

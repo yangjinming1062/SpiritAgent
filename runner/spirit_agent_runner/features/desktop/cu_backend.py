@@ -46,6 +46,8 @@ DESKTOP_SENTINELS: frozenset[str] = frozenset({"screen", "desktop", "fullscreen"
 class ComputerUseBackend(ABC):
     """坐标一律是最近一次截图内的像素（窗口左上角为原点）；key 与 modifiers 收到的是规范化后的键名。"""
 
+    _last_capture_mode = "som"
+
     @abstractmethod
     def start(self) -> None: ...
 
@@ -60,8 +62,8 @@ class ComputerUseBackend(ABC):
         """app 为空时截取前台窗口；截取对象成为后续输入动作的目标。"""
 
     @abstractmethod
-    def recapture(self, mode: str) -> CaptureResult:
-        """重新截取当前目标窗口，不重新选择目标。"""
+    def recapture(self) -> CaptureResult:
+        """用最近成功捕获的模式重新检查当前目标窗口。"""
 
     @abstractmethod
     def click(

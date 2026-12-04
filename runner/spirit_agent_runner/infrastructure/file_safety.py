@@ -24,15 +24,6 @@ _HOME_READ_BLOCKED = ("desktop-endpoint.json", "desktop-settings.json")
 _HOME_WRITE_DENIED = (*_HOME_READ_BLOCKED, "desktop-config.json")
 
 
-def validate_within_dir(path: Path, root: Path) -> str | None:
-    """若解析结果落在 ``root`` 之外返回错误信息，否则返回 ``None``。"""
-    try:
-        path.resolve().relative_to(root.resolve())
-        return None
-    except (ValueError, OSError) as e:
-        return f"Path escapes allowed directory: {e}"
-
-
 def has_traversal_component(path_str: str) -> bool:
     return ".." in Path(path_str).parts
 

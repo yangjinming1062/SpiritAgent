@@ -20,15 +20,14 @@ const EMPTY_TOOLSETS: ToolsetItem[] = []
 
 export function ToolsetsPage(): React.JSX.Element {
   const t = useStrings()
-  const s = t.settings.skills
-  const sk = t.skills
+  const s = t.settings.toolsets
   const toolsetText = t.toolsets
 
   const loader = useAsyncLoader<ToolsetItem[]>(async () => {
     const res = await runnerApi().toolsets.list()
 
     if (!res.ok) {
-      notifyError(res.error ?? 'load-failed', sk.toolsetsLoadFailed)
+      notifyError(res.error ?? 'load-failed', s.loadFailed)
 
       throw new Error(res.error ?? 'toolsets list failed')
     }
@@ -78,14 +77,14 @@ export function ToolsetsPage(): React.JSX.Element {
       const res = await runnerApi().toolsets.setEnabled({ id, enabled: nextEnabled })
 
       if (!res.ok || !res.toolsets) {
-        notifyError(res.error ?? 'save-failed', sk.toolsetsSaveFailed)
+        notifyError(res.error ?? 'save-failed', s.saveFailed)
 
         return
       }
 
       loader.setData(res.toolsets)
     } catch (err) {
-      notifyError(err, sk.toolsetsSaveFailed)
+      notifyError(err, s.saveFailed)
     } finally {
       setSavingId(null)
     }
@@ -95,23 +94,23 @@ export function ToolsetsPage(): React.JSX.Element {
   let body: React.ReactNode
 
   if (loading) {
-    body = <LoadingBlock label={sk.loading} />
+    body = <LoadingBlock label={s.loading} />
   } else if (loadFailed && toolsets.length === 0) {
-    body = <EmptyState description={sk.toolsetsLoadFailedDesc} title={sk.toolsetsLoadFailed} />
+    body = <EmptyState description={s.loadFailedDescription} title={s.loadFailed} />
   } else {
     body = (
       <>
         <div className="space-y-3">
           {hasEntries && (
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <Pill tone="primary">{sk.toolsetsEnabled(enabledCount, toolsets.length)}</Pill>
+              <Pill tone="primary">{s.enabledCount(enabledCount, toolsets.length)}</Pill>
             </div>
           )}
           <div>
             <SearchField
-              ariaLabel={sk.searchToolsets}
+              ariaLabel={s.search}
               onChange={search.onQueryChange}
-              placeholder={sk.searchToolsets}
+              placeholder={s.search}
               value={search.query}
             />
           </div>
@@ -156,7 +155,7 @@ export function ToolsetsPage(): React.JSX.Element {
             })}
           </div>
         ) : (
-          <EmptyState description={sk.noToolsetsDesc} title={sk.noToolsetsTitle} />
+          <EmptyState description={s.emptyDescription} title={s.emptyTitle} />
         )}
       </>
     )
@@ -164,7 +163,7 @@ export function ToolsetsPage(): React.JSX.Element {
 
   return (
     <div className="space-y-5">
-      <SettingsSectionIntro hint={s.toolsetsIntro} title={s.toolsetsTitle} />
+      <SettingsSectionIntro hint={s.intro} title={s.title} />
       {body}
     </div>
   )

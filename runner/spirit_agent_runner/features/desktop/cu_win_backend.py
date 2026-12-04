@@ -249,10 +249,10 @@ class WinBackend(ComputerUseBackend):
         return self._capture_target(mode)
 
     @_serialized
-    def recapture(self, mode: str) -> CaptureResult:
+    def recapture(self) -> CaptureResult:
         if self._hwnd is None:
             raise LookupError("no window has been captured yet; call capture first")
-        return self._capture_target(mode)
+        return self._capture_target(self._last_capture_mode)
 
     def _set_target(self, hwnd: int, name: str) -> None:
         if hwnd != self._hwnd:
@@ -289,6 +289,7 @@ class WinBackend(ComputerUseBackend):
             if mode == "som" and self._elements:
                 png = _draw_som_overlay(png, self._elements)
             capture.png_b64 = base64.b64encode(png).decode()
+        self._last_capture_mode = mode
         return capture
 
     def _enumerate_uia_elements(self, hwnd: int, rect: tuple[int, int, int, int]) -> tuple[list[UIElement], list[Any]]:

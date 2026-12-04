@@ -34,7 +34,8 @@ from spirit_agent_runner.infrastructure.env_passthrough import is_env_passthroug
 logger = logging.getLogger(__name__)
 
 _CUA_DRIVER_EXE = "cua-driver"
-_CUA_DRIVER_ARGS = ["mcp"]
+# Wheel 中只有命令行驱动，由 MCP 子进程持有运行时并使用宿主的 macOS 权限。
+_CUA_DRIVER_ARGS = ["mcp", "--direct"]
 _START_TIMEOUT_S = 15.0
 _STOP_TIMEOUT_S = 5.0
 _CALL_TIMEOUT_S = 30.0
@@ -411,6 +412,19 @@ class CuaDriverBackend(ComputerUseBackend):
             raise RuntimeError(f"cua-driver {name} failed: {_result_message(out) or 'no details'}")
         return out
 
+    def _require_capture_permissions(self, mode: str) -> None:
+        status = self._query("check_permissions", {"prompt": False})["structuredContent"]
+        missing = []
+        if mode != "vision" and status.get("accessibility") is False:
+            missing.append("Accessibility")
+        if mode != "ax" and status.get("screen_recording") is False:
+            missing.append("Screen Recording")
+        if missing:
+            raise PermissionError(
+                f"Grant {' and '.join(missing)} to the desktop app in macOS System Settings > Privacy & Security, "
+                "then try capturing again."
+            )
+
     def _list_windows(self) -> list[_Window]:
         """屏幕上的窗口，最前面的在前。"""
         raw = self._query("list_windows", {"on_screen_only": True})["structuredContent"].get("windows")
@@ -451,6 +465,7 @@ class CuaDriverBackend(ComputerUseBackend):
             return self._element_refs.get(element)
 
     def capture(self, mode: str, app: str | None) -> CaptureResult:
+        self._require_capture_permissions(mode)
         if app and app.lower() in DESKTOP_SENTINELS:
             windows = [w for w in self._list_windows() if w.app_name.lower() in _MACOS_SHELL_APP_NAMES]
             if not windows:
@@ -466,9 +481,12 @@ class CuaDriverBackend(ComputerUseBackend):
         self._set_target(windows[0])
         return self._capture_window(windows[0], mode)
 
-    def recapture(self, mode: str) -> CaptureResult:
-        if (target := self._current_target()) is None:
+    def recapture(self) -> CaptureResult:
+        with self._state_lock:
+            target, mode = self._target, self._last_capture_mode
+        if target is None:
             raise LookupError("no window has been captured yet; call capture first")
+        self._require_capture_permissions(mode)
         return self._capture_window(target, mode)
 
     def _capture_window(self, target: _Window, mode: str) -> CaptureResult:
@@ -484,9 +502,6 @@ class CuaDriverBackend(ComputerUseBackend):
             if isinstance(raw_elements, list)
             else ([], {})
         )
-        with self._state_lock:
-            if self._target == target:
-                self._element_refs = refs
         capture = CaptureResult(
             mode=mode,
             width=0,
@@ -499,6 +514,10 @@ class CuaDriverBackend(ComputerUseBackend):
         if mode != "ax" and out["images"]:
             capture.png_b64, capture.image_mime_type = out["images"][0]
             capture.width, capture.height = _image_dimensions_from_bytes(base64.b64decode(capture.png_b64))
+        with self._state_lock:
+            if self._target == target:
+                self._element_refs = refs
+                self._last_capture_mode = mode
         return capture
 
     def _action(self, name: str, args: dict[str, Any]) -> ActionResult:

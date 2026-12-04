@@ -22,6 +22,6 @@ class ConfigStore:
         with self._lock:
             return copy.deepcopy(self._config)
 
-    def context(self, **fields: Any) -> ToolContext:
+    def context(self) -> ToolContext:
         with self._lock:
-            return ToolContext(config=copy.deepcopy(self._config), config_generation=self._generation, **fields)
+            return ToolContext(config=copy.deepcopy(self._config), config_generation=self._generation)

@@ -44,7 +44,6 @@ pub async fn run_script(
 
     cmd.env("SPIRITAGENT_BUNDLED_RUNNER_DIR", payload.join("runner"));
     cmd.env("SPIRITAGENT_BUNDLED_DESKTOP_DIR", payload.join("client"));
-    cmd.env("SPIRITAGENT_BUNDLED_SKILLS_DIR", payload.join("skills"));
     cmd.env(
         "SPIRITAGENT_INSTALLER_FORMAT",
         if cfg!(target_os = "macos") { "dmg" } else { "nsis" },

@@ -160,18 +160,12 @@ class MemoryChangedEvent(BaseModel):
     memory_id: ResourceId | None = None
 
 
-class ToolScope(BaseModel):
-    user_id: ResourceId
-    system_preset_id: str
-
-
 class ToolCallEvent(BaseModel):
     call_id: str
     name: str
     args: dict[str, JsonValue]
     session_id: str | None
     headless: bool
-    skill_scope: ToolScope | None
 
 
 class ToolCancelEvent(BaseModel):

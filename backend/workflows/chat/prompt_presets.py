@@ -40,9 +40,6 @@ AUTOMATION_EXCLUDED_TOOL_NAMES = LIFE_SPACE_TOOL_NAMES | frozenset(
         "memory_recall",
         "memory_retain",
         "cronjob",
-        "skills_list",
-        "skill_view",
-        "skill_manage",
     }
 )
 

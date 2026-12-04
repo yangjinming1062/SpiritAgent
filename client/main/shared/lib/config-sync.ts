@@ -8,7 +8,6 @@ import * as store from './runner-config-store'
 
 // 只同步 desktop-settings.json 白名单内的配置节；language 作为顶层原始值单独处理。
 const SYNCED_SECTIONS = [
-  'skills',
   'toolsets',
   'browser',
   'security',

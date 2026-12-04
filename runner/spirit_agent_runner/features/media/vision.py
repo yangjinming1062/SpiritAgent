@@ -18,7 +18,7 @@ VISION_ANALYZE_SCHEMA = {
     "name": "vision_analyze",
     "description": (
         "Inspect one image from a public HTTP/HTTPS URL or a local PNG, JPEG, GIF, WebP or BMP file. Local paths must "
-        "already be under cache, external_skills or the current working directory; outside paths are rejected. "
+        "already be under cache or the current working directory; outside paths are rejected. "
         "Use an allowed path or URL instead of copying files."
     ),
     "parameters": {
@@ -32,18 +32,14 @@ VISION_ANALYZE_SCHEMA = {
 }
 
 
-def _allowed_image_roots() -> list[Path]:
-    home = get_spiritagent_home().resolve()
-    return [home / "cache", home / "external_skills", Path.cwd().resolve()]
-
-
 def _is_path_in_safe_roots(local_path: Path) -> bool:
-    """本地图片只允许来自 SpiritAgent 缓存、external_skills 与进程工作目录，防止读取任意敏感文件。"""
     try:
-        resolved = local_path.expanduser().resolve()
+        resolved = local_path.resolve()
+        return resolved.is_relative_to(get_spiritagent_home().resolve() / "cache") or resolved.is_relative_to(
+            Path.cwd().resolve()
+        )
     except OSError:
         return False
-    return any(resolved.is_relative_to(root) for root in _allowed_image_roots())
 
 
 async def _vision_analyze(args: dict[str, Any]) -> dict[str, Any]:

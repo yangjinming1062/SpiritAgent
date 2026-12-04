@@ -145,13 +145,7 @@ import type {
   VoiceSampleUploadPayload,
   VoiceSampleUploadResult
 } from './contracts/media'
-import type {
-  DesktopRunnerState,
-  DesktopRunnerStatusEvent,
-  RunnerConfigPatch,
-  SkillItem,
-  ToolsetItem
-} from './contracts/runner'
+import type { DesktopRunnerState, DesktopRunnerStatusEvent, RunnerConfigPatch, ToolsetItem } from './contracts/runner'
 import type {
   DesktopApiResult,
   DesktopGatewayEvent,
@@ -317,16 +311,7 @@ export interface IpcInvokeContract {
     patch: RunnerConfigPatch
   ) => { error?: string; ok: boolean } | Promise<{ error?: string; ok: boolean }>
 
-  // Skills 与工具集
-  'spiritagent:skills:list': () =>
-    | { error?: string; ok: boolean; skills?: SkillItem[] }
-    | Promise<{ error?: string; ok: boolean; skills?: SkillItem[] }>
-  'spiritagent:skill:set-enabled': (payload: {
-    enabled: boolean
-    name: string
-  }) =>
-    | { error?: string; ok: boolean; skills?: SkillItem[] }
-    | Promise<{ error?: string; ok: boolean; skills?: SkillItem[] }>
+  // 工具集
   'spiritagent:toolsets:list': () =>
     | { error?: string; ok: boolean; toolsets?: ToolsetItem[] }
     | Promise<{ error?: string; ok: boolean; toolsets?: ToolsetItem[] }>
@@ -510,8 +495,6 @@ export const IPC = {
     uiStateReady: 'spiritagent:ui-state:ready',
     uiStateInputBusy: 'spiritagent:ui-state:input-busy',
     uiStateReply: 'spiritagent:ui-state:reply',
-    skillsList: 'spiritagent:skills:list',
-    skillSetEnabled: 'spiritagent:skill:set-enabled',
     toolsetsList: 'spiritagent:toolsets:list',
     toolsetSetEnabled: 'spiritagent:toolset:set-enabled',
     mediaPrepareOutput: 'spiritagent:media:prepare-output',

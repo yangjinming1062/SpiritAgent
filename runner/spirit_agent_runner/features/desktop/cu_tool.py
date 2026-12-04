@@ -255,7 +255,10 @@ def handle_computer_use(args: dict[str, Any]) -> dict[str, Any]:
         except Exception as e:
             # 预期失败不记堆栈。
             logger.warning(
-                "computer_use %s failed: %s", action, e, exc_info=not isinstance(e, LookupError | ValueError)
+                "computer_use %s failed: %s",
+                action,
+                e,
+                exc_info=not isinstance(e, LookupError | PermissionError | ValueError),
             )
             return {"error": f"{action} failed: {e}"}
 
@@ -329,7 +332,7 @@ def _action_result_payload(res: ActionResult) -> dict[str, Any]:
 def _respond(backend: ComputerUseBackend, res: ActionResult, capture_after: bool) -> dict[str, Any]:
     if capture_after and res.ok:
         try:
-            return _capture_response(backend.recapture("som"), max_elements=100, action=res)
+            return _capture_response(backend.recapture(), max_elements=100, action=res)
         except Exception as e:
             logger.warning("follow-up capture failed: %s", e)
             return _action_result_payload(res) | {"capture_error": clean_output(str(e), config=load_config())}

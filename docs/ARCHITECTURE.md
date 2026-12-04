@@ -72,7 +72,7 @@ Client 与 Remote 独立构建，经根目录 [`shared/`](../shared/) 复用生�
 
 - Backend web 使用单副本、单 worker。连接重放、用户锁、回合、工具等待和部分限流依赖进程内状态。扩容需要先解决连接路由、互斥和恢复归属。
 - Linux Compose 运行 Backend、PostgreSQL 和容器网络内的小红书采集服务，数据库与资产分别持久化。[Compose](../backend/docker-compose.yml) · [部署手册](../backend/README.md#部署与排障)
-- Client、Runner 与 Installer 支持 Windows 和 macOS。安装载荷包含桌面包、Runner wheel 和内置技能，Python 环境与依赖准备需要联网。
+- Client、Runner 与 Installer 支持 Windows 和 macOS。安装载荷包含桌面包、Runner wheel 和安装脚本，Python 环境与依赖准备需要联网。
 
 ```mermaid
 flowchart LR
@@ -82,7 +82,7 @@ flowchart LR
     Shared --> Remote[Remote 构建]
     Remote --> Backend[Backend 镜像]
     Client --> Installer[安装器]
-    Runner[Runner wheel 与内置技能] --> Installer
+    Runner[Runner wheel] --> Installer
 ```
 
 同一发布提交构建 Backend、Client、Remote 与 Runner。数据库结构与存量数据随发布经 Alembic 迁移。 [协议生成器](../scripts/generate_protocol.py) · [发布流程](../scripts/README.md)

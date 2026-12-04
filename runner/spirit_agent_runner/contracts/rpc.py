@@ -1,35 +1,13 @@
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal
+from typing import Any, Literal
 
 from pydantic import (
     BaseModel,
-    BeforeValidator,
     ConfigDict,
     Field,
     JsonValue,
-    PlainSerializer,
     RootModel,
-    WithJsonSchema,
 )
-
-
-def _account_id(value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int | str):
-        raise ValueError("invalid account id")
-    if isinstance(value, str) and (not value.isascii() or not value.isdecimal() or value.startswith("0")):
-        raise ValueError("invalid account id")
-    result = int(value)
-    if not 0 < result < 2**63:
-        raise ValueError("account id out of range")
-    return result
-
-
-AccountId = Annotated[
-    int,
-    BeforeValidator(_account_id),
-    PlainSerializer(str, return_type=str, when_used="json"),
-    WithJsonSchema({"type": "string", "pattern": "^[1-9][0-9]*$"}),
-]
 
 
 class RpcError(Exception):
@@ -42,18 +20,11 @@ class RpcError(Exception):
         return {"code": self.code, "message": str(self), **({"data": self.data} if self.data else {})}
 
 
-class SkillScopeRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    user_id: AccountId
-    system_preset_id: Literal["companion", "copywriter", "language_teacher", "general"]
-
-
 class ToolExecuteRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, strict=True)
     args: dict[str, JsonValue] = Field(default_factory=dict)
     call_id: str | None = Field(default=None, min_length=1)
-    skill_scope: SkillScopeRequest | None = None
 
 
 class ConfigReplaceRequest(BaseModel):

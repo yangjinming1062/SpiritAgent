@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
 from typing import Any
 
-from spirit_agent_runner.contracts.config import get_disabled_config_names
+from spirit_agent_runner.contracts.config import get_disabled_toolset_ids
 from spirit_agent_runner.contracts.context import invocation_scope
 from spirit_agent_runner.contracts.tooling import ToolContext, ToolDefinition, ToolError
 from spirit_agent_runner.infrastructure.async_bridge import run_in_thread
@@ -65,13 +65,13 @@ class ToolCatalog:
         definition = self._tools.get(name)
         if definition is None:
             raise ToolError(f"Tool '{name}' not found locally.")
-        if definition.toolset_id in get_disabled_config_names(context.config, "toolsets"):
+        if definition.toolset_id in get_disabled_toolset_ids(context.config):
             raise ToolError(f"Tool '{name}' is disabled in the user's tool settings")
         return definition
 
     def schemas(self, context: ToolContext) -> list[dict[str, Any]]:
         schemas = []
-        disabled = get_disabled_config_names(context.config, "toolsets")
+        disabled = get_disabled_toolset_ids(context.config)
         for definition in self._tools.values():
             if definition.toolset_id not in disabled and self.availability.available(
                 definition.check_fn, context.config_generation

@@ -139,13 +139,6 @@ DOMAIN_CATALOG: tuple[ToolDomain, ...] = (
         extra_tools=("process",),
     ),
     ToolDomain(
-        id="skills",
-        description_zh="技能手册与管理",
-        description_en="Skill manuals and management",
-        aliases=("skills", "skills_system", "skill", "技能", "工作流", "技能库", "操作手册"),
-        extra_tools=("skills_list", "skill_view", "skill_manage"),
-    ),
-    ToolDomain(
         id="tasks",
         description_zh="安排或管理在指定时间执行的一次性或周期性任务，以及稍后的联系意图",
         description_en="Arrange or manage one-time or recurring scheduled tasks, and follow-up contact intents",
@@ -154,11 +147,15 @@ DOMAIN_CATALOG: tuple[ToolDomain, ...] = (
     ),
     ToolDomain(
         id="computer_use",
-        description_zh="屏幕视觉、图片理解与键鼠",
-        description_en="Screen vision, image understanding and input",
+        description_zh="截取、检查和操作桌面应用，分析图片",
+        description_en="Capture, inspect, and operate desktop applications, or analyze images",
         aliases=(
             "computer_use",
             "vision_analyze",
+            "desktop",
+            "desktop applications",
+            "截屏",
+            "桌面应用",
             "视觉自动化",
             "桌面控制",
             "屏幕点击",

@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from spirit_agent_runner.contracts.rpc import RpcError, ToolExecuteRequest
-from spirit_agent_runner.contracts.scope import SkillScope
 from spirit_agent_runner.contracts.tooling import ToolError
 
 from . import journal
@@ -45,13 +44,8 @@ class CallManager:
         if self._closing:
             raise RpcError(-32000, "Runner is stopping", {"disposition": "failed"})
         name, args, call_id = request.name, request.args, request.call_id
-        scope = (
-            SkillScope(request.skill_scope.user_id, request.skill_scope.system_preset_id)
-            if request.skill_scope is not None
-            else None
-        )
         try:
-            context = self.config.context(call_id=call_id, skill_scope=scope)
+            context = self.config.context()
             self.executor.catalog.definition(name, context)
         except (ValueError, ToolError) as error:
             raise RpcError(-32000, str(error), {"disposition": "failed"}) from error
@@ -65,9 +59,7 @@ class CallManager:
         claim_token = None
         try:
             if call_id:
-                claim_task = asyncio.create_task(
-                    asyncio.to_thread(journal.claim, call_id, name, args, os.getpid(), scope)
-                )
+                claim_task = asyncio.create_task(asyncio.to_thread(journal.claim, call_id, name, args, os.getpid()))
                 outcome = await asyncio.shield(claim_task)
                 claim_token = outcome.claim_token
                 if not outcome.should_execute:

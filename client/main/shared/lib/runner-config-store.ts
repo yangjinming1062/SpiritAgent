@@ -5,14 +5,15 @@ import log from 'electron-log/main'
 import { errorMessage } from '@runtime'
 
 import { isJsonValue } from '../../../../shared/gateway'
-import { atomicWriteFile, createSerialQueue, RunnerNotConnectedError, safeReadJson } from '../utils'
+import { isRecord } from '../../../../shared/is-record'
+import { createSerialQueue, RunnerNotConnectedError, safeReadJson } from '../utils'
+
+import { writePrivateConfig } from './private-config-file'
 
 const FILENAME = 'desktop-settings.json'
 
-// 内存数据：磁盘路径、当前镜像、首次读取懒标记。
 let storePath: null | string = null
 let config: Record<string, unknown> = {}
-let loaded = false
 
 // 串行化各写入入口的内存修改、落盘与推送。
 const enqueue = createSerialQueue()
@@ -22,34 +23,39 @@ let pushTarget: null | ((config: Record<string, unknown>) => Promise<unknown> | 
 let cloudSync: null | { onLocalChange: (config: Record<string, unknown>) => void } = null
 
 export function init({ spiritagentHome }: { spiritagentHome: null | string }): void {
-  storePath = spiritagentHome ? path.join(spiritagentHome, FILENAME) : null
-  loaded = false
+  const filename = spiritagentHome ? path.join(spiritagentHome, FILENAME) : null
+  storePath = filename
+
+  const parsed = filename ? safeReadJson<unknown>(filename) : null
+  config = isRecord(parsed) ? parsed : {}
+
+  if (filename && removeRetiredSettings(config)) {
+    // 首次同步前清理内存镜像，磁盘迁移与后续配置写入共用串行队列。
+    const serialized = JSON.stringify(config, null, 2)
+    void enqueue(() => writePrivateConfig(filename, serialized)).catch(error => {
+      log.warn('[runner-config] could not remove retired settings:', error)
+    })
+  }
 }
 
-function load(): Record<string, unknown> {
-  if (loaded) {
-    return config
+function removeRetiredSettings(config: Record<string, unknown>): boolean {
+  const hadSkills = Object.hasOwn(config, 'skills')
+  delete config.skills
+
+  const toolsets = config.toolsets
+
+  if (!isRecord(toolsets) || !Array.isArray(toolsets.disabled) || !toolsets.disabled.includes('skills_system')) {
+    return hadSkills
   }
 
-  loaded = true
-  config = {}
+  toolsets.disabled = toolsets.disabled.filter(id => id !== 'skills_system')
 
-  if (!storePath) {
-    return config
-  }
-
-  const parsed = safeReadJson<Record<string, unknown>>(storePath)
-
-  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-    config = parsed
-  }
-
-  return config
+  return true
 }
 
 /** 跨调用共享同一引用；变更必须经由本模块的串行写入口进行。*/
 export function read(): Record<string, unknown> {
-  return load()
+  return config
 }
 
 export function setPushTarget(fn: null | ((config: Record<string, unknown>) => Promise<unknown> | void)): void {
@@ -66,7 +72,7 @@ async function persistAndPush({
   pushRunner = true
 }: { notifyCloud?: boolean; pushRunner?: boolean } = {}): Promise<void> {
   if (storePath) {
-    await atomicWriteFile(storePath, JSON.stringify(config, null, 2))
+    await writePrivateConfig(storePath, JSON.stringify(config, null, 2))
   }
 
   // Runner 未连接时跳过：连接后的 runner_ready 握手会推送完整配置；其他推送失败记录原因。
@@ -88,7 +94,6 @@ async function persistAndPush({
 /** 串行修改并落盘；change 抛错或落盘失败时恢复原镜像并重新抛出：调用方已收到失败，未保存的修改不能随后续写入悄悄生效。 */
 function changeLocked<T>(change: (config: Record<string, unknown>) => T, pushRunner = true): Promise<T> {
   return enqueue(async () => {
-    load()
     const previous = structuredClone(config)
 
     try {
@@ -118,7 +123,6 @@ export async function applyCloudMirror(
       return
     }
 
-    load()
     Object.assign(config, sections)
     await persistAndPush({ notifyCloud: false })
   })
@@ -135,7 +139,6 @@ export async function applyCloudValue(
       return
     }
 
-    load()
     let previous: unknown = config
 
     for (const key of keyPath) {
@@ -200,8 +203,6 @@ export async function clearSyncedMirror(
       return
     }
 
-    load()
-
     for (const key of keys) {
       delete config[key]
     }
@@ -211,15 +212,17 @@ export async function clearSyncedMirror(
   })
 }
 
-export function getDisabledSet(section = 'skills'): Set<string> {
-  const sectionData = load()[section] as { disabled?: unknown } | undefined
-  const raw = sectionData?.disabled
+export function getDisabledToolsets(): Set<string> {
+  const disabled = isRecord(config.toolsets) ? config.toolsets.disabled : undefined
 
-  if (!Array.isArray(raw)) {
-    return new Set()
-  }
-
-  return new Set(raw.map(String))
+  return new Set(
+    Array.isArray(disabled)
+      ? disabled
+          .filter((id): id is string => typeof id === 'string')
+          .map(id => id.trim())
+          .filter(Boolean)
+      : []
+  )
 }
 
 // 路径段来自渲染层：只接受字符串键与数组下标，并拒绝能触及原型链的键，避免污染主进程对象原型。

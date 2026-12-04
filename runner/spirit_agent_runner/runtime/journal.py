@@ -9,13 +9,12 @@ import os
 import threading
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from spirit_agent_runner.contracts.scope import SkillScope
 from spirit_agent_runner.infrastructure.constants import get_spiritagent_home
 from spirit_agent_runner.infrastructure.file_io import atomic_replace
 from spirit_agent_runner.infrastructure.pid import pid_exists
@@ -106,12 +105,8 @@ def _safe_call_id(call_id: str) -> Path | None:
     return _journal_dir() / f"{call_id}.json"
 
 
-def _args_fingerprint(name: str, args: dict[str, Any], skill_scope: SkillScope | None) -> str:
-    canonical = json.dumps(
-        {"name": name, "args": args, "skill_scope": asdict(skill_scope) if skill_scope is not None else None},
-        sort_keys=True,
-        ensure_ascii=False,
-    )
+def _args_fingerprint(name: str, args: dict[str, Any]) -> str:
+    canonical = json.dumps({"name": name, "args": args}, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -137,14 +132,12 @@ def _read_record(path: Path) -> _JournalRecord | None:
     return record if record.call_id == path.stem else _unreadable_record(path)
 
 
-def claim(
-    call_id: str, name: str, args: dict[str, Any], owner_pid: int, skill_scope: SkillScope | None = None
-) -> ClaimOutcome:
+def claim(call_id: str, name: str, args: dict[str, Any], owner_pid: int) -> ClaimOutcome:
     """原子认领；不可写时允许执行但不授予日志写入凭据，已有记录只重放或拒绝。"""
     path = _safe_call_id(call_id)
     if path is None:
         return ClaimOutcome("invalid_call_id", error="call_id contains unsupported characters")
-    fingerprint = _args_fingerprint(name, args, skill_scope)
+    fingerprint = _args_fingerprint(name, args)
     if (record := _read_record(path)) is not None:
         return _resolve_existing(record, path, fingerprint)
 
@@ -179,7 +172,7 @@ def claim(
 
 def _resolve_existing(record: _JournalRecord, path: Path, fingerprint: str) -> ClaimOutcome:
     if record.fingerprint is not None and record.fingerprint != fingerprint:
-        return ClaimOutcome("conflict", error="same call_id already used with different arguments or skill scope")
+        return ClaimOutcome("conflict", error="same call_id already used with a different tool or arguments")
     record = _resolve_owner(record, path)
     match record.status:
         case "completed":

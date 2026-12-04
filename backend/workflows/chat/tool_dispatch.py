@@ -177,14 +177,8 @@ async def _dispatch_runner_tool(
     session_id: str,
     *,
     headless: bool = False,
-    memory_scope: MemoryScope | None,
 ) -> str:
     """把 runner 工具调用作为用户级设备指令推给桌面 WS 并等待结果。不经回合 emitter（设备派发不是聊天帧，靠 call_id 关联，与当前会话无关）；载荷 session_id 只描述来源不参与路由；headless 要求客户端照常执行但不展示工作态。"""
-    skill_scope = None
-    if name in {"skills_list", "skill_view", "skill_manage"}:
-        if memory_scope is None:
-            return tool_error("Learning skills are unavailable in automation")
-        skill_scope = {"user_id": memory_scope.user_id, "system_preset_id": memory_scope.system_preset_id}
     # 客户端离线（未连接也无 grace session）或 Runner 未同步工具时快速失败；否则 IPC future 会挂满 ipc_future_timeout_seconds 才返回合成超时错误。
     if not MANAGER.is_available(user_id):
         return tool_error("Desktop is offline. Tool calls require an active desktop connection.")
@@ -199,7 +193,6 @@ async def _dispatch_runner_tool(
             "call_id": call_id,
             "session_id": session_id,
             "headless": headless,
-            "skill_scope": skill_scope,
         },
     )
     if result is None:
@@ -299,7 +292,6 @@ async def _execute_single_tool(tc: dict, ctx: _ToolDispatchContext, progress: _B
                     tc["call_id"],
                     ctx.session_id,
                     headless=ctx.headless,
-                    memory_scope=ctx.memory_scope,
                 )
             case _:
                 result_str = tool_error(_unavailable_tool_message(name, ctx))

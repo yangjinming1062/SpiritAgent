@@ -34,7 +34,6 @@ import { cleanupShortcuts, syncShortcutsFromConfig } from '../ipc/shortcuts'
 import { createVoicePlaybackStore } from '../ipc/voice-playback-store'
 import { installAppQuit } from '../lifecycle/app-quit'
 import { createAudioOutput } from '../lifecycle/audio-output'
-import { initializeProfileSkills } from '../lifecycle/bundled-skills'
 import { createDesktopLogger } from '../lifecycle/desktop-log'
 import { createDesktopPresentation, type DesktopPresentation } from '../lifecycle/desktop-presentation'
 import { applyAppIdentity, createMenu } from '../lifecycle/menu'
@@ -126,14 +125,6 @@ export function createEntryServices(): EntryServices {
   const desktopLogger = createDesktopLogger({ isPackaged, spiritagentHome })
 
   const { rememberLog } = desktopLogger
-
-  if (isPackaged && process.env.SPIRITAGENT_DESKTOP_USER_DATA_DIR) {
-    try {
-      initializeProfileSkills(spiritagentHome, path.join(process.resourcesPath, 'skills'))
-    } catch (error) {
-      rememberLog(`[skills] profile initialization failed: ${String(error)}`)
-    }
-  }
 
   const audioOutput = createAudioOutput(rememberLog)
 

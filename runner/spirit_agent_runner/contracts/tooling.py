@@ -5,8 +5,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from .scope import SkillScope
-
 DEFAULT_MAX_RESULT_SIZE_CHARS = 100_000
 
 
@@ -18,8 +16,6 @@ class ToolError(Exception):
 class ToolContext:
     config: dict[str, Any] = field(default_factory=dict)
     cancel_event: threading.Event = field(default_factory=threading.Event)
-    call_id: str | None = None
-    skill_scope: SkillScope | None = None
     config_generation: int = 0
 
 

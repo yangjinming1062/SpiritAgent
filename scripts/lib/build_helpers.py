@@ -40,7 +40,7 @@ def set_version(version: str, repo_root: Path | None = None) -> None:
 
 
 def stage_payload(root: Path, desktop: Path, wheel: Path) -> None:
-    """暂存 payload 至 installer/payload/（Runner wheel、技能与安装脚本）。"""
+    """暂存 Runner wheel 和安装脚本，准备桌面包的目标目录。"""
     with wheel.open("rb") as file:
         digest = hashlib.file_digest(file, "sha256").hexdigest()
     if Path(f"{desktop}.runner-sha256").read_text().strip() != digest:
@@ -52,13 +52,12 @@ def stage_payload(root: Path, desktop: Path, wheel: Path) -> None:
     payload_runner = payload / "runner"
     payload_client = payload / "client"
 
-    if payload_runner.exists():
-        shutil.rmtree(payload_runner)
-    if payload_client.exists():
-        shutil.rmtree(payload_client)
-
-    payload_runner.mkdir(parents=True, exist_ok=True)
-    payload_client.mkdir(parents=True, exist_ok=True)
+    for directory in (payload_runner, payload_client):
+        if directory.is_symlink() or directory.is_file():
+            directory.unlink()
+        elif directory.exists():
+            shutil.rmtree(directory)
+        directory.mkdir(parents=True)
 
     shutil.copy2(wheel, payload_runner / wheel.name)
 
@@ -73,14 +72,6 @@ def stage_payload(root: Path, desktop: Path, wheel: Path) -> None:
         check=True,
         cwd=root,
     )
-
-    # 内嵌 ZIP 只收录普通文件和目录。
-    skills_dst = payload / "skills"
-    if skills_dst.is_symlink() or skills_dst.is_file():
-        skills_dst.unlink()
-    elif skills_dst.is_dir():
-        shutil.rmtree(skills_dst)
-    shutil.copytree(installer / "skills", skills_dst)
 
     for name in ("install.sh", "install.ps1", "install_runner.py"):
         target = payload / name

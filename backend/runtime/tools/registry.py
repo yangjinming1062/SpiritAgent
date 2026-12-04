@@ -63,7 +63,6 @@ RESERVED_KEYS = frozenset(
         "content_version",
         "parent_session_id",
         "excluded_tool_names",
-        "skill_scope",
     }
 )
 

@@ -12,9 +12,9 @@ import { registerVoiceCallIpc } from '../ipc/realtime-voice'
 import { registerRunnerConfigIpc } from '../ipc/runner-config'
 import { registerSessionHistoryIpc } from '../ipc/session-history'
 import { registerShortcutsIpc } from '../ipc/shortcuts'
-import { registerSkillsIpc } from '../ipc/skills'
 import { registerSpriteIpc } from '../ipc/sprite'
 import { registerSystemIpc } from '../ipc/system'
+import { registerToolsetsIpc } from '../ipc/toolsets'
 import { registerUiThemeIpc } from '../ipc/ui-theme'
 import { registerVoicePlaybackIpc } from '../ipc/voice-playback'
 import { showActivation, toggleMainWindow } from '../lifecycle/tray'
@@ -180,9 +180,8 @@ export function registerEntryIpc(services: EntryServices): ReturnType<typeof reg
     isAuthorizedSender: event =>
       Boolean(surfaces?.isSurfaceSender(event.sender) || presentation?.isDesktopSender(event.sender))
   })
-  registerSkillsIpc({
-    spiritagentHome,
-    getRunnerBridge: () => runnerHost.getBridge(),
+  registerToolsetsIpc({
+    getTools: () => runnerHost.getBridge()?.getTools() ?? [],
     ipcMain
   })
 

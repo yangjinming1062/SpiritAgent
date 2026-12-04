@@ -4,7 +4,7 @@ import { defineConfig } from 'tsup'
 const baseOptions = {
   bundle: true,
   dts: false,
-  external: ['electron', 'electron-log', 'electron-log/main', 'ws', 'yaml'],
+  external: ['electron', 'electron-log', 'electron-log/main', 'ws'],
   ignoreWatch: [
     '**/dist/**',
     '**/dist-electron/**',
