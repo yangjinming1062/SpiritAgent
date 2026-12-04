@@ -1,140 +1,46 @@
 # Client 主进程
 
-[entry.ts](entry.ts) 只保留启动与退出顺序；[entry/services.ts](entry/services.ts) 按依赖顺序构造账户、窗口、Runner、缓存与平台宿主，[entry/ipc.ts](entry/ipc.ts) 注册 IPC 通道。[preload.ts](preload.ts) 和 [preload-background.ts](preload-background.ts) 暴露不同权限的桥。本文维护主进程内部准入和资源生命周期。
+[entry.ts](entry.ts)管理启停，[services.ts](entry/services.ts)装配进程资源，[ipc.ts](entry/ipc.ts)注册接口。服务在装配时创建，`main/shared` 提供通过端口接入的主进程公共代码。跨进程契约位于 [client/shared/ipc](../shared/ipc/)。
 
-## 包边界
-
-| 包 | 职责 |
+| 改动 | 入口 |
 |---|---|
-| `backend` | 凭据、HTTP、账户 WS 与会话恢复 |
-| `runner` | 本地进程、RPC 桥和 Runner 更新 |
-| `lifecycle` | 窗口、托盘、退出、桌面宿主 |
-| `ipc` | 注册受控操作，持有缓存与本机能力服务 |
-| `security` | sender、文件路径和接口策略校验 |
-| `shared` | 主进程叶子类型与组件，通过注入端口协作，不导入 backend／runner 实现 |
+| 单实例、平台策略和退出 | [single-instance.ts](lifecycle/single-instance.ts)、[platform.ts](lifecycle/platform.ts)、[app-quit.ts](lifecycle/app-quit.ts) |
+| 凭据、API 权限、用户选定文件 | [session.ts](backend/session.ts)、[connection.ts](ipc/connection.ts)、[api-allowlist.ts](security/api-allowlist.ts)、[hardening.ts](security/hardening.ts) |
+| 渲染桥与音频输出 | [preload.ts](preload.ts)、[preload-background.ts](preload-background.ts)、[audio-output.ts](lifecycle/audio-output.ts) |
+| 媒体上传、合成与附件 | [media.ts](ipc/media.ts)、[files.ts](ipc/files.ts) |
 
-`main/shared` 与跨进程契约 `client/shared` 分开。主入口输出 ESM `entry.js`，沙盒 preload 输出 CJS；preload 混入 ESM import 会使整座桥失效。新增模块只导出装配函数，不能在导入时创建资源。
+只在应用 ready 后访问凭据。文件读取须经当前进程登记的选择或拖拽授权。跨窗口交接的附件只携带使用意图。macOS 的钥匙串和本地网络权限在图形会话验证。
 
-## 启动与退出
-
-启动先取得[单实例锁](lifecycle/single-instance.ts)、设置 [Chromium 策略](lifecycle/platform.ts)，再确定 Home 并设置 `userData`，随后创建日志、配置和会话。`SPIRITAGENT_DESKTOP_USER_DATA_DIR` 覆盖时 Home 为其下的 `spiritagent-home`，凭据、技能和 Runner 配置均位于此目录。打包应用从安装 Home 运行随包指定的 Python，路径解析见 [paths.ts](security/paths.ts)。凭据读取须等 `app.whenReady()`，避免提前缓存 safeStorage 解密失败。
-
-默认单实例，验证开关 `SPIRITAGENT_DESKTOP_DISABLE_SINGLE_INSTANCE_LOCK=1` 仅用于隔离测试；转发器就绪前的第二实例事件折叠后兑现一次。
-
-关窗与退出分别处理。[app-quit.ts](lifecycle/app-quit.ts) 负责配置、日志、Runner 与收听记录收尾，有界等待不保证残留进程已结束。后台节流全局关闭，renderer 自行管理功耗；远程显示的 GPU／透明回退由 `platform.ts` 决定。
-
-## 渲染面准入
-
-### 声音输出
-
-[audio-output.ts](lifecycle/audio-output.ts) 在应用启动时创建唯一的隐藏音频窗口，完成一次预热后持续循环本地 PCM 静音，直到退出；关闭会话、隐藏窗口、切换模式与账户均不释放保活流。该窗口禁用脚本且没有 preload，使用独立内存分区，不持有账户凭据或云端资源。各渲染窗口经 `media.prepareOutput` 共享就绪 Promise，播放停止只释放对应台词，不关闭应用级输出。
-
-预热启动等待有界，载入失败、播放停止或音频窗口崩溃会清除就绪状态，后续播放可重新建立输出，错误照常报告；退出链释放窗口并拒绝尚未就绪的等待。实际声音和蓝牙设备恢复须实机验证，循环时间轴不等于听感验收。
-
-### 凭据与请求
-
-[session.ts](backend/session.ts) 保管多账户凭据，preload 不暴露持久凭据读取，托盘账户操作留在主进程。[connection.ts](ipc/connection.ts) 统一接收操作标识和参数，[api-allowlist.ts](security/api-allowlist.ts) 按生成契约的 IPC 策略校验；WS 票据仅由账户网关申请。multipart 经专用媒体通道传字节或已授权路径，由主进程构建 `FormData`。
-
-macOS 钥匙串验证须从已登录图形会话启动，SSH 安全会话可能不可交互访问。macOS 15 及以上的局域网访问还需应用“本地网络”权限；用途声明在 [package.json](../package.json)。Terminal／SSH 连通不能代替图形客户端验收，平台依据见 [Apple TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)。
-
-### 文件与媒体
-
-文件读取统一经 [hardening.ts](security/hardening.ts) 的 `readUserSelectedFile`：只接受选择器或拖拽登记的路径，并另挡敏感路径。白名单仅在当前进程有效，重启后历史附件不自动取得许可。附件信箱 `chat:set-pending-feed` 只传递意图，消费者仍须走受控读取；不能由 renderer 自行补白名单。
+蓝牙音频由全应用唯一的隐藏窗口预热并持续保活，切换窗口或账户保留输出，退出释放。预热失败后下次播放可重建，首字听感须实机试听。
 
 ## 账户网关与窗口订阅
 
-[backend/gateway.ts](backend/gateway.ts) 持有账户唯一 WS、工具派发、取消及待确认结果；共享 [GatewayConnection](../../shared/gateway.ts) 管重连、心跳、重放和快照缓冲。窗口释放不关闭连接或已受理调用。刷新同一登录的凭据保留在途工作，换号废弃旧连接与迟到结果。
-
-窗口先订阅再读取状态，IPC 携鉴权会话 ID；[ipc/gateway.ts](ipc/gateway.ts) 只开放连接状态与受控情境上报，不开放设备 RPC。`tool.call` / `tool.cancel` 直接派发 Runner。启动失败保留原因供重载后恢复，非 headless 工具工作态同样可恢复；连通后清除旧失败。同会话快照读取合并为完整基线。
-
-工具结果保留至后端确认，重连只补交结果。未决调用按 `call_id` 查询 Runner 日志，不能通过再次执行取得旧结果。[ensure-backend.ts](backend/ensure-backend.ts) 只缓存地址和就绪结果，凭据逐请求读取；reset 和票据签发前后均复核身份。
+[gateway.ts](backend/gateway.ts)持有账户连接及在途工具，[窗口 IPC](ipc/gateway.ts)交付受限订阅。关窗后连接和已受理调用继续。换号清理旧连接和迟到结果。重连通过调用日志查询并补交未决结果，调用保持原身份。
 
 ## 窗口与几何
 
-[surfaces.ts](lifecycle/surfaces.ts) 串行管理唯一主窗口、锁屏及显隐快照；[surface-companion.ts](lifecycle/surface-companion.ts) 管创建前加载的本机偏好。
-
-- 只有实际几何或显隐变化推进快照版本；已有窗口通过导航事件打开目标，不重载 renderer。新窗口读当前快照，完成和失败都回灌实际状态。
-- Windows 透明主窗口自行保存内容区还原矩形并按工作区展开，不依赖可能失真的原生 `isMaximized()`；未手动改变时复用原矩形，避免高 DPI 取整漂移。macOS 使用原生最大化。
-- 实时语音通话会把主窗口临时切为竖版：进入时保存内容区矩形、展开/最大化与还原矩形并临时放宽最小尺寸，挂断、隐藏、最小化、渲染进程重载或崩溃时恢复；通话几何不进入窗口快照，也不落盘。
-- 内嵌生活区不扩大原生窗口边界。主进程合并 sender、账户、偏好、窗口显隐、锁屏与 renderer 上报的舞台布局；renderer 还须即时撤销本窗隐藏资格，资源真正显示后才回执。
-- 精灵显隐由 [tray.ts](lifecycle/tray.ts) 的关闭拦截器统一广播。背景节流已关闭，不能用页面可见性推断原生精灵是否隐藏。未认证唤起须更新激活视图，不能只 raise 窗口。
-- [sprite-position.ts](shared/sprite-position.ts) 保存静止位置及屏幕原点；[ipc/sprite.ts](ipc/sprite.ts) 的位置写入和跨屏仅接受窗口模式精灵 sender。默认比例跨窗广播，本机偏好原子保存失败保留原值。
-
-快捷键冲突由 [shortcuts.ts](ipc/shortcuts.ts) 返回调用方。
+[surfaces.ts](lifecycle/surfaces.ts)管理生命周期和真实几何，[sprite.ts](ipc/sprite.ts)管理精灵跨屏位置，[shortcuts.ts](ipc/shortcuts.ts)报告快捷键冲突。Windows 透明主窗由自身保存展开和还原矩形，实时通话的临时尺寸不参与持久化。生活区资格取原生窗口状态与渲染层的实际舞台布局。
 
 ## 桌面承载与恢复
 
-[desktop-presentation.ts](lifecycle/desktop-presentation.ts) 持有唯一模式状态与串行切换；显示器与工作区、系统托盘、资格判定、恢复标记与桌面 IPC 分在 [desktop/](lifecycle/desktop/)。`desktop-windows.ts` 持有窗口与就绪等待，`desktop-health.ts` 持有显示器／电源监听，`desktop-background-runtime.ts` 持有媒体字节、请求代次和回执。[desktop-host.ts](lifecycle/desktop-host.ts) 装配统一宿主端口；原生事务分别由 Windows helper 与 macOS 模块处理。
+[desktop-presentation.ts](lifecycle/desktop-presentation.ts)负责串行交接，[desktop/](lifecycle/desktop/)管理窗口、资格和恢复标记，[desktop-host.ts](lifecycle/desktop-host.ts)装配 [Windows helper](lifecycle/explorer-desktop-host.ts) 或 [macOS 模块](lifecycle/desktop-macos-host.ts)。
 
-切换先核验 sender、账户与载荷，再经 [ui-state.ts](ipc/ui-state.ts) 捕获来源视图并等待目标恢复。快照按账户存于进程内，不包含持久文件许可；录音与上传共同阻止切换。组件缺失或准备失败在释放来源前返回实际失败，页面加载与就绪等待共享预算。
-
-交互桌面使用完整 preload，背景仅接收已认证的媒体字节和播放状态。静态环境与透明造型分别传入背景窗口合成，所有回执复核已派发请求、账户与呈现代次。显示器逻辑坐标只管布局；Windows 目标像素经 `desktop-display-resolutions.ts` 的只读原生查询取得，不从取整 DIP 反推。桌面窗口固定缩放，退出恢复窗口模式缩放；桌面表面不进入原生全屏，媒体放大由渲染层查看器承担，透明无边框窗全屏会露出系统栏且失去播放控制。
-
-[avatar-orbit.ts](lifecycle/desktop/avatar-orbit.ts) 按交互屏 DIP 放置独立头像浮层，首帧完成后无激活显示；Windows 上浮层窗口必须可激活，否则系统会丢弃鼠标按键，动作完成后焦点交还桌面窗口。浮层 preload 仅接收菜单投影和回传入口操作。主进程复核窗口、账户和呈现代次，展开期间按共享几何采样指针，收起时停止。浮层失败时桌面渲染器接回菜单，沿用同一轮采样判断悬停。模式结束时销毁浮层。
-
-Windows 的 [explorer-desktop-host.ts](lifecycle/explorer-desktop-host.ts) 管理原生准备与提交，消息协议、进程监控、外部激活与任务列表归 [host/](lifecycle/host/)。命令编码后按含换行的 UTF-8 字节数核对 helper 的 64 KiB 上限，超限只拒绝本次请求。准备期间来源窗口继续接收输入，helper 持续处理心跳和取消。任务栏准备就绪后，主进程锁定来源输入，捕获最新视图，等目标恢复成功才提交系统接管。准备期间开始录音或上传会取消交接，保留桌面偏好。提交回执成功后转移视图所有权并用 `showInactive()` 校准可见性。renderer 上报托盘槽位及滚动视口，主进程转物理坐标并保留固有尺寸。原生层级、托盘、AppBar 与 journal 由 helper 管理。`platform.ts` 关闭 DirectComposition 视频叠加层以参与页面模糊合成，保持硬件解码，修改须重启。
-
-macOS 的 [desktop-macos-host.ts](lifecycle/desktop-macos-host.ts) 传全局 points，工作区变化只改布局；AX 不可用时仍可呈现，运行窗口投影独立报不可用。进入原生代码前落活动标记，正常退出清除，硬崩溃使下次启动停留窗口模式。失焦交互窗的鼠标位置由 `desktop-windows.ts` 采样转换为本窗 DIP，恢复焦点丢弃迟到采样；不合成点击、不请求焦点。
-
-真实点击和显式导航才请求焦点；广播不抢前台，队列执行时重核账户、舞台和锁屏。Windows 焦点请求超时终止 host 并恢复；macOS 已提交 AX 操作不可撤回，保留未知结果。
-
-退出顺序是停止宿主、恢复系统、销毁窗口。`dispose()` 幂等关闭准入并取消交接，持续接收退出期上报，`will-quit` 最后注销 IPC。换号、鉴权失效、拔交互屏、renderer 失败及休眠唤醒均收敛到窗口模式；迟到准备不能重新接管。活动屏与首选屏分开，缺屏回退不改首选，只有活动屏几何变化才重挂载。
-
-Windows 启动先处理待恢复记录；guardian 的异常原因与主进程失败标记分开保存，手动重试不能覆盖 guardian 原因。恢复失败保留 journal 与诊断但允许窗口模式启动。恢复界面只读取已有呈现，不提交制作。
+- [视图快照](ipc/ui-state.ts)按账户保存页面、草稿与阅读位置。录音和上传可阻止交接。目标确认恢复前保留来源，切换失败须有可用界面。
+- [背景运行时](lifecycle/desktop-background-runtime.ts)关联媒体、账户和呈现代次。逻辑坐标用于布局，原生附着使用实测坐标。焦点只响应真实输入或显式导航。
+- 停止宿主并恢复系统后再销毁窗口。退出期继续处理恢复上报。换号、撤权、交互屏失效或渲染崩溃可退回窗口模式。诊断和恢复记录保留至确认恢复，首选屏独立于临时回退屏。
 
 ## Dock 与应用目录
 
-[desktop-dock.ts](ipc/desktop-dock.ts) 装配固定配置、运行快照与图标，条目注册、运行清单、目录投影、图标与启动分在 [dock/](ipc/dock/)；[desktop-app-catalog.ts](ipc/desktop-app-catalog.ts) 统一管理两端目录的扫描修订、条目句柄和图标缓存。同一修订内的并发图标请求共用读取，刷新后旧句柄和迟到结果一起失效。renderer 只取得不透明条目／窗口 ID。
-
-| 范围 | 实现约束 |
-|---|---|
-| Windows 身份 | [windows-app-catalog.ts](ipc/windows-app-catalog.ts)、[windows-installed-apps.ts](ipc/windows-installed-apps.ts) 合并开始菜单、桌面快捷方式、App Paths 和 AppsFolder；普通程序按规范 exe，打包程序按 AUMID 去重，外壳命名空间项按 shell:::{CLSID} 解析名保存，同名 exe 的父子安装目录可关联启动器，其余目录分开；打开目录的外壳快捷方式与安装卸载入口不算程序，文件资源管理器按系统外壳程序单列 |
-| macOS 身份 | [macos-app-catalog.ts](ipc/macos-app-catalog.ts)、[macos-application-target.ts](ipc/macos-application-target.ts) 使用解析符号链接后且保留大小写的 `.app` 路径，所有入口复核 bundle 和可执行文件 |
-| 固定配置 | `desktop-dock.json` 只存固定项，Windows 优先保留快捷方式及参数，打包应用存 AppsFolder 入口；添加、修复和启动重核目标，修复保留 ID／顺序，写盘失败保留原值 |
-| 运行投影 | 原生快照保留各屏归属，Dock 只投影交互屏；运行查询失败保留最近快照并报告不可用，不能用过期数据完成授权 |
-| 扫描与图标 | 句柄限当前扫描版本，图标按可见项分批；固定标记更新复用同版目录，手动重扫才更新句柄，旧回执不能覆盖新扫描 |
-| Windows 图标及安装校验 | [windows-application-icon.ts](ipc/windows-application-icon.ts) 共用提取链，支持全 PNG 图标资源；打包应用按清单资源的限定名解析图标，精确文件缺失时取存在的清晰度变体，外壳命名空间项按系统外壳解析名取项图标；AppsFolder 安装查询独立缓存，失败不拿过期结果冒充成功，也不替换仍在使用的目录句柄 |
-| Jump List | 普通菜单立即展开，`CustomDestinations` 的 Task 按需读取。主进程按程序和桌面会话短时缓存任务、图标及来源文件名，并合并同一程序的在途读取。点击后从缓存取得与任务 ID 匹配的来源交给 helper 复核。执行失败只作废这一任务的引用，下次读同一菜单时刷新列表。任务 ID 和来源均不落盘 |
-
-目录扫描各来源独立限时，过滤无效、网页、虚拟及隐藏入口；目录和固定项属于本机，不上云。启动与定位监听归桌面会话，目录启动不修改固定配置。
+[desktop-dock.ts](ipc/desktop-dock.ts)装配固定项和运行投影，[desktop-app-catalog.ts](ipc/desktop-app-catalog.ts)管理扫描与图标。渲染层使用绑定扫描或桌面会话的不透明 ID。启动和窗口操作重新核验目标。旧快照可以留作展示，授权使用当前状态。固定配置属于本机。
 
 ## 配置镜像
 
-[runner-config.ts](ipc/runner-config.ts) 的整份配置和路径操作仅接受主窗口／交互桌面；偏好走窄通道。`prefs.ts` 仅接受 `companion.*` 点键，主题、技能和工具集用 `mutate`，云水合和账户隔离分别用 `applyCloudMirror`、`clearSyncedMirror`。
-
-[runner-config-store.ts](shared/lib/runner-config-store.ts) 串行落盘，拒绝原型链路径及非 JSON 值；普通失败回滚内存，云水合和隔离清理即使写盘失败仍保留新内存值。[config-sync.ts](shared/lib/config-sync.ts) 用 `flushQueued` 补跑在途编辑、`authEpoch` 阻断旧账户及水合回环。语言修改共用 [client-language.ts](shared/lib/client-language.ts)，不推给 Runner。
+[runner-config.ts](ipc/runner-config.ts)限制完整配置与路径操作的窗口权限，[runner-config-store.ts](shared/lib/runner-config-store.ts)串行写盘，[config-sync.ts](shared/lib/config-sync.ts)隔离换号和并发编辑。云水合与账户清理须使内存切到当前账户，即使写盘失败。
 
 ## Runner 生命周期
 
-[ipc/runner.ts](ipc/runner.ts) 拥有端点与自动启停；[bridge.ts](runner/bridge.ts) 串行握手、配置推送及清单读取，token 仅经环境传递。
+[runner.ts](ipc/runner.ts)管理运行实例和端点，[bridge.ts](runner/bridge.ts)串行推配置、取清单。首次连接或重连在完整配置与工具清单就绪后开放执行。断连使旧清单失效，调用及取消沿原业务身份恢复。开发使用可编辑安装，已安装环境由 Installer 修复。
 
-| 状态 | 本地处理 |
-|---|---|
-| 初次／重连 | 强制 full config，清单读取成功才就绪；重试和等待有界 |
-| 保存配置 | 比对最近成功快照，忽略仅桌面消费的节，未知节仍参与 |
-| 推送成功、清单失败 | 保留原清单和就绪态，登记待刷新供后续保存续做 |
-| 握手耗尽或配置推送失败 | 撤销新执行资格，保留连接以便原位重试 |
-| 进程／连接启动失败或初次等待超时 | 收尾本次端点、连接与进程；断连废弃旧清单 |
-| 停止／重启 | 等在途启动及回滚完成，操作代次阻止旧清理结束新实例 |
+## 构建与验证
 
-账户网关串行发送 `tools.sync`；业务派发透传 `call_id`，当前连接取消优先用 RPC `req_id`，恢复后按 `call_id` 定位，窗口直调不伪造业务调用身份。[session-runtime.ts](backend/session-runtime.ts) 的登录恢复和应用就绪后的延迟启动共用幂等入口。
-
-损坏的安装环境由 Installer 修复。源码和安装版共用模块启动，开发环境须 editable 安装。
-
-## 网络与缓存
-
-Electron 使用 `net.fetch`、`net.WebSocket` 保持系统代理和证书语义。请求预算由[共享 HTTP 核心](../../shared/api.ts)及操作契约决定，超时不代表后端任务停止；仅本站登录失效信封触发退出，供应商错误保留来源。
-
-资产 IPC 和桌面背景共用字节读取器，`apiAsset` 返回 data URL，`apiAssetBuffer` 返回字节；图片复制和保存共用 [image-operations.ts](shared/lib/image-operations.ts)，URL 与文件准入仍由各入口负责。
-
-### 语音与附件
-
-[ipc/media.ts](ipc/media.ts) 经 HTTP 入口调用 TTS 和附件上传，转写归后端媒体处理；合成队列限制并发与速率，磁盘命中直接返回、不入云调用队列，内存及在途合并仍核账户。[ipc/files.ts](ipc/files.ts) 按尺寸与字节预算缩放图片附件，不扩大文件许可。
-
-## 构建产物
-
-tsup 构建 main / preload，共享 IPC 经 alias 解析；开发监听 main 与 shared。`Electron.*` 只存在于类型声明，运行时取类必须从 `electron` 导入具体值；类型检查不会报错，缺失值只在实际使用该分支时抛 `ReferenceError`。主窗口 `main.html` 由 `renderer-paths.ts` 和产物检查共同引用，改入口须核对实际文件名及 `package.json` 的 main。开发 CSP 与生产策略分开，不为开发白屏放宽生产；mac entitlements 见 [security](security/)。
-
-## 验证入口
-
-覆盖错误 sender、未授权路径、换号、reset 后迟到结果、退出超时。preload 改动检查构建产物；原生层级、系统恢复与焦点分别执行 Windows 和 macOS 实机验收。
+[`tsup`](../tsup.config.ts) 输出 ESM 主入口和供沙盒使用的 CJS preload。改桥需加载实际页面检查，改权限和关闭链需覆盖错误 sender、换号、迟到回包与退出超时。原生焦点、层级及恢复按目标平台实机验证。

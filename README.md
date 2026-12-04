@@ -89,4 +89,4 @@ pnpm --dir client dev
 
 ## 工程文档
 
-[产品设计](docs/DESIGN.md) · [架构图谱](docs/ARCHITECTURE_MAP.md) · [按任务查找工程文档](AGENTS.md) · [检查、构建与发布](scripts/README.md)
+[产品设计](docs/DESIGN.md) · [系统架构](docs/ARCHITECTURE.md) · [按任务查找工程文档](AGENTS.md) · [检查、构建与发布](scripts/README.md)

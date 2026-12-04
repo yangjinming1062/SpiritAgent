@@ -1,69 +1,88 @@
 # 系统架构
 
-本文定义进程职责、依赖方向、状态权威与信任边界。结构图示见 [架构图谱](ARCHITECTURE_MAP.md)，产品取舍见 [DESIGN](DESIGN.md#设计目标)，任务导航见 [AGENTS](../AGENTS.md)，通信和恢复语义见 [PROTOCOL](PROTOCOL.md)。
-
 ## 运行拓扑
 
-Backend 部署于 Linux Docker；Client、Runner、Installer 支持 Windows 与 macOS。库本身支持的平台不等于产品支持。安装器负责首装和环境修复，安装后的运行归 Client；Python 与依赖准备仍需联网。
+```mermaid
+flowchart LR
+    subgraph Desktop[Windows / macOS]
+        Client[Client 主进程] <-->|preload IPC| Renderer[渲染窗口]
+        Client <-->|本地 IPC 与启动 token| Runner[Runner]
+        Client --> Host[原生桌面宿主]
+    end
+    subgraph Cloud[Linux Docker]
+        Backend[Backend] --> DB[(PostgreSQL / pgvector)]
+        Backend --> Assets[资产文件]
+        Backend --> XHS[小红书采集服务]
+    end
+    Client <-->|HTTP / WS| Backend
+    Remote[手机浏览器 Remote] <-->|同源 HTTP / WS| Backend
+    Backend <--> Providers[模型与媒体供应商]
+```
 
-桌面身份与账户网关连接由 Client 主进程持有，渲染窗口经受控 IPC 请求和订阅。进程拆分隔离职责和凭据，不构成任意代码安全沙箱。
-
-## 模块职责
-
-| 模块 | 拥有的职责 | 边界 |
+| 模块 | 职责与边界 | 维护入口 |
 |---|---|---|
-| Backend | 生活决策与执行、对话、角色、记忆、供应商调用、资产、调度和持久化 | 不操作桌面坐标，不执行模型生成代码 |
-| Client | 桌面身份、本地设置、窗口和呈现、云端连接、Runner 生命周期与调用中转 | 展示和镜像云端状态，不成为其权威副本 |
-| Remote | 浏览器设备身份、账户内容交互与页面状态 | 不持桌面凭据，不注册本机能力或报告桌面活动 |
-| Runner | 终端、文件、浏览器等本机工具及真实能力清单 | 不管理云端角色、会话与账户凭据 |
+| Backend | 拥有账户与伙伴数据，决定生活、对话、制作和调度，调用供应商并持久化结果 | [Backend](../backend/README.md) |
+| Client | 主进程持有桌面身份，管理窗口、连接、Runner 和缓存。渲染层投影业务状态，呈现由当前可见宿主负责 | [Client](../client/README.md) · [主进程](../client/main/README.md) |
+| Remote | 以独立设备身份读取和操作账户内容，云端请求直接到 Backend | [Remote](../remote/README.md) |
+| Runner | 提供真实可执行的本机能力，按设备保存调用结果 | [Runner](../runner/README.md) |
+| Installer | 负责首装与修复。安装后由 Client 启动并管理 Runner | [Installer](../installer/README.md) |
 
 ## 依赖方向
 
-Backend 是单进程模块化单体：`entrypoints` 解析和鉴权，`workflows` 协调跨业务流程，`features` 拥有数据和规则，`runtime` 管理运行态、连接和任务，`infrastructure` 提供数据库、网络、供应商和文件处理，`bootstrap` 显式装配。跨业务经公开操作、查询 DTO 和事件协作；双向协调放入 workflow，反向通知通过装配端口。ORM 与事务边界见 [Backend](../backend/README.md#模块依赖边界)。
+Backend 是模块化单体。[bootstrap](../backend/bootstrap/) 装配入口、端口与生命周期。业务层按下表分工，架构门禁见 [检查脚本](../scripts/check_services_architecture.py)。
 
-Client 与 Remote 独立构建，经根 `shared/` 复用生成契约、HTTP 与连接恢复核心。浏览器代码不依赖 Electron、桌面 store 或 IPC；Client 主进程不导入依赖窗口环境的渲染层代码。
+| 层 | 职责 |
+|---|---|
+| [`entrypoints`](../backend/entrypoints/) | HTTP、WS、调度和内置工具入口，接收、鉴权和转发 |
+| [`workflows`](../backend/workflows/) | 对话、生活、夜间与维护等跨业务协调 |
+| [`features`](../backend/features/) | 拥有领域数据、规则和公开操作。同级通过公开查询、操作或事件协作，双向协调由 workflow 或装配端口承接 |
+| [`runtime`](../backend/runtime/) | 管理会话、任务、连接、事件与工具注册等运行机制 |
+| [`infrastructure`](../backend/infrastructure/) | 提供数据库、网络、供应商和文件处理，供上层调用 |
 
-Runner 的源码和安装版共用一个 Python 包及 wheel，[bootstrap](../runner/spirit_agent_runner/bootstrap.py) 是组合根。运行时通过工具定义调用能力，代码子调用复用注入的执行入口；资源归属与允许依赖见 [Runner](../runner/README.md#装配调用与资源)。
+Client 与 Remote 独立构建，经根目录 [`shared/`](../shared/) 复用生成契约、HTTP 和连接恢复核心。共享代码可在浏览器运行，Electron、原生桌面接入和 IPC 由 Client 持有。Runner 的开发与安装入口共用同一个 Python 包。[Runner 装配入口](../runner/spirit_agent_runner/bootstrap.py)
 
 ## 状态权威与副本
 
-| 状态 | 权威与副本边界 |
+| 状态 | 权威与副本 |
 |---|---|
-| 角色、会话、长期记忆、偏好和话题 | Backend 数据库；两端展示或提交修改，缓存不得覆盖较新已提交值 |
-| 生活状态、事项、步骤与事实事件 | 生活领域及关联业务成果；独立检索索引可重建，浏览和播放不推进生活事实 |
-| 造型、环境、动作定义与成品版本 | 所属业务及资产引用；定义、素材、制作、采纳和显示各自独立 |
-| 制作控制与供应商尝试 | 共享 jobs 与业务详情、独立远端尝试；本地删除或取消不证明远端结束 |
-| 呈现与播放 | 影像领域的具体版本、冻结素材与回执；客户端缓存字节不证明显示成功 |
-| 日记 | journal 保存正文、已读状态与专用检索索引，夜间工作流决定是否创作 |
-| 在途回合、工具等待及连接 | Backend 账户运行态；连接独立持有重放和 ACK，持久请求账本承接受理身份 |
-| 激活凭据、窗口、位置与当前表面 | Client 主进程；视图按账户镜像草稿及阅读位置，Backend 不决定开窗和坐标 |
-| 本机能力与执行结果 | Runner；Client 同步清单，Backend 注册表不证明执行成功 |
-| 定时任务、陪伴意图与待投递事件 | Backend 数据库；在线、锁屏、空闲等信号仅作为新鲜运行条件 |
+| 账户、角色、会话、记忆、日记、偏好 | Backend 数据库。两端提交编辑、维护本地视图与设备阅读位置。派生检索索引可重建 |
+| 生活状态、事项、步骤和经历 | 生活领域及相关业务结果。浏览和播放只消费已记录的事实 |
+| 素材、成品、制作任务 | 素材定义、冻结输入、候选和发布版本各有归属。远端尝试沿供应商句柄核对，本地取消只能确认本地状态 |
+| 当前呈现 | Backend 保存正式指令及实际版本回执。Client 持有窗口、坐标、宿主和缓存。确认显示依赖播放器反馈 |
+| 在途回合、连接、调度与通知 | 进程运行态持有回合、工具等待和连接重放。请求账本、调度意图及 outbox 持久化，支持回源与恢复 |
+| 本机能力与调用 | Runner 装配能力并记录执行，Client 同步清单，Backend 按设备能力派发 |
 
-模型资料、冻结快照、缓存与派生索引都须追溯上述来源。物理关系和删除理由见 [DATABASE](DATABASE.md)，字段入口见 [DATABASE_FIELDS](DATABASE_FIELDS.md)。
+[数据库手册](DATABASE.md) · [协议手册](PROTOCOL.md) · [生成调用链](PIPELINE.md)
 
 ## 跨模块数据流
 
-| 跨界点 | 决策方与执行方 |
+| 场景 | 路径 |
 |---|---|
-| 生活与呈现 | 生活领域记录选择、步骤和实际成果；呈现工作流选择画面。播放回执不能作为事项完成的证据。 |
-| 对话与通话 | HTTP 受理业务，网关 WS 交付事件与设备指令；实时通话独占媒体 WS。主进程持桌面票据，渲染层采集和播放，Backend 管理通话生命周期。 |
-| 手机与本机 | Backend 同源托管 Remote。云端操作不经桌面；本机操作沿 Backend → Client → Runner 原路返回，逐层校验身份与能力。 |
-| 主动与调度 | Client 报告锁屏、空闲和可见性；Backend 按新鲜信号决定实时主动资格。普通自动化使用独立会话。 |
-| 状态与通知 | 同事务 outbox 保存业务通知，数据库通知只唤醒消费者；聊天流由会话 emitter 交付。各连接独立确认，不保证副作用恰好一次。 |
-
-## 部署与运行时边界
-
-Backend web 只支持单副本、单 worker：会话、工具等待、用户锁、接口限流与连接重放均含进程内状态；媒体与影像按账户、任务与候选创建的互斥锁只在操作期间持有，随本地引用释放，不做长期登记。Cron 竞争认领和 outbox 持久化不能单独支持水平扩展；增加副本前须解决连接路由、回合互斥、调用关联和恢复所有权。
-
-默认 Compose 通过宿主 `10620` 提供 HTTP/WS，数据库与资产分别持久化。Backend 与桌面端按同一提交构建并同步部署，手机页面随 Backend 镜像交付。数据库由 Alembic 管理结构与持久数据修订。部署与操作见 [Backend](../backend/README.md#部署与排障)。
+| 对话与实时通话 | HTTP 受理业务，网关 WS 交付聊天流和设备指令。通话使用独立媒体 WS，Backend 拥有通话生命周期，两端采集与播放 |
+| 生活与呈现 | 生活领域记录选择、行动和成果，呈现工作流据此选择画面。显示回执仅确认实际呈现 |
+| 本机工具 | Backend 派发 → Client 中转 → Runner 执行，结果沿原路径确认 |
+| 调度与通知 | 调度器认领任务或联系意图。业务通知与状态同事务写入 outbox，数据库通知唤醒消费者。聊天实时流由会话 emitter 交付 |
 
 ## 信任边界与安全
 
-Backend 保管供应商及资讯来源凭据并校验资源归属；Client 主进程保管桌面凭据，Runner 只取得执行所需配置。本机工具以用户权限操作，文件、截图和结果可能进入云端模型，提示词和进程拆分不能替代授权、路径或网络检查。
+- Backend 校验账户、设备、资源归属及业务权限，持有供应商与资讯凭据。Client 主进程持有桌面凭据，Remote 使用设备授权，Runner 只取得执行所需配置。
+- 本机工具以当前用户权限运行，文件、截图或结果可能进入云端模型。IPC、资源访问和工具派发分别校验授权，进程拆分用于职责隔离。 [凭据与权限](PROTOCOL.md#安全与账户维护)
 
-凭据落盘见 [安全契约](PROTOCOL.md#安全与账户维护)。
+## 部署与运行时边界
 
-## 模块入口
+- Backend web 使用单副本、单 worker。连接重放、用户锁、回合、工具等待和部分限流依赖进程内状态。扩容需要先解决连接路由、互斥和恢复归属。
+- Linux Compose 运行 Backend、PostgreSQL 和容器网络内的小红书采集服务，数据库与资产分别持久化。[Compose](../backend/docker-compose.yml) · [部署手册](../backend/README.md#部署与排障)
+- Client、Runner 与 Installer 支持 Windows 和 macOS。安装载荷包含桌面包、Runner wheel 和内置技能，Python 环境与依赖准备需要联网。
 
-[Backend](../backend/README.md) · [Remote](../remote/README.md) · [Client](../client/README.md) · [Runner](../runner/README.md) · [Installer](../installer/README.md) · [Scripts](../scripts/README.md)
+```mermaid
+flowchart LR
+    Contracts[HTTP / RPC / 事件 / Runner 契约] --> Generator[协议生成器]
+    Generator --> Shared[shared/api.generated.ts]
+    Shared --> Client[桌面包]
+    Shared --> Remote[Remote 构建]
+    Remote --> Backend[Backend 镜像]
+    Client --> Installer[安装器]
+    Runner[Runner wheel 与内置技能] --> Installer
+```
+
+同一发布提交构建 Backend、Client、Remote 与 Runner。数据库结构与存量数据随发布经 Alembic 迁移。 [协议生成器](../scripts/generate_protocol.py) · [发布流程](../scripts/README.md)
