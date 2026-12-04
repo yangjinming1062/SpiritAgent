@@ -89,9 +89,9 @@ _JOB_POLL = timedelta(minutes=1)
 _INVENTORY_RECHECK = timedelta(minutes=15)
 _VARIANT_SLOTS = 2
 _IDLE_REQUIREMENTS = (
-    "呈现角色清醒时安静、自然的日常陪伴。依据角色的身体和所在环境选择舒服的姿态与真实支撑，"
-    "在自然停顿中保持可见的轻微身体变化，例如视线或重心缓慢移动，让动作在原姿态自然接续。"
-    "构图能看清这些变化，保持机位、环境和光线稳定。"
+    "呈现角色清醒时安静、自然的日常陪伴，适合长时间循环。选择舒适、有可靠支撑的姿态，"
+    "全程保持头部朝向、视线落点、重心和持物接触稳定。用一处符合身体结构的可辨微动表现生命感，"
+    "例如呼吸带来胸口或衣料轻微起伏。固定机位、构图和光线，首尾以连续的姿态和节奏接上。"
 )
 
 _INSTRUCTIONS = {
@@ -101,8 +101,10 @@ _INSTRUCTIONS = {
         "库存缺少某种组合本身不是制作理由。不为尚未确定的安排编造地点或已发生的活动。"
         "每次最多准备四段。每项从所给造型、环境和动作中各选一个并填写 outfit_id、scene_id、action_id，media_kind 填 video。"
         "优先准备近期能接续的循环或互动，其他造型用于有明确用途的情境。requirements 描述可见的活动、"
-        "运动、实际支撑、取景和用途。衣着和陈设由参考图提供。待机也应看见自然、轻微的角色动作，"
-        "镜头稳定，保持能够自然接续的姿态。同一用途的多个版本须有可见差异，"
+        "运动、实际支撑、取景和用途。衣着和陈设由参考图提供。动作的 clip_kind 给出播放方式。"
+        "clip_kind=loop 选活动中能长时间持续的一段，保持镜头稳定、首尾连续。阅读或工作只保留必要动作，"
+        "安静陪伴或安睡只需能看见呼吸等符合身体结构的局部微动。clip_kind=once 按目标完整完成并自然收束，"
+        "幅度由活动需要决定。同一用途的循环变体从开场姿态、初始关注对象或构图区分，"
         "已有或在途的同等画面不重复制作。submit_at 用含时区的时间，null 表示可现在开始。"
         "review_at 表示何时再次评估，null 表示等情境变化。"
         "需要从安睡接续起身时，用 opening 引用目录标明可接续的安睡视频版本，"
@@ -117,9 +119,13 @@ _INSTRUCTIONS = {
         "outfit_id, scene_id and action_id. Set "
         "media_kind to video. Prefer loops or reactions that fit the expected situation and choose other outfits when "
         "they suit a specific purpose. Describe the visible activity, motion, physical support, framing and purpose "
-        "in requirements. The references supply the outfit and furnishings. Use natural, perceptible character motion "
-        "in quiet idle scenes, with a steady camera and a pose that can continue at the loop boundary. Variations "
-        "for one purpose should be visibly distinct. Reuse equivalent finished or pending work. "
+        "in requirements. The references supply the outfit and furnishings. The action's clip_kind sets the timing. "
+        "For clip_kind=loop, choose a part of the activity that can play for a long time, with a steady camera "
+        "and a seamless loop boundary. Keep only the movement needed for reading or working. For quiet companionship or "
+        "sleep, one perceptible local movement such as breathing is sufficient when it suits the subject's body. "
+        "For clip_kind=once, complete the intended goal and settle naturally, with the range of motion the goal requires. "
+        "Distinguish loop variants for the same use through the opening pose, initial focus of attention or framing. "
+        "Reuse equivalent finished or pending work. "
         "submit_at includes a timezone or is null to start now. review_at schedules reconsideration or is null "
         "to wait for changed circumstances. For a continuous wake-up, use opening to reference an approved sleep "
         "version marked as usable, or an earlier sleep video with the same setting and outfit in this plan. "
@@ -388,7 +394,7 @@ async def _decide(
             for outfit in context.outfits
         ],
         "scenes": [row.prompt_data() for row in scenes],
-        "actions": [row.prompt_data() for row in actions],
+        "actions": [{**row.prompt_data(), "clip_kind": row.clip_kind} for row in actions],
         "upcoming": [dict(row) for row in context.upcoming],
         "stock": [_stock_payload(row) for row in stock if row.kind == "video"],
         "work": work,

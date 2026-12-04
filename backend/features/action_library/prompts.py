@@ -25,7 +25,7 @@ ACTION_DEFINITION_REVIEW = """你是角色动作的独立评审员。输入 JSON
 评估 design 原案是否适合作为可反复使用的动作。这段动作不绑定任何造型、环境或成品画面，具体环境与道具是否满足要求会在每次生成图片或视频时另行判断，因此不要求原案适配某个背景，也不因参考画面缺少道具而拒绝。
 
 动作定义以目标效果和必要条件为中心，具体表演由视频生成模型结合角色性格与实际画面决定。清楚表达目标且具备必要条件的定义，不因没有指定表情、手势、运动部位、逐秒时序或精确节奏而暂缓或拒绝。本轮判断定义能否成立，不预判尚未生成的图片或视频质量；成品的质量依据是角色还原度与自然度，具体表情本身不构成失败。
-输入 design 包括名称、目标效果与必要过程、适用和避免条件、目标时长、播放类型、语义标签、表现用途、动作强度及是否可中断；reason 是提出者的用途说明，不能独立证明用户要求。语义标签仅描述动作本身可支持的活动；idle 是常驻待机，sustained 是持续状态，reaction 是单次反应；subtle 是轻微动作，normal 是日常幅度，expressive 是明显大幅动作。标签、用途或强度与目标明确冲突时拒绝并说明需要调整的内容，不把明显大幅活动批准为轻微。随请求提供的图 1 是全身身份参考，图 2 是头像，二者共同确定角色的固定身份与身体结构；persona 只补充与图片相容的信息，不能改变图中身体结构。
+输入 design 包括名称、目标效果与必要过程、适用和避免条件、目标时长、播放类型、语义标签、表现用途、动作强度及是否可中断；reason 是提出者的用途说明，不能独立证明用户要求。语义标签仅描述动作本身可支持的活动；idle 是常驻待机，sustained 是持续状态，reaction 是单次反应；subtle 是轻微动作，normal 是日常幅度，expressive 是明显大幅动作。标签或用途与目标明确冲突时拒绝并说明需调整的内容。motion_intensity_explicit 为 true 时把指定幅度列为动作要求，核对能否在该幅度下完成目标。为 false 时幅度仅供参考，按活动及身体实际需要判断可行性，不能单凭估计档位拒绝本可完成的单次动作。随请求提供的图 1 是全身身份参考，图 2 是头像，二者共同确定角色的固定身份与身体结构；persona 只补充与图片相容的信息，不能改变图中身体结构。
 
 按下列标准输出 approve、defer 或 reject：
 - 目标含义明确、可反复使用，符合角色固定身体结构，必要条件与活动过程能自然成立，并能在目标时长内表达时 approve。不要要求补写非必要的表演细节，也不要只因为资料空白而暂缓。
@@ -55,7 +55,9 @@ ACTION_COMPOSE_TEXTS: dict[str, str] = {
         "- performance_role：idle 常驻待机、sustained 持续状态、reaction 一次性反应；"
         "once 只能配 reaction，loop 只能配 idle 或 sustained。\n"
         "- motion_intensity：按预期可见幅度选择，subtle 轻微、normal 日常、expressive 明显大幅；"
-        "用户没有说明时用 normal。\n"
+        "新建时可按目标估计，普通幅度用 normal。motion_intensity_explicit 仅在用户明确要求该幅度时为 true，"
+        "新建时的估计值为 false。修改其他维度时两个幅度字段均留空，取消原幅度要求时设为 false，"
+        "并清理 motion_description 中对应的限制。用户指定的具体动作和幅度用语保留在描述中。\n"
         "- interruptible：是否允许被更高优先级的互动或新的生活情境中断。\n"
         "- reason：这次整理依据用户描述的哪一句，一句话即可。\n\n"
         "安静陪伴或休息本身可以是完整目标，不要求补写呼吸、眨眼等微动作。"
@@ -81,7 +83,11 @@ ACTION_COMPOSE_TEXTS: dict[str, str] = {
         "when the user did not say. chat appears naturally in conversation, manual is a user-triggered play, "
         "periodic follows the daily rhythm.\n"
         "- performance_role: idle, sustained or reaction; once pairs only with reaction, loop with idle or sustained.\n"
-        "- motion_intensity: subtle, normal or expressive by expected visible amplitude; use normal when unspecified.\n"
+        "- motion_intensity: subtle, normal or expressive by expected visible amplitude. On creation, estimate it from "
+        "the goal, using normal for ordinary motion. Set motion_intensity_explicit to true only when the user specifies "
+        "that intensity, and false for estimates. For unrelated edits leave both fields null. When removing an intensity "
+        "requirement set the flag to false and remove the corresponding constraint from motion_description. Retain specific "
+        "user wording about motion and amplitude in the description.\n"
         "- interruptible: whether a higher-priority interaction may interrupt it.\n"
         "- reason: one sentence naming which part of the description this came from.\n\n"
         "Quiet companionship or rest can be a complete goal; do not add breathing, blinking or other micro-motions. "

@@ -23,12 +23,14 @@ from features.media.review_contracts import ReviewEvidence, VisualReview, visual
 
 from .models import VisualJob
 from .ports import read_planning_context
+from .prompt_assembly import action_performance_direction
 from .prompts import (
     ACTOR_FRAMING_REQUIREMENT,
     ACTOR_OPENING_REQUIREMENTS,
     ACTOR_PLAN_OUTPUT,
     ACTOR_SCREEN_REQUIREMENT,
     CINEMATIC_PLAN_OUTPUT,
+    DESKTOP_LOOP_MOTION,
     VISUAL_CREATION_PLAN,
     VISUAL_OPENING_REPAIR,
 )
@@ -41,6 +43,7 @@ from .schemas import (
     OutfitCrop,
     VisualCreationPlan,
     VisualJobProgress,
+    video_generation_kind,
 )
 
 
@@ -150,11 +153,12 @@ async def ensure_creation_plan(
         if job.request_source in {"base_preparation", "stage_preparation"}
         else (await read_planning_context(user_id, snapshot)).model_dump(),
         "action": progress.action_description,
+        **({"performance": action_performance_direction(snapshot)} if job.target_kind == "video" else {}),
         "requirements": snapshot.requirements,
         "feedback": job.feedback,
         "video_feedback": job.video_feedback,
         "customization_priority": progress.customization_priority,
-        "kind": snapshot.action.clip_kind,
+        "kind": video_generation_kind(snapshot) if job.target_kind == "video" else snapshot.action.clip_kind,
         "duration_seconds": progress.duration_seconds,
     }
     if snapshot.kind == "actor":
@@ -170,9 +174,12 @@ async def ensure_creation_plan(
             task=AiTaskKey.visuals,
         )
     else:
+        prompt = VISUAL_CREATION_PLAN + "\n" + CINEMATIC_PLAN_OUTPUT
+        if job.target_kind == "video" and video_generation_kind(snapshot) == "loop":
+            prompt += "\n" + DESKTOP_LOOP_MOTION
         decision = await vision_chat_json(
             user_id,
-            VISUAL_CREATION_PLAN + "\n" + CINEMATIC_PLAN_OUTPUT,
+            prompt,
             payload,
             response_model=_CinematicCreationDecision,
             schema_name="visual_creation_plan",

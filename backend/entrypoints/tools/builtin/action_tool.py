@@ -46,6 +46,7 @@ def _action_payload(action: ActionAssetView) -> dict[str, Any]:
             "semantic_tags",
             "performance_role",
             "motion_intensity",
+            "motion_intensity_explicit",
             "interruptible",
             "reason",
             "status",
@@ -116,6 +117,7 @@ async def action_design_tool(
 def register(registry: ToolsRegistry) -> None:
     design_schema = ActionAssetDesign.model_json_schema()
     design_schema.pop("title", None)
+    design_schema["properties"].pop("motion_intensity_explicit")
     design_descriptions = {
         "name": "用户可见的简短动作名称，使用当前对话的语言。",
         "motion_description": ACTION_DESIGN_GUIDANCE["zh"],

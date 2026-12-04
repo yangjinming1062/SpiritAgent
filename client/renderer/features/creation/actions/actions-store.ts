@@ -6,6 +6,7 @@ import { registerStorageClearHandler } from '@/shared/lib/storage'
 import type { ActionDefinition, ActionLibraryGroup } from '@protocol'
 
 import type { ApiSchemas } from '../../../../../shared/api.generated'
+import { confirmedActionDesign } from '../../../../../shared/described-input'
 import { mergePagedRows, pageCursorTracker } from '../../../../../shared/paged-rows'
 import { creationSubmitter } from '../creation-request'
 
@@ -145,10 +146,11 @@ export async function interpretAction(
 }
 
 /** 用户确认后才登记；同一份设计复用请求身份，重试不会产生第二个动作。 */
-export async function createAction(design: Record<string, unknown>): Promise<ActionDefinition> {
+export async function createAction(draft: Record<string, unknown>): Promise<ActionDefinition> {
   const scope = captureAuthScope()
+  const design = confirmedActionDesign(draft)
 
-  const action = await submitCreation(design, request_id =>
+  const action = await submitCreation(draft, request_id =>
     requestResource('companion_actions.create_action', { body: { request_id, design } })
   )
 
@@ -161,14 +163,14 @@ export async function createAction(design: Record<string, unknown>): Promise<Act
 
 export async function updateAction(
   actionId: string,
-  design: Record<string, unknown>,
+  draft: Record<string, unknown>,
   expectedUpdatedAt: string
 ): Promise<ActionDefinition> {
   const scope = captureAuthScope()
 
   const action = await requestResource('companion_actions.update_action', {
     path: { action_id: actionId },
-    body: { design, expected_updated_at: expectedUpdatedAt }
+    body: { design: confirmedActionDesign(draft), expected_updated_at: expectedUpdatedAt }
   })
 
   if (scope?.()) {

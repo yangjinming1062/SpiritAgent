@@ -271,13 +271,17 @@ async def freeze_video_overview(user_id: int, evidence: ReviewEvidence) -> Revie
     return evidence.model_copy(update={"images": (*images, *derived), "context_json": review_context(context)})
 
 
-def video_overview(evidence: ReviewEvidence) -> ReviewEvidence:
+def video_overview(evidence: ReviewEvidence, *, full_frames: bool = False) -> ReviewEvidence:
     context = json.loads(evidence.context_json)
     indices = context.get("video_overview_indices")
     if indices is None:
         return evidence
     if not indices or any(type(index) is not int or not 0 <= index < len(evidence.images) for index in indices):
         raise ValueError("视频送检顺序与证据不一致")
+    if full_frames:
+        # 保留总览中的参考和局部对照；任一采样时刻都可能需要查验原帧。
+        timed = [i for i, entry in enumerate(evidence.images) if entry.role.startswith(_FULL_FRAME_PREFIX)]
+        indices = [*(i for i in indices if i not in timed), *timed]
     context = {key: value for key, value in context.items() if not key.startswith("video_overview_")}
     context.pop("face_motion_index", None)
     context.pop("face_transition_index", None)

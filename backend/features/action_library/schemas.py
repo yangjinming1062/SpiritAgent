@@ -38,6 +38,7 @@ class ActionAssetDesign(BaseModel):
         default=None, description="通常省略，由 clip_kind 派生。once 只对应 reaction；loop 对应 idle 或 sustained。"
     )
     motion_intensity: ActionMotionIntensity = "normal"
+    motion_intensity_explicit: bool = Field(default=False, strict=True, description="用户明确要求此幅度时为 true")
     interruptible: bool = True
     reason: str = Field(default="", max_length=400)
 
@@ -73,6 +74,7 @@ class ActionAssetView(BaseModel):
     semantic_tags: SemanticTags = Field(default_factory=list)
     performance_role: ActionPerformanceRole
     motion_intensity: ActionMotionIntensity
+    motion_intensity_explicit: bool
     interruptible: bool
     reason: str = ""
     source: ActionAssetSource

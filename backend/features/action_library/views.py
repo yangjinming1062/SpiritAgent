@@ -23,6 +23,7 @@ def definition_view(row: ActionDefinition) -> ActionAssetView:
         semantic_tags=row.semantic_tags_json,
         performance_role=row.performance_role,  # type: ignore[arg-type]
         motion_intensity=row.motion_intensity,  # type: ignore[arg-type]
+        motion_intensity_explicit=row.motion_intensity_explicit is True,
         interruptible=row.interruptible,
         reason=row.reason,
         source=row.source,  # type: ignore[arg-type]

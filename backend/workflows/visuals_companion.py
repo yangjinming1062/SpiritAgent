@@ -174,6 +174,7 @@ async def design_action_reference(
     semantic_tags: list[SemanticTag] | None = None,
     performance_role: ActionPerformanceRole | None = None,
     motion_intensity: ActionMotionIntensity = "normal",
+    motion_intensity_explicit: bool = False,
     interruptible: bool = True,
     reason: str = "",
     duration_seconds: int = 4,
@@ -195,6 +196,7 @@ async def design_action_reference(
         semantic_tags=semantic_tags or [],
         performance_role=performance_role,
         motion_intensity=motion_intensity,
+        motion_intensity_explicit=source == "user_requested" and motion_intensity_explicit,
         interruptible=interruptible,
         reason=reason,
     )

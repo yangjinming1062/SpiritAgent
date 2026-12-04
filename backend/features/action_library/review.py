@@ -135,6 +135,7 @@ async def _review_action(user_id: int, current: ActionAssetView, source: ActionR
                 "semantic_tags",
                 "performance_role",
                 "motion_intensity",
+                "motion_intensity_explicit",
                 "interruptible",
             }
         ),

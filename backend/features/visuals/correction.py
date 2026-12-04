@@ -81,7 +81,12 @@ def _video_review(progress: VisualJobProgress) -> VisualReview | None:
 def needs_opening_correction(
     job: VisualJob, progress: VisualJobProgress, source: VisualSource, video_review: VisualReview | None = None
 ) -> bool:
-    if source.kind == "analysis" or source.image_upgrade or (source.kind != "scene" and source.opening_frame):
+    if (
+        source.kind == "analysis"
+        or source.image_upgrade
+        or progress.fixed_redo_opening
+        or (source.kind != "scene" and source.opening_frame)
+    ):
         return False
     if (
         job.target_kind == "image"

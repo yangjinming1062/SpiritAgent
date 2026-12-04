@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 
 import type { ActionClipKind, ActionDefinition, ActionLibraryGroup, ActionReviewStatus } from '@protocol'
 
-import { composeDescribedInput } from '../shared/described-input'
+import { composeDescribedInput, confirmedActionDesign } from '../shared/described-input'
 import { InterpretationGuard } from '../shared/interpretation-guard'
 import { newRequestId } from '../shared/request-id'
 import { isRequestConflictError } from '../shared/visuals'
@@ -60,6 +60,7 @@ const ACTION_DESIGN_KEYS = [
   'semantic_tags',
   'performance_role',
   'motion_intensity',
+  'motion_intensity_explicit',
   'interruptible',
   'reason'
 ] as const
@@ -148,6 +149,7 @@ function ActionEditor({
         return
       }
 
+      const design = confirmedActionDesign(plan.draft)
       const request_id = composer.requestId ?? newRequestId()
       patch({ requestId: request_id })
       let saved: ActionDefinition
@@ -161,10 +163,10 @@ function ActionEditor({
           write: () =>
             api.invoke('companion_actions.update_action', {
               path: { action_id: action.id },
-              body: { design: plan.draft, expected_updated_at: expectedUpdatedAt }
+              body: { design, expected_updated_at: expectedUpdatedAt }
             }),
           read: () => api.invoke('companion_actions.get_action', { path: { action_id: action.id } }),
-          matches: latest => actionDesignApplied(latest, plan.draft),
+          matches: latest => actionDesignApplied(latest, design),
           isCurrent: alive,
           onUnconfirmed: latest => {
             if (latest) {
@@ -175,7 +177,7 @@ function ActionEditor({
       } else {
         try {
           saved = await api.invoke('companion_actions.create_action', {
-            body: { request_id, design: plan.draft }
+            body: { request_id, design }
           })
         } catch (failure) {
           // 请求身份已绑定另一份设计：换新身份再试，不能沿用旧请求。

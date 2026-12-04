@@ -583,6 +583,32 @@ async def regenerate_visual(
         if original is not None:
             await asyncio.to_thread(read_upgrade_image, original)
             source_image, reuse = original.path, True
+        fixed_redo_opening = None
+        opening_item_id = item.id if original is not None else None
+        opening_version_id = original.version_id if original is not None else None
+        if (
+            original is None
+            and reuse
+            and source_image
+            and isinstance(snapshot.source, CinematicSource)
+            and video_generation_kind(snapshot.source) == "loop"
+        ):
+            opening_version_id = item.input_image_version_id
+            opening_hash = item.input_image_hash
+            opening = await db.execute(
+                select(VisualVersion.visual_id, VisualVersion.media_path).where(
+                    VisualVersion.user_id == user_id,
+                    VisualVersion.visual_id == item.input_image_id,
+                    VisualVersion.id == opening_version_id,
+                    VisualVersion.media_kind == "image",
+                    VisualVersion.content_hash == opening_hash,
+                )
+            )
+            if (version := opening.one_or_none()) is None or opening_hash is None:
+                raise VisualStateError("无法确认视频原来的起始画面")
+            # 同哈希的首帧可在入库时去重到另一文件，以已绑定图片版本的路径为准。
+            opening_item_id, source_image = version
+            fixed_redo_opening = VisualFrameRef(path=source_image, content_hash=opening_hash)
         progress = VisualJobProgress(
             generation_id=uuid4().hex,
             target_width=snapshot.target_width,
@@ -594,6 +620,7 @@ async def regenerate_visual(
             action_description=_action_description(snapshot),
             creation_plan=None if item.media_kind == "image" or changed_general else _progress_plan(snapshot),
             previous_pose_path=source_image if item.media_kind == "video" and not reuse else None,
+            fixed_redo_opening=fixed_redo_opening,
             pose_path=source_image if reuse else "",
             image_confirmed=reuse,
             regenerate_image=False,
@@ -607,8 +634,8 @@ async def regenerate_visual(
             expected_version=expected_version,
             asset_kind=snapshot.kind,
             snapshot_json=snapshot.model_dump(mode="json"),
-            result_image_id=item.id if original is not None else None,
-            result_image_version_id=original.version_id if original is not None else None,
+            result_image_id=opening_item_id,
+            result_image_version_id=opening_version_id,
             outfit_id=item.outfit_id,
             scene_id=item.scene_id,
             action_id=item.action_id,
@@ -620,7 +647,13 @@ async def regenerate_visual(
         )
         db.add(job)
         await db.flush()
-        await bind_job_assets(db, user_id, job.id, asset_paths(job.snapshot_json, user_id), "input")
+        await bind_job_assets(
+            db,
+            user_id,
+            job.id,
+            asset_paths([job.snapshot_json, fixed_redo_opening.path if fixed_redo_opening else None], user_id),
+            "input",
+        )
         await notify_visuals_updated(db, user_id)
         view = await job_view(db, job)
         await db.commit()

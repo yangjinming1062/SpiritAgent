@@ -38,6 +38,8 @@ flowchart TD
 
 冻结本次组合 → 制作计划与起始画面 → 图片交付或视频制作 → 检查与发布。主体动画、环境和完整场景共用工作项机制，按用途选择参考和处理方式。[制作计划](../backend/features/visuals/creation.py)、[生成](../backend/features/visuals/generation.py)、[发布](../backend/features/visuals/publication.py)
 
+桌面常驻视频选取活动中可以持续的片段，保留维持活动所需的动作，并核对整段重复播放与循环接点。安静陪伴可以用呼吸等自然微动维持。单次视频以完成活动、自然收束为目标。用户指定的幅度随动作冻结，没有明确要求时按活动需要表现。仅调整整景循环视频的运动时，按原图版本和内容哈希复用首帧，沿用已选定的具体活动与必要物品。[自动备片](../backend/workflows/visual_stage_preparation.py)、[视频要求与评审](../backend/features/visuals/prompts.py)
+
 ### 用户原件分析与素材提取
 
 原件入库 → 内容理解与素材匹配 → 提取或补全 → 审查及整理。原件始终可独立查看。[导入编排](../backend/workflows/visual_imports.py)、[内容分析](../backend/features/visuals/import_reasoning.py)

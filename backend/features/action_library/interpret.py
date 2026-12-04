@@ -64,6 +64,7 @@ _LABELS: dict[str, dict[str, Any]] = {
         "role": "表现角色",
         "roles": {"idle": "常驻待机", "sustained": "持续状态", "reaction": "即时反应"},
         "intensity": "幅度",
+        "requested_intensity": "指定幅度",
         "intensities": {"subtle": "轻微", "normal": "日常", "expressive": "明显"},
         "interruptible": "可被打断",
         "yes": "是",
@@ -107,6 +108,7 @@ _LABELS: dict[str, dict[str, Any]] = {
         "role": "Performance role",
         "roles": {"idle": "Ambient idle", "sustained": "Sustained state", "reaction": "Immediate reaction"},
         "intensity": "Intensity",
+        "requested_intensity": "Requested intensity",
         "intensities": {"subtle": "Subtle", "normal": "Normal", "expressive": "Expressive"},
         "interruptible": "Interruptible",
         "yes": "Yes",
@@ -139,6 +141,7 @@ class _ComposePatch(BaseModel):
     allowed_triggers: list[ActionTrigger] | None = Field(default=None, max_length=8)
     performance_role: ActionPerformanceRole | None = None
     motion_intensity: ActionMotionIntensity | None = None
+    motion_intensity_explicit: bool | None = None
     interruptible: bool | None = None
     reason: str | None = Field(default=None, max_length=400)
 
@@ -186,6 +189,7 @@ def _changed_fields(design: ActionAssetDesign, baseline: ActionAssetView) -> set
             ("semantic_tags", design.semantic_tags, baseline.semantic_tags),
             ("performance_role", design.performance_role, baseline.performance_role),
             ("motion_intensity", design.motion_intensity, baseline.motion_intensity),
+            ("motion_intensity_explicit", design.motion_intensity_explicit, baseline.motion_intensity_explicit),
             ("interruptible", design.interruptible, baseline.interruptible),
             ("reason", design.reason, baseline.reason),
         )
@@ -225,8 +229,9 @@ def _details(design: ActionAssetDesign, language: str, changes: set[str] | None 
         items.append(DescribedDetail(label=labels["triggers"], value=triggers))
     if show("performance_role"):
         items.append(DescribedDetail(label=labels["role"], value=labels["roles"][design.performance_role]))
-    if show("motion_intensity"):
-        items.append(DescribedDetail(label=labels["intensity"], value=labels["intensities"][design.motion_intensity]))
+    if show("motion_intensity") or show("motion_intensity_explicit"):
+        label = labels["requested_intensity" if design.motion_intensity_explicit else "intensity"]
+        items.append(DescribedDetail(label=label, value=labels["intensities"][design.motion_intensity]))
     if show("interruptible"):
         items.append(
             DescribedDetail(

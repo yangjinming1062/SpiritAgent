@@ -65,6 +65,8 @@ async def interpret_action(user: CurrentUser, body: ActionInterpretRequest) -> A
 
 
 def _design(raw: dict[str, Any]) -> ActionAssetDesign:
+    if "motion_intensity" in raw and "motion_intensity_explicit" not in raw:
+        raw = {**raw, "motion_intensity_explicit": True}
     try:
         return ActionAssetDesign.model_validate(raw)
     except ValidationError as exc:
@@ -92,7 +94,7 @@ async def update_action(
     body: ActionUpdateRequest,
 ) -> ActionAssetView:
     design = _design(body.design)
-    update = ActionAssetUpdate(**design.model_dump(), expected_updated_at=body.expected_updated_at)
+    update = ActionAssetUpdate(**design.model_dump(exclude_unset=True), expected_updated_at=body.expected_updated_at)
     try:
         result = await update_action_reference(user.id, action_id, update)
     except ValueError as exc:

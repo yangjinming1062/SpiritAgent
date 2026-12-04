@@ -112,6 +112,7 @@ from features.media.review_evidence import (
     FACE_SEQUENCE_LABEL,
     FACE_TRANSITION_LABEL,
     SCENE_TRANSITION_LABEL,
+    asset_file_hash,
     freeze_review_evidence,
     freeze_video_overview,
     read_review_evidence,
@@ -171,10 +172,12 @@ from .life import RECOVERY_PENDING, RECOVERY_WAITING, RESUME_WAITING, restart_vi
 from .models import VisualJob
 from .naming import schedule_visual_title
 from .ports import notify_visual_ready, request_base_motion_preparation
-from .prompt_assembly import video_generation_prompt
+from .prompt_assembly import action_performance_direction, video_generation_prompt
 from .prompts import (
     ACTOR_POSE_IMAGE_TEMPLATE,
     CINEMATIC_STILL_DESCRIPTION,
+    DESKTOP_LOOP_MOTION,
+    DESKTOP_SCENE_LOOP_MOTION,
     SCENE_MOTION_DESIGN,
     SCENE_PHASE_IMAGE_TEMPLATE,
     SCENE_VIDEO_REVIEW,
@@ -1085,11 +1088,24 @@ async def _prepare_opening(
     await _prepare_opening(user_id, job, snapshot, progress, directory)
 
 
+def _read_confirmed_pose(progress: VisualJobProgress) -> bytes:
+    fixed = progress.fixed_redo_opening
+    try:
+        resolved = resolve_asset_reference(progress.pose_path)
+        if resolved is None:
+            raise VisualStateError("已确认的起始画面无法读取")
+        data = resolved[0].read_bytes()
+    except (OSError, VisualStateError) as exc:
+        if fixed is not None:
+            raise VisualCreationError("原来的起始画面无法读取，本次重做已结束", "evidence_invalid") from exc
+        raise
+    if fixed and (progress.pose_path != fixed.path or hashlib.sha256(data).hexdigest() != fixed.content_hash):
+        raise VisualCreationError("原来的起始画面已变化，本次重做已结束", "evidence_invalid")
+    return data
+
+
 async def _check_confirmed_geometry(progress: VisualJobProgress) -> None:
-    resolved = resolve_asset_reference(progress.pose_path)
-    if resolved is None:
-        raise VisualStateError("已确认的起始画面无法读取")
-    data = await asyncio.to_thread(resolved[0].read_bytes)
+    data = await asyncio.to_thread(_read_confirmed_pose, progress)
     original_size = await asyncio.to_thread(probe_visual_image, data)
     if not visual_aspect_matches(*original_size, progress.target_width, progress.target_height):
         raise VisualStateError("起始画面与目标画幅不一致，请重新准备画面")
@@ -1097,10 +1113,35 @@ async def _check_confirmed_geometry(progress: VisualJobProgress) -> None:
     progress.aspect_ratio = _delivery_aspect(progress)
 
 
+async def _read_redo_character_references(source: VisualSourceMetadata) -> tuple[str, ...]:
+    if not isinstance(source, CinematicSource):
+        raise VisualCreationError("冻结首帧与本次重做的影像类型不符", "evidence_invalid")
+    try:
+        return await read_character_references(source, include_scene=True)
+    except VisualStateError as exc:
+        raise VisualCreationError(str(exc), "evidence_invalid") from exc
+
+
 async def _opening_reference(source: VisualSourceMetadata, progress: VisualJobProgress) -> str | None:
     if source.image_upgrade is not None:
         return await asyncio.to_thread(upgrade_reference_uri, source.image_upgrade)
+    if fixed := progress.fixed_redo_opening:
+        try:
+            return await asyncio.to_thread(read_visual_reference, fixed.path, fixed.content_hash)
+        except VisualStateError as exc:
+            raise VisualCreationError(str(exc), "evidence_invalid") from exc
     return await asyncio.to_thread(read_valid_image_data_uri, progress.pose_path)
+
+
+def _motion_design_prompt(source: ActorClipSource | CinematicSource | SceneMediaSource) -> str:
+    template = SCENE_MOTION_DESIGN if source.kind == "scene" else VISUAL_MOTION_DESIGN
+    prompt = visual_content_prompt(template, source.kind)
+    if video_generation_kind(source) == "loop":
+        if source.kind == "cinematic":
+            return prompt + "\n" + DESKTOP_LOOP_MOTION
+        if source.kind == "scene":
+            return prompt + "\n" + DESKTOP_SCENE_LOOP_MOTION
+    return prompt
 
 
 async def _prepare_motion(
@@ -1116,14 +1157,21 @@ async def _prepare_motion(
     async def before_submit() -> None:
         await require_visual_generation_submission(user_id, job.id, progress.generation_id)
 
+    kind = video_generation_kind(snapshot)
+    plan = progress.creation_plan
     script = await vision_chat_json(
         user_id,
-        visual_content_prompt(VISUAL_MOTION_DESIGN, snapshot.kind),
+        _motion_design_prompt(snapshot),
         {
             "action": progress.action_description,
+            "performance": action_performance_direction(snapshot),
             "requirements": snapshot.requirements,
-            "creation_plan": progress.creation_plan.model_dump() if progress.creation_plan else None,
-            "kind": video_generation_kind(snapshot),
+            "creation_plan": plan.model_dump(include={"activity"} if progress.fixed_redo_opening else None)
+            if plan
+            else None,
+            "required_props": plan.required_props if plan else [],
+            "fixed_opening": progress.fixed_redo_opening is not None or snapshot.opening_frame is not None,
+            "kind": kind,
             **upgrade_motion_context(snapshot.image_upgrade),
             **(
                 {"personality": snapshot.persona["personality"]}
@@ -1148,6 +1196,8 @@ async def _prepare_motion(
     if not script.feasible or not script.motion_prompt.strip():
         raise VisualMotionError(script)
     progress.motion_prompt = script.motion_prompt
+    if plan and progress.fixed_redo_opening:
+        progress.creation_plan = plan.model_copy(update={"motion_requirements": script.motion_prompt[:1800]})
     progress.visual_description = script.visual_description
     progress.outfit_description = script.outfit_description
     await _save_progress(user_id, job.id, progress, stage="video")
@@ -1221,6 +1271,66 @@ async def _prepare_desktop_asset(
         )
 
 
+async def _review_video_overview(
+    user_id: int,
+    evidence: ReviewEvidence,
+    review: VisualReview,
+    before_submit: Callable[[], Awaitable[None]],
+    *,
+    recheck_loop: bool,
+) -> VisualVideoReview:
+    saved = {
+        "verdict": review.goal.verdict if review.goal and review.goal.verdict != "review" else None,
+        "quality_verdict": review.quality.verdict if review.quality and review.quality.verdict != "review" else None,
+    }
+
+    async def assess(view: ReviewEvidence, questions: dict[str, str] | None = None) -> VisualVideoReview:
+        context = json.loads(view.context_json)
+        context.pop("face_sequence_policy", None)
+        if questions:
+            context["overview_questions"] = questions
+        return await vision_chat_json(
+            user_id,
+            evidence.policy_prompt,
+            {**context, "saved_decisions": saved.copy()},
+            response_model=VisualVideoReview,
+            schema_name="visual_video_review",
+            preserve_choices=("verdict", "quality_verdict"),
+            reference_images=await read_review_evidence(view),
+            image_labels=view.image_labels,
+            before_submit=before_submit,
+            task=AiTaskKey.visuals,
+        )
+
+    overview = video_overview(evidence)
+    result = await assess(overview)
+    if not recheck_loop:
+        return result
+    goal = saved["verdict"] or result.verdict
+    quality = saved["quality_verdict"] or result.quality_verdict
+    questions = {}
+    if goal == "review":
+        questions["goal"] = result.reason
+    if quality == "review":
+        questions["quality"] = result.quality_reason
+    if not questions:
+        return result
+    detail = video_overview(evidence, full_frames=True)
+    if detail.images == overview.images:
+        return result
+    saved["verdict"] = None if goal == "review" else goal
+    saved["quality_verdict"] = None if quality == "review" else quality
+    detailed = await assess(detail, questions)
+    if goal == "review":
+        result.verdict = detailed.verdict
+        result.reason = detailed.reason
+        result.media_semantics = detailed.media_semantics
+    if quality == "review":
+        result.quality_verdict = detailed.quality_verdict
+        result.quality_reason = detailed.quality_reason
+    return result
+
+
 async def _review_visual_video_quality(
     user_id: int,
     result: VisualVideoReview,
@@ -1265,6 +1375,11 @@ async def _evaluate_candidate(user_id: int, job: VisualJob, progress: VisualJobP
     reference = await _opening_reference(source, progress)
     if resolved is None or not reference:
         raise VisualStateError("视频或已确认的参考画面无法读取")
+    redo_references = ()
+    if progress.fixed_redo_opening and (progress.identity_evidence is None or progress.video_evidence is None):
+        redo_references = await _read_redo_character_references(source)
+    kind = video_generation_kind(source)
+    desktop_loop = source.kind == "cinematic" and kind == "loop"
     samples = await asyncio.to_thread(
         sample_desktop_video_frames,
         resolved[0],
@@ -1272,6 +1387,7 @@ async def _evaluate_candidate(user_id: int, job: VisualJob, progress: VisualJobP
         max_edge=1536,
         background=(172, 195, 213) if source.kind == "actor" else None,
         include_opening_transition=True,
+        include_loop_boundary=desktop_loop,
         include_scene_changes=True,
         include_face_details=progress.identity_evidence is None or progress.video_evidence is None,
     )
@@ -1289,7 +1405,9 @@ async def _evaluate_candidate(user_id: int, job: VisualJob, progress: VisualJobP
         await _save_progress(user_id, job.id, progress, stage="review")
 
     if review.identity is None or review.identity.verdict == "review":
-        identity_references = await read_character_references(source) if progress.identity_evidence is None else ()
+        identity_references = ()
+        if progress.identity_evidence is None:
+            identity_references = redo_references[:-1] if redo_references else await read_character_references(source)
         identity_review = await review_character_frames_with_references(
             user_id,
             identity_references,
@@ -1333,28 +1451,30 @@ async def _evaluate_candidate(user_id: int, job: VisualJob, progress: VisualJobP
                 scene = source.scene
                 references = (
                     *references,
-                    await asyncio.to_thread(read_visual_reference, scene.path, scene.content_hash),
+                    redo_references[-1]
+                    if redo_references
+                    else await asyncio.to_thread(read_visual_reference, scene.path, scene.content_hash),
                 )
             review_payload: dict[str, object] = {
                 "isolated_subject": job.asset_kind == "actor",
                 "has_scene_reference": has_scene_reference,
                 "video_feedback": job.video_feedback,
-                "kind": video_generation_kind(source),
+                "kind": kind,
                 "duration_seconds": progress.duration_seconds,
                 "frame_times_seconds": samples.times_seconds,
                 "face_detail_times_seconds": tuple(time for time, _ in face_details),
                 "reference_frame_count": len(references),
                 "output_language": language,
                 "action": progress.action_description,
-                "motion_intensity": source.action.motion_intensity,
+                "planned_activity": progress.creation_plan.activity if progress.creation_plan else None,
+                "performance": action_performance_direction(source),
                 "requirements": source.requirements,
                 "required_props": progress.creation_plan.required_props if progress.creation_plan else [],
                 "feedback": job.feedback,
                 "customization_priority": progress.customization_priority,
                 "action_conditions": {"use_when": source.action.use_when, "avoid_when": source.action.avoid_when},
                 "paired_opening": source.opening_frame is not None,
-                "requires_visible_motion": job.request_source == "stage_preparation"
-                or source.image_upgrade is not None,
+                "requires_visible_motion": desktop_loop or source.image_upgrade is not None,
                 **upgrade_motion_context(source.image_upgrade),
             }
             original_evidence = progress.video_evidence
@@ -1433,34 +1553,16 @@ async def _evaluate_candidate(user_id: int, job: VisualJob, progress: VisualJobP
             if progress.video_evidence is not original_evidence:
                 review.evidence = merge_review_evidence(progress.identity_evidence, progress.video_evidence)
                 await _save_progress(user_id, job.id, progress, stage="review")
-            view = video_overview(progress.video_evidence)
-            review_payload = json.loads(view.context_json)
-            review_payload.pop("face_sequence_policy", None)
-            result = await vision_chat_json(
+            result = await _review_video_overview(
                 user_id,
-                progress.video_evidence.policy_prompt,
-                {
-                    **review_payload,
-                    "saved_decisions": {
-                        "verdict": review.goal.verdict
-                        if review.goal and review.goal.verdict in {"pass", "fail"}
-                        else None,
-                        "quality_verdict": review.quality.verdict
-                        if review.quality and review.quality.verdict in {"pass", "fail"}
-                        else None,
-                    },
-                },
-                response_model=VisualVideoReview,
-                schema_name="visual_video_review",
-                preserve_choices=("verdict", "quality_verdict"),
-                reference_images=await read_review_evidence(view),
-                image_labels=view.image_labels,
-                before_submit=before_submit,
-                task=AiTaskKey.visuals,
+                progress.video_evidence,
+                review,
+                before_submit,
+                recheck_loop=desktop_loop,
             )
-            if result.verdict == "pass" and result.media_semantics is None:
-                raise ValueError("视频检查缺少实际表现与适用条件")
             if review.goal is None or review.goal.verdict == "review":
+                if result.verdict == "pass" and result.media_semantics is None:
+                    raise ValueError("视频检查缺少实际表现与适用条件")
                 review.goal = ReviewDecision(verdict=result.verdict, reason=result.reason)
                 candidate.media_semantics = result.media_semantics
                 if result.verdict == "pass" and source.image_upgrade and (usage := source.image_upgrade.usage):
@@ -1620,6 +1722,9 @@ async def _finish_job(
         != progress.review_result.evidence.media_hash
     ):
         raise VisualCreationError("检查证据与媒体内容不匹配，候选已保留", "evidence_invalid")
+    fixed = progress.fixed_redo_opening
+    if fixed and await asyncio.to_thread(asset_file_hash, fixed.path) != fixed.content_hash:
+        raise VisualCreationError("原来的起始画面已变化，未替换作品", "evidence_invalid")
     async with SESSION_LOCAL() as db:
         job, presentation = await publication_rows(db, user_id, job_id)
         saved = visual_progress(job)
@@ -1647,6 +1752,13 @@ async def _finish_job(
         snapshot = _publication_snapshot(frozen, progress)
         asset = progress.candidate
         if asset.media_kind == "video" and snapshot.kind != "actor":
+            if saved.fixed_redo_opening != fixed or (
+                fixed
+                and (
+                    progress.pose_path != fixed.path or await published_opening_version_id(db, job, fixed.path) is None
+                )
+            ):
+                raise VisualCreationError("无法核对重做沿用的原始首帧，未替换作品", "evidence_invalid")
             # 入库与恢复均绑定本次确认的输入图，处理后的首帧只属于视频派生物。
             asset = asset.model_copy(update={"input_image_path": progress.pose_path})
             progress.candidate = asset
@@ -1877,9 +1989,10 @@ async def _prepare_scene_motion(
     async def before_submit() -> None:
         await require_visual_generation_submission(user_id, job.id, progress.generation_id)
 
+    kind = video_generation_kind(source)
     script = await vision_chat_json(
         user_id,
-        visual_content_prompt(SCENE_MOTION_DESIGN, source.kind),
+        _motion_design_prompt(source),
         {
             "requirements": scene_motion_requirements(source),
             "feedback": job.feedback,
@@ -1887,7 +2000,7 @@ async def _prepare_scene_motion(
             "customization_priority": progress.customization_priority,
             "review_observation": progress.correction_instruction,
             "duration_seconds": progress.duration_seconds,
-            "kind": video_generation_kind(source),
+            "kind": kind,
             **upgrade_motion_context(source.image_upgrade),
         },
         response_model=VisualMotionScript,
@@ -1934,7 +2047,14 @@ async def _evaluate_scene_candidate(user_id: int, job: VisualJob, progress: Visu
             source_reference = await asyncio.to_thread(read_valid_image_data_uri, job_source.scene.path)
             if not source_reference:
                 raise VisualStateError("原环境参考无法读取")
-        samples = await asyncio.to_thread(sample_desktop_video_frames, resolved[0], include_opening_transition=True)
+        kind = video_generation_kind(job_source)
+        samples = await asyncio.to_thread(
+            sample_desktop_video_frames,
+            resolved[0],
+            sample_count=9 if kind == "loop" else 5,
+            include_opening_transition=True,
+            include_loop_boundary=kind == "loop",
+        )
         uris = tuple(build_data_uri(frame, "image/webp") for frame in samples.frames)
         async with SESSION_LOCAL() as db:
             language = resolve_language(await get_user_setting(db, user_id, "language"))
@@ -1952,7 +2072,7 @@ async def _evaluate_scene_candidate(user_id: int, job: VisualJob, progress: Visu
                 "video_feedback": job.video_feedback,
                 "customization_priority": progress.customization_priority,
                 "duration_seconds": progress.duration_seconds,
-                "kind": video_generation_kind(job_source),
+                "kind": kind,
                 **upgrade_motion_context(job_source.image_upgrade),
                 "frame_times_seconds": samples.times_seconds,
                 "has_source_reference": source_reference is not None,
@@ -1981,28 +2101,12 @@ async def _evaluate_scene_candidate(user_id: int, job: VisualJob, progress: Visu
             if progress.video_evidence is not original_evidence:
                 review.evidence = progress.video_evidence
                 await _save_progress(user_id, job.id, progress, stage="review")
-            view = video_overview(progress.video_evidence)
-            result = await vision_chat_json(
+            result = await _review_video_overview(
                 user_id,
-                progress.video_evidence.policy_prompt,
-                {
-                    **json.loads(view.context_json),
-                    "saved_decisions": {
-                        "verdict": review.goal.verdict
-                        if review.goal and review.goal.verdict in {"pass", "fail"}
-                        else None,
-                        "quality_verdict": review.quality.verdict
-                        if review.quality and review.quality.verdict in {"pass", "fail"}
-                        else None,
-                    },
-                },
-                response_model=VisualVideoReview,
-                schema_name="scene_video_review",
-                preserve_choices=("verdict", "quality_verdict"),
-                reference_images=await read_review_evidence(view),
-                image_labels=view.image_labels,
-                before_submit=before_submit,
-                task=AiTaskKey.visuals,
+                progress.video_evidence,
+                review,
+                before_submit,
+                recheck_loop=kind == "loop",
             )
             if review.goal is None or review.goal.verdict == "review":
                 review.goal = ReviewDecision(verdict=result.verdict, reason=result.reason)
@@ -2348,10 +2452,9 @@ async def _build_video_request(
             user_id, job.id, progress, chain, index, f"当前视频模型均不支持已确认的 {progress.aspect_ratio} 画幅"
         )
         return None
-    resolved = resolve_asset_reference(progress.pose_path)
-    if resolved is None:
-        raise VisualStateError("已确认的起始画面无法读取")
-    raw_frame = await asyncio.to_thread(resolved[0].read_bytes)
+    raw_frame = await asyncio.to_thread(_read_confirmed_pose, progress)
+    if progress.fixed_redo_opening is not None:
+        await _read_redo_character_references(snapshot.source)
     if (
         snapshot.source.image_upgrade
         and hashlib.sha256(raw_frame).hexdigest() != snapshot.source.image_upgrade.content_hash
@@ -2498,6 +2601,9 @@ async def _prepare_visual_inputs(
             await asyncio.to_thread(read_upgrade_image, snapshot.source.image_upgrade)
             if isinstance(snapshot.source, CinematicSource):
                 await read_character_references(snapshot.source, include_scene=True)
+        elif progress.fixed_redo_opening is not None:
+            await _opening_reference(snapshot.source, progress)
+            await _read_redo_character_references(snapshot.source)
         elif snapshot.source.kind == "scene":
             await _prepare_scene_opening(user_id, job, snapshot.source, progress, directory)
         else:
@@ -2526,6 +2632,8 @@ async def _prepare_visual_inputs(
                     return True
                 if await published_opening_version_id(db, current_job, progress.pose_path) is not None:
                     return False
+                if progress.fixed_redo_opening is not None:
+                    raise VisualCreationError("原来的起始画面版本已不可用，本次重做已结束", "evidence_invalid")
                 opening_asset = _opening_asset(job, progress)
                 opening_progress = progress
                 if isinstance(snapshot.source, CinematicSource) and progress.opening_review is not None:
@@ -2586,7 +2694,7 @@ async def _prepare_video_motion(
                 chain = _freeze_video_chain(progress, seconds, providers)
                 await _save_progress(user_id, job_id, progress, stage="video")
                 continue
-            if snapshot.source.image_upgrade is not None:
+            if snapshot.source.image_upgrade is not None or progress.fixed_redo_opening is not None:
                 raise VisualCreationError(str(exc), "activity_unsupported") from exc
             if (
                 exc.script.failure_kind == "unsupported"
@@ -2752,7 +2860,8 @@ async def _recovery_basis(db: AsyncSession, job: VisualJob, progress: VisualJobP
     # 质量修正只比较负责审核和下一份候选的模型。技术故障另外记录对应服务的就绪变化。
     reason = progress.failure_reason
     quality = reason in _CORRECTION_FAILURES
-    opening = needs_opening_correction(job, progress, visual_snapshot(job).source) if quality else False
+    source = visual_snapshot(job).source if quality else None
+    opening = needs_opening_correction(job, progress, source) if source is not None else False
     failed_service = None
     if reason == "image_provider_unavailable":
         failed_service = "image_gen"
@@ -2784,14 +2893,12 @@ async def _recovery_basis(db: AsyncSession, job: VisualJob, progress: VisualJobP
             to_probe = providers
             if service == "video_gen":
                 video_success_id = await video_provider_recovery_basis(db, job.user_id, providers, job.id)
-    if quality:
+    if source is not None and source.kind != "analysis":
         inputs.append(
             (
                 SETTINGS.decision_base_url,
                 hashlib.sha256(SETTINGS.decision_api_key.encode()).hexdigest(),
-                (SCENE_PHASE_IMAGE_TEMPLATE, VISUAL_PORTRAIT_EDIT)
-                if opening
-                else (VISUAL_MOTION_DESIGN, SCENE_MOTION_DESIGN),
+                (SCENE_PHASE_IMAGE_TEMPLATE, VISUAL_PORTRAIT_EDIT) if opening else _motion_design_prompt(source),
             )
         )
     return _RecoveryBasis(

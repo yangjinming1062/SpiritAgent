@@ -70,6 +70,7 @@ def sample_desktop_video_frames(
     preserve_alpha: bool = False,
     background: tuple[int, int, int] | None = None,
     include_opening_transition: bool = False,
+    include_loop_boundary: bool = False,
     include_scene_changes: bool = False,
     include_face_details: bool = False,
     at_times: tuple[float, ...] = (),
@@ -87,6 +88,9 @@ def sample_desktop_video_frames(
         targets = [first + (last - first) * fraction / (sample_count - 1) for fraction in range(sample_count)]
         if include_opening_transition:
             targets.extend(first + offset for offset in (0.25, 0.5) if first + offset < last)
+        if include_loop_boundary:
+            offset = min(0.125, (last - first) / 3)
+            targets.extend((first + offset, last - offset))
         if include_scene_changes:
             targets.extend(first + offset for offset in scene_change_times(src))
 

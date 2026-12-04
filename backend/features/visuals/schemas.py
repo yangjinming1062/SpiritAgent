@@ -101,6 +101,7 @@ class ActionMaterialRef(BaseModel):
     semantic_tags: SemanticTags
     performance_role: ActionPerformanceRole
     motion_intensity: ActionMotionIntensity
+    motion_intensity_explicit: bool = Field(default=False, exclude_if=lambda value: not value)
     interruptible: bool
     use_when: list[str] = Field(max_length=8)
     avoid_when: list[str] = Field(max_length=8)
@@ -119,6 +120,7 @@ class ActionMaterialRef(BaseModel):
             semantic_tags=action.semantic_tags,
             performance_role=action.performance_role or ("sustained" if action.clip_kind == "loop" else "reaction"),
             motion_intensity=action.motion_intensity,
+            motion_intensity_explicit=action.motion_intensity_explicit,
             interruptible=action.interruptible,
             use_when=action.use_when,
             avoid_when=action.avoid_when,
@@ -656,6 +658,7 @@ class VisualJobProgress(BaseModel):
     frame_height: int | None = Field(default=None, gt=0)
     previous_pose_path: str | None = None
     preferred_opening: VisualFrameRef | None = Field(default=None, exclude_if=lambda value: value is None)
+    fixed_redo_opening: VisualFrameRef | None = Field(default=None, exclude_if=lambda value: value is None)
     visual_description: str = Field(default="", max_length=1500)
     outfit_description: str | None = Field(default=None, max_length=1200)
     action_description: str = ""

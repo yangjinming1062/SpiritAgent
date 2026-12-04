@@ -721,6 +721,8 @@ async def _extract_locked(work: ImportWork, component: ImportComponent, *, expli
             component.creation_method = "motion"
         if observation.action_design is None:
             raise ValueError("动作定义缺失")
+        # 从上传影像观察到的动作幅度是素材描述。
+        observation.action_design.motion_intensity_explicit = False
         if component.candidate_verdict != "pass":
             evidence = await review_import_action(work, observation, pose=component.creation_method == "pose")
             component.reason, component.candidate_verdict = evidence.reason, evidence.decision
