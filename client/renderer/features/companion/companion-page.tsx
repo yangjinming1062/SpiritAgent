@@ -5,53 +5,53 @@ import { $companionSection, openCompanion } from '@/app/navigation/app-navigatio
 import { Brain, Users, Volume2 } from '@/shared/lib/icons'
 import { useStrings } from '@/shared/strings'
 import type { AppPageProps } from '@/shared/types/app-page'
-import { SectionShell } from '@/ui/section-shell/section-shell'
-import type { CompanionSection } from '@ipc/contracts'
+import { COMPANION_SECTIONS, type CompanionSection } from '@ipc/contracts'
 
+import styles from './companion-page.module.css'
 import { MemorySection } from './memory-section'
 import { PersonaPage } from './persona-page'
 import { VoicePage } from './voice-page'
 
-const ENTRIES = [
-  { id: 'profile', icon: Users },
-  { id: 'voice', icon: Volume2 },
-  { id: 'memory', icon: Brain }
-] as const
+const SECTIONS = {
+  profile: { icon: Users, Page: PersonaPage },
+  voice: { icon: Volume2, Page: VoicePage },
+  memory: { icon: Brain, Page: MemorySection }
+} satisfies Record<CompanionSection, { icon: typeof Users; Page: React.ComponentType }>
 
-/** 伙伴页只保留"它是谁"：资料、声音与记忆；创作相关分区已在创作页。 */
 export function CompanionHub(_props: AppPageProps): React.JSX.Element {
   const section = useStore($companionSection)
-  const strings = useStrings()
-  const persona = strings.settings.persona
-  const hints = persona.sectionHints
-
-  const content = (value: CompanionSection): React.ReactNode => {
-    switch (value) {
-      case 'profile':
-        return <PersonaPage />
-
-      case 'voice':
-        return <VoicePage />
-
-      case 'memory':
-        return <MemorySection />
-    }
-  }
+  const { categoriesAria, sections } = useStrings().settings.persona
+  const { Page } = SECTIONS[section]
 
   return (
-    <SectionShell
-      activeId={section}
-      ariaLabel={persona.categoriesAria}
-      bounded
-      entries={ENTRIES.map(({ id, icon }) => ({
-        id,
-        icon,
-        label: persona.sections[id],
-        hint: hints[id]
-      }))}
-      onSelect={next => void openCompanion(next)}
-    >
-      {content(section)}
-    </SectionShell>
+    <div className={styles.page}>
+      <nav aria-label={categoriesAria} className={styles.navigation}>
+        <div className={styles.entries}>
+          {COMPANION_SECTIONS.map(id => {
+            const { icon: Icon } = SECTIONS[id]
+
+            return (
+              <button
+                aria-current={section === id ? 'page' : undefined}
+                className={styles.entry}
+                key={id}
+                onClick={() => {
+                  if (section !== id) {
+                    void openCompanion(id)
+                  }
+                }}
+                type="button"
+              >
+                <Icon aria-hidden="true" size={17} />
+                {sections[id]}
+              </button>
+            )
+          })}
+        </div>
+      </nav>
+      <section aria-label={sections[section]} className={styles.content}>
+        <Page />
+      </section>
+    </div>
   )
 }

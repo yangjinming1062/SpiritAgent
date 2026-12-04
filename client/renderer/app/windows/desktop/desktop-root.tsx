@@ -148,6 +148,7 @@ export function DesktopRoot(): React.JSX.Element {
     }
   }, [])
   const activeWindow = layout.windows.findLast(item => !item.minimized)?.id
+  const companionWindowOpen = layout.windows.at(-1)?.id === 'companion'
   // 内置窗口的活动承载以当前页面为准，最小化时不激活隐藏内容。
   const panelsEnabled = foreground && uiStateReady && auth.kind === 'authenticated' && overlay === null
 
@@ -200,7 +201,9 @@ export function DesktopRoot(): React.JSX.Element {
   // 窗口内每次指针按下都会激活所在页；同一页重复激活不重放导航，否则会按切页语义清空详情等瞬态状态。
   const activatePanel = useCallback(
     (id: AppPage, fromLauncher = false): void => {
-      if (appPage !== id || (fromLauncher && id === 'creation')) {
+      const opensCompanion = id === 'companion' && !companionWindowOpen
+
+      if (appPage !== id || (fromLauncher && (id === 'creation' || opensCompanion))) {
         setAppPage(id)
       }
 
@@ -208,7 +211,7 @@ export function DesktopRoot(): React.JSX.Element {
       activate(id)
       setMainChatFocused(id === 'chat')
     },
-    [activate, appPage]
+    [activate, appPage, companionWindowOpen]
   )
 
   const openCompanionChat = useCallback((): void => {

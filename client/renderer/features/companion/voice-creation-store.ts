@@ -137,6 +137,7 @@ function beginOperation(phase: VoiceOperation, recovering = false): { id: string
     phase,
     operationId: id,
     error: null,
+    errorCode: null,
     outcome: null,
     confirmationChecked: false,
     startedAt: Date.now()
@@ -260,7 +261,7 @@ export async function cancelVoiceCreation(): Promise<void> {
 
   const version = ++operationVersion
   const live = (): boolean => scope() && version === operationVersion
-  updateVoiceCreation({ phase: 'cancelling', error: null })
+  updateVoiceCreation({ phase: 'cancelling', error: null, errorCode: null })
 
   try {
     const result = await requestResource('voices.delete_voice_operation', {

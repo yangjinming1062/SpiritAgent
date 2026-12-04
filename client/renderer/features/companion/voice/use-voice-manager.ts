@@ -68,7 +68,7 @@ export function useVoiceManager({ compact = false, disabled = false, onVoiceSele
   const creation = useStore($voiceCreation)
 
   const {
-    tab,
+    tab: storedTab,
     prompt,
     feedback,
     adjusting,
@@ -80,6 +80,24 @@ export function useVoiceManager({ compact = false, disabled = false, onVoiceSele
     startedAt,
     confirmationChecked
   } = creation
+
+  const pendingCustom =
+    creation.confirmation !== null ||
+    designPreview !== null ||
+    clonePreview !== null ||
+    (storedTab !== 'fixed' &&
+      (operationState !== 'idle' ||
+        outcome === 'unknown' ||
+        (Boolean(error) && creation.errorCode !== null && creation.errorCode !== 'catalog') ||
+        (storedTab === 'clone' && creation.sample !== null && outcome !== 'saved')))
+
+  const [customOpen, setCustomOpen] = useState(pendingCustom)
+
+  const customTab =
+    creation.confirmation?.preview.kind ??
+    (storedTab === 'fixed' ? (clonePreview && !designPreview ? 'clone' : 'design') : storedTab)
+
+  const tab = compact ? storedTab : customOpen ? customTab : 'fixed'
 
   const [genderFilter, setGenderFilter] = useState('')
   const [voiceQuery, setVoiceQuery] = useState('')
@@ -140,7 +158,10 @@ export function useVoiceManager({ compact = false, disabled = false, onVoiceSele
 
       if (!result.ok) {
         setCatalogStatus(status => (status === 'ready' ? status : 'error'))
-        updateVoiceCreation({ error: t.loadFailed, errorCode: 'catalog' })
+
+        if (compact) {
+          updateVoiceCreation({ error: t.loadFailed, errorCode: 'catalog' })
+        }
 
         return
       }
@@ -154,7 +175,7 @@ export function useVoiceManager({ compact = false, disabled = false, onVoiceSele
         updateVoiceCreation({ error: null, errorCode: null })
       }
 
-      if (!$voiceCreation.get().initializedTab) {
+      if (compact && !$voiceCreation.get().initializedTab) {
         const selected = next.customVoices.find(voice => voice.voice_id === $companionVoiceId.get())
 
         updateVoiceCreation({ initializedTab: true, ...(selected ? { tab: selected.kind } : {}) })
@@ -194,10 +215,25 @@ export function useVoiceManager({ compact = false, disabled = false, onVoiceSele
     return () => {
       cancelled = true
     }
-  }, [active, gateway, locale, reload, preference, catalogRevision, t.loadFailed, begin])
+  }, [active, gateway, locale, reload, preference, catalogRevision, t.loadFailed, begin, compact])
 
   const runDesign = (mode: 'auto' | 'feedback' | 'preview'): void => {
+    if (!compact && !blocked && storedTab !== 'design') {
+      updateVoiceCreation({ tab: 'design', initializedTab: true })
+    }
+
     preview.previewCreation(blocked, () => createDesignedVoice(mode, preference))
+  }
+
+  const toggleCustom = (): void => {
+    preview.stop()
+    preview.setPlaybackError(null)
+
+    if (!customOpen && !pendingCustom) {
+      updateVoiceCreation({ outcome: null, error: null, errorCode: null })
+    }
+
+    setCustomOpen(value => !value)
   }
 
   const chooseTab = (value: VoiceTab): void => {
@@ -260,6 +296,8 @@ export function useVoiceManager({ compact = false, disabled = false, onVoiceSele
           ? t.designingDescription
           : t.generatingTrial
 
+  const creationError = compact || creation.errorCode !== 'catalog' ? error : null
+
   const status: { state: CreationFeedbackState; title?: string; description?: string } | null = busy
     ? { state: 'working', description: confirming ? undefined : dict.creation.canLeave }
     : outcome === 'unknown'
@@ -272,8 +310,8 @@ export function useVoiceManager({ compact = false, disabled = false, onVoiceSele
               ? t.cancelFailed
               : t.generationUnknown
         }
-      : error || (tab === 'clone' && sample.error)
-        ? { state: 'error', title: error || sample.error || t.designFailed }
+      : creationError || (tab === 'clone' && sample.error)
+        ? { state: 'error', title: creationError || sample.error || t.designFailed }
         : sample.busy
           ? {
               state: sample.recording ? 'waiting' : 'working',
@@ -313,6 +351,9 @@ export function useVoiceManager({ compact = false, disabled = false, onVoiceSele
     outcome,
     startedAt,
     confirmationChecked,
+    pendingCustom,
+    customOpen,
+    toggleCustom,
     genderFilter,
     setGenderFilter,
     voiceQuery,

@@ -1,6 +1,6 @@
 import { useStore } from '@nanostores/react'
 import type React from 'react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { $systemPresets, fetchSystemPresets } from '@/features/conversation'
 import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
@@ -8,9 +8,9 @@ import { captureAuthScope } from '@/shared/lib/authed-api'
 import { requestResource } from '@/shared/lib/resource-request'
 import { notifyError } from '@/shared/store/notifications'
 import { useStrings } from '@/shared/strings'
-import { confirmAction, EmptyState, ErrorBanner, HINT_TEXT, LoadingBlock, Pager, SettingsSectionIntro } from '@/ui'
+import { confirmAction, EmptyState, ErrorBanner, LoadingBlock, Pager } from '@/ui'
 import type { CompanionMemoryBrowser } from '@client-shared/ipc/ui-state'
-import type { MemoryCounts, MemoryItem } from '@protocol'
+import type { MemoryCounts, MemoryItem, SystemPresetSummary } from '@protocol'
 
 import {
   $companionEditors,
@@ -31,46 +31,67 @@ const PAGE_SIZE = 20
 export function MemorySection(): React.ReactElement {
   const presets = useStore($systemPresets)
   const memory = useStore($companionEditors).memory
-  const dict = useStrings()
-  const persona = dict.settings.persona
+  const [filtersOpen, setFiltersOpen] = useState(false)
+  const filterSource = useRef<HTMLSelectElement>(null)
+  const restoreSourceFocus = useRef(false)
   const { presetId, section } = memory
 
   useEffect(() => {
     void fetchSystemPresets()
   }, [])
 
-  const showProfile = section === 'profile' && presetId === 'companion'
+  useLayoutEffect(() => {
+    if (restoreSourceFocus.current) {
+      restoreSourceFocus.current = false
+      filterSource.current?.focus({ preventScroll: true })
+    }
+  }, [presetId])
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-3">
-      <div className="shrink-0">
-        <SettingsSectionIntro hint={persona.memoryIntro} title={persona.memoriesTitle} />
-      </div>
+    <div className="flex min-h-0 flex-1 flex-col gap-2.5">
       <MemoryToolbar
-        onChangePreset={next =>
-          updateCompanionEditors({
-            memory: {
-              ...$companionEditors.get().memory,
-              presetId: next,
-              section: next === 'companion' ? section : 'recall'
-            }
-          })
-        }
         onChangeSection={(next: MemorySectionId) =>
           updateCompanionEditors({
             memory: { ...$companionEditors.get().memory, section: next }
           })
         }
-        presetId={presetId}
-        presets={presets}
         section={section}
       />
-      {showProfile ? <UserProfileSection /> : <RecallBrowser key={presetId} presetId={presetId} />}
+      {section === 'profile' ? (
+        <UserProfileSection />
+      ) : (
+        <RecallBrowser
+          filtersOpen={filtersOpen}
+          filterSource={filterSource}
+          key={presetId}
+          onChangePreset={next => {
+            restoreSourceFocus.current = document.activeElement === filterSource.current
+            updateCompanionEditors({ memory: { ...$companionEditors.get().memory, presetId: next } })
+          }}
+          onToggleFilters={() => setFiltersOpen(open => !open)}
+          presetId={presetId}
+          presets={presets}
+        />
+      )}
     </div>
   )
 }
 
-function RecallBrowser({ presetId }: { presetId: string }): React.ReactElement {
+function RecallBrowser({
+  filterSource,
+  filtersOpen,
+  onChangePreset,
+  onToggleFilters,
+  presetId,
+  presets
+}: {
+  filterSource: React.Ref<HTMLSelectElement>
+  filtersOpen: boolean
+  onChangePreset: (id: string) => void
+  onToggleFilters: () => void
+  presetId: string
+  presets: readonly SystemPresetSummary[]
+}): React.ReactElement {
   const dict = useStrings()
   const t = dict.settings.memory
   const memory = useStore($companionEditors).memory
@@ -84,9 +105,7 @@ function RecallBrowser({ presetId }: { presetId: string }): React.ReactElement {
   const [hint, setHint] = useState<string | null>(null)
   const [savedHint, setSavedHint] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  // 就地编辑的选中与展开随组件生命周期，不跨分区保留。
-  const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [editorOpen, setEditorOpen] = useState(false)
+  const [openRow, setOpenRow] = useState<{ id: string; mode: 'read' | 'edit' } | null>(null)
   const loadId = useRef(0)
   const listRef = useRef<HTMLDivElement>(null)
   const editorRef = useRef<HTMLElement>(null)
@@ -136,8 +155,7 @@ function RecallBrowser({ presetId }: { presetId: string }): React.ReactElement {
 
         if (page > 0 && !result.memories.length) {
           updateMemoryBrowser(presetId, { page: page - 1 })
-          setSelectedId(null)
-          setEditorOpen(false)
+          setOpenRow(null)
         }
       } catch (error) {
         if (!isLive() || requestId !== loadId.current) {
@@ -166,13 +184,11 @@ function RecallBrowser({ presetId }: { presetId: string }): React.ReactElement {
   const refresh = useCallback(() => load(true), [load])
   useMemoryChanged(presetId, refresh)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (listRef.current) {
       listRef.current.scrollTop = memoryBrowser(presetId).scrollTop
     }
   }, [loading, presetId])
-
-  const selected = rows.find(row => row.id === selectedId) ?? rows[0]
 
   const changeFilter = (filter: Partial<Pick<CompanionMemoryBrowser, 'page' | 'query' | 'status'>>): void => {
     if (listRef.current) {
@@ -187,13 +203,11 @@ function RecallBrowser({ presetId }: { presetId: string }): React.ReactElement {
       cursors: paging ? browser.cursors : [null],
       scrollTop: 0
     })
-    setSelectedId(null)
-    setEditorOpen(false)
+    setOpenRow(null)
   }
 
-  const selectRow = (id: string): void => {
-    setSelectedId(id)
-    setEditorOpen(true)
+  const editRow = (id: string): void => {
+    setOpenRow({ id, mode: 'edit' })
     setSavedHint(null)
     window.requestAnimationFrame(() => {
       const list = listRef.current
@@ -207,11 +221,11 @@ function RecallBrowser({ presetId }: { presetId: string }): React.ReactElement {
     })
   }
 
-  const closeEditor = (): void => {
-    setEditorOpen(false)
+  const closeEditor = (id: string): void => {
+    setOpenRow({ id, mode: 'read' })
     window.requestAnimationFrame(() => {
       listRef.current
-        ?.querySelector<HTMLButtonElement>(`[data-memory-id="${selected?.id}"]`)
+        ?.querySelector<HTMLButtonElement>(`[data-memory-id="${CSS.escape(id)}"]`)
         ?.focus({ preventScroll: true })
     })
   }
@@ -385,8 +399,7 @@ function RecallBrowser({ presetId }: { presetId: string }): React.ReactElement {
         return
       }
 
-      setSelectedId(null)
-      setEditorOpen(false)
+      setOpenRow(null)
       await load(true)
     } catch (error) {
       if (isLive()) {
@@ -401,17 +414,23 @@ function RecallBrowser({ presetId }: { presetId: string }): React.ReactElement {
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-3">
+    <div className="flex min-h-0 flex-1 flex-col gap-2.5">
       <MemoryRecallFilters
         counts={counts}
+        filterSource={filterSource}
+        onChangePreset={onChangePreset}
         onChangeQuery={next => changeFilter({ query: next })}
         onChangeStatus={next => changeFilter({ status: next })}
+        onToggle={onToggleFilters}
+        open={filtersOpen}
+        presetId={presetId}
+        presets={presets}
         query={query}
         status={status}
       />
       {hint ? <ErrorBanner message={hint} onRetry={() => void load()} retryLabel={dict.common.retry} /> : null}
       {savedHint ? (
-        <p aria-live="polite" className={HINT_TEXT}>
+        <p aria-live="polite" className="text-xs text-muted">
           {savedHint}
         </p>
       ) : null}
@@ -424,46 +443,55 @@ function RecallBrowser({ presetId }: { presetId: string }): React.ReactElement {
       ) : (
         <>
           <div
-            className="min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain"
+            className="min-h-0 flex-1 overflow-y-auto overscroll-contain"
             onScroll={event => updateMemoryBrowser(presetId, { scrollTop: event.currentTarget.scrollTop })}
             ref={listRef}
           >
-            {rows.map(row => {
-              const editing = editorOpen && selected?.id === row.id
-              const rowKey = `${presetId}:${row.id}`
-              const rowDraft = memory.drafts[rowKey]
+            <div className="divide-y divide-line-hairline rounded-xl border border-line-hairline bg-surface-card">
+              {rows.map(row => {
+                const isOpen = openRow?.id === row.id
+                const editing = isOpen && openRow.mode === 'edit'
+                const expanded = isOpen && openRow.mode === 'read'
+                const rowKey = `${presetId}:${row.id}`
+                const rowDraft = memory.drafts[rowKey]
 
-              return (
-                <MemoryItemCard
-                  busy={busy}
-                  cardRef={editing ? editorRef : undefined}
-                  draft={rowDraft}
-                  editing={editing}
-                  filterStatus={status}
-                  key={row.id}
-                  onChange={value => {
-                    setSavedHint(null)
-                    setMemoryDraft('drafts', rowKey, editMemoryDraft(rowDraft, value, row))
-                  }}
-                  onClose={closeEditor}
-                  onForget={() => void forget(row.id)}
-                  onKeepMine={() => {
-                    if (rowDraft) {
-                      setMemoryDraft('drafts', rowKey, {
-                        ...rowDraft,
-                        baseContent: row.content ?? '',
-                        baseVersion: row.content_version
-                      })
-                    }
-                  }}
-                  onReset={() => setMemoryDraft('drafts', rowKey, undefined)}
-                  onSave={() => void save(row.id)}
-                  onSelect={() => selectRow(row.id)}
-                  presetId={presetId}
-                  row={row}
-                />
-              )
-            })}
+                return (
+                  <MemoryItemCard
+                    busy={busy}
+                    cardRef={editing ? editorRef : undefined}
+                    draft={rowDraft}
+                    editing={editing}
+                    expanded={expanded}
+                    filterStatus={status}
+                    key={row.id}
+                    onChange={value => {
+                      setSavedHint(null)
+                      setMemoryDraft('drafts', rowKey, editMemoryDraft(rowDraft, value, row))
+                    }}
+                    onClose={() => closeEditor(row.id)}
+                    onEdit={() => editRow(row.id)}
+                    onForget={() => void forget(row.id)}
+                    onKeepMine={() => {
+                      if (rowDraft) {
+                        setMemoryDraft('drafts', rowKey, {
+                          ...rowDraft,
+                          baseContent: row.content ?? '',
+                          baseVersion: row.content_version
+                        })
+                      }
+                    }}
+                    onReset={() => setMemoryDraft('drafts', rowKey, undefined)}
+                    onSave={() => void save(row.id)}
+                    onToggle={() => {
+                      setOpenRow(expanded ? null : { id: row.id, mode: 'read' })
+                      setSavedHint(null)
+                    }}
+                    presetId={presetId}
+                    row={row}
+                  />
+                )
+              })}
+            </div>
           </div>
           <Pager
             hasMore={Boolean(nextCursor)}
@@ -474,8 +502,7 @@ function RecallBrowser({ presetId }: { presetId: string }): React.ReactElement {
                   page: next,
                   scrollTop: 0
                 })
-                setSelectedId(null)
-                setEditorOpen(false)
+                setOpenRow(null)
               } else if (next < page) {
                 changeFilter({ page: next })
               }

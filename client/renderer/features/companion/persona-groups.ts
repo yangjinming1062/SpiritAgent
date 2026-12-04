@@ -2,10 +2,6 @@ import { PERSONALITY_PRESETS, RELATIONSHIP_PRESETS, SPEAKING_STYLE_PRESETS } fro
 import type { Dictionary } from '@/shared/strings'
 import type { PersonaEditableField } from '@protocol'
 
-/**
- * 资料分组：名字与形象由名片承载，分组卡只编辑这些字段。
- * 保存仍是整份人物定义 + expected_fields，一次提交覆盖所有分组。
- */
 export const PERSONA_GROUPS = [
   { id: 'bond', fields: ['relationship', 'personality', 'speaking_style'] },
   { id: 'background', fields: ['age', 'occupation', 'background'] }
@@ -42,9 +38,9 @@ export function personaFieldMeta(t: PersonaDict): Record<PersonaEditableField, {
     name: { label: t.nameLabel, placeholder: t.namePlaceholder },
     age: { label: t.ageLabel, placeholder: t.agePlaceholder },
     occupation: { label: t.occupationLabel, placeholder: t.occupationPlaceholder },
-    relationship: { label: t.relationshipLabel, placeholder: t.relationshipPlaceholder },
+    relationship: { label: t.relationshipToUser, placeholder: t.relationshipPlaceholder },
     personality: { label: t.personalityLabel, placeholder: t.personalityPlaceholder },
-    speaking_style: { label: t.speakingStyleLabel, placeholder: t.speakingStylePlaceholder },
+    speaking_style: { label: t.speechHabits, placeholder: t.speakingStylePlaceholder },
     background: { label: t.backgroundLabel, placeholder: t.backgroundPlaceholder }
   }
 }
@@ -93,8 +89,4 @@ export function fieldMaxLength(field: PersonaEditableField): number {
 
 export function isMultilineField(field: PersonaEditableField): boolean {
   return field === 'background'
-}
-
-export function groupOf(field: PersonaEditableField): PersonaGroupId | null {
-  return PERSONA_GROUPS.find(group => (group.fields as readonly PersonaEditableField[]).includes(field))?.id ?? null
 }

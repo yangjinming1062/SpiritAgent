@@ -1,0 +1,132 @@
+.desktop {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 2px 2px 12px;
+}
+
+.currentVoice {
+  align-items: center;
+  background: color-mix(in srgb, var(--ui-accent-soft), var(--ui-app-bg) 70%);
+  border: 1px solid var(--ui-line-hairline);
+  border-radius: var(--radius-xl);
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  justify-content: space-between;
+  padding: 10px 14px;
+}
+
+.currentVoiceIdentity {
+  align-items: center;
+  display: flex;
+  flex: 1 1 150px;
+  gap: 12px;
+  min-width: 0;
+}
+
+.voiceIcon {
+  align-items: center;
+  background: var(--ui-accent-soft);
+  border-radius: var(--radius-md);
+  color: var(--ui-accent);
+  display: inline-flex;
+  flex: none;
+  height: 36px;
+  justify-content: center;
+  width: 36px;
+}
+
+.currentLabel,
+.pending {
+  color: var(--ui-text-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.currentName {
+  color: var(--ui-text-strong);
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.customControls {
+  align-items: center;
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  justify-content: space-between;
+}
+
+.customActions {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.desktop .action {
+  min-height: 36px;
+}
+
+.customControls [aria-expanded='true'] .chevron {
+  transform: rotate(180deg);
+}
+
+.customPanel {
+  display: flex;
+  flex: 1 0 260px;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+}
+
+.methods {
+  flex: none;
+}
+
+.catalogue {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sectionTitle {
+  color: var(--ui-text-strong);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.voiceList {
+  min-width: 0;
+}
+
+.row {
+  align-items: center;
+  border-bottom: 1px solid var(--ui-line-hairline);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  justify-content: space-between;
+  padding: 8px 2px;
+}
+
+.rowActions {
+  align-items: center;
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 100%;
+}

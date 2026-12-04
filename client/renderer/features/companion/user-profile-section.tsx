@@ -18,8 +18,7 @@ import {
   HINT_TEXT,
   INPUT_CLASS,
   OverflowMenu,
-  OverflowMenuAction,
-  SECTION_TITLE
+  OverflowMenuAction
 } from '@/ui'
 import type { CompanionMemoryDraft } from '@client-shared/ipc/ui-state'
 import type { MemoryItem } from '@protocol'
@@ -263,16 +262,12 @@ export function UserProfileSection(): React.ReactElement {
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-3">
-      <div className="flex shrink-0 flex-wrap items-baseline gap-x-2 gap-y-1">
-        <p className={SECTION_TITLE}>{p.title}</p>
-        {changed.length > 0 ? <span className={HINT_TEXT}>{dict.common.unsavedChanges}</span> : null}
-        {savedHint ? (
-          <span aria-live="polite" className={HINT_TEXT}>
-            {savedHint}
-          </span>
-        ) : null}
-      </div>
+    <div className="flex min-h-0 flex-1 flex-col gap-2.5">
+      {savedHint ? (
+        <p aria-live="polite" className="text-xs text-muted">
+          {savedHint}
+        </p>
+      ) : null}
       {hint || loadError ? (
         <ErrorBanner
           message={hint || loadError || ''}
@@ -288,18 +283,16 @@ export function UserProfileSection(): React.ReactElement {
       ) : !rows ? null : (
         <>
           <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain pb-1 pr-1">
-            <div className="liquid-glass-card rounded-2xl p-4">
-              <p className={cn(HINT_TEXT, 'mb-3 max-w-xl')}>{p.hint}</p>
-              <UserProfileForm
-                busy={busy}
-                drafts={drafts}
-                onEdit={(key, value) => {
-                  setSavedHint(null)
-                  setMemoryDraft('profileDrafts', key, value)
-                }}
-                rows={rows}
-              />
-            </div>
+            <p className="max-w-xl text-xs leading-relaxed text-muted">{p.hint}</p>
+            <UserProfileForm
+              busy={busy}
+              drafts={drafts}
+              onEdit={(key, value) => {
+                setSavedHint(null)
+                setMemoryDraft('profileDrafts', key, value)
+              }}
+              rows={rows}
+            />
             {extras.map(row => {
               const key = `extra:${row.id}`
               const draft = drafts[key]
@@ -435,7 +428,7 @@ function ExtraCard({
           <div className="flex items-center gap-2">
             {draft ? <span className={HINT_TEXT}>{dict.common.unsavedChanges}</span> : null}
             <button className={BTN_GHOST} onClick={onCancel} type="button">
-              {p.collapseAction}
+              {p.memoryCollapse}
             </button>
           </div>
         </div>

@@ -238,12 +238,15 @@ export const settings: Pick<Dictionary, 'settings' | 'skills' | 'toolsets'> = {
       operationFailed: "Couldn't complete the action. Try again."
     },
     persona: {
-      title: 'About your companion',
-      intro: 'These settings shape how your companion speaks and how you two get along.',
-      categoriesAria: 'Companion categories',
-      memoriesTitle: 'Memories',
-      memoryIntro:
-        'Each companion and assistant retains enduring information, preferences and relationship understanding from its own conversations. Review, edit or forget these memories; find life history and diaries on their own pages.',
+      categoriesAria: 'Companion pages',
+      editProfile: 'Edit profile',
+      relationshipToUser: 'Relationship to you',
+      speechHabits: 'Speaking habits',
+      profilePortrait: 'Portrait',
+      profileFullbody: 'Full-body image',
+      profileImageUnavailable: 'Image unavailable',
+      viewPortrait: 'View portrait',
+      viewFullbody: 'View full-body image',
       sections: {
         profile: 'Profile',
         voice: 'Voice',
@@ -253,12 +256,6 @@ export const settings: Pick<Dictionary, 'settings' | 'skills' | 'toolsets'> = {
         actions: 'Actions',
         visuals: 'Visuals'
       },
-      sectionHints: {
-        profile: 'Name, personality and appearance',
-        voice: 'How your companion sounds',
-        memory: 'What your companion remembers'
-      },
-      memoryScope: 'Whose memories',
       memoryScopeAria: 'Memory type',
       memoryKindRecall: 'Remembered things',
       memorySearchAria: 'Search memories',
@@ -328,7 +325,6 @@ export const settings: Pick<Dictionary, 'settings' | 'skills' | 'toolsets'> = {
           preview: 'The image was saved, but its preview could not load. Please reload.'
         }
       },
-      editAction: 'Edit',
       defaultName: 'Companion',
       ageLabel: 'Age (optional)',
       agePlaceholder: 'Describe freely, or leave blank',
@@ -342,7 +338,6 @@ export const settings: Pick<Dictionary, 'settings' | 'skills' | 'toolsets'> = {
       skipBackground: 'Skip for now',
       portraitLabel: 'Confirmed portrait',
       fullbodyLabel: 'Confirmed full-body appearance',
-      appearanceTitle: 'Confirmed appearance',
       preparationWorking: 'Preparing transparent appearance and the initial outfit. You can continue other activities.',
       preparationRetry: 'Retry preparation',
       nameLabel: 'Name',
@@ -359,11 +354,6 @@ export const settings: Pick<Dictionary, 'settings' | 'skills' | 'toolsets'> = {
         relationship: 'Getting along',
         background: 'Background'
       },
-      unfilled: 'Not set',
-      unfilledCount: (count: number) => (count === 1 ? '1 field empty' : `${count} fields empty`),
-      renameAction: 'Rename',
-      collapseAction: 'Collapse',
-      appearanceEmpty: 'No full-body appearance yet',
       hintEmptyName: 'Please enter a name',
       hintEmptySpeakingStyle: 'Please enter a speaking style',
       hintSaveFailed: 'Save failed, try again.'
@@ -400,8 +390,9 @@ export const settings: Pick<Dictionary, 'settings' | 'skills' | 'toolsets'> = {
         'Turns off glass blur and solidifies panels to cut compositing cost; true transparency outside the window is unaffected.'
     },
     memory: {
-      tabAriaLabel: 'Memory type',
-      presetLabel: 'Whose memories would you like to see?',
+      filters: 'Filters',
+      filterStatusLabel: 'Status',
+      filterSourceLabel: 'Memory source',
       tabActive: (count: string | number) => `In use · ${count}`,
       tabCandidate: (count: string | number) => `To organize · ${count}`,
       tabInvalidated: (count: string | number) => `Disabled · ${count}`,
@@ -417,16 +408,12 @@ export const settings: Pick<Dictionary, 'settings' | 'skills' | 'toolsets'> = {
           user_freeform: 'Notes'
         }
       },
-      maintenanceTitle: 'How memories are maintained',
-      otherPresetHint: 'This assistant keeps only memories from its own conversations.',
       statusLabels: {
         active: 'In use',
         candidate: 'To organize',
         invalidated: 'Disabled',
         expired: 'Expired'
       },
-      maintenanceHint:
-        'Your companion reviews evidence and maintains memory autonomously. Only active, unexpired memories inform interactions.',
       basis: {
         explicit: 'Explicit statement',
         inferred: 'Inference',

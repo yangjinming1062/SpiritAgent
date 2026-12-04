@@ -1,6 +1,7 @@
 import { useStore } from '@nanostores/react'
+import { atom } from 'nanostores'
 import type React from 'react'
-import { useState } from 'react'
+import { useId, useLayoutEffect, useRef, useState } from 'react'
 
 import { $persona, applyPersonaResponse, hydratePersona } from '@/features/character'
 import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
@@ -8,78 +9,102 @@ import { captureAuthScope } from '@/shared/lib/authed-api'
 import { failureText, ipcErrorStatus } from '@/shared/lib/ipc-error'
 import { authedResource } from '@/shared/lib/resource-request'
 import { cn } from '@/shared/lib/utils'
+import { $auth } from '@/shared/store/auth'
 import { useStrings } from '@/shared/strings'
-import { BTN_GHOST, BTN_SUBTLE, CreationActionBar, CreationFeedback, HINT_TEXT, SettingsSectionIntro } from '@/ui'
+import { BTN_GHOST, BTN_PRIMARY, BTN_SUBTLE, CreationActionBar, CreationFeedback } from '@/ui'
 import type { PersonaEditableField, PersonaUpdateRequest } from '@protocol'
 
 import { $companionEditors, updateCompanionEditors } from './companion-editor-state'
-import { PersonaGroups } from './persona-editor'
+import { PersonaEditor, PersonaReadout } from './persona-editor'
 import {
-  groupOf,
   PERSONA_FIELD_KEYS,
   personaBase,
   type PersonaFieldErrors,
   personaFieldMeta,
-  type PersonaGroupId,
   personaValues,
   REQUIRED_FIELDS
 } from './persona-groups'
+import styles from './persona-page.module.css'
 import { PortraitCard } from './portrait-card'
 
-/** 校验失败或字段缺失时把焦点送到对应输入；分组尚未展开时等一帧再找。 */
-function focusField(key: PersonaEditableField, attempt = 0): void {
-  const element = document.getElementById(`persona-field-${key}`)
-
-  if (element instanceof HTMLElement) {
-    element.focus()
-    element.scrollIntoView({ block: 'nearest' })
-
-    return
-  }
-
-  if (attempt < 5) {
-    window.requestAnimationFrame(() => focusField(key, attempt + 1))
-  }
-}
+const $savingSessions = atom<readonly string[]>([])
 
 export function PersonaPage(): React.ReactElement {
   const dict = useStrings()
   const t = dict.settings.persona
+  const auth = useStore($auth)
   const persona = useStore($persona)
   const draft = useStore($companionEditors).persona
-  const [openGroups, setOpenGroups] = useState<readonly PersonaGroupId[]>([])
-  const [editingName, setEditingName] = useState(false)
+  const sessionsSaving = useStore($savingSessions)
   const [errors, setErrors] = useState<PersonaFieldErrors>({})
   const [failure, setFailure] = useState<string | null>(null)
-  const [busy, setBusy] = useState(false)
+  const formId = useId()
+  const rootRef = useRef<HTMLDivElement>(null)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const requestedFocus = useRef<'editor' | 'profile' | null>(null)
   const begin = useAsyncGuard()
 
   const latest = personaValues(persona)
   const latestBase = personaBase(persona)
   const meta = personaFieldMeta(t)
+  const sessionId = auth.kind === 'authenticated' ? auth.snapshot.sessionId : null
+  const busy = sessionId !== null && sessionsSaving.includes(sessionId)
+  const editing = draft !== null
 
-  const dirty = Boolean(draft && PERSONA_FIELD_KEYS.some(key => draft.values[key].trim() !== (draft.base[key] ?? '')))
+  const editedFields = draft
+    ? PERSONA_FIELD_KEYS.filter(key => draft.values[key].trim() !== (draft.base[key] ?? ''))
+    : []
 
-  const conflict = Boolean(draft && PERSONA_FIELD_KEYS.some(key => latestBase[key] !== draft.base[key]))
+  const changedElsewhere = draft ? PERSONA_FIELD_KEYS.filter(key => latestBase[key] !== draft.base[key]) : []
+  const conflict = changedElsewhere.length > 0
+  const dirty = editedFields.length > 0
 
-  const changedElsewhere = draft ? PERSONA_FIELD_KEYS.filter(key => latest[key] !== (draft.base[key] ?? '')) : []
+  useLayoutEffect(() => {
+    const target = requestedFocus.current
 
-  const ensureDraft = (): void => {
-    if (!draft) {
-      updateCompanionEditors({ persona: { values: latest, base: latestBase } })
+    if ((target === 'editor' && editing) || (target === 'profile' && !editing)) {
+      requestedFocus.current = null
+
+      if (scrollRef.current) {
+        scrollRef.current.scrollTop = 0
+      }
+
+      const selector = editing ? '#persona-field-name' : '[data-persona-edit-trigger]'
+      rootRef.current?.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true })
+    }
+  }, [editing])
+
+  useLayoutEffect(() => {
+    if (conflict && failure) {
+      rootRef.current?.querySelector<HTMLElement>('[data-persona-conflict]')?.focus()
+    }
+  }, [conflict, failure])
+
+  const startEditing = (): void => {
+    requestedFocus.current = 'editor'
+    setErrors({})
+    setFailure(null)
+    updateCompanionEditors({ persona: { values: latest, base: latestBase } })
+  }
+
+  const finishEditing = (): void => {
+    requestedFocus.current = 'profile'
+    updateCompanionEditors({ persona: null })
+  }
+
+  const changeField = (key: PersonaEditableField, value: string): void => {
+    const current = $companionEditors.get().persona
+
+    if (current) {
+      updateCompanionEditors({ persona: { ...current, values: { ...current.values, [key]: value } } })
+      setErrors(previous => ({ ...previous, [key]: undefined }))
     }
   }
 
-  const reset = (): void => {
-    updateCompanionEditors({ persona: null })
-    setOpenGroups([])
-    setEditingName(false)
-    setErrors({})
-    setFailure(null)
-  }
+  const save = (event: React.FormEvent<HTMLFormElement>): void => {
+    event.preventDefault()
 
-  const save = (): void => {
-    if (!draft) {
+    if (!draft || !dirty || conflict || !sessionId || $savingSessions.get().includes(sessionId)) {
       return
     }
 
@@ -94,23 +119,14 @@ export function PersonaPage(): React.ReactElement {
     }
 
     setErrors(nextErrors)
+    setFailure(null)
 
     const first = REQUIRED_FIELDS.find(key => nextErrors[key])
 
     if (first) {
-      setFailure(null)
-
-      if (first === 'name') {
-        setEditingName(true)
-      }
-
-      const group = groupOf(first)
-
-      if (group) {
-        setOpenGroups(current => (current.includes(group) ? current : [...current, group]))
-      }
-
-      focusField(first)
+      const field = rootRef.current?.querySelector<HTMLElement>(`#persona-field-${first}`)
+      field?.focus({ preventScroll: true })
+      field?.scrollIntoView({ block: 'nearest' })
 
       return
     }
@@ -122,9 +138,18 @@ export function PersonaPage(): React.ReactElement {
       return
     }
 
-    setBusy(true)
-    setFailure(null)
+    // 同一 renderer 内切页再返回时，仍由已发出的保存请求收尾。
+    $savingSessions.set([...$savingSessions.get(), sessionId])
 
+    const completeDraft = (): void => {
+      if (JSON.stringify($companionEditors.get().persona) === JSON.stringify(draft)) {
+        if (isLive()) {
+          finishEditing()
+        } else {
+          updateCompanionEditors({ persona: null })
+        }
+      }
+    }
     void (async () => {
       try {
         const expectedFields = Object.fromEntries(PERSONA_FIELD_KEYS.map(key => [key, draft.base[key]]))
@@ -161,16 +186,7 @@ export function PersonaPage(): React.ReactElement {
         }
 
         applyPersonaResponse(saved.value)
-
-        if (JSON.stringify($companionEditors.get().persona) === JSON.stringify(draft)) {
-          updateCompanionEditors({ persona: null })
-        }
-
-        if (isLive()) {
-          setOpenGroups([])
-          setEditingName(false)
-          setErrors({})
-        }
+        completeDraft()
       } catch (error) {
         if (!isCurrent()) {
           return
@@ -185,83 +201,87 @@ export function PersonaPage(): React.ReactElement {
         const current = personaValues($persona.get())
 
         if (refreshed.ok && PERSONA_FIELD_KEYS.every(key => current[key] === draft.values[key].trim())) {
-          if (JSON.stringify($companionEditors.get().persona) === JSON.stringify(draft)) {
-            updateCompanionEditors({ persona: null })
-          }
+          completeDraft()
         } else if (isLive()) {
           setFailure(
-            failureText(error, ipcErrorStatus(error) === 409 ? dict.common.changedElsewhere : t.hintSaveFailed)
+            ipcErrorStatus(error) === 409 ? dict.common.changedElsewhere : failureText(error, t.hintSaveFailed)
           )
         }
       } finally {
-        if (isLive()) {
-          setBusy(false)
-        }
+        $savingSessions.set($savingSessions.get().filter(id => id !== sessionId))
       }
     })()
   }
 
-  const showBar = dirty || conflict || failure !== null
-
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="shrink-0">
-        <SettingsSectionIntro hint={t.intro} title={t.title} />
-      </div>
-      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain pb-4 pr-1">
+    <div className={styles.page} ref={rootRef}>
+      <div className={styles.scroll} ref={scrollRef}>
         <PortraitCard
-          disabled={busy}
-          editingName={editingName}
-          nameError={errors.name}
-          onDraftNeeded={ensureDraft}
-          onEditingNameChange={setEditingName}
+          name={latest.name.trim() || t.defaultName}
+          onEdit={startEditing}
+          relationship={latest.relationship.trim()}
+          visible={!editing}
         />
-        <PersonaGroups
-          disabled={busy}
-          errors={errors}
-          onDraftNeeded={ensureDraft}
-          onToggleGroup={id =>
-            setOpenGroups(current => (current.includes(id) ? current.filter(item => item !== id) : [...current, id]))
-          }
-          openGroups={openGroups}
-        />
+        {draft ? (
+          <form id={formId} onSubmit={save}>
+            <h1 className={styles.formTitle}>{t.editProfile}</h1>
+            {conflict ? (
+              <section className={styles.conflict} data-persona-conflict tabIndex={-1}>
+                <p role="status">{dict.common.changedElsewhere}</p>
+                <dl className={styles.latestValues}>
+                  {changedElsewhere.map(key => (
+                    <div className={styles.readoutRow} key={key}>
+                      <dt>{meta[key].label}</dt>
+                      <dd>{latest[key] || '—'}</dd>
+                    </div>
+                  ))}
+                </dl>
+                <button
+                  className={cn(BTN_SUBTLE, styles.action)}
+                  disabled={busy}
+                  onClick={() => {
+                    const values = { ...latest }
+
+                    for (const key of editedFields) {
+                      values[key] = draft.values[key]
+                    }
+
+                    updateCompanionEditors({ persona: { base: latestBase, values } })
+                    setFailure(null)
+                  }}
+                  type="button"
+                >
+                  {dict.common.keepMyEdits}
+                </button>
+              </section>
+            ) : null}
+            <PersonaEditor disabled={busy} errors={errors} onChange={changeField} values={draft.values} />
+          </form>
+        ) : (
+          <PersonaReadout values={latest} />
+        )}
       </div>
-      {conflict && draft ? (
-        <div className="mb-2 shrink-0 rounded-xl border border-line-hairline p-3 text-xs">
-          <p className="text-[11px] text-warning">{dict.common.changedElsewhere}</p>
-          <dl className="mt-2 space-y-1">
-            {changedElsewhere.map(key => (
-              <div key={key}>
-                <dt className="text-[11px] text-muted">{meta[key].label}</dt>
-                <dd className="whitespace-pre-wrap break-words text-[13px] text-body">{latest[key] || '—'}</dd>
-              </div>
-            ))}
-          </dl>
-          <button
-            className={cn(BTN_SUBTLE, 'mt-2')}
-            disabled={busy}
-            onClick={() => updateCompanionEditors({ persona: { ...draft, base: latestBase } })}
-            type="button"
-          >
-            {dict.common.keepMyEdits}
-          </button>
-        </div>
-      ) : null}
-      {showBar ? (
+      {draft ? (
         <CreationActionBar
+          className={styles.actions}
           description={
-            failure ? (
+            failure && !conflict ? (
               <CreationFeedback state="error" title={failure} />
             ) : dirty ? (
-              <span className={HINT_TEXT}>{dict.common.unsavedChanges}</span>
+              <span className={styles.dirty}>{dict.common.unsavedChanges}</span>
             ) : undefined
           }
         >
-          <button className={BTN_SUBTLE} disabled={busy || !dirty || conflict} onClick={save} type="button">
-            {busy ? dict.common.saving : dict.common.saveChanges}
-          </button>
-          <button className={BTN_GHOST} disabled={busy} onClick={reset} type="button">
+          <button className={cn(BTN_GHOST, styles.action)} disabled={busy} onClick={finishEditing} type="button">
             {dict.common.cancel}
+          </button>
+          <button
+            className={cn(BTN_PRIMARY, styles.action)}
+            disabled={busy || !dirty || conflict}
+            form={formId}
+            type="submit"
+          >
+            {busy ? dict.common.saving : dict.common.saveChanges}
           </button>
         </CreationActionBar>
       ) : null}

@@ -225,14 +225,17 @@ export const settings = {
       operationFailed: '操作未完成，请重试。'
     },
     persona: {
-      title: '伙伴资料',
-      intro: '这些设定决定它怎么说话、怎么和你相处。',
-      categoriesAria: '伙伴分类',
-      memoriesTitle: '记忆',
-      memoryIntro:
-        '伙伴和不同助手分别沉淀交流中的长期信息、偏好与相处理解。你可以查看、修改或让它忘记；生活历史和日记在各自页面查询。',
+      categoriesAria: '伙伴页面',
+      editProfile: '编辑档案',
+      relationshipToUser: '与你的关系',
+      speechHabits: '说话习惯',
+      profilePortrait: '头像',
+      profileFullbody: '全身形象',
+      profileImageUnavailable: '图片暂不可用',
+      viewPortrait: '查看头像',
+      viewFullbody: '查看全身形象',
       sections: {
-        profile: '资料',
+        profile: '档案',
         voice: '声音',
         memory: '记忆',
         wardrobe: '造型',
@@ -240,12 +243,6 @@ export const settings = {
         actions: '动作',
         visuals: '影像'
       },
-      sectionHints: {
-        profile: '名字、性格与形象',
-        voice: '它怎么说话',
-        memory: '它记得什么'
-      },
-      memoryScope: '查看谁的记忆',
       memoryScopeAria: '记忆类型',
       memoryKindRecall: '记住的事',
       memorySearchAria: '搜索记忆',
@@ -311,7 +308,6 @@ export const settings = {
           preview: '图片已保存，但预览加载失败，请重新加载。'
         }
       },
-      editAction: '编辑',
       defaultName: '伙伴',
       ageLabel: '年龄（可选）',
       agePlaceholder: '自由描述，也可以留空',
@@ -324,7 +320,6 @@ export const settings = {
       skipBackground: '暂不填写',
       portraitLabel: '确认的头像',
       fullbodyLabel: '确认的全身形象',
-      appearanceTitle: '确认的形象',
       preparationWorking: '正在准备透明形象和默认造型，可以继续其他操作。',
       preparationRetry: '重试素材准备',
       nameLabel: '名字',
@@ -341,11 +336,6 @@ export const settings = {
         relationship: '相处方式',
         background: '背景'
       },
-      unfilled: '未填写',
-      unfilledCount: (count: number) => `${count} 项未填`,
-      renameAction: '改名',
-      collapseAction: '收起',
-      appearanceEmpty: '暂无全身形象',
       hintEmptyName: '请填写名字',
       hintEmptySpeakingStyle: '请填写说话风格',
       hintSaveFailed: '保存失败，稍后再试'
@@ -373,8 +363,9 @@ export const settings = {
       reduceTransparencyDesc: '关闭玻璃模糊并加实底板，降低合成开销；窗口外侧真实透明不受影响。'
     },
     memory: {
-      tabAriaLabel: '记忆类型',
-      presetLabel: '查看谁记住的事情',
+      filters: '筛选',
+      filterStatusLabel: '状态',
+      filterSourceLabel: '记忆来源',
       tabActive: (count: string | number) => `正在使用 · ${count}`,
       tabCandidate: (count: string | number) => `待整理 · ${count}`,
       tabInvalidated: (count: string | number) => `已停用 · ${count}`,
@@ -390,9 +381,6 @@ export const settings = {
           user_freeform: '补充说明'
         }
       },
-      maintenanceHint: '伙伴会自行审阅证据和维护记忆，无需你确认。只有有效且未过期的记忆用于互动。',
-      maintenanceTitle: '记忆怎么维护',
-      otherPresetHint: '这个助手只保留自己会话里的记忆。',
       statusLabels: {
         active: '正在使用',
         candidate: '待整理',

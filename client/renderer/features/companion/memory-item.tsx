@@ -1,8 +1,9 @@
 import { useStore } from '@nanostores/react'
 import type React from 'react'
-import { type Ref, useState } from 'react'
+import { type Ref, useId, useState } from 'react'
 
 import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
+import { ChevronDown } from '@/shared/lib/icons'
 import { requestResource } from '@/shared/lib/resource-request'
 import { cn } from '@/shared/lib/utils'
 import { $locale } from '@/shared/store/locale'
@@ -42,23 +43,21 @@ export function memoryCountBucket(item: { expires_at: null | string; status: str
   return null
 }
 
-/**
- * 记忆行卡：折叠时只留正文与元信息，展开后在卡内就地编辑。
- * 忘记属于危险动作，折叠态只放在溢出菜单里，展开态单独一行，和保存保持距离。
- */
 export function MemoryItemCard({
   busy,
   cardRef,
   draft,
   editing,
+  expanded,
   filterStatus,
   onChange,
   onClose,
+  onEdit,
   onForget,
   onKeepMine,
   onReset,
   onSave,
-  onSelect,
+  onToggle,
   presetId,
   row
 }: {
@@ -66,14 +65,16 @@ export function MemoryItemCard({
   cardRef?: Ref<HTMLElement>
   draft?: CompanionMemoryDraft
   editing: boolean
+  expanded: boolean
   filterStatus: string
   onChange: (value: string) => void
   onClose: () => void
+  onEdit: () => void
   onForget: () => void
   onKeepMine: () => void
   onReset: () => void
   onSave: () => void
-  onSelect: () => void
+  onToggle: () => void
   presetId: string
   row: MemoryItem
 }): React.ReactElement {
@@ -81,44 +82,73 @@ export function MemoryItemCard({
   const persona = dict.settings.persona
   const t = dict.settings.memory
   const locale = useStore($locale)
+  const detailsId = useId()
   const conflict = Boolean(draft && row.content_version !== draft.baseVersion)
   const bucket = memoryCountBucket(row)
   const staleLabel = bucket && bucket !== filterStatus ? t.statusLabels[bucket as keyof typeof t.statusLabels] : null
-  const date = row.updated_at ? new Date(row.updated_at).toLocaleDateString(locale) : '—'
+  const date = row.updated_at ? new Date(row.updated_at).toLocaleDateString(locale) : null
+  const metadata = [row.context, date].filter(Boolean).join(' · ')
+
+  const menu = (
+    <OverflowMenu label={dict.common.moreActions}>
+      {!editing ? <OverflowMenuAction label={persona.memoryEdit} onClick={onEdit} /> : null}
+      <OverflowMenuAction danger disabled={busy} label={persona.memoryForgetAction} onClick={onForget} />
+    </OverflowMenu>
+  )
 
   if (!editing) {
     return (
-      <article className="liquid-glass-card relative rounded-xl" ref={cardRef}>
-        <div className="flex items-start gap-1 py-1 pl-3 pr-1.5">
+      <article>
+        <div className="flex items-start gap-1 px-2 py-1.5">
           <button
-            aria-expanded={false}
-            className="min-w-0 flex-1 rounded-lg py-1.5 text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
+            aria-controls={detailsId}
+            aria-expanded={expanded}
+            className="flex min-h-10 min-w-0 flex-1 items-start gap-2 rounded-lg px-2 py-2 text-left hover:bg-fill-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
             data-memory-id={row.id}
-            onClick={onSelect}
+            onClick={onToggle}
             type="button"
           >
-            <p className="line-clamp-2 whitespace-pre-wrap break-words text-[13px] leading-6 text-body">
-              {row.content}
-            </p>
-            <p className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] leading-4 text-muted">
-              <span className="break-words">
-                {row.context || '—'} · {date}
+            <span className="min-w-0 flex-1">
+              <span
+                className={cn(
+                  'block whitespace-pre-wrap break-words text-[13px] leading-5 text-strong',
+                  !expanded && 'line-clamp-2'
+                )}
+              >
+                {row.content}
               </span>
-              {staleLabel ? <Badge>{staleLabel}</Badge> : null}
-              {draft ? <span className="text-accent">{dict.common.unsavedChanges}</span> : null}
-            </p>
+              {metadata || staleLabel || draft ? (
+                <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] leading-4 text-muted">
+                  {metadata ? <span className="break-words">{metadata}</span> : null}
+                  {staleLabel ? <Badge>{staleLabel}</Badge> : null}
+                  {draft ? <span className="text-accent">{dict.common.unsavedChanges}</span> : null}
+                </span>
+              ) : null}
+            </span>
+            <ChevronDown
+              aria-hidden="true"
+              className={cn('mt-0.5 shrink-0 text-muted', expanded && 'rotate-180')}
+              size={15}
+            />
           </button>
-          <OverflowMenu label={dict.common.moreActions}>
-            <OverflowMenuAction label={persona.memoryEdit} onClick={onSelect} />
-            <OverflowMenuAction danger label={persona.memoryForgetAction} onClick={onForget} />
-          </OverflowMenu>
+          {menu}
+        </div>
+        <div id={detailsId}>
+          {expanded ? (
+            <div className="space-y-2 px-4 pb-3">
+              <MemoryDetails key={row.content_version} presetId={presetId} row={row} />
+              <button className={BTN_SUBTLE} onClick={onEdit} type="button">
+                {persona.memoryEdit}
+              </button>
+            </div>
+          ) : null}
         </div>
       </article>
     )
   }
 
   return (
-    <article className="liquid-glass-card rounded-xl outline-1 -outline-offset-1 outline-accent" ref={cardRef}>
+    <article className="bg-fill-faint outline-1 -outline-offset-1 outline-accent" ref={cardRef}>
       <div className="space-y-3 p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <label className="text-[13px] font-medium text-strong" htmlFor={`memory-${row.id}`}>
@@ -129,14 +159,15 @@ export function MemoryItemCard({
             <button className={BTN_GHOST} onClick={onClose} type="button">
               {persona.memoryCollapse}
             </button>
+            {menu}
           </div>
         </div>
         <textarea
-          className={cn(INPUT_CLASS, 'min-h-40 resize-y')}
+          className={cn(INPUT_CLASS, 'min-h-24 resize-y')}
           disabled={busy}
           id={`memory-${row.id}`}
           onChange={event => onChange(event.target.value)}
-          rows={7}
+          rows={4}
           value={draft?.content ?? row.content ?? ''}
         />
         {filterStatus !== 'active' ? <p className={HINT_TEXT}>{persona.memorySaveHint}</p> : null}
@@ -160,14 +191,6 @@ export function MemoryItemCard({
           </button>
           <button className={BTN_GHOST} disabled={busy || !draft} onClick={onReset} type="button">
             {dict.common.cancel}
-          </button>
-        </div>
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line-hairline pt-2">
-          <p className={cn(HINT_TEXT, 'min-w-0 break-words')}>
-            {row.context || '—'} · {t.updated} {row.updated_at ?? '—'}
-          </p>
-          <button className={cn(BTN_GHOST, 'text-danger-fg')} disabled={busy} onClick={onForget} type="button">
-            {persona.memoryForgetAction}
           </button>
         </div>
         <MemoryDetails key={`${row.id}:${row.content_version}`} presetId={presetId} row={row} />
@@ -217,7 +240,8 @@ function MemoryDetails({ row, presetId }: { row: MemoryItem; presetId: string })
   return (
     <Disclosure
       bodyClassName="space-y-2"
-      className="border-t border-line-hairline pt-3 text-[11px] text-muted"
+      chevron
+      className="text-[11px] leading-relaxed text-muted"
       onOpenChange={open => {
         if (open) {
           void load()

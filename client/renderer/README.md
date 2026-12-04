@@ -150,7 +150,7 @@ speech 持唯一合成与播放队列，自动和点播共用。[conversation-sp
 
 [companion-editor-state.ts](features/companion/companion-editor-state.ts) 在内存中按账户隔离人物资料编辑起点与草稿并参与交接，换号清空、不落盘。记忆页按预设保存搜索与分页，未保存条目保留到会话结束；日记 store 不管理记忆编辑。
 
-[资料页](features/companion/persona-page.tsx)共用一份人物草稿；[声音页](features/companion/voice-manager.tsx)在 `CreationWorkspace` 内完成设计与克隆。分区自行滚动，页底操作条只在有未保存修改或进行中制作时出现。记忆的遗忘操作与保存分开；「我的资料」按表单批量提交。
+[伙伴页](features/companion/companion-page.tsx)固定分区导航，各分区管理正文滚动。[档案表单](features/companion/persona-page.tsx)统一提交人物草稿，[声音页](features/companion/voice-manager.tsx)复用 `CreationWorkspace` 完成设计与克隆。记忆浏览保留当前预设的筛选和阅读位置，「我的资料」独立读取陪伴预设并按表单批量提交。
 
 [场景子域](features/creation/environment/scene/state.ts) 按职责分工：state 持原子、缓存与请求原语，library 只做分页读取，detail 只读单场景，[sync.ts](features/creation/environment/scene/sync.ts) 持待处理任务、轮询与刷新入口，commands 持写操作并在写后调用同步服务。详情写入锁随任务而非页面存活，未知结果先回源核对，迟到读取不能覆盖新任务。详情先刷新恢复状态再加载图片，长等待降低轮询频率，查询不重试分析或生图。新图预载成功才换背景，预载失败时保留旧图并更新任务状态。环境采用固定画幅。
 

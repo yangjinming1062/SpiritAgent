@@ -1,12 +1,14 @@
 import { useStore } from '@nanostores/react'
 import type React from 'react'
+import { useId } from 'react'
 
 import { sampleLine, voiceSelectionId } from '@/features/speech'
-import { Check, SquareFilled, Volume2 } from '@/shared/lib/icons'
+import { Check, ChevronDown, SquareFilled, Volume2 } from '@/shared/lib/icons'
 import { cn } from '@/shared/lib/utils'
 import { $auth } from '@/shared/store/auth'
 import { GENDER_FILTER_VALUES } from '@/shared/voice-catalog'
 import {
+  BTN_GHOST,
   BTN_ICON,
   BTN_PRIMARY,
   BTN_SUBTLE,
@@ -29,6 +31,7 @@ import {
 } from '@/ui'
 
 import { createClonedVoice, updateVoiceCreation } from './voice-creation-store'
+import styles from './voice-manager.module.css'
 import { useVoiceManager, type VoiceManagerProps } from './voice/use-voice-manager'
 
 export function VoiceManager(props: VoiceManagerProps): React.JSX.Element {
@@ -46,6 +49,7 @@ function VoiceManagerSession({
   preference
 }: VoiceManagerProps): React.JSX.Element {
   const model = useVoiceManager({ compact, disabled, onVoiceSelected, preference })
+  const customPanelId = useId()
 
   const {
     dict,
@@ -63,6 +67,9 @@ function VoiceManagerSession({
     outcome,
     startedAt,
     confirmationChecked,
+    pendingCustom,
+    customOpen,
+    toggleCustom,
     genderFilter,
     setGenderFilter,
     voiceQuery,
@@ -173,11 +180,12 @@ function VoiceManagerSession({
   }
 
   const showBar = customAvailable || busy || outcome === 'unknown' || Boolean(status)
+  const canActOnCandidate = Boolean(!compact && candidate && !(adjusting && feedback.trim()))
 
   // 设计/克隆共用同一条操作条：生成、采用、取消与未知结果核对都在这里，固定音色页不再出现制作按钮。
   const creationActions = (): React.JSX.Element => (
     <div aria-atomic="true" aria-live="polite" className="flex flex-wrap items-center gap-2">
-      {customAvailable || busy || outcome === 'unknown' ? (
+      {customAvailable || busy || outcome === 'unknown' || canActOnCandidate ? (
         busy ? (
           <>
             <button className={BTN_PRIMARY} disabled type="button">
@@ -295,68 +303,160 @@ function VoiceManagerSession({
 
   const currentAudioUrl = currentCustom?.preview_audio_url ?? null
   const currentPlaying = currentAudioUrl ? playing === currentAudioUrl : playing === currentVoice
+  const currentAvailable = Boolean(currentFixed || (currentCustom?.available && currentAudioUrl))
+
+  const currentLabel =
+    catalogStatus === 'loading' && currentVoice
+      ? dict.common.loading
+      : !currentVoice
+        ? t.noCurrentVoice
+        : currentFixed || currentCustom?.available
+          ? currentVoiceLabel
+          : t.currentUnavailable
+
   const cloneStep = candidate ? 3 : selectedSample ? 2 : 1
 
-  return (
-    <div className="flex min-h-0 flex-1 flex-col gap-3">
-      {intro ? <div className="shrink-0">{intro}</div> : null}
-      {!compact && catalogStatus === 'ready' && currentVoice ? (
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl bg-fill-faint px-3 py-2">
-          <div className="flex min-w-0 items-baseline gap-1.5">
-            <span className="shrink-0 text-[10px] text-muted">{dict.voice.current}</span>
-            <span className="min-w-0 truncate text-[13px] font-medium text-strong">{currentVoiceLabel}</span>
-          </div>
-          <button
-            aria-label={currentPlaying ? t.stopPreview : t.preview}
-            aria-pressed={currentPlaying}
-            className={BTN_ICON}
-            disabled={playbackBlocked || (!currentFixed && !currentCustom?.available)}
-            onClick={() => {
-              if (currentPlaying) {
-                stopPlayback()
-              } else if (currentAudioUrl) {
-                void previewAudio(currentAudioUrl)
-              } else if (currentFixed) {
-                void previewFixed(currentVoice)
-              }
-            }}
-            title={t.preview}
-            type="button"
-          >
-            {currentPlaying ? <SquareFilled aria-hidden="true" /> : <Volume2 aria-hidden="true" />}
-          </button>
+  const currentVoiceCard = (
+    <section aria-label={t.current} className={styles.currentVoice}>
+      <div className={styles.currentVoiceIdentity}>
+        <span aria-hidden="true" className={styles.voiceIcon}>
+          <Volume2 size={18} />
+        </span>
+        <div className="min-w-0">
+          <p className={styles.currentLabel}>{t.current}</p>
+          <p className={styles.currentName}>{currentLabel}</p>
         </div>
-      ) : null}
-      <div className="shrink-0">
-        <CapsuleTabs
-          ariaLabel={t.methodAria}
-          onChange={chooseTab}
-          options={[
-            { value: 'fixed', label: t.fixedHeading },
-            { value: 'design', label: t.designTab },
-            { value: 'clone', label: t.cloneHeading }
-          ]}
-          size="sm"
-          value={tab}
-          variant="segmented"
-        />
       </div>
-      {playbackError ? <CreationFeedback description={t.trialReadyHint} state="error" title={playbackError} /> : null}
-      {catalogStatus !== 'ready' ? (
-        catalogStatus === 'error' ? (
-          <EmptyState
-            action={
-              <button className={BTN_SUBTLE} onClick={() => setReload(value => value + 1)} type="button">
-                {dict.common.retry}
-              </button>
+      {currentAvailable ? (
+        <button
+          aria-pressed={currentPlaying}
+          className={cn(BTN_SUBTLE, styles.action)}
+          disabled={playbackBlocked}
+          onClick={() => {
+            if (currentPlaying) {
+              stopPlayback()
+            } else if (currentAudioUrl) {
+              void previewAudio(currentAudioUrl)
+            } else {
+              void previewFixed(currentVoice)
             }
-            title={t.loadFailed}
-          />
-        ) : (
-          <LoadingBlock label={dict.common.loading} />
+          }}
+          type="button"
+        >
+          {currentPlaying ? <SquareFilled aria-hidden="true" /> : <Volume2 aria-hidden="true" />}
+          {currentPlaying ? t.stopPreview : t.preview}
+        </button>
+      ) : null}
+    </section>
+  )
+
+  const catalogFeedback =
+    catalogStatus === 'error' ? (
+      <EmptyState
+        action={
+          <button className={BTN_SUBTLE} onClick={() => setReload(value => value + 1)} type="button">
+            {dict.common.retry}
+          </button>
+        }
+        title={t.loadFailed}
+      />
+    ) : (
+      <LoadingBlock label={dict.common.loading} />
+    )
+
+  const showCatalogFeedback = catalogStatus !== 'ready' && (compact || tab === 'fixed' || !pendingCustom)
+
+  const rows = (
+    <>
+      {displayedVoices.map(voice => {
+        const id = voiceSelectionId(voice)
+        const current = currentVoice === id
+        const active = playing === id
+
+        return (
+          <div
+            className={compact ? 'flex flex-wrap items-center justify-between gap-3 px-4 py-2.5' : styles.row}
+            key={id}
+          >
+            <div className="min-w-0 flex-1">
+              <p className={cn(SETTINGS_ROW_TITLE, 'flex items-center gap-1.5')}>
+                <span className={compact ? 'min-w-0 truncate' : 'min-w-0 wrap-anywhere'}>{voice.label}</span>
+                {current ? (
+                  <>
+                    <Check aria-hidden="true" className="size-3.5 shrink-0 text-accent" />
+                    <span className="shrink-0 text-[10px] font-normal text-accent">{t.inUse}</span>
+                  </>
+                ) : null}
+              </p>
+              {voice.tags.length > 0 ? (
+                <p className={cn(SETTINGS_ROW_DESC, 'truncate')}>{voice.tags.join(' · ')}</p>
+              ) : null}
+            </div>
+            <div className={compact ? 'flex shrink-0 items-center gap-1.5' : styles.rowActions}>
+              <button
+                aria-label={!compact && active ? t.stopPreviewAria(voice.label) : t.previewAria(voice.label)}
+                aria-pressed={active}
+                className={compact ? BTN_ICON : cn(BTN_GHOST, styles.action)}
+                disabled={playbackBlocked}
+                onClick={() => (active ? stopPlayback() : void previewFixed(id))}
+                title={t.preview}
+                type="button"
+              >
+                {active ? <SquareFilled aria-hidden="true" /> : <Volume2 aria-hidden="true" />}
+                {!compact && (active ? t.stopPreview : t.preview)}
+              </button>
+              {current && !onVoiceSelected ? null : (
+                <button
+                  aria-label={compact ? undefined : t.selectVoiceAria(voice.label)}
+                  className={compact ? BTN_SUBTLE : cn(BTN_SUBTLE, styles.action)}
+                  disabled={blocked}
+                  onClick={() => adoptVoice(id, voice.label)}
+                  type="button"
+                >
+                  {compact ? t.useThisVoice : t.use}
+                </button>
+              )}
+            </div>
+          </div>
         )
+      })}
+      {voices.length === 0 ? (
+        <p className="px-4 py-6 text-center text-[13px] text-muted">
+          {catalog?.voices.length ? t.noMatch : catalog?.providers.length ? t.noVoicesForLanguage : t.noTtsConfigured}
+        </p>
+      ) : null}
+    </>
+  )
+
+  const body = (
+    <>
+      {compact && (
+        <div className="shrink-0">
+          <CapsuleTabs
+            ariaLabel={t.methodAria}
+            onChange={chooseTab}
+            options={[
+              { value: 'fixed', label: t.fixedHeading },
+              { value: 'design', label: t.designTab },
+              { value: 'clone', label: t.cloneHeading }
+            ]}
+            size="sm"
+            value={tab}
+            variant="segmented"
+          />
+        </div>
+      )}
+      {playbackError ? (
+        <CreationFeedback
+          description={compact || candidate ? t.trialReadyHint : undefined}
+          state="error"
+          title={playbackError}
+        />
+      ) : null}
+      {showCatalogFeedback ? (
+        catalogFeedback
       ) : tab === 'fixed' ? (
-        <div className="flex min-h-0 flex-1 flex-col gap-3">
+        <div className={compact ? 'flex min-h-0 flex-1 flex-col gap-3' : styles.catalogue}>
           <div className="flex shrink-0 flex-wrap items-center gap-2">
             <SearchField
               ariaLabel={t.searchAria}
@@ -374,65 +474,8 @@ function VoiceManagerSession({
               widthClass="w-32"
             />
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pr-1">
-            <SettingCard>
-              {displayedVoices.map(voice => {
-                const id = voiceSelectionId(voice)
-                const current = currentVoice === id
-                const active = playing === id
-
-                return (
-                  <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5" key={id}>
-                    <div className="min-w-0 flex-1">
-                      <p className={cn(SETTINGS_ROW_TITLE, 'flex items-center gap-1.5')}>
-                        <span className="min-w-0 truncate">{voice.label}</span>
-                        {current ? (
-                          <>
-                            <Check aria-hidden="true" className="size-3.5 shrink-0 text-accent" />
-                            <span className="shrink-0 text-[10px] font-normal text-accent">{t.inUse}</span>
-                          </>
-                        ) : null}
-                      </p>
-                      {voice.tags.length > 0 ? (
-                        <p className={cn(SETTINGS_ROW_DESC, 'truncate')}>{voice.tags.join(' · ')}</p>
-                      ) : null}
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <button
-                        aria-label={t.previewAria(voice.label)}
-                        aria-pressed={active}
-                        className={BTN_ICON}
-                        disabled={playbackBlocked}
-                        onClick={() => (active ? stopPlayback() : void previewFixed(id))}
-                        title={t.preview}
-                        type="button"
-                      >
-                        {active ? <SquareFilled aria-hidden="true" /> : <Volume2 aria-hidden="true" />}
-                      </button>
-                      {current && !onVoiceSelected ? null : (
-                        <button
-                          className={BTN_SUBTLE}
-                          disabled={blocked}
-                          onClick={() => adoptVoice(id, voice.label)}
-                          type="button"
-                        >
-                          {t.useThisVoice}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                )
-              })}
-              {voices.length === 0 ? (
-                <p className="px-4 py-6 text-center text-[13px] text-muted">
-                  {catalog?.voices.length
-                    ? t.noMatch
-                    : catalog?.providers.length
-                      ? t.noVoicesForLanguage
-                      : t.noTtsConfigured}
-                </p>
-              ) : null}
-            </SettingCard>
+          <div className={compact ? 'min-h-0 flex-1 overflow-y-auto overscroll-contain pr-1' : styles.voiceList}>
+            {compact ? <SettingCard>{rows}</SettingCard> : rows}
             {compact && voices.length > 3 && !genderFilter && !voiceQuery ? (
               <button
                 className={cn(BTN_SUBTLE, 'mx-auto mt-3 flex')}
@@ -532,8 +575,10 @@ function VoiceManagerSession({
                   </div>
                 ) : null}
               </div>
-            ) : (
+            ) : catalogStatus === 'ready' ? (
               <p className={HINT_TEXT}>{t.designUnavailable}</p>
+            ) : (
+              catalogFeedback
             )}
           </div>
         </CreationWorkspace>
@@ -617,11 +662,72 @@ function VoiceManagerSession({
                 ) : null}
                 {candidate ? <p className="text-xs leading-relaxed text-body">{sampleLine()}</p> : null}
               </div>
-            ) : (
+            ) : catalogStatus === 'ready' ? (
               <p className={HINT_TEXT}>{t.cloneUnavailable}</p>
+            ) : (
+              catalogFeedback
             )}
           </div>
         </CreationWorkspace>
+      )}
+    </>
+  )
+
+  if (compact) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col gap-3">
+        {intro ? <div className="shrink-0">{intro}</div> : null}
+        {body}
+      </div>
+    )
+  }
+
+  return (
+    <div className={styles.desktop}>
+      {currentVoiceCard}
+      <div className={styles.customControls}>
+        <h2 className={styles.sectionTitle}>{customOpen ? t.customVoice : t.availableVoices}</h2>
+        <div className={styles.customActions}>
+          {pendingCustom && !customOpen ? <span className={styles.pending}>{t.customVoicePending}</span> : null}
+          <button
+            aria-controls={customPanelId}
+            aria-expanded={customOpen}
+            className={cn(BTN_SUBTLE, styles.action)}
+            onClick={toggleCustom}
+            type="button"
+          >
+            {customOpen ? t.backToVoiceList : t.customVoice}
+            <ChevronDown aria-hidden="true" className={styles.chevron} size={14} />
+          </button>
+        </div>
+      </div>
+      {customOpen ? (
+        <div className={styles.customPanel} id={customPanelId}>
+          <div className={styles.methods}>
+            <CapsuleTabs
+              ariaLabel={t.methodAria}
+              disabled={busy || outcome === 'unknown' || sample.busy}
+              onChange={chooseTab}
+              options={[
+                { value: 'design', label: t.describeCustomVoice },
+                { value: 'clone', label: t.cloneFromRecording }
+              ]}
+              size="sm"
+              value={tab === 'clone' ? 'clone' : 'design'}
+            />
+          </div>
+          {body}
+        </div>
+      ) : (
+        <>
+          <div hidden id={customPanelId} />
+          {confirming && !creation.confirmation ? (
+            <CreationFeedback state="working" title={operationTitle} />
+          ) : model.error && !pendingCustom && creation.errorCode !== 'catalog' ? (
+            <CreationFeedback state="error" title={model.error} />
+          ) : null}
+          {body}
+        </>
       )}
     </div>
   )
