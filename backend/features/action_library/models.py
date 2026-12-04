@@ -46,7 +46,6 @@ class ActionDefinition(LibraryMaterial, ModelBase, TimestampMixin):
     semantic_tags_json: Mapped[list[str]] = mapped_column(JSONB, default=list, server_default=text("'[]'"))
     performance_role: Mapped[str] = mapped_column(String(12), default="reaction", server_default=text("'reaction'"))
     motion_intensity: Mapped[str] = mapped_column(String(12), default="normal", server_default=text("'normal'"))
-    # 既有记录的 NULL 表示未记录幅度来源；同一请求重放时无法据此判定设计冲突。
     motion_intensity_explicit: Mapped[bool | None] = mapped_column(Boolean, default=False, server_default=text("false"))
     interruptible: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"))
     reason: Mapped[str] = mapped_column(Text, default="", server_default=text("''"))

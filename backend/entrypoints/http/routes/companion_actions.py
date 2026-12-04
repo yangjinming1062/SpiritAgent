@@ -65,8 +65,6 @@ async def interpret_action(user: CurrentUser, body: ActionInterpretRequest) -> A
 
 
 def _design(raw: dict[str, Any]) -> ActionAssetDesign:
-    if "motion_intensity" in raw and "motion_intensity_explicit" not in raw:
-        raw = {**raw, "motion_intensity_explicit": True}
     try:
         return ActionAssetDesign.model_validate(raw)
     except ValidationError as exc:

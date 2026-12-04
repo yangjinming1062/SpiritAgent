@@ -1785,10 +1785,6 @@ async def _finish_job(
             if actual is None or not preserves_image_usage(usage, actual):
                 raise VisualCreationError("视频未保留原图中的活动或适用情境", "quality_failed")
         asset = progress.candidate
-        if not asset.catalog_title:
-            # 中断恢复时，旧候选可能仍携带首帧生成阶段写入的描述。
-            asset.visual_description = ""
-        asset.outfit_description = ""
         snapshot = _publication_snapshot(frozen, progress)
         if asset.media_kind == "video" and snapshot.kind != "actor":
             if saved.fixed_redo_opening != fixed or (
@@ -2319,10 +2315,8 @@ async def _review_video_candidate(
     if candidate.review is None or candidate.review.status != "complete" or candidate.review.evidence is None:
         raise VisualCreationError(failure, "review_unavailable")
     source = snapshot.source
-    if (
-        progress.review_only
-        or progress.correction_rounds >= VISUAL_CORRECTION_LIMIT
-        or needs_opening_correction(job, progress, source, candidate.review)
+    if progress.correction_rounds >= VISUAL_CORRECTION_LIMIT or needs_opening_correction(
+        job, progress, source, candidate.review
     ):
         raise VisualCreationError(failure, reason)
     if not unconfirmed and chain.can_plan_local_correction():
@@ -2776,11 +2770,7 @@ async def _produce_visual_video(
             try:
                 progress.candidate = await _process_candidate(user_id, job, progress, directory)
             except ActionMaterialRejectedError as exc:
-                if (
-                    not allow_model_steps
-                    or progress.review_only
-                    or chain.correction_left_uncertain(review_finished=unconfirmed_video_identity)
-                ):
+                if not allow_model_steps or chain.correction_left_uncertain(review_finished=unconfirmed_video_identity):
                     raise
                 if progress.correction_rounds >= VISUAL_CORRECTION_LIMIT:
                     raise
@@ -2808,7 +2798,7 @@ async def _produce_visual_video(
                 generation_id,
                 directory,
                 loop=clip_kind == "loop",
-                allow_new=allow_model_steps and not progress.review_only,
+                allow_new=allow_model_steps,
             )
             continue
         await _advance_video_chain(
@@ -2843,16 +2833,22 @@ _TERMINAL_FAILURES: dict[str, str | None] = {
     "content_policy_blocked": "生成服务拦截了本次制作请求",
     "result_url_unavailable": "原成品的下载地址已失效",
 }
-_CORRECTION_FAILURES = frozenset(
-    {
-        "review_pending",
-        "quality_failed",
-        "identity_unconfirmed",
-        "image_unsuitable",
-        "reference_unsuitable",
-        "material_rejected",
-    }
-)
+_CORRECTION_FAILURES = {
+    "quality_failed",
+    "identity_unconfirmed",
+    "image_unsuitable",
+    "reference_unsuitable",
+    "material_rejected",
+}
+_TECHNICAL_FAILURES = {reason.value for reason in FailoverReason} | {
+    "temporary",
+    "provider_failed",
+    "image_provider_unavailable",
+    "vision_unavailable",
+    "media_tool_unavailable",
+    "review_unavailable",
+    "review_invalid",
+}
 
 
 def _has_known_result(progress: VisualJobProgress) -> bool:
@@ -3152,8 +3148,8 @@ async def _claim_visual_recovery(db: AsyncSession, job: VisualJob, progress: Vis
         progress.recovery = "receiving"
         progress.recovery_failures = min(len(_RECOVERY_DELAYS), progress.recovery_failures + 1)
         old_stage = "download"
-    elif progress.failure_reason and kind != "reconciling":
-        # 技术重试优先保留原检查点。明确终止的供应商链才重新冻结配置。
+    elif kind != "reconciling" and progress.failure_reason in _TECHNICAL_FAILURES:
+        # 只有已识别的技术故障可以重新冻结供应商链；其余情况沿原检查点继续核对。
         if (
             progress.video_chain_json
             and not visual_progress_has_video_work(progress)

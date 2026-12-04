@@ -32,7 +32,7 @@ class ActionRequestConflictError(ValueError):
     """同一请求身份已绑定另一份动作设计；客户端应换新请求身份或重新整理。"""
 
 
-def _design_fields_match(row: ActionDefinition, design: ActionAssetDesign, *, replay: bool = False) -> bool:
+def _design_fields_match(row: ActionDefinition, design: ActionAssetDesign) -> bool:
     """行为字段逐项核对；名称与理由是否纳入由调用方的身份语义决定。"""
 
     return (
@@ -45,10 +45,7 @@ def _design_fields_match(row: ActionDefinition, design: ActionAssetDesign, *, re
         and row.semantic_tags_json == design.semantic_tags
         and row.performance_role == design.performance_role
         and row.motion_intensity == design.motion_intensity
-        and (
-            (row.motion_intensity_explicit is True) == design.motion_intensity_explicit
-            or (replay and row.motion_intensity_explicit is None)
-        )
+        and (row.motion_intensity_explicit is True) == design.motion_intensity_explicit
         and row.interruptible == design.interruptible
     )
 
@@ -75,7 +72,7 @@ async def create_action(
         )
         if confirmed is not None:
             if not (
-                _design_fields_match(confirmed, design, replay=True)
+                _design_fields_match(confirmed, design)
                 and confirmed.name == design.name
                 and confirmed.reason == design.reason
             ):

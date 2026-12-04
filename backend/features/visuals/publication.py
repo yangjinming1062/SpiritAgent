@@ -171,9 +171,10 @@ def _publish_entity(
         _identity(versions).label("version_id"),
     ).cte(f"{prefix}_ids")
     source = _source_ids(job)
+    description = asset.visual_description if asset.catalog_title else ""
     summary = {
         "current_version_id": allocation.c.version_id,
-        **visual_version_summary(snapshot, asset.media_kind, asset.visual_description),
+        **visual_version_summary(snapshot, asset.media_kind, description),
         "content_hash": media.content_hash,
         "opening_only": opening_only,
         **source,
@@ -254,7 +255,7 @@ def _publish_entity(
         "number": item.c.last_version_number if append_version else 1,
         "media_kind": asset.media_kind,
         "title": asset.catalog_title,
-        "description": asset.visual_description,
+        "description": description,
         "content_hash": media.content_hash,
         **source,
         "media_path": media.path,
@@ -262,7 +263,6 @@ def _publish_entity(
         "width": asset.width,
         "height": asset.height,
         "duration_ms": asset.duration_ms,
-        "outfit_description": asset.outfit_description,
         "snapshot_json": snapshot.model_dump(mode="json"),
         "body_json": body.model_dump(mode="json") if body is not None else None,
         "input_image_id": input_item.c.id if input_item is not None else None,
@@ -389,7 +389,6 @@ async def _publish(
                 height=image.height,
                 catalog_title=opening_catalog.title if opening_catalog else "",
                 visual_description=opening_catalog.description if opening_catalog else "",
-                outfit_description=asset.outfit_description,
             )
             image_item, image_version, image_links = _publish_entity(
                 "opening", job, opening, snapshot, references, opening_only=True

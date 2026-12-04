@@ -23,34 +23,9 @@ let pushTarget: null | ((config: Record<string, unknown>) => Promise<unknown> | 
 let cloudSync: null | { onLocalChange: (config: Record<string, unknown>) => void } = null
 
 export function init({ spiritagentHome }: { spiritagentHome: null | string }): void {
-  const filename = spiritagentHome ? path.join(spiritagentHome, FILENAME) : null
-  storePath = filename
-
-  const parsed = filename ? safeReadJson<unknown>(filename) : null
+  storePath = spiritagentHome ? path.join(spiritagentHome, FILENAME) : null
+  const parsed = storePath ? safeReadJson<unknown>(storePath) : null
   config = isRecord(parsed) ? parsed : {}
-
-  if (filename && removeRetiredSettings(config)) {
-    // 首次同步前清理内存镜像，磁盘迁移与后续配置写入共用串行队列。
-    const serialized = JSON.stringify(config, null, 2)
-    void enqueue(() => writePrivateConfig(filename, serialized)).catch(error => {
-      log.warn('[runner-config] could not remove retired settings:', error)
-    })
-  }
-}
-
-function removeRetiredSettings(config: Record<string, unknown>): boolean {
-  const hadSkills = Object.hasOwn(config, 'skills')
-  delete config.skills
-
-  const toolsets = config.toolsets
-
-  if (!isRecord(toolsets) || !Array.isArray(toolsets.disabled) || !toolsets.disabled.includes('skills_system')) {
-    return hadSkills
-  }
-
-  toolsets.disabled = toolsets.disabled.filter(id => id !== 'skills_system')
-
-  return true
 }
 
 /** 跨调用共享同一引用；变更必须经由本模块的串行写入口进行。*/

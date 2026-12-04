@@ -2212,7 +2212,7 @@ async def actual_presentation_snapshot(user_id: int) -> ActualPresentationDetail
         identity_path = existing_asset(
             source.identity_path if character_source else composition.identity_path if composition else None
         )
-        outfit_description = outfit.description if outfit else item.outfit_description if show_full_visual else ""
+        outfit_description = outfit.description if outfit else ""
         ready = (
             show_full_visual
             and (item.receipt_kind == item.media_kind or item.receipt_kind == "image")
@@ -2277,7 +2277,6 @@ async def visual_play_catalog(user_id: int, trigger: str) -> list[VisualPlayOpti
                 VisualVersion.height,
                 VisualVersion.body_json,
                 VisualVersion.description,
-                VisualVersion.outfit_description,
                 VisualVersion.snapshot_json["source"].label("source"),
                 VisualVersion.snapshot_json["review_result"].label("review_result"),
                 VisualVersion.content_hash.label("media_content_hash"),
@@ -2339,9 +2338,7 @@ async def visual_play_catalog(user_id: int, trigger: str) -> list[VisualPlayOpti
                     clip_kind=row.clip_kind,
                     duration_seconds=action.duration_seconds if action is not None else None,
                     description=row.description,
-                    outfit_description=outfit_source.get("description", "")
-                    if outfit_source
-                    else row.outfit_description,
+                    outfit_description=outfit_source.get("description", "") if outfit_source else "",
                     scene_description=scene_source.get("description", "") if scene_source else "",
                     semantic_tags=action.semantic_tags if action is not None else [],
                     performance_role=action.performance_role if action is not None else "idle",

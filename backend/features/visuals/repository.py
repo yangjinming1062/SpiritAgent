@@ -174,7 +174,7 @@ def stage_composition(state: VisualPresentation) -> StageComposition | None:
 
 
 def version_view(item: VisualItem, version: VisualVersion) -> PresentedVisual:
-    title = item.title if version.id == item.current_version_id else item.custom_title or version.title or item.title
+    title = item.title if version.id == item.current_version_id else item.custom_title or version.title
     return PresentedVisual(
         id=item.id,
         user_id=item.user_id,

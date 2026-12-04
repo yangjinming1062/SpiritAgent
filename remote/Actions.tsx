@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 
 import type { ActionClipKind, ActionDefinition, ActionLibraryGroup, ActionReviewStatus } from '@protocol'
 
-import { composeDescribedInput, confirmedActionDesign } from '../shared/described-input'
+import { composeDescribedInput } from '../shared/described-input'
 import { InterpretationGuard } from '../shared/interpretation-guard'
 import { newRequestId } from '../shared/request-id'
 import { isRequestConflictError } from '../shared/visuals'
@@ -149,7 +149,7 @@ function ActionEditor({
         return
       }
 
-      const design = confirmedActionDesign(plan.draft)
+      const { draft: design } = plan
       const request_id = composer.requestId ?? newRequestId()
       patch({ requestId: request_id })
       let saved: ActionDefinition

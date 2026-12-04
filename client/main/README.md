@@ -35,7 +35,7 @@
 
 ## 配置镜像
 
-[runner-config.ts](ipc/runner-config.ts)限制完整配置与路径操作的窗口权限，[runner-config-store.ts](shared/lib/runner-config-store.ts)串行写盘，[config-sync.ts](shared/lib/config-sync.ts)隔离换号和并发编辑。本机配置可含 SSH 密码，升级迁移与后续保存共用私有文件写入入口。云水合与账户清理须使内存切到当前账户，即使写盘失败。
+[runner-config.ts](ipc/runner-config.ts)限制完整配置与路径操作的窗口权限，[runner-config-store.ts](shared/lib/runner-config-store.ts)串行写盘，[config-sync.ts](shared/lib/config-sync.ts)隔离换号和并发编辑。本机配置可含 SSH 密码，保存时使用私有文件写入入口。云水合与账户清理须使内存切到当前账户，即使写盘失败。
 
 ## Runner 生命周期
 

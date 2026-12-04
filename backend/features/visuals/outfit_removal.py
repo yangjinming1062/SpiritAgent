@@ -198,7 +198,7 @@ async def _remove_versions(
                     visual_snapshot(fallback), fallback.media_kind, fallback.description
                 ).items():
                     setattr(item, key, value)
-                item.title = item.custom_title or fallback.title or item.title
+                item.title = item.custom_title or fallback.title
                 item.media_kind = fallback.media_kind
                 item.content_hash = fallback.content_hash
                 item.image_deduplicated = fallback.media_kind != "image" or not await db.scalar(

@@ -2,8 +2,3 @@
 export function composeDescribedInput(description: string, refinement: string): string {
   return [description.trim(), refinement.trim()].filter(Boolean).join('\n')
 }
-
-/** 草稿中的幅度可以是模型估计，只有明确标记的要求才随用户确认生效。 */
-export function confirmedActionDesign(draft: Record<string, unknown>): Record<string, unknown> {
-  return { ...draft, motion_intensity_explicit: draft.motion_intensity_explicit === true }
-}
