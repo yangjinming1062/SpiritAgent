@@ -630,8 +630,9 @@ async def list_visuals(
     cursor: int | None = None,
     include_total: bool = False,
     limit: int = 50,
+    activity_search: bool = False,
 ) -> VisualListResponse:
-    """成品分页；制作工作项由 list_jobs 单独读取。"""
+    """分页读取成品；活动检索以版本的画面分析为依据。"""
 
     async with SESSION_LOCAL() as db:
         video, video_version = aliased(VisualItem), aliased(VisualVersion)
@@ -655,25 +656,40 @@ async def list_visuals(
         ]
         if section is not None:
             filters.append(VisualItem.asset_kind.in_(_LIBRARY_SECTIONS[section]))
-        if query and query.strip():
-            pattern = f"%{query.strip()}%"
-            filters.append(
-                or_(
-                    VisualItem.title.ilike(pattern),
-                    VisualItem.description.ilike(pattern),
-                    VisualVersion.snapshot_json["source"]["original_filename"].astext.ilike(pattern),
+        frozen = VisualVersion.snapshot_json["source"]
+        if activity_search:
+            filters.extend(
+                (
+                    VisualItem.status == "ready",
+                    or_(frozen["kind"].astext != "analysis", frozen["analysis_revision"].astext.is_not(None)),
                 )
             )
+        title = VisualVersion.title if activity_search else VisualItem.title
+        description = VisualVersion.description if activity_search else VisualItem.description
+        if query and (phrase := query.strip()):
+            if activity_search:
+                for term in dict.fromkeys(phrase.split()):
+                    filters.append(
+                        or_(title.icontains(term, autoescape=True), description.icontains(term, autoescape=True))
+                    )
+            else:
+                original_filename = frozen["original_filename"].astext
+                filters.append(
+                    or_(
+                        title.icontains(phrase, autoescape=True),
+                        description.icontains(phrase, autoescape=True),
+                        original_filename.icontains(phrase, autoescape=True),
+                    )
+                )
         if media_kind is not None:
             filters.append(VisualItem.media_kind == media_kind)
         if source and source.strip():
-            pattern = f"%{source.strip()}%"
-            snapshot = VisualVersion.snapshot_json
+            name = source.strip()
             filters.append(
                 or_(
-                    snapshot["source"]["outfit"]["name"].astext.ilike(pattern),
-                    snapshot["source"]["scene"]["title"].astext.ilike(pattern),
-                    snapshot["source"]["action"]["name"].astext.ilike(pattern),
+                    frozen["outfit"]["name"].astext.icontains(name, autoescape=True),
+                    frozen["scene"]["title"].astext.icontains(name, autoescape=True),
+                    frozen["action"]["name"].astext.icontains(name, autoescape=True),
                 )
             )
         total = (
@@ -696,9 +712,9 @@ async def list_visuals(
             VisualItem.media_kind,
             VisualItem.asset_kind,
             _frozen_clip_kind().label("clip_kind"),
-            VisualItem.title,
+            title.label("title"),
             VisualItem.status,
-            VisualItem.description,
+            description.label("description"),
             VisualItem.outfit_id,
             VisualItem.scene_id,
             VisualItem.action_id,
@@ -2196,9 +2212,7 @@ async def actual_presentation_snapshot(user_id: int) -> ActualPresentationDetail
         identity_path = existing_asset(
             source.identity_path if character_source else composition.identity_path if composition else None
         )
-        outfit_description = (item.outfit_description if show_full_visual else "") or (
-            outfit.description if outfit else ""
-        )
+        outfit_description = outfit.description if outfit else item.outfit_description if show_full_visual else ""
         ready = (
             show_full_visual
             and (item.receipt_kind == item.media_kind or item.receipt_kind == "image")
@@ -2209,7 +2223,9 @@ async def actual_presentation_snapshot(user_id: int) -> ActualPresentationDetail
         if not show_full_visual and outfit and outfit_path:
             displayed_outfit = DisplayedOutfit(path=outfit_path, description=outfit.description, material=outfit)
         elif ready and character_source and visual_path:
-            displayed_outfit = DisplayedOutfit(path=visual_path, description=item.outfit_description)
+            displayed_outfit = DisplayedOutfit(
+                path=visual_path, description=outfit_description, material=outfit if outfit_path else None
+            )
         return ActualPresentationDetails(
             visual_id=item.id,
             media_kind="image" if item.receipt_kind == "image" else item.media_kind,
@@ -2252,6 +2268,7 @@ async def visual_play_catalog(user_id: int, trigger: str) -> list[VisualPlayOpti
         rows = await db.execute(
             select(
                 VisualItem.id,
+                VisualVersion.title,
                 VisualItem.media_kind,
                 VisualItem.asset_kind,
                 VisualItem.clip_kind,
@@ -2261,7 +2278,6 @@ async def visual_play_catalog(user_id: int, trigger: str) -> list[VisualPlayOpti
                 VisualVersion.body_json,
                 VisualVersion.description,
                 VisualVersion.outfit_description,
-                VisualVersion.snapshot_json["source"]["scene"]["description"].astext.label("scene_description"),
                 VisualVersion.snapshot_json["source"].label("source"),
                 VisualVersion.snapshot_json["review_result"].label("review_result"),
                 VisualVersion.content_hash.label("media_content_hash"),
@@ -2271,6 +2287,7 @@ async def visual_play_catalog(user_id: int, trigger: str) -> list[VisualPlayOpti
             .where(
                 VisualItem.user_id == user_id,
                 VisualItem.status == "ready",
+                VisualItem.opening_only.is_(False),
                 VisualItem.allowed_triggers.contains([trigger]),
             )
             .order_by(VisualItem.id.desc())
@@ -2311,17 +2328,21 @@ async def visual_play_catalog(user_id: int, trigger: str) -> list[VisualPlayOpti
                 action_clip_kind=action.clip_kind if action else None,
             ):
                 continue
+            outfit_source = source.get("outfit")
+            scene_source = source.get("scene")
             options.append(
                 VisualPlayOption(
                     visual_id=row.id,
-                    name=action.name if action is not None else "",
+                    name=row.title or (action.name if action is not None else ""),
                     media_kind=row.media_kind,
                     asset_kind=row.asset_kind,
                     clip_kind=row.clip_kind,
                     duration_seconds=action.duration_seconds if action is not None else None,
                     description=row.description,
-                    outfit_description=row.outfit_description,
-                    scene_description=row.scene_description or "",
+                    outfit_description=outfit_source.get("description", "")
+                    if outfit_source
+                    else row.outfit_description,
+                    scene_description=scene_source.get("description", "") if scene_source else "",
                     semantic_tags=action.semantic_tags if action is not None else [],
                     performance_role=action.performance_role if action is not None else "idle",
                     motion_intensity=action.motion_intensity if action is not None else "normal",

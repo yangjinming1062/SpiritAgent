@@ -21,8 +21,8 @@ flowchart TD
 | 参考资料 | 用途与入口 |
 |---|---|
 | 确认头像、全身 | 头像确定面容与物种，全身补足身体结构。[头像装配](../backend/features/appearance/prompt_assembly.py)、[全身装配](../backend/features/appearance/fullbody_reference_prompt.py) |
-| 衣柜 | 负责穿戴与造型。沿用旧造型时由当前全身补足身体参考。[造型制作](../backend/features/appearance/outfit_service.py)、[身份取材](../backend/features/appearance/visual_identity.py) |
-| 内部视觉观察 | 确认身份后独立准备，供对话及规划使用。[外观后台任务](../backend/features/appearance/background_tasks.py) |
+| 衣柜 | 记录识别和复现所需的穿搭信息。沿用旧造型时由当前全身补足身体参考。[造型制作](../backend/features/appearance/outfit_service.py)、[身份取材](../backend/features/appearance/visual_identity.py) |
+| 内部视觉观察 | 确认身份后独立准备，记录辨认特征、身体结构和可见的操作条件，供无图对话及规划使用。[外观后台任务](../backend/features/appearance/background_tasks.py) |
 
 ### 编辑、上传与身份采纳
 
@@ -30,7 +30,7 @@ flowchart TD
 
 ### 场景创建与描述
 
-环境要求或参考 → 环境候选 → 检查、适配、描述 → 场景成品。上传保留原件和派生展示图，原位重绘沿用场景任务。[场景服务](../backend/features/scenes/service.py)、[生成装配](../backend/features/scenes/prompt_assembly.py)
+环境要求或参考 → 环境候选 → 检查、适配、描述 → 场景成品。描述提供地点辨认、布置和活动支撑的信息。上传保留原件和派生展示图，原位重绘沿用场景任务。[场景服务](../backend/features/scenes/service.py)、[生成装配](../backend/features/scenes/prompt_assembly.py)
 
 ## 影像、动作与聊天媒体
 
@@ -42,7 +42,7 @@ flowchart TD
 
 ### 用户原件分析与素材提取
 
-原件入库 → 内容理解与素材匹配 → 提取或补全 → 审查及整理。原件始终可独立查看。[导入编排](../backend/workflows/visual_imports.py)、[内容分析](../backend/features/visuals/import_reasoning.py)
+原件入库 → 内容理解与素材匹配 → 提取或补全 → 审查及整理。能确认唯一匹配时复用已有素材，多项仍可能匹配时等待用户选择。原件和上传备注独立保留，素材提取方式和审核依据随分析记录保存。[导入编排](../backend/workflows/visual_imports.py)、[内容分析](../backend/features/visuals/import_reasoning.py)
 
 ### 出镜图片与视频
 
@@ -50,7 +50,7 @@ flowchart TD
 
 ### 动作素材定义与评审
 
-定义记录可复用的活动目标和适用条件，提交后可独立评审。视频实际表现按成片检查，作为该版本后续使用的依据。[动作设计](../backend/features/action_library/prompts.py)、[动作评审](../backend/features/action_library/review.py)
+定义记录可复用的行为、必要道具和适用条件，提交后可独立评审。视频实际表现按成片检查，作为该版本后续使用的依据。[动作设计](../backend/features/action_library/prompts.py)、[动作评审](../backend/features/action_library/review.py)
 
 ## 供应商选择与失败恢复
 

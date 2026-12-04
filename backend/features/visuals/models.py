@@ -64,6 +64,7 @@ class VisualItem(LibraryMaterial, ModelBase, TimestampMixin):
     # actor=透明主体动画；scene=环境媒体；cinematic=完整场景影像。
     asset_kind: Mapped[str] = mapped_column(String(16))
     title: Mapped[str] = mapped_column(String(160), default="", server_default="")
+    custom_title: Mapped[str | None] = mapped_column(String(160))
     status: Mapped[str] = mapped_column(String(24), default="ready", server_default="ready")
     description: Mapped[str] = mapped_column(Text, default="", server_default="")
     content_hash: Mapped[str] = mapped_column(String(64))
@@ -187,6 +188,7 @@ class VisualVersion(LibraryMaterial, ModelBase):
     )
     number: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     media_kind: Mapped[str] = mapped_column(String(8))
+    title: Mapped[str] = mapped_column(String(160), default="", server_default="")
     description: Mapped[str] = mapped_column(Text, default="", server_default="")
     content_hash: Mapped[str] = mapped_column(String(64))
     outfit_id: Mapped[int | None] = mapped_column(ForeignKey("companion_outfits.id", ondelete="SET NULL"))

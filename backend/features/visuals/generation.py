@@ -49,7 +49,7 @@ from infrastructure.video_processing.ffmpeg import (
 )
 from infrastructure.video_processing.image import FrameAspectError, prepare_rgb_frame
 from infrastructure.video_processing.matting import require_matting_model
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from runtime.background import TaskScope
 from runtime.events.emit import emit_ws_event
 from runtime.paid_work import GenerationWorkPaused, require_new_generation_call
@@ -137,6 +137,7 @@ from features.media.video_queue.service import (
 from features.media.video_results import receive_video_attempt
 
 from .actor_asset import prepare_actor_asset
+from .catalog import describe_visual_catalog, sample_visual_catalog
 from .correction import (
     needs_opening_correction,
     plan_visual_correction,
@@ -170,7 +171,7 @@ from .geometry import (
 from .image_upgrade import preserves_image_usage, read_upgrade_image, upgrade_motion_context, upgrade_reference_uri
 from .life import RECOVERY_PENDING, RECOVERY_WAITING, RESUME_WAITING, restart_visual_steps, settle_visual_steps
 from .models import VisualJob
-from .naming import schedule_visual_title
+from .naming import schedule_visual_catalog
 from .ports import notify_visual_ready, request_base_motion_preparation
 from .prompt_assembly import action_performance_direction, video_generation_prompt
 from .prompts import (
@@ -187,10 +188,8 @@ from .prompts import (
     VISUAL_POSE_IMAGE_TEMPLATE,
     VISUAL_POSE_VARIANT_TEMPLATE,
     VISUAL_SPECIALIST_REVIEW_CONTEXT,
-    VISUAL_VIDEO_FRAME_DESCRIPTION,
     VISUAL_VIDEO_IDENTITY_REVIEW,
     VISUAL_VIDEO_REVIEW,
-    visual_content_prompt,
 )
 from .publication import PublishedVisual, publish_opening_result, publish_visual_result, published_opening_version_id
 from .quality import quality_failure_message, unconfirmed_video_identity
@@ -219,7 +218,7 @@ from .schemas import (
     SceneMediaSource,
     VisualAsset,
     VisualAssetKind,
-    VisualCatalogDescription,
+    VisualCatalogMetadata,
     VisualFrameRef,
     VisualJobProgress,
     VisualJobRecovery,
@@ -245,8 +244,6 @@ class VisualMotionScript(BaseModel):
     feasible: bool = Field(strict=True)
     reason: str = Field(max_length=200)
     motion_prompt: str = Field(max_length=2000)
-    visual_description: VisualCatalogDescription
-    outfit_description: str = Field(max_length=1200)
     failure_kind: Literal["image", "duration", "unsupported", None] = None
     minimum_duration_seconds: int | None = Field(default=None, gt=0, le=600, strict=True)
 
@@ -268,14 +265,29 @@ class VisualMotionScript(BaseModel):
         return self
 
 
-class VisualVideoFrameDescription(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+class _CatalogObservation(BaseModel):
+    """目录资料校验独立于审核结论和使用条件。"""
 
-    description: VisualCatalogDescription
-    outfit_description: str = Field(max_length=1200)
+    model_config = ConfigDict(extra="forbid")
+
+    catalog: VisualCatalogMetadata | None = None
+
+    @field_validator("catalog", mode="before")
+    @classmethod
+    def accept_valid_catalog(cls, value: object) -> VisualCatalogMetadata | None:
+        if value is None:
+            return None
+        try:
+            return VisualCatalogMetadata.model_validate(value)
+        except ValidationError as exc:
+            logger.warning(
+                "Optional visual catalog metadata rejected",
+                extra={"error_types": [error["type"] for error in exc.errors(include_input=False)]},
+            )
+            return None
 
 
-class CinematicStillDescription(VisualVideoFrameDescription):
+class CinematicStillDescription(_CatalogObservation):
     media_semantics: MediaSemantics | None
 
 
@@ -286,9 +298,7 @@ class VisualHeadAnchor(BaseModel):
     y: float = Field(ge=0, le=1)
 
 
-class VisualVideoReview(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
+class VisualVideoReview(_CatalogObservation):
     verdict: ReviewVerdict
     quality_verdict: ReviewVerdict
     quality_reason: str = Field(min_length=1, max_length=500)
@@ -1069,6 +1079,7 @@ async def _prepare_opening(
         progress.preferred_opening = None
         progress.pose_path = ""
         progress.opening_review = None
+        progress.opening_catalog = None
         await _save_progress(user_id, job.id, progress, stage="prepare")
         await _prepare_opening(user_id, job, snapshot, progress, directory)
         return
@@ -1134,8 +1145,7 @@ async def _opening_reference(source: VisualSourceMetadata, progress: VisualJobPr
 
 
 def _motion_design_prompt(source: ActorClipSource | CinematicSource | SceneMediaSource) -> str:
-    template = SCENE_MOTION_DESIGN if source.kind == "scene" else VISUAL_MOTION_DESIGN
-    prompt = visual_content_prompt(template, source.kind)
+    prompt = SCENE_MOTION_DESIGN if source.kind == "scene" else VISUAL_MOTION_DESIGN
     if video_generation_kind(source) == "loop":
         if source.kind == "cinematic":
             return prompt + "\n" + DESKTOP_LOOP_MOTION
@@ -1198,19 +1208,18 @@ async def _prepare_motion(
     progress.motion_prompt = script.motion_prompt
     if plan and progress.fixed_redo_opening:
         progress.creation_plan = plan.model_copy(update={"motion_requirements": script.motion_prompt[:1800]})
-    progress.visual_description = script.visual_description
-    progress.outfit_description = script.outfit_description
     await _save_progress(user_id, job.id, progress, stage="video")
 
 
 def _opening_asset(job: VisualJob, progress: VisualJobProgress) -> VisualAsset:
+    catalog = progress.opening_catalog
     return VisualAsset(
         media_kind="image",
         media_path=progress.pose_path,
         width=progress.frame_width or progress.target_width,
         height=progress.frame_height or progress.target_height,
-        visual_description=progress.visual_description,
-        outfit_description=progress.outfit_description or "",
+        catalog_title=catalog.title if catalog else "",
+        visual_description=catalog.description if catalog else "",
         creation_plan=progress.creation_plan,
         media_semantics=progress.opening_review.media_semantics if progress.opening_review else None,
         feedback=job.feedback,
@@ -1230,8 +1239,6 @@ async def _process_candidate(user_id: int, job: VisualJob, progress: VisualJobPr
     return VisualAsset(
         **media.model_dump(exclude_unset=True),
         input_image_path=progress.pose_path,
-        visual_description=progress.visual_description,
-        outfit_description=progress.outfit_description or "",
         creation_plan=progress.creation_plan,
         feedback=job.feedback,
         video_feedback=job.video_feedback,
@@ -1325,6 +1332,8 @@ async def _review_video_overview(
         result.verdict = detailed.verdict
         result.reason = detailed.reason
         result.media_semantics = detailed.media_semantics
+        if detailed.catalog is not None:
+            result.catalog = detailed.catalog
     if quality == "review":
         result.quality_verdict = detailed.quality_verdict
         result.quality_reason = detailed.quality_reason
@@ -1560,6 +1569,8 @@ async def _evaluate_candidate(user_id: int, job: VisualJob, progress: VisualJobP
                 before_submit,
                 recheck_loop=desktop_loop,
             )
+            if result.catalog is not None:
+                _apply_catalog(candidate, result.catalog)
             if review.goal is None or review.goal.verdict == "review":
                 if result.verdict == "pass" and result.media_semantics is None:
                     raise ValueError("视频检查缺少实际表现与适用条件")
@@ -1615,62 +1626,86 @@ async def _evaluate_candidate(user_id: int, job: VisualJob, progress: VisualJobP
     await _save_progress(user_id, job.id, progress, stage="review")
 
 
-async def _describe_frame(
-    user_id: int, job_id: int, progress: VisualJobProgress, *, asset_kind: VisualAssetKind
+def _apply_catalog(candidate: VisualAsset, catalog: VisualCatalogMetadata) -> None:
+    candidate.catalog_title = catalog.title
+    candidate.visual_description = catalog.description
+
+
+async def _describe_opening(
+    user_id: int, job: VisualJob, progress: VisualJobProgress, *, asset_kind: VisualAssetKind
 ) -> None:
     opening = progress.opening_review if asset_kind == "cinematic" else None
-    if opening and opening.media_semantics is not None:
-        return
-    if opening is None and progress.visual_description and progress.outfit_description is not None:
-        return
-    async with SESSION_LOCAL() as db:
-        if not await resolve_vision_chain(db, user_id, task=AiTaskKey.visuals):
-            return
-    image_path = (
-        progress.candidate.input_image_path
-        if progress.candidate is not None and progress.candidate.input_image_path
-        else progress.pose_path
-    )
-    reference = (
-        await asyncio.to_thread(read_visual_reference, image_path, opening.image_hash)
-        if opening
-        else await asyncio.to_thread(read_valid_image_data_uri, image_path)
-    )
-    if not reference:
-        return
 
     async def before_submit() -> None:
-        await require_visual_generation_submission(user_id, job_id, progress.generation_id)
+        await require_visual_generation_submission(user_id, job.id, progress.generation_id)
 
     try:
-        prompt = (
-            CINEMATIC_STILL_DESCRIPTION
-            if opening
-            else visual_content_prompt(VISUAL_VIDEO_FRAME_DESCRIPTION, asset_kind)
-        )
-        description = await vision_chat_json(
-            user_id,
-            prompt,
-            {},
-            response_model=CinematicStillDescription if opening else VisualVideoFrameDescription,
-            schema_name="visual_video_frame_description",
-            reference_images=(reference,),
-            before_submit=before_submit,
-            task=AiTaskKey.visuals,
-        )
-        progress.visual_description = description.description
-        progress.outfit_description = description.outfit_description
-        if opening and isinstance(description, CinematicStillDescription):
-            opening.media_semantics = description.media_semantics
-        if progress.candidate is not None:
-            progress.candidate.visual_description = description.description
-            progress.candidate.outfit_description = description.outfit_description
-            if opening and progress.candidate.media_kind == "image":
+        if progress.opening_catalog is None:
+            async with SESSION_LOCAL() as db:
+                language = resolve_language(await get_user_setting(db, user_id, "language"))
+            if opening is not None:
+                reference = await asyncio.to_thread(read_visual_reference, progress.pose_path, opening.image_hash)
+                result = await vision_chat_json(
+                    user_id,
+                    CINEMATIC_STILL_DESCRIPTION,
+                    {"output_language": language},
+                    response_model=CinematicStillDescription,
+                    schema_name="visual_still_catalog",
+                    reference_images=(reference,),
+                    before_submit=before_submit,
+                    task=AiTaskKey.visuals,
+                )
+                if opening.media_semantics is None:
+                    opening.media_semantics = result.media_semantics
+                progress.opening_catalog = result.catalog
+            else:
+                frames, times = await run_blocking(sample_visual_catalog, progress.pose_path, "image", None)
+                progress.opening_catalog = await describe_visual_catalog(
+                    user_id,
+                    media_kind="image",
+                    asset_kind=asset_kind,
+                    frames=frames,
+                    frame_times_seconds=times,
+                    language=language,
+                    before_submit=before_submit,
+                )
+        if progress.candidate is not None and progress.candidate.media_kind == "image":
+            if progress.opening_catalog is not None:
+                _apply_catalog(progress.candidate, progress.opening_catalog)
+            if opening is not None:
                 progress.candidate.media_semantics = opening.media_semantics
     except LlmCallBlockedError:
         return
     except Exception:
-        logger.warning("Visual frame description unavailable", extra={"job_id": job_id}, exc_info=True)
+        logger.warning("Visual still catalog metadata unavailable", extra={"job_id": job.id}, exc_info=True)
+
+
+async def _describe_video(user_id: int, job: VisualJob, progress: VisualJobProgress) -> None:
+    candidate = progress.candidate
+    if candidate is None or candidate.catalog_title:
+        return
+
+    async def before_submit() -> None:
+        await require_visual_generation_submission(user_id, job.id, progress.generation_id)
+
+    try:
+        frames, times = await run_blocking(sample_visual_catalog, candidate.media_path, "video", candidate.duration_ms)
+        async with SESSION_LOCAL() as db:
+            language = resolve_language(await get_user_setting(db, user_id, "language"))
+        catalog = await describe_visual_catalog(
+            user_id,
+            media_kind="video",
+            asset_kind=job.asset_kind,
+            frames=frames,
+            frame_times_seconds=times,
+            language=language,
+            before_submit=before_submit,
+        )
+        _apply_catalog(candidate, catalog)
+    except LlmCallBlockedError:
+        return
+    except Exception:
+        logger.warning("Visual video catalog metadata unavailable", extra={"job_id": job.id}, exc_info=True)
 
 
 def _publication_snapshot(snapshot: VisualSnapshot, progress: VisualJobProgress) -> VisualSnapshot:
@@ -1749,8 +1784,12 @@ async def _finish_job(
             actual = progress.candidate.media_semantics
             if actual is None or not preserves_image_usage(usage, actual):
                 raise VisualCreationError("视频未保留原图中的活动或适用情境", "quality_failed")
-        snapshot = _publication_snapshot(frozen, progress)
         asset = progress.candidate
+        if not asset.catalog_title:
+            # 中断恢复时，旧候选可能仍携带首帧生成阶段写入的描述。
+            asset.visual_description = ""
+        asset.outfit_description = ""
+        snapshot = _publication_snapshot(frozen, progress)
         if asset.media_kind == "video" and snapshot.kind != "actor":
             if saved.fixed_redo_opening != fixed or (
                 fixed
@@ -1846,8 +1885,8 @@ async def _finish_job(
             emit_ws_event(db, user_id=user_id, event_type="companion.visual.preparation_requested", payload={})
         await notify_visuals_updated(db, user_id)
         await db.commit()
-    if published is not None and allow_followup_work and not published.title.strip():
-        schedule_visual_title(user_id, published.id)
+    if published is not None and allow_followup_work and not publication.catalog_complete:
+        schedule_visual_catalog(user_id, published.id)
     if published is not None and allow_followup_work and job.purpose in {"create", "upgrade"}:
         notify_visual_ready(user_id)
         if published.asset_kind == "actor":
@@ -1974,7 +2013,6 @@ async def _prepare_scene_opening(
         )
     )
     progress.frame_width, progress.frame_height = width, height
-    progress.visual_description, progress.outfit_description = source.scene.description, ""
     await _save_progress(user_id, job.id, progress, stage="image")
 
 
@@ -2013,7 +2051,6 @@ async def _prepare_scene_motion(
     if not script.feasible:
         raise VisualMotionError(script)
     progress.motion_prompt = script.motion_prompt
-    progress.visual_description, progress.outfit_description = script.visual_description, ""
     await _save_progress(user_id, job.id, progress, stage="video")
 
 
@@ -2108,6 +2145,8 @@ async def _evaluate_scene_candidate(user_id: int, job: VisualJob, progress: Visu
                 before_submit,
                 recheck_loop=kind == "loop",
             )
+            if result.catalog is not None:
+                _apply_catalog(candidate, result.catalog)
             if review.goal is None or review.goal.verdict == "review":
                 review.goal = ReviewDecision(verdict=result.verdict, reason=result.reason)
             if review.quality is None or review.quality.verdict == "review":
@@ -2242,8 +2281,6 @@ async def _review_video_candidate(
     """评估当前候选并登记到链上；返回是否换下一家供应商重试。"""
     if not allow_model_steps:
         raise GenerationWorkPaused
-    if progress.outfit_description is None:
-        await _describe_frame(user_id, job.id, progress, asset_kind=snapshot.kind)
     evaluate = _evaluate_scene_candidate if snapshot.source.kind == "scene" else _evaluate_candidate
 
     async def recheck() -> None:
@@ -2589,7 +2626,7 @@ async def _prepare_visual_inputs(
     job_id = job.id
     if job.target_kind == "image" and progress.candidate is not None:
         if allow_model_steps:
-            await _describe_frame(user_id, job_id, progress, asset_kind=snapshot.kind)
+            await _describe_opening(user_id, job, progress, asset_kind=snapshot.kind)
         await _finish_job(user_id, job_id, progress, allow_followup_work=allow_model_steps)
         return True
     if not visual_progress_has_video_work(progress):
@@ -2609,15 +2646,14 @@ async def _prepare_visual_inputs(
         else:
             await _prepare_opening(user_id, job, snapshot.source, progress, directory)
         if job.target_kind == "image":
-            # 图片成品也提供呈现快照所用的画面描述；描述不可用时继续发布。
             if allow_model_steps:
-                await _describe_frame(user_id, job_id, progress, asset_kind=snapshot.kind)
+                await _describe_opening(user_id, job, progress, asset_kind=snapshot.kind)
             await _save_progress(user_id, job_id, progress, stage="review")
             await _finish_job(user_id, job_id, progress, allow_followup_work=allow_model_steps)
             return True
         await _check_confirmed_geometry(progress)
-        if allow_model_steps and snapshot.kind == "cinematic" and job.result_image_id is None:
-            await _describe_frame(user_id, job_id, progress, asset_kind=snapshot.kind)
+        if allow_model_steps and snapshot.kind != "actor" and job.result_image_id is None:
+            await _describe_opening(user_id, job, progress, asset_kind=snapshot.kind)
         progress.image_confirmed = True
         await _save_progress(user_id, job_id, progress, stage="video")
         if snapshot.kind != "actor":
@@ -2705,6 +2741,8 @@ async def _prepare_video_motion(
             begin_opening_repair(job, progress, reason=str(exc), reference_path=progress.pose_path)
             await _save_progress(user_id, job_id, progress, stage="repairing", repair_count=job.repair_count)
             await _prepare_opening(user_id, job, snapshot.source, progress, directory)
+            if snapshot.kind != "actor":
+                await _describe_opening(user_id, job, progress, asset_kind=snapshot.kind)
             progress.image_confirmed = True
             await _save_progress(user_id, job_id, progress, stage="video")
             continue
@@ -2786,6 +2824,8 @@ async def _produce_visual_video(
         )
     chain.finish()
     progress.video_chain_json = chain.model_dump_json()
+    if allow_model_steps:
+        await _describe_video(user_id, job, progress)
     await _finish_job(user_id, job_id, progress, allow_followup_work=allow_model_steps)
 
 

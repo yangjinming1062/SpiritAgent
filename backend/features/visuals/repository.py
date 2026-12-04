@@ -32,6 +32,7 @@ from .schemas import (
     PresentedVisual,
     StageComposition,
     StagePresentation,
+    VisualCatalogMetadata,
     VisualJobProgress,
     VisualMediaKind,
     VisualPlayCommand,
@@ -173,12 +174,13 @@ def stage_composition(state: VisualPresentation) -> StageComposition | None:
 
 
 def version_view(item: VisualItem, version: VisualVersion) -> PresentedVisual:
+    title = item.title if version.id == item.current_version_id else item.custom_title or version.title or item.title
     return PresentedVisual(
         id=item.id,
         user_id=item.user_id,
         media_kind=version.media_kind,
         asset_kind=VisualSnapshot.model_validate(version.snapshot_json).kind,
-        title=item.title,
+        title=title,
         status=item.status,
         media_path=version.media_path,
         poster_path=version.poster_path,
@@ -228,6 +230,43 @@ async def visual_item(db: AsyncSession, user_id: int, visual_id: int, *, lock: b
     if item is None:
         raise VisualNotFoundError("找不到对应的成品")
     return item
+
+
+async def write_visual_catalog(
+    db: AsyncSession,
+    user_id: int,
+    visual_id: int,
+    expected_version_id: int,
+    expected_content_hash: str,
+    catalog: VisualCatalogMetadata,
+) -> bool:
+    """补全同一版本的目录资料，刷新已呈现副本中的文案。"""
+    state = await require_presentation_row(db, user_id, lock=True)
+    try:
+        item = await visual_item(db, user_id, visual_id, lock=True)
+    except VisualNotFoundError:
+        return False
+    version = item.current_version
+    if (
+        version is None
+        or version.id != expected_version_id
+        or version.content_hash != expected_content_hash
+        or (version.title and version.description)
+    ):
+        return False
+    version.title = catalog.title
+    version.description = item.description = catalog.description
+    item.title = item.custom_title or catalog.title
+    for field in ("current_snapshot_json", "loop_snapshot_json", "local_snapshot_json"):
+        if (
+            (snapshot := getattr(state, field))
+            and str(snapshot.get("id")) == str(item.id)
+            and snapshot.get("version") == version.number
+            and snapshot.get("content_hash") == expected_content_hash
+        ):
+            setattr(state, field, {**snapshot, "title": item.title, "description": catalog.description})
+    await notify_visuals_updated(db, user_id)
+    return True
 
 
 async def resolve_upgrade_playback(

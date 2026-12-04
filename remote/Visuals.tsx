@@ -469,6 +469,7 @@ function VisualDetailPanel({
           })()}
         </section>
       )}
+      {visual.description ? <p>{visual.description}</p> : null}
       {visual.analysis ? (
         <>
           <p className="muted">
@@ -480,12 +481,6 @@ function VisualDetailPanel({
         </>
       ) : (
         <>
-          {visual.description ? (
-            <details className="optional-details">
-              <summary>描述</summary>
-              <p>{visual.description}</p>
-            </details>
-          ) : null}
           {!pendingAnalysis && !visual.auto_playable ? (
             <div className="muted">
               <p>这个版本已完成并保留，目前不参与常驻轮换或生活演出。你仍可在影像库查看成品与检查记录。</p>

@@ -77,6 +77,7 @@
 | 对象 | 跨端约定 | 源码入口 |
 |---|---|---|
 | 成品与任务 | 透明主体、环境媒体和完整场景有各自使用资格。制作冻结输入与版本。失败、暂停、取消期间保留已发布成品，迟到更新核对目标和修订 | [影像路由](../backend/entrypoints/http/routes/companion_visuals.py) · [影像 schema](../backend/features/visuals/schemas.py) · [制作入口](PIPELINE.md#组合影像制作) |
+| 成品资料 | 标题和短描述以实际成品的活动或状态为中心，有画面依据时可包含可辨认的地点和时段。穿搭和布景通过成品版本关联的造型与环境读取。作品库采用当前版本的成品资料及用户自行填写的标题 | [影像 schema](../backend/features/visuals/schemas.py) · [成品查询](../backend/features/visuals/queries.py) |
 | 后台恢复 | 两端展示后台修正、原结果核对和等待条件恢复的状态。用户可以暂停、继续自己暂停的任务或取消制作。自动恢复沿原任务接续，审核全部通过后入库 | [影像 schema](../backend/features/visuals/schemas.py) · [制作完成与恢复](../backend/features/visuals/generation.py) |
 | 摆放与呈现 | 窗口精灵使用透明主体或静态形象，桌面与生活区可使用完整场景或环境。正式播放绑定账户、版本、宿主和呈现代次，以实际开播回执确认。预览与本地轮换独立 | [呈现运行态](../backend/runtime/presentation.py) · [客户端消费](../client/renderer/app/workflows/visual-presentation.ts) · [静态呈现](../backend/features/visuals/static_presentation.py) |
 

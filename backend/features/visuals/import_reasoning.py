@@ -34,6 +34,21 @@ from .import_prompts import (
 from .schemas import ImportMatch, ImportObservation, ImportUnderstanding
 
 
+class _ImportUnderstandingOutput(ImportUnderstanding):
+    title: str = Field(
+        min_length=1,
+        max_length=80,
+        pattern=r"^[^\x00]*$",
+        description="Short title for the visible activity or setting.",
+    )
+    description: str = Field(
+        min_length=1,
+        max_length=160,
+        pattern=r"^[^\x00]*$",
+        description="One sentence on the visible activity or state and a useful place or time.",
+    )
+
+
 class ImportMatchResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
     decision: Literal["reuse", "new", "uncertain"]
@@ -108,7 +123,13 @@ async def understand_import(work: ImportWork) -> ImportUnderstanding:
     images, roles = await _reference_images(work)
 
     def parse(value: object) -> ImportUnderstanding:
-        result = ImportUnderstanding.model_validate(value)
+        result = _ImportUnderstandingOutput.model_validate(value)
+        if work.context.language == "zh":
+            fields = tuple(
+                field for field, size in (("title", 24), ("description", 80)) if len(getattr(result, field)) > size
+            )
+            if fields:
+                raise LlmJsonValidationError("catalog_text_too_long", fields=fields)
         if (result.asset_kind != "scene" or work.media_kind == "video") and result.media_semantics is None:
             raise LlmJsonValidationError("missing_playback_semantics", fields=("media_semantics",))
         if result.asset_kind == "actor" and (work.media_kind != "video" or not work.context.transparent_video):
@@ -172,10 +193,12 @@ async def understand_import(work: ImportWork) -> ImportUnderstanding:
             "timing_reliable": work.context.timing_reliable,
             "identity": work.context.identity.model_dump(mode="json") if work.context.identity else None,
         },
-        schema=ImportUnderstanding.model_json_schema(),
+        schema=_ImportUnderstandingOutput.model_json_schema(),
         schema_name="visual_import_understanding",
         parse_output=parse,
-        repair_prompt=IMPORT_JSON_REPAIR,
+        repair_prompt=IMPORT_JSON_REPAIR
+        + " For catalog text length errors, shorten only title or description to meet the language-specific limits. "
+        "Retain the supported activity or state and any useful place or time. Leave component descriptions intact.",
         reference_images=tuple(images),
         preserve_choices=("asset_kind", "identity_match", "presentation_verdict"),
         before_call=lambda: _before_call(work),
@@ -199,13 +222,16 @@ async def match_import_material(
         result = ImportMatchResult.model_validate(value)
         if {match.material_id for match in result.matches} != allowed or len(result.matches) != len(allowed):
             raise LlmJsonValidationError("candidate_ids_changed", fields=("material_id", "matches"))
-        same = [match for match in result.matches if match.decision == "same" and match.confidence == "high"]
-        if result.decision == "reuse" and (len(same) != 1 or result.selected_id != same[0].material_id):
-            raise LlmJsonValidationError("ambiguous_material_reuse", fields=("selected_id", "decision"))
-        if result.decision != "reuse" and result.selected_id is not None:
+        plausible = [match for match in result.matches if match.decision != "different"]
+        if result.decision == "reuse":
+            if len(plausible) != 1 or (plausible[0].decision, plausible[0].confidence) != ("same", "high"):
+                return result.model_copy(update={"decision": "uncertain", "selected_id": None})
+            if result.selected_id != plausible[0].material_id:
+                raise LlmJsonValidationError("unexpected_selected_material", fields=("selected_id",))
+        elif result.selected_id is not None:
             raise LlmJsonValidationError("unexpected_selected_material", fields=("selected_id",))
-        if result.decision == "new" and any(match.decision != "different" for match in result.matches):
-            raise LlmJsonValidationError("new_material_has_unresolved_matches", fields=("decision",))
+        if result.decision == "new" and plausible:
+            return result.model_copy(update={"decision": "uncertain"})
         return result
 
     config = await load_user_llm_config(

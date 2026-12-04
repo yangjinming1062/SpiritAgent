@@ -63,6 +63,12 @@ export function VisualImportAnalysis({
 
   return (
     <div className="space-y-4">
+      {job.user_notes ? (
+        <div className="space-y-1">
+          <h3 className={VISUAL_FIELD}>{a.uploadNotes}</h3>
+          <p className={`whitespace-pre-wrap break-words ${VISUAL_BODY}`}>{job.user_notes}</p>
+        </div>
+      ) : null}
       {review ? <MediaReviewButton jobId={job.id} /> : null}
       {applyResult ? (
         <button disabled={busy} onClick={() => command({ command: 'apply_result' })} type="button">

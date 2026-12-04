@@ -512,7 +512,6 @@ async def upgrade_image_to_video(user_id: int, visual_id: int, body: VisualImage
             action_description=_action_description(snapshot),
             creation_plan=_progress_plan(snapshot),
             pose_path=opening.path,
-            visual_description=item.description[:1500],
         )
         await initialize_visual_video_chain(db, user_id, video_generation_kind(snapshot.source), progress)
         job = VisualJob(
@@ -1080,7 +1079,12 @@ async def record_playback(
             if receipt_kind != item.media_kind:
                 raise VisualStateError("播放回执与当前呈现方式不一致")
             frozen = PresentedVisual.model_validate(play.snapshot_json).model_copy(
-                update={"receipt_kind": receipt_kind, "presentation_epoch": play.presentation_epoch}
+                update={
+                    "title": item.title,
+                    "description": item.description,
+                    "receipt_kind": receipt_kind,
+                    "presentation_epoch": play.presentation_epoch,
+                }
             )
             snapshot = visual_snapshot(frozen)
             continuous = play.selection != "temporary" and visual_plays_as_loop(frozen, snapshot)

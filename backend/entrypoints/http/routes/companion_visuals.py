@@ -212,9 +212,7 @@ async def upload_visual(
 ) -> VisualDetailView:
     try:
         name = filename.replace("\\", "/").rsplit("/", 1)[-1].strip() or "影像"
-        detail = await import_visual(
-            user.id, data, filename=name, title=title.strip() or name[:160], description=description.strip()
-        )
+        detail = await import_visual(user.id, data, filename=name, title=title.strip(), description=description.strip())
         if detail.analysis is not None and detail.analysis.state == "queued":
             schedule_import_analysis(user.id, detail.analysis.id)
         return detail

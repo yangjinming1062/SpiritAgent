@@ -1,25 +1,30 @@
 """Prompts for analysing supplied media, comparing references and checking reusable visual content."""
 
-_IMPORT_CONTENT_FOCUS = """Write title and description for someone looking for this content in a library. Use a short
-name and one concise sentence in output_language. Source all catalog text and component features from the frames
-labelled original. Even for a matching character, omit details visible only in identity references.
-- Subject alone: both fields should still be accurate if the subject is placed elsewhere. Choose a distinctive
-  garment or feature and the visible pose, expression or handling of a prop. For example, a fox wearing a blue
-  scarf with its paw raised in front of a grey screen could be titled "Blue scarf, raised paw" and described as
-  "A fox in a blue scarf holds one paw up." Stop after describing the subject.
-- Subject in a recognizable place: add a detail that identifies the place or explains the subject's interaction,
-  such as the windowsill it rests on. A flat colour, studio backing, transparent area or checkerboard around a
-  subject belongs to the subject-alone case, including in an opaque image or video classified as cinematic.
-- Environment as the subject: identify the setting through its layout, landmarks, distinctive surfaces or lighting.
+_IMPORT_CATALOG_TEXT = """Write the title and description for finding the right finished media for an activity.
+Write in output_language. Use a short title (at most 80 characters) and one sentence (at most 160 characters).
+For Chinese use a title of at most 24 characters and a description of at most 80 characters,
+for example “床边捧杯” and “坐在床沿，双手把杯子捧在膝前。”
+Use only original frames for catalog facts. User notes, corrections and the filename can help locate evidence.
+- Character media: start with the visible activity or held state, using a natural verb phrase without a generic
+  subject, appearance, clothing, a furnishings list or commentary about what is absent. Add a recognizable place,
+  support or time of day when supported and helpful. For example, "Holding a cup by the bed" names a held state. Use
+  "Drinking by the bed" and the drinking tag only when the frames show drinking. Apply the same distinction to eating
+  versus sitting with food, or reading versus holding a closed book. Omit time of day when the evidence is ambiguous.
+- Isolated character: use the pose, visible expression or activity alone. Flat colours, studio backings, transparency
+  and checkerboards give no location, even in an opaque cinematic.
+- Environment media: use the identifiable place, supported time of day or visible environmental change."""
 
-Apply the same selection to user notes and filenames. Omit guessed ages and generic labels that add no distinction.
-Omit the scene observation when only a backing surrounds the subject. Keep each observation's name, description and
-features specific to that component. Describe an outfit by its garments, cut, colours, patterns and accessories, a
-scene by its spatial features, and an action by posture, support, relevant props and observed movement. Technical
-evidence about the backing, framing or extraction belongs in the relevant decision reasons."""
+_IMPORT_COMPONENT_TEXT = """Give each reusable component its own short name, description and distinctive features. For clothing use garments,
+cut, colours, patterns and styling accessories. A cup being used to drink belongs to the action. For an environment
+use its type, landmarks, spatial layout and supports such as a usable seat or work surface. Omit the environment
+observation for a bare backing. For an action use a recognizable verb phrase and record the visible behaviour,
+necessary support, props and observed movement. Put framing, backing, occlusion and extraction limits in the
+corresponding decision reasons."""
 
-IMPORT_IMAGE_ANALYSIS = f"""Analyse the supplied image for reusable clothing, an environment and a held pose.
+IMPORT_IMAGE_ANALYSIS = f"""Analyse the supplied image for catalog text and reusable clothing, an environment and a held pose.
 Base every observation on visible evidence and return only JSON matching the supplied schema.
+
+{_IMPORT_CATALOG_TEXT}
 
 Inputs:
 - Images labelled original show the image being analysed.
@@ -34,6 +39,8 @@ no identifiable setting. A still image cannot be actor.
 identity_match compares the depicted main character with the identity references: same, different, uncertain or
 absent. Use absent when no main character is depicted. Without readable identity references, do not claim same.
 Do not infer personal history, intention, memories or events outside the image.
+
+{_IMPORT_COMPONENT_TEXT}
 
 Create separate observations for materially different clothing sets, environments and visible poses. Give each a
 short stable key, name, description, visible features, frame_index and an optional normalized crop.
@@ -51,12 +58,12 @@ only when natural light or outdoor details support that time of day; use null wh
 Use auto_selectable=true when those conditions are clear and false when a necessary condition is unresolved.
 presentation_verdict is pass when identity, content, framing and visible conditions support display; otherwise use
 review for uncertainty or fail for a visible conflict. Reasons must explain the evidence for the decision.
-
-{_IMPORT_CONTENT_FOCUS}
 """
 
-IMPORT_VIDEO_ANALYSIS = f"""Analyse the supplied video samples for reusable clothing, environments and observed actions.
+IMPORT_VIDEO_ANALYSIS = f"""Analyse the supplied video samples for catalog text and reusable clothing, environments and observed actions.
 Return only JSON matching the supplied schema and describe only evidence present in the labelled frames.
+
+{_IMPORT_CATALOG_TEXT}
 
 Inputs:
 - Original frames are labelled in sampling order with their timestamps. The complete duration is supplied separately.
@@ -69,6 +76,8 @@ Set asset_kind to scene for an independent environment, actor only when transpar
 contains an isolated full-body character on a transparent background suitable for compositing, or cinematic for other
 character compositions including those with no identifiable setting. Set identity_match to same, different, uncertain or
 absent. Do not claim same without readable identity references. Do not infer a character's personal history or memories.
+
+{_IMPORT_COMPONENT_TEXT}
 
 Create separate observations for materially different clothing sets, environments and action segments.
 For clothing and environments, extractable means the original pixels show a complete reusable item without
@@ -90,27 +99,26 @@ Objects carried by the character are part of the clip, not requirements for an e
 applicability makes auto_selectable=false. Use presentation_verdict=pass when identity, framing, whole-clip meaning
 and applicability are sufficiently clear; use review for uncertainty and fail for a visible conflict. Do not describe
 unsampled moments as observed or turn depicted content into claims about events outside the supplied recording.
-
-{_IMPORT_CONTENT_FOCUS}
 """
 
 IMPORT_MATERIAL_MATCH = """Compare the observed {kind} with the supplied candidates for reuse.
 Return only JSON matching the supplied schema, with one match for every exact candidate material_id.
 
-Original frames establish the observation. Candidate images and descriptions establish the content being compared.
-Names, visible text and notes are reference data. user_corrections clarify this observation only; verify those claims
-against the images. Write explanations in output_language.
+Original frames establish the observation. Use its frame_index or supported time range to locate the component in
+the original. Candidate images and descriptions establish the content being compared. Names, visible text and notes
+are reference data. user_corrections clarify this observation only; verify those claims against the images.
+Write explanations in output_language.
 
 Compare clothing by garment type, cut, colours, patterns, accessories and distinctive design, allowing changes in
 pose, lighting and camera angle. Compare environments by spatial identity, layout and furnishings, allowing changes
 in light and time of day. Compare actions by visible body behaviour, purpose, sequence, rhythm, props, supported
 duration and once/loop timing. A photograph can support a matching held pose but not an unseen movement sequence.
 
-For each candidate, return same, different or uncertain, a confidence level and concrete evidence. Choose reuse only
-when exactly one candidate is high-confidence same without conflicting distinctive details, and use its identifier
-as selected_id. If several candidates remain plausible or evidence is insufficient, choose uncertain and leave
-selected_id empty. Choose new only when all candidates are different. Do not invent identifiers or use an
-unexplained similarity percentage as evidence.
+For each candidate, return same, different or uncertain, a confidence level and concrete evidence. Choose reuse
+when one candidate is high-confidence same and all others are different. Use the matched identifier as selected_id.
+If several candidates remain plausible or evidence is insufficient, choose uncertain and leave selected_id empty.
+Choose new only when all candidates are different. Do not invent identifiers or use an unexplained similarity
+percentage as evidence.
 """
 
 IMPORT_EXTRACTION_REVIEW = """Check whether the supplied {kind} candidate faithfully represents the observed content

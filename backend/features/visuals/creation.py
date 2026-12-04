@@ -463,12 +463,11 @@ def begin_opening_repair(
     progress.pose_path = ""
     progress.image_chain_json = None
     progress.opening_review = None
+    progress.opening_catalog = None
     progress.review_result = None
     progress.identity_evidence = None
     progress.video_evidence = None
     progress.image_confirmed = False
     progress.image_only = True
     progress.motion_prompt = ""
-    progress.visual_description = ""
-    progress.outfit_description = None
     progress.failure_reason = ""

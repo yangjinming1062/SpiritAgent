@@ -34,18 +34,26 @@ VISUAL_MAX_EDGE = 65536
 VisualMediaKind = Literal["image", "video"]
 VisualAssetKind = Literal["actor", "scene", "cinematic"]
 VisualImageUpgradeState = Literal["available", "analysis_required", "animated", "image_unavailable"]
-VisualCatalogTitle = Annotated[
-    str,
-    Field(min_length=1, max_length=160, description="便于检索的主体造型、姿态或地点短名。省略衬底和拍摄条件。"),
-]
-VisualCatalogDescription = Annotated[
-    str,
-    Field(
+
+
+class VisualCatalogMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    title: str = Field(
+        min_length=1,
+        max_length=160,
+        pattern=r"^[^\x00]*$",
+        description="用于检索的实际活动、姿态或环境短名，可加有关的地点或时段。",
+    )
+    description: str = Field(
+        min_length=1,
         max_length=1500,
-        description="用一个短句写出足以辨认主体或地点的可见特征。单独主体只写造型、姿态、表情或用物，"
-        "句中不得夹带背景颜色、幕布、透明效果等衬底信息。真实场所可保留标志性环境细节。",
-    ),
-]
+        pattern=r"^[^\x00]*$",
+        description="一句话说明成品确实呈现的活动或持续姿态，以及有依据且有用的地点、时段或用品互动。"
+        "环境影像说明地点、时段或可见变化。身份、服饰、衬底与陈设另有资料。",
+    )
+
+
 VisualCreationSource = Literal["user_requested", "autonomous", "base_preparation", "stage_preparation"]
 ActionClipKind = Literal["once", "loop"]
 VisualJobState = Literal["queued", "running", "paused", "succeeded", "failed", "cancelled", "unknown"]
@@ -321,11 +329,7 @@ class ImportObservation(BaseModel):
         return self
 
 
-class ImportUnderstanding(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    title: VisualCatalogTitle
-    description: VisualCatalogDescription = Field(min_length=1)
+class ImportUnderstanding(VisualCatalogMetadata):
     asset_kind: VisualAssetKind
     identity_match: Literal["same", "different", "uncertain", "absent"]
     identity_reason: str = Field(min_length=1, max_length=600)
@@ -473,6 +477,7 @@ class ImportAnalysisView(BaseModel):
     stage: str
     revision: int
     error: str | None = None
+    user_notes: str = ""
     result: ImportAnalysisResultView | None = None
     # 只有实际生成/处理候选才显示通用人工复核面板；上传原件的呈现审核不属于候选。
     manual_review_available: bool = False
@@ -622,6 +627,7 @@ class VisualAsset(BaseModel):
     width: int = Field(gt=0)
     height: int = Field(gt=0)
     duration_ms: int | None = Field(default=None, gt=0)
+    catalog_title: str = Field(default="", max_length=160)
     visual_description: str = Field(default="", max_length=1500)
     outfit_description: str = Field(default="", max_length=1200)
     creation_plan: VisualCreationPlan | None = None
@@ -659,8 +665,7 @@ class VisualJobProgress(BaseModel):
     previous_pose_path: str | None = None
     preferred_opening: VisualFrameRef | None = Field(default=None, exclude_if=lambda value: value is None)
     fixed_redo_opening: VisualFrameRef | None = Field(default=None, exclude_if=lambda value: value is None)
-    visual_description: str = Field(default="", max_length=1500)
-    outfit_description: str | None = Field(default=None, max_length=1200)
+    opening_catalog: VisualCatalogMetadata | None = None
     action_description: str = ""
     creation_plan: VisualCreationPlan | None = None
     reuse_outfit_pose: bool = Field(default=False, strict=True)

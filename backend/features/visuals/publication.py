@@ -32,7 +32,7 @@ from features.jobs.service import CompletedJob, completion_cte
 
 from .models import VisualItem, VisualJob, VisualVersion, VisualVersionAsset
 from .repository import VisualStateError, visual_item, visual_snapshot
-from .schemas import PresentedVisual, VisualAsset, VisualSnapshot
+from .schemas import PresentedVisual, VisualAsset, VisualJobProgress, VisualSnapshot
 
 
 class PublishedVisual(PresentedVisual):
@@ -45,6 +45,7 @@ class VisualPublication:
     visual: PublishedVisual
     image_id: int | None
     image_version_id: int | None
+    catalog_complete: bool
     completed: CompletedJob | None = None
 
 
@@ -56,7 +57,7 @@ class PublicationTarget:
     action_id: int | None = None
     target_visual_id: int | None = None
     expected_version: int | None = None
-    title: str = ""
+    custom_title: str | None = None
 
 
 def _path(value: str | None) -> str | None:
@@ -177,8 +178,6 @@ def _publish_entity(
         "opening_only": opening_only,
         **source,
     }
-    if isinstance(job, PublicationTarget):
-        summary["title"] = job.title
     if append_version:
         if job.target_visual_id is None or job.expected_version is None:
             raise VisualStateError("重做任务缺少有效目标与版本")
@@ -192,6 +191,7 @@ def _publish_entity(
         if keep_current:
             write = write.where(base.exists())
         else:
+            summary["title"] = func.coalesce(items.c.custom_title, asset.catalog_title)
             if image_upgrade:
                 summary["media_kind"] = asset.media_kind
             write = write.where(
@@ -203,12 +203,14 @@ def _publish_entity(
             write.values(last_version_number=items.c.last_version_number + 1).returning(*items.c).cte(f"{prefix}_item")
         )
     else:
+        custom_title = job.custom_title if isinstance(job, PublicationTarget) else None
         payload = {
             "id": allocation.c.item_id,
             "user_id": job.user_id,
             "library_work_id": job.library_work_id if isinstance(job, VisualJob) else None,
             "media_kind": asset.media_kind,
-            "title": job.title if isinstance(job, PublicationTarget) else "",
+            "title": custom_title or asset.catalog_title,
+            "custom_title": custom_title,
             **summary,
         }
         if asset.media_kind == "image" and payload["library_work_id"] is None:
@@ -251,6 +253,7 @@ def _publish_entity(
         "user_id": job.user_id,
         "number": item.c.last_version_number if append_version else 1,
         "media_kind": asset.media_kind,
+        "title": asset.catalog_title,
         "description": asset.visual_description,
         "content_hash": media.content_hash,
         **source,
@@ -377,12 +380,15 @@ async def _publish(
                 .cte("opening_existing_version")
             )
         else:
+            progress = checkpoint or job.checkpoint
+            opening_catalog = VisualJobProgress.model_validate(progress).opening_catalog if progress else None
             opening = VisualAsset(
                 media_kind="image",
                 media_path=input_path,
                 width=image.width,
                 height=image.height,
-                visual_description=asset.visual_description,
+                catalog_title=opening_catalog.title if opening_catalog else "",
+                visual_description=opening_catalog.description if opening_catalog else "",
                 outfit_description=asset.outfit_description,
             )
             image_item, image_version, image_links = _publish_entity(
@@ -435,6 +441,7 @@ async def _publish(
             version.c.height,
             version.c.duration_ms,
             version.c.content_hash,
+            version.c.title.label("catalog_title"),
             version.c.description,
             version.c.outfit_description,
             version.c.snapshot_json,
@@ -467,6 +474,7 @@ async def _publish(
     payload = dict(row)
     image_id = payload.pop("result_image_id")
     image_version_id = payload.pop("result_image_version_id")
+    catalog_complete = bool(payload.pop("catalog_title") and payload["description"])
     completion = (
         CompletedJob(
             payload.pop("completed_revision"), payload.pop("completed_at"), payload.pop("completed_updated_at")
@@ -487,7 +495,7 @@ async def _publish(
             if role in {"media", "poster", "input", "mask", "first_frame", "last_frame"}
         },
     )
-    return VisualPublication(published, image_id, image_version_id, completion)
+    return VisualPublication(published, image_id, image_version_id, catalog_complete, completion)
 
 
 async def publish_visual_result(
@@ -497,7 +505,7 @@ async def publish_visual_result(
 
 
 async def publish_imported_visual(
-    db: AsyncSession, user_id: int, asset: VisualAsset, snapshot: VisualSnapshot, *, title: str
+    db: AsyncSession, user_id: int, asset: VisualAsset, snapshot: VisualSnapshot, *, custom_title: str | None
 ) -> int:
     """原件经确定性检查后直接发布；不制造生成任务或视频起始图成品。"""
 
@@ -508,7 +516,7 @@ async def publish_imported_visual(
     if references[roles["media"]].content_hash != snapshot.source.original_content_hash:
         raise VisualStateError("上传原件校验失败")
     item, version, links = _publish_entity(
-        "imported", PublicationTarget(user_id=user_id, title=title), asset, snapshot, references
+        "imported", PublicationTarget(user_id=user_id, custom_title=custom_title), asset, snapshot, references
     )
     return (
         await db.execute(select(item.c.id).join(version, version.c.visual_id == item.c.id).add_cte(links))
@@ -523,7 +531,6 @@ async def publish_import_revision(
     *,
     asset: VisualAsset,
     snapshot: VisualSnapshot,
-    title: str,
 ) -> int:
     if snapshot.source.original_path is None or snapshot.source.original_content_hash is None:
         raise VisualStateError("分析结果缺少上传来源")
@@ -535,7 +542,6 @@ async def publish_import_revision(
         user_id=user_id,
         target_visual_id=visual_id,
         expected_version=expected_version,
-        title=title,
         outfit_id=source.outfit.material_id if getattr(source, "outfit", None) else None,
         scene_id=source.scene.scene_id if getattr(source, "scene", None) else None,
         action_id=source.action.action_id if getattr(source, "action", None) else None,

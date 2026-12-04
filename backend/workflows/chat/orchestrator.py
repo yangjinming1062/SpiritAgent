@@ -80,10 +80,9 @@ from workflows.chat.turn_inputs import (
     user_text_item,
 )
 from workflows.chat.types import LifeContactEvidence, LLMTurnResult, TerminalReplyDelivery, TrackTask
-from workflows.companion_actions import build_action_view
+from workflows.companion_actions import ActionViewSnapshot, build_action_view
 from workflows.companion_rhythm import open_rhythm_message
 from workflows.outfits_companion import OutfitTurnState
-from workflows.tool_availability import unavailable_action_tool_names
 
 logger = get_logger(__name__)
 
@@ -539,10 +538,9 @@ async def _refresh_turn_material(
     memory_query: str,
     replacement: ReplyReplacement | None,
     media_turn: MediaTurnState,
-) -> frozenset[str]:
-    """每轮模型调用前的资料刷新：动作与环境、话题卡片、视频媒体；返回暂不可用的动作工具。"""
+) -> ActionViewSnapshot | None:
+    """每轮模型调用前刷新环境、话题和视频，返回供工具与提示词共用的呈现快照。"""
     instruction_parts = [base_instructions]
-    action_tools_not_ready: frozenset[str] = frozenset()
     action_view = None
     async with SESSION_LOCAL() as db:
         await refresh_video_media(db, media_turn)
@@ -553,10 +551,9 @@ async def _refresh_turn_material(
         if conv.system_preset_id == COMPANION_PRESET_ID and conv.parent_id is None and desktop_tools_allowed():
             action_view = await build_action_view(user_id)
             environment = await build_companion_environment_prompt(
-                db, user_id, language=inputs.language, action_view=action_view
+                db, user_id, language=inputs.language, presentation=action_view.presentation
             )
             instruction_parts.append(environment)
-            action_tools_not_ready = await unavailable_action_tool_names(user_id, action_view=action_view)
     if memory_scope is not None and conv.system_preset_id == COMPANION_PRESET_ID and conv.parent_id is None:
         topic_context_at = utc_now()
         current_context["topic_sources"] = await load_topic_context(
@@ -568,7 +565,7 @@ async def _refresh_turn_material(
         )
         current_context["topic_context_at"] = topic_context_at
     current_context["instructions"] = "\n\n".join(instruction_parts)
-    return action_tools_not_ready
+    return action_view
 
 
 async def run_chat_turn(
@@ -719,7 +716,7 @@ async def run_chat_turn(
         while True:
             # 本批工具结果在下一次模型调用时才成为作决定的依据。
             dispatch_ctx.outfit_turn.catalog_seen = dispatch_ctx.outfit_turn.catalog_checked
-            action_tools_not_ready = await _refresh_turn_material(
+            action_view = await _refresh_turn_material(
                 setup.conv,
                 user_id,
                 inputs,
@@ -734,6 +731,9 @@ async def run_chat_turn(
             if turn.delivery == "stream":
                 await emitter.send_json({"type": "message.start"})
             # 动作资料与工具资格共用本次快照，执行时再校验目标仍有效。
+            action_tools_not_ready = (
+                VISUAL_TOOL_NAMES - action_view.available_tool_names if action_view else frozenset()
+            )
             schemas_by_name = {
                 schema_name(schema): schema
                 for schema in REGISTRY.get_all_schemas(
@@ -767,6 +767,7 @@ async def run_chat_turn(
                 inputs=inputs,
                 inference=turn.inference,
                 media_turn=media_turn,
+                action_view=action_view,
                 schemas=active_schemas,
                 request=req.message.content,
                 delivery=turn.delivery,

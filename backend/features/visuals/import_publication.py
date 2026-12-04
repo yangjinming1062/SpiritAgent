@@ -124,7 +124,6 @@ async def _publish_pending_import(
         pending.expected_version,
         asset=pending.asset,
         snapshot=pending.snapshot,
-        title=pending.title,
     )
     job.state, job.stage, job.error = "succeeded", "complete", None
     context = context.model_copy(update={"pending_application": None, "selected_materials": []})
@@ -144,8 +143,10 @@ async def complete_import_analysis(
     ):
         raise VisualStateError("上传分析结果缺失")
     understanding = work.result.understanding
-    outfit = next((entry.outfit for entry in selected if entry.outfit is not None), None)
-    scene = next((entry.scene for entry in selected if entry.scene is not None), None)
+    outfits = {entry.material_id: entry.outfit for entry in selected if entry.outfit is not None}
+    scenes = {entry.material_id: entry.scene for entry in selected if entry.scene is not None}
+    outfit = next(iter(outfits.values())) if len(outfits) == 1 else None
+    scene = next(iter(scenes.values())) if len(scenes) == 1 else None
     actions = [entry.action for entry in selected if entry.action is not None]
     action = actions[0] if len({entry.action_id for entry in actions}) == 1 else None
     work.result.presentation_verdict = verdict
@@ -262,8 +263,8 @@ async def complete_import_analysis(
             width=item.width,
             height=item.height,
             duration_ms=item.duration_ms,
+            catalog_title=understanding.title,
             visual_description=understanding.description,
-            outfit_description=outfit.description if outfit else "",
         )
         if work.context.animated_image:
             asset.duration_ms = work.duration_ms
@@ -272,15 +273,13 @@ async def complete_import_analysis(
                 raise VisualStateError("透明主体视频尚未完成文件和合成数据检查")
             asset = work.context.actor_asset.model_copy(
                 update={
+                    "catalog_title": understanding.title,
                     "visual_description": understanding.description,
-                    "outfit_description": outfit.description if outfit else "",
                 }
             )
-        automatic_titles = {original.original_filename, original.original_filename[:160], ""}
         pending = PendingImportApplication(
             asset=asset,
             snapshot=snapshot,
-            title=understanding.title if item.title in automatic_titles else item.title,
             expected_version=work.expected_version,
         )
         work.context.pending_application = pending

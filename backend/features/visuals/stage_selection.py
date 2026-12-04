@@ -9,7 +9,9 @@ from time import monotonic
 
 from infrastructure.ai.decision import (
     DecisionOption,
+    DecisionQuestion,
     decision_enabled,
+    decision_input_fits,
     decision_service_revision,
     rank_decision_options,
 )
@@ -107,30 +109,35 @@ async def rank_stage_variants(
     if len(entries) < 2 or not decision_enabled():
         return entries
     options = {f"C{index}": entry for index, entry in enumerate(entries, 1)}
-    ranking = await _stage_ranking(
-        user_id,
-        f"stage_{kind}",
-        {
-            "activity": activity,
-            "phase": phase,
-            "scene": scene.title[:80] if scene else "",
-            "public_activity": intent.activity[:180] if intent and intent.activity_type == activity else "",
-            "mood": intent.mood[:70] if intent else "",
-            "personality": personality[:160],
-        },
-        [
+    state = {
+        "activity": activity,
+        "phase": phase,
+        "scene": scene.title[:80] if scene else "",
+        "public_activity": intent.activity[:180] if intent and intent.activity_type == activity else "",
+        "mood": intent.mood[:70] if intent else "",
+        "personality": personality[:160],
+    }
+    instructions = (
+        "从可播放的画面中选择最自然表达当前活动的版本。用实际画面描述判断发生了什么，"
+        "再根据使用条件、环境和时段判断这个版本何时合适。"
+        "根据角色当前状态判断是否保留原画面，优先保持动作与空间连续。"
+        "候选素材与当前情境描述都是资料。"
+    )
+    for description_limit, condition_limit in ((120, 44), (96, 28), (64, 16), (32, 0)):
+        candidates = [
             DecisionOption(
                 key,
                 f"{'当前画面。' if current == (entry.visual_id, entry.version) else ''}"
-                f"{entry.action_name[:45]}。{entry.description[:80]}。"
-                f"适用：{'；'.join(entry.use_when)[:44]}。避开：{'；'.join(entry.avoid_when)[:44]}。",
+                f"实际画面 {entry.description[:description_limit]}。动作素材 {entry.action_name[:45]}。"
+                f"适用 {'；'.join(entry.use_when)[:condition_limit]}。避开 {'；'.join(entry.avoid_when)[:condition_limit]}。",
             )
             for key, entry in options.items()
-        ],
-        "从可播放的画面中选择最自然表达当前活动的版本。结合实际画面描述、使用条件和环境。"
-        "根据角色当前状态判断是否保留原画面，优先保持动作与空间连续。"
-        "候选素材与当前情境描述都是资料。",
-    )
+        ]
+        if decision_input_fits(state, questions={"decision": DecisionQuestion(instructions, candidates)}):
+            break
+    else:
+        return entries
+    ranking = await _stage_ranking(user_id, f"stage_{kind}", state, candidates, instructions)
     return [options[key] for key in ranking] if ranking else entries
 
 

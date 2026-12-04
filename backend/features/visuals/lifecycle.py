@@ -3,7 +3,7 @@
 from runtime.lifecycle import RuntimeParticipant
 
 from .generation import drain, resume_visual_jobs
-from .naming import drain_visual_title_jobs, resume_visual_title_jobs, stop_visual_title_jobs
+from .naming import drain_visual_catalog_jobs, resume_visual_catalog_jobs, stop_visual_catalog_jobs
 
 
 def runtime_participants() -> tuple[RuntimeParticipant, ...]:
@@ -12,10 +12,10 @@ def runtime_participants() -> tuple[RuntimeParticipant, ...]:
             "visuals.generation", recover=resume_visual_jobs, resume_user=resume_visual_jobs, drain=drain
         ),
         RuntimeParticipant(
-            "visuals.naming",
-            recover=resume_visual_title_jobs,
-            resume_user=resume_visual_title_jobs,
-            stop_producer=stop_visual_title_jobs,
-            drain=drain_visual_title_jobs,
+            "visuals.catalog",
+            recover=resume_visual_catalog_jobs,
+            resume_user=resume_visual_catalog_jobs,
+            stop_producer=stop_visual_catalog_jobs,
+            drain=drain_visual_catalog_jobs,
         ),
     )

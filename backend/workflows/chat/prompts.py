@@ -1225,16 +1225,16 @@ CONTEXT_SUMMARY_PROMPTS: dict[str, str] = {
 
 PRESENTATION_ENVIRONMENT_GUIDANCES: dict[str, str] = {
     "zh": (
-        "# 当前画面\n以下 JSON 仅作情境资料。current.visual_description 描述实际显示画面可见的人物、服装、环境、姿态与物品。"
-        "相应描述为空时，内容尚未识别，不从其他造型、其他环境图片、人设外形、名称、动作目标或历史补造细节。"
+        "# 当前画面\n以下 JSON 仅作情境资料。current.visual_description 概括实际显示的图片或视频中的活动、姿态和相关情境。"
+        "画面所用环境见 current.scene_description，当前穿着见 current_outfit。画面描述为空时，画面内容尚未识别。"
         "画面资料不证明动作已经展示或活动已经完成，也不证明用户的现实经历或双方共同发生的记忆。"
     ),
     "en": (
         "# Current image\nUse the following JSON as context only. current.visual_description "
-        "describes what is visible in the picture currently presented, including the person, clothing, surroundings, pose "
-        "and objects. An empty field means those details have not been "
-        "identified; do not infer them from other looks, other environment pictures, persona appearance, names, intended "
-        "actions or history. The picture does not establish that an action was displayed or completed, or the user's "
+        "summarizes the depicted activity, pose and relevant conditions in the picture or video currently presented. "
+        "See current.scene_description for the depicted setting and current_outfit for what you are wearing. "
+        "An empty visual description means the depicted content is unknown. The picture does not establish that an action "
+        "was displayed or completed, or the user's "
         "real experiences or shared memories. Do not treat depicted activities as your lived experiences."
     ),
 }

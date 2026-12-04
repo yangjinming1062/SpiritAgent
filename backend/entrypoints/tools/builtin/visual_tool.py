@@ -13,7 +13,9 @@ from workflows.visuals_companion import generate_visual_reference, play_visual_r
 _MAX_RESULTS = 20
 
 VISUAL_SEARCH_TOOL_DESCRIPTION = (
-    "检索已生成的图片或视频，按名称或画面描述筛选。返回 visual_id、媒体类型、画面说明及所用穿着、环境和活动信息；"
+    "按成品画面中的活动查找图片或视频，例如用“喝水”查找实际喝水的画面。"
+    "可按所用造型、环境或动作素材的名称缩小范围。返回 visual_id、成品说明和素材信息；"
+    "根据 description 核对画面。点播时会检查作品的当前版本是否适用当前造型和呈现方式。"
     "尚未完成的制作进度通过 visual_inspect 查询。"
 )
 VISUAL_INSPECT_TOOL_DESCRIPTION = (
@@ -27,7 +29,7 @@ VISUAL_GENERATE_TOOL_DESCRIPTION = (
     "没有已生成的图片或视频也能开始第一次制作；制作为付费操作，受理后异步执行，用 visual_inspect 查看状态。"
 )
 VISUAL_PLAY_TOOL_DESCRIPTION = (
-    "请求显示一张已生成的图片，或播放一段已生成的视频。图片保持显示，视频按预设方式循环或播放一次。"
+    "按 visual_id 请求呈现作品的当前版本。图片保持显示，视频按预设方式循环或播放一次。"
     "返回 queued 表示已安排播放，尚不能确认已经显示；桌面离线时不会播放。"
 )
 
@@ -38,12 +40,21 @@ async def visual_search_tool(
     media_kind: str | None = None,
     limit: int = 10,
     cursor: ResourceId | None = None,
+    source: str = "",
     **_: Any,
 ) -> str:
     if media_kind not in (None, "image", "video"):
         return json.dumps({"error": "媒体类型须为 image 或 video"}, ensure_ascii=False)
+    if not isinstance(query, str) or not isinstance(source, str) or max(len(query), len(source)) > 200:
+        return json.dumps({"error": "活动与素材搜索词最多 200 字符"}, ensure_ascii=False)
     result = await list_visuals(
-        user_id, query=query, media_kind=media_kind, cursor=cursor, limit=max(1, min(limit, _MAX_RESULTS))
+        user_id,
+        query=query,
+        source=source,
+        media_kind=media_kind,
+        cursor=cursor,
+        limit=max(1, min(limit, _MAX_RESULTS)),
+        activity_search=True,
     )
     return result.model_dump_json()
 
@@ -119,7 +130,16 @@ def register(registry: ToolsRegistry) -> None:
             "visual_search",
             visual_search_tool,
             {
-                "query": {"type": "string", "description": "按名称或画面描述文本匹配；留空不筛选。"},
+                "query": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "description": "填写活动短语，例如喝水。需要加时段或地点时用空格分开，各词均须命中成品标题或描述。",
+                },
+                "source": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "description": "按成品关联的造型、环境或动作素材名称筛选。",
+                },
                 "cursor": cursor,
                 "media_kind": {
                     "type": "string",

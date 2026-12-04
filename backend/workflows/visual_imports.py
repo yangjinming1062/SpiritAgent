@@ -873,9 +873,6 @@ async def _extract_locked(work: ImportWork, component: ImportComponent, *, expli
                 return
 
     generated = component.creation_method == "generated"
-    description = observation.description
-    if generated:
-        description = f"{description}\n根据上传影像生成补全，遮挡部分为推测。{component.reason}"
     image_chain = work.context.image_chains.get(observation.key) if generated else None
     generation_origin = image_chain.selected_origin() if image_chain is not None else None
 
@@ -887,7 +884,7 @@ async def _extract_locked(work: ImportWork, component: ImportComponent, *, expli
                 source_key=component.extraction_key,
                 path=component.preview_path,
                 name=observation.name,
-                description=description,
+                description=observation.description,
                 identity=work.context.identity,
                 identity_path=work.context.identity_path,
                 reference_path=frame.path if generated else None,
@@ -900,7 +897,7 @@ async def _extract_locked(work: ImportWork, component: ImportComponent, *, expli
                 source_key=component.extraction_key,
                 path=component.preview_path,
                 name=observation.name,
-                description=description,
+                description=observation.description,
                 generated=generated,
                 reference_path=frame.path if generated else "",
                 generation_origin=generation_origin,

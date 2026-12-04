@@ -70,7 +70,6 @@ class PendingImportApplication(BaseModel):
     model_config = ConfigDict(extra="forbid")
     asset: VisualAsset
     snapshot: VisualSnapshot
-    title: str
     expected_version: int
 
 
@@ -172,6 +171,7 @@ def import_job_view(job: VisualImportJob) -> ImportAnalysisView:
         state=import_analysis_state(job.state, job.stage),
         stage=job.stage,
         revision=job.revision,
+        user_notes=context.user_notes,
         error=job.error,
         result=result,
         manual_review_available=job.stage == "review_pending" and has_review_candidate(context, result),

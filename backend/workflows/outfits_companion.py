@@ -58,7 +58,7 @@ async def _saved_displayed_outfit(db: AsyncSession, user_id: int, outfit: Displa
     if outfit.material is None or outfit.material.material_id is None:
         return None
     saved = await ready_outfit_snapshot(db, user_id, outfit.material.material_id)
-    return saved if saved and saved.fullbody_url == outfit.path else None
+    return saved if saved and saved.fullbody_url == outfit.material.path else None
 
 
 async def list_chat_outfits(user_id: int, turn: OutfitTurnState, *, query: str, cursor: int | None) -> dict:

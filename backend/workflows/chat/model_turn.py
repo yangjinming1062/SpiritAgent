@@ -14,6 +14,7 @@ from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.ai.usage import LlmUsageAccumulator, collect_llm_usage
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.logger import get_logger
+from runtime.tools.registry import schema_name
 
 from workflows.chat.chat_emitter import Emitter
 from workflows.chat.message_sanitization import reply_repair_history
@@ -22,6 +23,7 @@ from workflows.chat.system_prompt import build_companion_outfit_prompt
 from workflows.chat.turn_errors import CompanionReplyFormatError, FinalReplyStreamError, IncompleteResponseError
 from workflows.chat.turn_inputs import InferenceSettings, TurnInputs
 from workflows.chat.types import LLMTurnResult, ReplyBubbleSink
+from workflows.companion_actions import ActionViewSnapshot
 
 logger = get_logger(__name__)
 
@@ -36,6 +38,7 @@ async def generate_turn_response(
     inputs: TurnInputs,
     inference: InferenceSettings,
     media_turn: MediaTurnState,
+    action_view: ActionViewSnapshot | None,
     schemas: list[dict],
     request: str,
     delivery: Literal["stream", "buffered", "complete", "reply_stream"],
@@ -51,6 +54,7 @@ async def generate_turn_response(
     """每步刷新模型链；先尝试后续槽位，链尾仅恢复一次，已交付正文禁止回退。"""
     text_delivered = False
     reply_only = final_reply_only
+    tool_names = {schema_name(schema) for schema in schemas}
 
     def set_text_delivered() -> None:
         nonlocal text_delivered
@@ -71,10 +75,17 @@ async def generate_turn_response(
         reply_format_error: CompanionReplyFormatError | None = None
         while True:
             try:
+                instructions = [context["instructions"]]
+                if action_view is not None:
+                    instructions.append(
+                        action_view.to_prompt_block(
+                            language=inputs.language, available_tools=frozenset() if reply_only else tool_names
+                        )
+                    )
                 if media_turn.structured_reply and reply_format_error is None:
                     async with SESSION_LOCAL() as db:
-                        outfit = await build_companion_outfit_prompt(db, user_id, language=inputs.language)
-                    call_context["instructions"] = context["instructions"] + "\n\n" + outfit
+                        instructions.append(await build_companion_outfit_prompt(db, user_id, language=inputs.language))
+                call_context["instructions"] = "\n\n".join(instructions)
                 with collect_llm_usage(usage):
                     result = await generate_provider_response(
                         emitter,

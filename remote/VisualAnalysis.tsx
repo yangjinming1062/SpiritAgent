@@ -49,6 +49,12 @@ export function VisualAnalysis({
   }
   return (
     <div className="visual-materials">
+      {job.user_notes ? (
+        <section>
+          <h3>{a.uploadNotes}</h3>
+          <p className="prompt-copy">{job.user_notes}</p>
+        </section>
+      ) : null}
       {review ? <MediaReviewButton api={api} jobId={job.id} /> : null}
       {applyResult ? (
         <button disabled={busy} onClick={() => command({ command: 'apply_result' })} type="button">

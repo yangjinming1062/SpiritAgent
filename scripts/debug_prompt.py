@@ -65,7 +65,8 @@ async def _load_from_db(user_id: int, *, preset_id: str, language: str = "zh") -
     from features.memory.memory_format import format_background_memory_block, format_proactive_memory_block
     from infrastructure.database import SESSION_LOCAL
     from runtime.memory_scope import MemoryScope, validate_memory_scope
-    from runtime.tools.registry import REGISTRY
+    from runtime.tools.presentation import VISUAL_TOOL_NAMES
+    from runtime.tools.registry import REGISTRY, schema_name
     from workflows.chat.system_prompt import build_companion_environment_prompt, build_companion_outfit_prompt
     from workflows.companion_actions import build_action_view
 
@@ -80,17 +81,21 @@ async def _load_from_db(user_id: int, *, preset_id: str, language: str = "zh") -
         )
 
         user_profile_extras = await build_user_profile_extras(db, scope, language=language)
+        action_view = await build_action_view(user_id) if preset_id == "companion" else None
+        excluded = VISUAL_TOOL_NAMES - action_view.available_tool_names if action_view else frozenset()
+        tools = REGISTRY.get_all_schemas(user_id=user_id, user_settings={}, exclude=excluded)
         environment_prompt = ""
-        if preset_id == "companion":
+        if action_view is not None:
             environment = await build_companion_environment_prompt(
-                db, user_id, language=language, action_view=await build_action_view(user_id)
+                db, user_id, language=language, presentation=action_view.presentation
+            )
+            actions = action_view.to_prompt_block(
+                language=language, available_tools={schema_name(tool) for tool in tools}
             )
             outfit = await build_companion_outfit_prompt(db, user_id, language=language)
-            environment_prompt = environment + "\n\n" + outfit
+            environment_prompt = "\n\n".join((environment, actions, outfit))
         background_memory_extras = await format_background_memory_block(db, scope, language=language)
         proactive_memory_extras = format_proactive_memory_block([], language=language)
-
-        tools = REGISTRY.get_all_schemas(user_id=user_id, user_settings={})
 
         return {
             "persona_extras": persona_extras,

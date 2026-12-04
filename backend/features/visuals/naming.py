@@ -1,163 +1,156 @@
-"""按实际画面补全影像名称。"""
+"""补写已发布影像缺失的检索资料。"""
 
-import asyncio
 from dataclasses import dataclass
 
 from infrastructure.ai.error_classifier import LlmCallBlockedError
-from infrastructure.ai.prompt_engineer import vision_chat_json
-from infrastructure.ai.tasks import AiTaskKey
-from infrastructure.assets.asset_store import read_valid_image_data_uri
 from infrastructure.assets.paths import parse_companion_asset_path
+from infrastructure.async_io import run_blocking
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.library_visibility import current_library_work, library_work
 from infrastructure.logger import get_logger
 from infrastructure.text import resolve_language
-from pydantic import BaseModel, ConfigDict, Field
 from runtime.background import TaskScope
 from runtime.paid_work import require_new_generation_call
 from runtime.user_maintenance import is_user_in_maintenance
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from features.accounts.locking import lock_account
 from features.configuration.settings.values import get_user_setting
+from features.media.review_evidence import asset_file_hash
 
-from .models import VisualItem
-from .prompts import VISUAL_TITLE, visual_content_prompt
-from .repository import notify_visuals_updated
-from .schemas import VisualCatalogTitle
+from .catalog import describe_visual_catalog, sample_visual_catalog
+from .models import VisualItem, VisualVersion
+from .repository import write_visual_catalog
+from .schemas import VisualAssetKind, VisualMediaKind
 
 _PENDING: dict[int, dict[int, int | None]] = {}
-_TASKS = TaskScope("visuals.naming")
+_TASKS = TaskScope("visuals.catalog")
 _STOPPING = False
 logger = get_logger(__name__)
 
 
-class _VisualTitle(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-
-    title: VisualCatalogTitle = Field(pattern=r"^[^\x00]*$", strict=True)
-
-
-@dataclass(frozen=True)
-class _NamingInput:
-    user_id: int
-    visual_id: int
-    asset_kind: str
-    image_path: str
-    version: int
+@dataclass(frozen=True, slots=True)
+class _CatalogInput:
+    version_id: int
+    asset_kind: VisualAssetKind
+    media_kind: VisualMediaKind
+    media_path: str
+    content_hash: str
+    duration_ms: int | None
     language: str
 
 
-def _reference_image(item: VisualItem) -> str:
-    if item.media_kind == "image":
-        return item.media_path
-    return item.input_image_path or item.poster_path or item.media_path
-
-
-async def _naming_input(db: AsyncSession, user_id: int, visual_id: int) -> _NamingInput | None:
-    row = await db.scalar(
-        select(VisualItem).where(
-            VisualItem.user_id == user_id, VisualItem.id == visual_id, VisualItem.status != "removed"
-        )
+def _catalog_filters() -> tuple:
+    source = VisualVersion.snapshot_json["source"]
+    return (
+        VisualItem.status == "ready",
+        VisualItem.opening_only.is_(False),
+        VisualVersion.removed_at.is_(None),
+        or_(source["original_path"].astext.is_(None), source["image_upgrade"].astext.is_not(None)),
+        or_(VisualVersion.title == "", VisualVersion.description == ""),
     )
-    if row is None or row.title.strip():
+
+
+async def _catalog_input(db: AsyncSession, user_id: int, visual_id: int) -> _CatalogInput | None:
+    row = (
+        await db.execute(
+            select(
+                VisualVersion.id,
+                VisualItem.asset_kind,
+                VisualVersion.media_kind,
+                VisualVersion.media_path,
+                VisualVersion.content_hash,
+                VisualVersion.duration_ms,
+            )
+            .join(VisualVersion, VisualVersion.id == VisualItem.current_version_id)
+            .where(VisualItem.user_id == user_id, VisualItem.id == visual_id, *_catalog_filters())
+        )
+    ).one_or_none()
+    if row is None:
         return None
-    image_path = _reference_image(row)
-    parsed = parse_companion_asset_path(image_path)
+    parsed = parse_companion_asset_path(row.media_path)
     if parsed is None or parsed[0] != user_id:
         return None
-    return _NamingInput(
-        user_id=user_id,
-        visual_id=visual_id,
-        asset_kind=row.asset_kind,
-        image_path=image_path,
-        version=row.version,
-        language=resolve_language(await get_user_setting(db, user_id, "language")),
-    )
+    language = resolve_language(await get_user_setting(db, user_id, "language"))
+    return _CatalogInput(*row, language)
 
 
-async def _name_visual(user_id: int, visual_id: int, attempted: set[_NamingInput]) -> None:
+async def _fill_catalog(user_id: int, visual_id: int) -> None:
     require_new_generation_call(user_id)
     async with SESSION_LOCAL() as db:
-        await lock_account(db, user_id)
-        expected = await _naming_input(db, user_id, visual_id)
-    if expected is None or expected in attempted:
+        expected = await _catalog_input(db, user_id, visual_id)
+    if expected is None:
         return
-    attempted.add(expected)
-    reference = await asyncio.to_thread(read_valid_image_data_uri, expected.image_path)
-    if not reference:
-        logger.warning("Visual naming image unavailable", extra={"user_id": user_id, "visual_id": visual_id})
+    if await run_blocking(asset_file_hash, expected.media_path) != expected.content_hash:
+        logger.warning("Visual catalog media unavailable", extra={"user_id": user_id, "visual_id": visual_id})
         return
+    frames, times = await run_blocking(
+        sample_visual_catalog, expected.media_path, expected.media_kind, expected.duration_ms
+    )
 
     async def before_submit() -> None:
         require_new_generation_call(user_id)
         async with SESSION_LOCAL() as db:
-            await lock_account(db, user_id)
-            if await _naming_input(db, user_id, visual_id) != expected:
-                raise LlmCallBlockedError("影像名称或画面已变化")
+            if await _catalog_input(db, user_id, visual_id) != expected:
+                raise LlmCallBlockedError("成品资料或版本已变化")
 
-    result = await vision_chat_json(
+    catalog = await describe_visual_catalog(
         user_id,
-        visual_content_prompt(VISUAL_TITLE, expected.asset_kind),
-        {"output_language": expected.language},
-        response_model=_VisualTitle,
-        schema_name="visual_title",
-        reference_images=(reference,),
+        media_kind=expected.media_kind,
+        asset_kind=expected.asset_kind,
+        frames=frames,
+        frame_times_seconds=times,
+        language=expected.language,
         before_submit=before_submit,
-        task=AiTaskKey.visuals,
     )
     require_new_generation_call(user_id)
+    if await run_blocking(asset_file_hash, expected.media_path) != expected.content_hash:
+        return
     async with SESSION_LOCAL() as db:
-        await lock_account(db, user_id)
-        if await _naming_input(db, user_id, visual_id) != expected:
-            return
-        row = await db.get(VisualItem, visual_id)
-        if row is None:
-            return
-        if not row.title.strip():
-            row.title = result.title
-        await notify_visuals_updated(db, user_id)
-        await db.commit()
+        if await _catalog_input(db, user_id, visual_id) == expected:
+            await write_visual_catalog(db, user_id, visual_id, expected.version_id, expected.content_hash, catalog)
+            await db.commit()
 
 
-async def _run_naming_jobs(user_id: int) -> None:
-    attempted: set[_NamingInput] = set()
+async def _run_catalog_jobs(user_id: int) -> None:
     while pending := _PENDING.get(user_id):
         visual_id = next(iter(pending))
         work_id = pending.pop(visual_id)
         try:
             with library_work(work_id):
-                await _name_visual(user_id, visual_id, attempted)
+                await _fill_catalog(user_id, visual_id)
         except LlmCallBlockedError:
             continue
         except Exception:
-            logger.warning("Visual naming failed", extra={"user_id": user_id, "visual_id": visual_id}, exc_info=True)
+            logger.warning(
+                "Visual catalog recovery failed", extra={"user_id": user_id, "visual_id": visual_id}, exc_info=True
+            )
 
 
-def schedule_visual_title(user_id: int, visual_id: int) -> None:
+def schedule_visual_catalog(user_id: int, visual_id: int) -> None:
     if _STOPPING or is_user_in_maintenance(user_id):
         return
     _PENDING.setdefault(user_id, {})[visual_id] = current_library_work()
 
-    def finished(_done: asyncio.Task[None]) -> None:
+    def finished(_done: object) -> None:
         # 同键可能已被新 worker 接管，只清理没有继任者的待办。
         if _TASKS.running(user_id) is None:
             _PENDING.pop(user_id, None)
 
     _TASKS.spawn(
-        user_id, lambda: _run_naming_jobs(user_id), name=f"visual-naming-{user_id}", user_id=user_id, on_done=finished
+        user_id, lambda: _run_catalog_jobs(user_id), name=f"visual-catalog-{user_id}", user_id=user_id, on_done=finished
     )
 
 
-async def resume_visual_title_jobs(user_id: int | None = None) -> None:
+async def resume_visual_catalog_jobs(user_id: int | None = None) -> None:
     global _STOPPING
     if user_id is None:
         _STOPPING = False
     async with SESSION_LOCAL() as db:
         query = (
             select(VisualItem.user_id, VisualItem.id, VisualItem.library_work_id)
-            .where(VisualItem.title == "", VisualItem.status != "removed")
+            .join(VisualVersion, VisualVersion.id == VisualItem.current_version_id)
+            .where(*_catalog_filters())
             .execution_options(discover_private_works=True)
         )
         if user_id is not None:
@@ -165,14 +158,14 @@ async def resume_visual_title_jobs(user_id: int | None = None) -> None:
         rows = list(await db.execute(query.order_by(VisualItem.user_id, VisualItem.id)))
     for owner_id, visual_id, work_id in rows:
         with library_work(work_id):
-            schedule_visual_title(owner_id, visual_id)
+            schedule_visual_catalog(owner_id, visual_id)
 
 
-async def stop_visual_title_jobs() -> None:
+async def stop_visual_catalog_jobs() -> None:
     global _STOPPING
     _STOPPING = True
 
 
-async def drain_visual_title_jobs() -> None:
-    await stop_visual_title_jobs()
+async def drain_visual_catalog_jobs() -> None:
+    await stop_visual_catalog_jobs()
     await _TASKS.drain()

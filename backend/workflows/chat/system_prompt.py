@@ -4,6 +4,7 @@ import re
 from features.appearance.observations import load_visual_observation
 from features.media.identity_rendering import render_character_appearance
 from features.visuals.queries import read_worn_outfit
+from features.visuals.schemas import ActualPresentationDetails
 from infrastructure.text import resolve_prompt_text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,7 +16,6 @@ from workflows.chat.prompts import (
     SCENE_CONTEXT_GUIDANCES,
     VOLATILE_LABELS,
 )
-from workflows.companion_actions import ActionViewSnapshot
 
 # volatile header 行：发送前按同一格式整行刷新日期与时区，保留构建时按会话语言写入的标签。
 _VOLATILE_HEADER_RE = re.compile(
@@ -37,12 +37,11 @@ async def build_companion_outfit_prompt(db: AsyncSession, user_id: int, *, langu
 
 
 async def build_companion_environment_prompt(
-    db: AsyncSession, user_id: int, *, language: str, action_view: ActionViewSnapshot
+    db: AsyncSession, user_id: int, *, language: str, presentation: ActualPresentationDetails
 ) -> str:
     """所有宿主共用同一份伙伴情景；客户端只负责把它适配为可用呈现。"""
 
     parts: list[str] = []
-    presentation = action_view.presentation
     if appearance := render_character_appearance(await load_visual_observation(db, user_id), language=language):
         parts.append(appearance)
     parts.extend(
@@ -60,8 +59,6 @@ async def build_companion_environment_prompt(
             ),
         ]
     )
-    # 动作快照：每次模型调用前刷新（含工具续轮），频繁变化的动作数据不写入稳定身份前缀。
-    parts.append(action_view.to_prompt_block(language=language))
     return "\n\n".join(parts)
 
 

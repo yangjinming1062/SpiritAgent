@@ -161,13 +161,13 @@ async def import_visual(user_id: int, data: bytes, *, filename: str, title: str,
                     width=width,
                     height=height,
                     duration_ms=duration_ms,
-                    visual_description=description,
+                    catalog_title=filename[:160],
                 )
                 await require_presentation_row(db, user_id, lock=True)
                 # 探测期间不持事务；提交前重查其他请求已经发布的相同内容。
                 visual_id = await _existing_import(db, user_id, digest)
                 if visual_id is None:
-                    visual_id = await publish_imported_visual(db, user_id, asset, snapshot, title=title)
+                    visual_id = await publish_imported_visual(db, user_id, asset, snapshot, custom_title=title or None)
                     # 原件与分析任务在同一个事务登记，避免进程在两步之间退出后留下孤立影像。
                     job = VisualImportJob(
                         user_id=user_id,

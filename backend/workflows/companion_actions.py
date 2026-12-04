@@ -4,6 +4,8 @@
 画面描述。可播影像不冒充已制作完成的呈现事实。
 """
 
+import json
+from collections.abc import Set
 from dataclasses import dataclass, field
 
 from features.visuals.queries import actual_presentation_snapshot, visual_play_catalog
@@ -14,6 +16,7 @@ from runtime.tools.presentation import VISUAL_TOOL_NAMES
 from workflows.companion_action_prompts import ACTION_VIEW_TEXTS
 
 _PLAY_TOOL = "visual_play"
+_PLAYABLE_PREVIEW_LIMIT = 20
 
 
 @dataclass(frozen=True)
@@ -24,7 +27,7 @@ class ActionViewSnapshot:
     items: tuple[VisualPlayOption, ...] = ()
     available_tool_names: frozenset[str] = field(default_factory=frozenset)
 
-    def to_prompt_block(self, *, language: str = "zh") -> str:
+    def to_prompt_block(self, *, language: str, available_tools: Set[str]) -> str:
         texts = ACTION_VIEW_TEXTS[resolve_language(language)]
         lines: list[str] = []
         if self.presentation.ready and self.presentation.visual_description:
@@ -38,13 +41,28 @@ class ActionViewSnapshot:
         else:
             lines.append(texts["presenting_unknown"])
         if self.items:
-            names = texts["playable_separator"].join(
-                texts["playable_item"].format(name=item.name, clip_kind=item.clip_kind, visual_id=item.visual_id)
-                for item in self.items
-            )
-            lines.append(texts["playable"].format(names=names))
+            options = [
+                {
+                    "visual_id": str(item.visual_id),
+                    "title": item.name[:160],
+                    "description": item.description[:120],
+                    "media_kind": item.media_kind,
+                    "clip_kind": item.clip_kind,
+                }
+                for item in self.items[:_PLAYABLE_PREVIEW_LIMIT]
+            ]
+            lines.append(texts["playable"])
+            lines.append(json.dumps(options, ensure_ascii=False))
+            if _PLAY_TOOL in available_tools:
+                lines.append(texts["play_hint"])
+            if len(self.items) > _PLAYABLE_PREVIEW_LIMIT:
+                lines.append(texts["partial_catalog"])
+                if "visual_search" in available_tools:
+                    lines.append(texts["search_more"])
         else:
             lines.append(texts["no_playable"])
+            if "visual_generate" in available_tools:
+                lines.append(texts["generate_hint"])
         return "\n".join(lines)
 
 
