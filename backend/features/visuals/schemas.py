@@ -1038,7 +1038,9 @@ class VisualPresentationView(BaseModel):
     stage_plan: StagePlaybackPlan | None = None
     current_visual: VisualItemView | None = None
     loop_visual: VisualItemView | None = None
+    current_outfit_id: ResourceId | None = None
     default_visual_id: ResourceId | None = None
+    wallpaper_outfit_changed_name: str | None = None
     default_wallpaper: DefaultWallpaperView | None = None
     target_width: int | None = None
     target_height: int | None = None

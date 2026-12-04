@@ -84,9 +84,10 @@ export function GridSkeleton({ cards = 6 }: { cards?: number }): ReactElement {
   )
 }
 
-/** 素材与影像列表共用的卡片；整卡可点进详情，不承载独立的卡片级动作。 */
+/** 素材预览进入详情，操作与预览分别接收焦点。 */
 export function LibraryCard({
   active = false,
+  action,
   cardKey,
   coverMark,
   imageAlt,
@@ -97,6 +98,7 @@ export function LibraryCard({
   title
 }: {
   active?: boolean
+  action?: ReactNode
   cardKey: string
   coverMark?: ReactNode
   imageAlt: string
@@ -124,6 +126,7 @@ export function LibraryCard({
           {submeta ? <small>{submeta}</small> : null}
         </div>
       </button>
+      {action}
     </article>
   )
 }

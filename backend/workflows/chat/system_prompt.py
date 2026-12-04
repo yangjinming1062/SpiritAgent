@@ -3,6 +3,7 @@ import re
 
 from features.appearance.observations import load_visual_observation
 from features.media.identity_rendering import render_character_appearance
+from features.visuals.queries import read_worn_outfit
 from infrastructure.text import resolve_prompt_text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,6 +27,15 @@ def build_system_prompt(config: AgentPromptConfig, *, preset_id: str, delegated:
     return render_preset_body(preset_body(preset_id, config.language, delegated=delegated), config)
 
 
+async def build_companion_outfit_prompt(db: AsyncSession, user_id: int, *, language: str) -> str:
+    outfit = await read_worn_outfit(db, user_id)
+    return (
+        resolve_prompt_text(OUTFIT_DEMEANOR_GUIDANCES, language)
+        + "\n"
+        + json.dumps({"current_outfit": outfit}, ensure_ascii=False)
+    )
+
+
 async def build_companion_environment_prompt(
     db: AsyncSession, user_id: int, *, language: str, action_view: ActionViewSnapshot
 ) -> str:
@@ -33,7 +43,6 @@ async def build_companion_environment_prompt(
 
     parts: list[str] = []
     presentation = action_view.presentation
-    outfit = presentation.displayed_outfit
     if appearance := render_character_appearance(await load_visual_observation(db, user_id), language=language):
         parts.append(appearance)
     parts.extend(
@@ -44,8 +53,6 @@ async def build_companion_environment_prompt(
                 {
                     "current": {
                         "visual_description": presentation.visual_description,
-                        "outfit_description": outfit.description if outfit else "",
-                        "outfit_name": outfit.material.name if outfit and outfit.material else "",
                         "scene_description": presentation.scene_description,
                     }
                 },
@@ -53,8 +60,6 @@ async def build_companion_environment_prompt(
             ),
         ]
     )
-    if outfit and outfit.description:
-        parts.append(resolve_prompt_text(OUTFIT_DEMEANOR_GUIDANCES, language))
     # 动作快照：每次模型调用前刷新（含工具续轮），频繁变化的动作数据不写入稳定身份前缀。
     parts.append(action_view.to_prompt_block(language=language))
     return "\n\n".join(parts)

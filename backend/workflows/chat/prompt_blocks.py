@@ -36,6 +36,7 @@ from workflows.chat.prompts import (
     NO_TOOL_GUIDANCES,
     OUTFIT_CREATE_GUIDANCES,
     OUTFIT_TOOL_GUIDANCES,
+    OUTFIT_WEAR_GUIDANCES,
     PLATFORM_HINTS_TEXTS,
     SCENE_TOOL_GUIDANCES,
     TOOL_USE_ENFORCEMENTS,
@@ -109,6 +110,8 @@ def _companion_tool_guidance_block(config: AgentPromptConfig) -> str:
         parts.append(resolve_prompt_text(SCENE_TOOL_GUIDANCES, config.language))
     if "outfit_list" in config.valid_tool_names:
         parts.append(resolve_prompt_text(OUTFIT_TOOL_GUIDANCES, config.language))
+    if "outfit_wear" in config.valid_tool_names:
+        parts.append(resolve_prompt_text(OUTFIT_WEAR_GUIDANCES, config.language))
     if "outfit_create" in config.valid_tool_names:
         parts.append(resolve_prompt_text(OUTFIT_CREATE_GUIDANCES, config.language))
     if "action_design" in config.valid_tool_names:

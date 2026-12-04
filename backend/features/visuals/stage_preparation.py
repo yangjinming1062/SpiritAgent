@@ -8,7 +8,7 @@ from typing import Annotated, Any, Literal
 from infrastructure.api_ids import ResourceId
 from infrastructure.models import ModelBase
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import BigInteger, DateTime, ForeignKey, String, func, or_, select, update
+from sqlalchemy import BigInteger, DateTime, ForeignKey, String, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
@@ -263,17 +263,17 @@ async def pending_idle_work(
     db: AsyncSession,
     user_id: int,
     *,
-    outfit_paths: Collection[str],
+    outfits: Collection[tuple[int, str]],
     identity_id: int,
     identity_revision: int,
     action_id: int,
     target: tuple[int, int],
-) -> set[tuple[str, str]]:
+) -> set[tuple[int, str]]:
     source = VisualJob.snapshot_json["source"]
     outfit = source["outfit"]["path"].astext
     scene = source["scene"]["path"].astext
     rows = await db.execute(
-        select(outfit, scene)
+        select(VisualJob.outfit_id, scene)
         .where(
             VisualJob.user_id == user_id,
             VisualJob.asset_kind == "cinematic",
@@ -281,13 +281,13 @@ async def pending_idle_work(
             VisualJob.action_id == action_id,
             VisualJob.state.in_(("queued", "running", "paused", "unknown")),
             VisualJob.snapshot_json.contains({"target_width": target[0], "target_height": target[1]}),
-            outfit.in_(outfit_paths),
+            tuple_(VisualJob.outfit_id, outfit).in_(outfits),
             source["identity"]["avatar_id"].astext == str(identity_id),
             source["identity"]["revision"].astext == str(identity_revision),
         )
         .distinct()
     )
-    return {(outfit_path, scene_path) for outfit_path, scene_path in rows}
+    return {(outfit_id, scene_path) for outfit_id, scene_path in rows}
 
 
 async def preparation_result_version(db: AsyncSession, user_id: int, job_id: int) -> int | None:
@@ -361,7 +361,7 @@ async def preparation_stock(
     db: AsyncSession,
     user_id: int,
     *,
-    outfit_paths: Collection[str],
+    outfits: Collection[tuple[int, str]],
     identity_id: int,
     identity_revision: int,
     target: tuple[int, int],
@@ -373,8 +373,9 @@ async def preparation_stock(
         VisualItem.user_id == user_id,
         VisualItem.asset_kind == "cinematic",
         VisualItem.status == "ready",
+        VisualVersion.removed_at.is_(None),
         source["kind"].astext == "cinematic",
-        source["outfit"]["path"].astext.in_(outfit_paths),
+        tuple_(VisualVersion.outfit_id, source["outfit"]["path"].astext).in_(outfits),
         source["identity"]["avatar_id"].astext == str(identity_id),
         source["identity"]["revision"].astext == str(identity_revision),
     ]
@@ -392,7 +393,7 @@ async def preparation_stock(
         execution_options={"yield_per": 32},
     )
     stock: list[PreparationStock] = []
-    seen: set[tuple[str, str, str]] = set()
+    seen: set[tuple[str, int | None, str, str]] = set()
     try:
         async for identifier, version in rows:
             media_kind = version.media_kind
@@ -404,7 +405,12 @@ async def preparation_stock(
             frozen = snapshot.source
             if not isinstance(frozen, CinematicSource):
                 continue
-            key = (version.content_hash, frozen.outfit.content_hash, frozen.scene.content_hash)
+            key = (
+                version.content_hash,
+                frozen.outfit.material_id,
+                frozen.outfit.content_hash,
+                frozen.scene.content_hash,
+            )
             if key in seen:
                 continue
             clip = frozen.action.clip_kind if media_kind == "video" else "loop"

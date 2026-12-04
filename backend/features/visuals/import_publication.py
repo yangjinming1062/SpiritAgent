@@ -20,7 +20,7 @@ from .import_jobs import (
 from .import_operations import import_operations
 from .models import VisualImportJob
 from .publication import publish_import_revision
-from .repository import VisualStateError, notify_visuals_updated, visual_import_entry
+from .repository import VisualStateError, notify_visuals_updated, require_presentation_row, visual_import_entry
 from .schemas import (
     ActorClipSource,
     AnalyzingVisualSource,
@@ -236,6 +236,7 @@ async def complete_import_analysis(
             clip_kind=understanding.clip_kind,
         )
     async with SESSION_LOCAL() as db:
+        await require_presentation_row(db, work.user_id, lock=True)
         job = await db.scalar(
             select(VisualImportJob)
             .where(VisualImportJob.id == work.id, VisualImportJob.user_id == work.user_id)
@@ -317,6 +318,7 @@ async def complete_import_analysis(
 
 async def apply_import_result(user_id: int, visual_id: int, expected_revision: int | None) -> ImportAnalysisView:
     async with SESSION_LOCAL() as db:
+        await require_presentation_row(db, user_id, lock=True)
         job = await db.scalar(
             select(VisualImportJob)
             .where(VisualImportJob.user_id == user_id, VisualImportJob.visual_id == visual_id)

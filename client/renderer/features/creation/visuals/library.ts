@@ -2,6 +2,7 @@ import { onMount } from 'nanostores'
 
 import { captureAuthScope } from '@/shared/lib/authed-api'
 import { $dayPhase } from '@/shared/lib/day-phase'
+import { isUncertainMutationIpc } from '@/shared/lib/ipc-error'
 import { log } from '@/shared/lib/log'
 import { registerStorageClearHandler } from '@/shared/lib/storage'
 import { $presentation } from '@/shared/store/presentation'
@@ -147,40 +148,75 @@ export function clearVisualDetail(): void {
   $visualsDetailError.set(null)
 }
 
-export async function refreshVisualPresentation(): Promise<void> {
+export function refreshVisualPresentation(): Promise<boolean> {
   const scope = captureAuthScope()
 
   if (!scope) {
-    return
+    return Promise.resolve(false)
   }
 
   const currentEpoch = visualsState.epoch
-  const request = ++visualsState.presentationRequest
 
-  try {
-    const response = await visualsApi.presentation()
+  const request: Promise<boolean> = visualsApi
+    .presentation()
+    .then(
+      response => ({ response }),
+      (error: unknown) => ({ error })
+    )
+    .then(result => {
+      if (!scope() || visualsState.epoch !== currentEpoch) {
+        return false
+      }
 
-    if (!scope?.() || visualsState.epoch !== currentEpoch || request !== visualsState.presentationRequest) {
-      return
-    }
+      // 并发读取只发布最后一次结果；等待写入确认的调用方也跟随这次读取。
+      if (request !== visualsState.presentationRequest) {
+        return visualsState.presentationRequest ?? false
+      }
 
-    publishPresentation(response)
-  } catch (error) {
-    if (scope?.() && visualsState.epoch === currentEpoch && request === visualsState.presentationRequest) {
-      $visualsPresentationError.set(String(error))
-    }
-  }
+      if ('error' in result) {
+        $visualsPresentationError.set(String(result.error))
+
+        return false
+      }
+
+      publishPresentation(result.response)
+
+      return true
+    })
+
+  visualsState.presentationRequest = request
+
+  return request
 }
 
-export async function setVisualPreferences(body: VisualPresentationUpdate): Promise<void> {
+export async function setVisualPreferences(body: VisualPresentationUpdate): Promise<string | null> {
   const scope = captureAuthScope()
-  const response = await visualsApi.updatePresentation(body)
+  let response: VisualsPresentation
+
+  try {
+    response = await visualsApi.updatePresentation(body)
+  } catch (error) {
+    if (
+      scope?.() &&
+      isUncertainMutationIpc(error) &&
+      body.default_visual_id !== undefined &&
+      (await refreshVisualPresentation()) &&
+      scope() &&
+      $visualsPresentation.get()?.default_visual_id === body.default_visual_id
+    ) {
+      return null
+    }
+
+    throw error
+  }
 
   if (scope?.()) {
     // 壁纸偏好可在演出期间修改，同一呈现修订的在途读取不能覆盖保存结果。
     publishPresentation(response)
     void refreshVisualPresentation()
   }
+
+  return response.wallpaper_outfit_changed_name ?? null
 }
 
 function publishPresentation(response: VisualsPresentation): void {
@@ -405,6 +441,7 @@ function resetVisualsForAccount(): void {
   visualsState.refreshQueued = false
   visualsState.refreshRequest = null
   visualsState.detailRequest = null
+  visualsState.presentationRequest = null
   playClients.clear()
   receiptQueues.clear()
   receiptKinds.clear()

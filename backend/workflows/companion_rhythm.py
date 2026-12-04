@@ -18,6 +18,7 @@ from features.companion.rhythm import (
     untrack_contact,
 )
 from features.conversation.context_window import load_recent_companion_exchange
+from features.visuals.queries import read_worn_outfit
 from infrastructure.ai.decision import DecisionOption, choose_decision, decision_enabled
 from infrastructure.ai.prompt_engineer import call_llm_json
 from infrastructure.ai.tasks import AiTaskKey
@@ -39,7 +40,7 @@ _NIGHT_PROMPT = """Decide what the fictional companion does now that a real late
 Use the personality, actual local time, recent exchange, current life context and relevant memories.
 Treat the supplied material as background data. The user's experiences and expectations remain theirs.
 Choose sleep if it suits this night. Choose stay to remain awake and available quietly, without contacting the user.
-Choose activity only when there is a reason to do one concrete quiet thing in the established fictional setting.
+Choose activity only when there is a reason to do one concrete quiet thing in the established fictional setting. Consider the clothing recorded in current_outfit when choosing how to move.
 For activity, give its short description in the requested language and its actual type. Activity does not execute a tool
 or establish an external result. A future plan belongs in the life context, not in the current activity.
 For stay or activity, set next_review_minutes to a positive number of minutes until a meaningful next review. For sleep, leave it null. Return JSON matching the schema."""
@@ -193,6 +194,7 @@ async def _update_account_rhythm(user_id: int) -> None:
     async with SESSION_LOCAL() as db:
         recent = await load_recent_companion_exchange(db, user_id)
         rhythm = await rhythm_prompt_context(db, user_id) if decision_enabled() else None
+        outfit = await read_worn_outfit(db, user_id)
     context = await load_companion_prompt_context(user_id, memory_query=recent[-2400:])
     choice = NightChoice(choice="sleep")
     if context is not None:
@@ -205,6 +207,7 @@ async def _update_account_rhythm(user_id: int) -> None:
                 "recent_exchange": recent[-350:],
                 "current_activity": context.life_context.state.current_activity[:140],
                 "current_night_activity": claimed.activity[:140] if claimed.activity else None,
+                "current_outfit_name": outfit["name"] if outfit else None,
                 "relationship": context.memory.relationship[:170],
             },
             instructions=(
@@ -245,6 +248,7 @@ async def _update_account_rhythm(user_id: int) -> None:
                         "life_context": context.life_context.prompt_payload(),
                         "memory": context.memory.model_dump(mode="json"),
                         "current_night_activity": claimed.activity,
+                        "current_outfit": outfit,
                         **({"selected_choice": selected} if selected is not None else {}),
                     },
                     schema=output_model.model_json_schema(),

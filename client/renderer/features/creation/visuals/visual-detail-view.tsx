@@ -368,7 +368,7 @@ function VisualDetailContent({
         />
       ) : null}
 
-      {detail.asset_kind !== 'actor' && source.kind !== 'analysis' ? (
+      {defaultWallpaper || (detail.asset_kind !== 'actor' && source.kind !== 'analysis') ? (
         <SettingCard divided={false}>
           <div className="flex flex-wrap items-center justify-between gap-3 p-3">
             <div className="min-w-0">
@@ -376,6 +376,9 @@ function VisualDetailContent({
               <p className="mt-1 text-[11px] leading-relaxed text-muted">
                 {canSetDefaultWallpaper || defaultWallpaper ? wallpaperHint : t.defaultWallpaperUnavailable}
               </p>
+              {canSetDefaultWallpaper && !defaultWallpaper && source.kind === 'cinematic' ? (
+                <p className="text-[11px] leading-relaxed text-muted">{t.defaultWallpaperOutfitHint}</p>
+              ) : null}
             </div>
             <button
               className={defaultWallpaper ? BTN_SUBTLE : BTN_PRIMARY}

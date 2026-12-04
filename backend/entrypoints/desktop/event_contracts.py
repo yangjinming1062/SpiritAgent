@@ -211,7 +211,7 @@ class SceneChangedEvent(BaseModel):
 
 
 class OutfitChangedEvent(BaseModel):
-    outfit_id: ResourceId
+    outfit_id: ResourceId | None
 
 
 class VisualIdentityEvent(BaseModel):

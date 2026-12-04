@@ -19,7 +19,7 @@ export function usePanelAction() {
   const run = useCallback(
     async <T>(
       operation: () => Promise<T>,
-      options: { failure: string; success?: string; key?: string } = { failure: '' }
+      options: { failure: string; success?: string | ((value: T) => string); key?: string } = { failure: '' }
     ): Promise<T | undefined> => {
       const { failure, success, key } = options
       const live = begin()
@@ -35,7 +35,7 @@ export function usePanelAction() {
         const value = await operation()
 
         if (live() && scope?.() !== false && success !== undefined) {
-          notify({ kind: 'success', message: success })
+          notify({ kind: 'success', message: typeof success === 'function' ? success(value) : success })
         }
 
         return value

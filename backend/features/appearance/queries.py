@@ -3,6 +3,7 @@
 from collections.abc import Collection
 from typing import Any
 
+from infrastructure.assets.asset_store import resolve_asset_reference
 from infrastructure.models import id_in
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -78,6 +79,16 @@ async def initial_outfit_snapshot(db: AsyncSession, user_id: int) -> OutfitSnaps
     return OutfitSnapshot.model_validate(row) if row is not None else None
 
 
+async def default_outfit_snapshots(
+    db: AsyncSession, user_id: int, *, excluded_id: int | None = None
+) -> list[OutfitSnapshot]:
+    query = select(CompanionOutfit).where(CompanionOutfit.user_id == user_id, CompanionOutfit.status == "ready")
+    if excluded_id is not None:
+        query = query.where(CompanionOutfit.id != excluded_id)
+    rows = await db.scalars(query.order_by(CompanionOutfit.is_initial.desc(), CompanionOutfit.id))
+    return [OutfitSnapshot.model_validate(row) for row in rows]
+
+
 async def ready_outfit_snapshots(
     db: AsyncSession, user_id: int, *, limit: int = 50, cursor: int | None = None
 ) -> list[OutfitSnapshot]:
@@ -92,6 +103,22 @@ async def ready_outfit_snapshots(
         .limit(max(1, min(limit, 100)))
     )
     return [OutfitSnapshot.model_validate(row) for row in rows]
+
+
+def outfit_asset_available(path: str) -> bool:
+    resolved = resolve_asset_reference(path)
+    return resolved is not None and resolved[1] == "image/png"
+
+
+async def available_outfit_snapshots(db: AsyncSession, user_id: int) -> list[OutfitSnapshot]:
+    outfits = []
+    cursor = None
+    while True:
+        page = await ready_outfit_snapshots(db, user_id, limit=100, cursor=cursor)
+        outfits.extend(outfit for outfit in page if outfit_asset_available(outfit.fullbody_url))
+        if len(page) < 100:
+            return outfits
+        cursor = page[-1].id
 
 
 async def count_ready_outfits(db: AsyncSession, user_id: int) -> int:

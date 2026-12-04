@@ -49,6 +49,7 @@
 |---|---|---|
 | 引导与人物设定 | 以已保存的人设、素材确认和阶段状态接续。完成按同一账户条件结算并关联首次问候意图。跨端编辑保留起始值，冲突保留草稿并回源 | [引导](../backend/entrypoints/http/routes/onboarding.py) · [人物设定](../backend/entrypoints/http/routes/companion.py) · [外观 schema](../backend/features/appearance/schemas.py) |
 | 头像、全身与声音 | 确认头像作为视觉身份依据。全身确认、后台透明准备、候选复核各有状态。声音试听绑定账户、输入和候选版本，确认才生效 | [外观](../backend/features/appearance/README.md) · [音色路由](../backend/entrypoints/http/routes/voices.py) · [音色操作](../backend/features/media/voice_operations.py) |
+| 当前穿着与着装感知 | 造型库手动换装、伙伴自主换装及人物壁纸联动更新同一份账户穿着。陪伴回复在每次生成前读取造型名称和描述，包括工具续轮、通话和离线留言。日常活动、夜间规划与桌面互动也依据当前穿着选择合适的动作 | [造型状态](../backend/features/visuals/wardrobe.py) · [陪伴提示词](../backend/workflows/chat/system_prompt.py) |
 | 资产访问与缓存 | 正式资源核对归属，凭据与内容身份分离。缓存按后端及账户隔离。文件由活引用保护，删除先处理业务绑定及回收登记，再清理文件 | [媒体路由](../backend/entrypoints/http/routes/media.py) · [资产领域](../backend/features/assets/README.md) · [数据库手册](DATABASE.md#删除与恢复) |
 
 ### 场景任务与原位换图
@@ -57,7 +58,7 @@
 
 ### 场景素材与自主添置
 
-生活、聊天和夜间共用账户归属、执行资格和任务恢复边界。造型与环境制作、入库、采用及显示各自生效。现用着装来自已确认呈现。[造型工作流](../backend/workflows/outfits_companion.py) · [生活能力](../backend/workflows/life_capabilities.py)
+生活、聊天和夜间共用账户归属、执行资格和任务恢复边界。造型与环境制作、入库、采用及显示各自生效。两端和备片读取账户当前穿着，窗口可先显示静态造型，画面事实由首帧回执确认。删除造型同步移除影像库中的关联版本，作品回到最新可用版本。已分享的媒体仍按原版本读取。[生活能力](../backend/workflows/life_capabilities.py)
 
 ### 视频排队与结果核对
 
@@ -79,7 +80,7 @@
 | 后台恢复 | 两端展示后台修正、原结果核对和等待条件恢复的状态。用户可以暂停、继续自己暂停的任务或取消制作。自动恢复沿原任务接续，审核全部通过后入库 | [影像 schema](../backend/features/visuals/schemas.py) · [制作完成与恢复](../backend/features/visuals/generation.py) |
 | 摆放与呈现 | 窗口精灵使用透明主体或静态形象，桌面与生活区可使用完整场景或环境。正式播放绑定账户、版本、宿主和呈现代次，以实际开播回执确认。预览与本地轮换独立 | [呈现运行态](../backend/runtime/presentation.py) · [客户端消费](../client/renderer/app/workflows/visual-presentation.ts) · [静态呈现](../backend/features/visuals/static_presentation.py) |
 
-桌面待机显示所选默认壁纸的有效版本，图片静止显示，视频循环播放。已有默认壁纸时，单独点播的视频播放一遍，临时展示的图片在首帧确认后停留五秒。「播放一次」指令保存本次播放意图。进行中的生活活动可使用匹配画面，安睡和起身依照实际显示的素材接续。演出结束或桌面恢复后按当前活动和壁纸重新选择。已确认采用的新造型与人物壁纸失配时清除该选择。影像库按实际显示的首帧更新“当前呈现”。
+桌面待机显示所选默认壁纸的有效版本，图片静止显示，视频循环播放。设置人物壁纸同时采用作品的造型，之后换装与人物壁纸失配时清除该选择。已有默认壁纸时，单独点播的视频播放一遍，临时展示的图片在首帧确认后停留五秒。「播放一次」指令保存本次播放意图。进行中的生活活动可使用匹配画面，安睡和起身依照实际显示的素材接续。演出结束或桌面恢复后按当前活动和壁纸重新选择。影像库按实际显示的首帧更新“当前呈现”。
 
 ### 媒体检查与发布
 

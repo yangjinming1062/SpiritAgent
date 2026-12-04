@@ -40,7 +40,7 @@ from features.media.video_jobs import (
     submit_video_job,
     video_output_options,
 )
-from features.visuals.queries import actual_presentation_snapshot
+from features.visuals.queries import actual_presentation_snapshot, current_outfit_reference
 from infrastructure.ai.llm_client import MissingLlmConfigError
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.assets.asset_store import resolve_asset_reference, save_companion_asset_async
@@ -162,7 +162,9 @@ async def _prepare_media(user_id: int, media: EpisodeImagesPlan | EpisodeVideoPl
     appearance = None
     if depicts_self:
         try:
-            appearance = await load_self_visual_context(user_id, await actual_presentation_snapshot(user_id))
+            appearance = await load_self_visual_context(
+                user_id, await actual_presentation_snapshot(user_id), await current_outfit_reference(user_id)
+            )
         except (AvatarSourceUnreadableError, VisualIdentityNotReadyError):
             if isinstance(media, EpisodeVideoPlan):
                 return []

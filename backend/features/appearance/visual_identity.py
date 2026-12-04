@@ -1,4 +1,4 @@
-"""出镜媒体共用的固定身份、本次生成造型及视频参考准备。实际呈现快照提供默认造型，本次生成造型可单独覆盖；`outfit_override` 只作用于本次产物，不改素材或影像库。无角色出镜的图片与视频在此补上统一的真实拍摄要求。"""
+"""出镜媒体共用的固定身份、当前穿着及视频参考准备。单次造型要求只影响本次作品。"""
 
 import json
 from collections.abc import Awaitable, Callable
@@ -12,6 +12,7 @@ from infrastructure.database import SESSION_LOCAL
 from features.appearance.avatar_service import FULLBODY_SIZE, AvatarSourceUnreadableError
 from features.appearance.identity import require_visual_identity
 from features.appearance.models import AvatarAsset
+from features.appearance.queries import outfit_identity_matches, ready_outfit_snapshot
 from features.companion.visual_state import persona_snapshot
 from features.media.character_images import ImageChainState, ImageProgressWriter, generate_reviewed_images
 from features.media.identity_contracts import CharacterReferenceRole, VisualIdentitySnapshot
@@ -30,7 +31,7 @@ from features.media.prompts import (
     character_shot_roles,
     personal_performance_goal,
 )
-from features.visuals.schemas import ActualPresentationSnapshot
+from features.visuals.schemas import ActualPresentationSnapshot, ComboMaterialRef
 
 
 @dataclass(frozen=True)
@@ -59,9 +60,13 @@ def _identity_reference_mode(role: CharacterReferenceRole) -> Literal["primary",
 
 
 async def load_self_visual_context(
-    user_id: int, presentation: ActualPresentationSnapshot, *, outfit_override: str | None = None
+    user_id: int,
+    presentation: ActualPresentationSnapshot,
+    current_outfit: ComboMaterialRef | None,
+    *,
+    outfit_override: str | None = None,
 ) -> SelfVisualPlan:
-    """角色成品可提供造型，单独的环境不能。无呈现时以确认种子创作，不将其写回呈现状态。"""
+    """使用账户穿着，实际画面与该造型相符时可复用出镜画格。"""
     override = (outfit_override or "").strip()
     async with SESSION_LOCAL() as db:
         identity = await require_visual_identity(db, user_id)
@@ -71,23 +76,19 @@ async def load_self_visual_context(
         persona = await persona_snapshot(db, user_id)
         traits = persona.performance_context if persona else {}
         seed_path = avatar.seed_fullbody_url
-        character_frame = presentation.visual_path if presentation.asset_kind in {"actor", "cinematic"} else None
-        role: CharacterReferenceRole = (
-            "fullbody" if override or character_frame else presentation.identity_reference_role
+        matches = current_outfit is not None and presentation.outfit_hash == current_outfit.content_hash
+        character_frame = (
+            presentation.visual_path if matches and presentation.asset_kind in {"actor", "cinematic"} else None
         )
+        role: CharacterReferenceRole = "fullbody" if override or character_frame else "portrait"
+        if current_outfit is not None and current_outfit.material_id is not None and not (override or character_frame):
+            saved = await ready_outfit_snapshot(db, user_id, current_outfit.material_id)
+            if saved is None or not outfit_identity_matches(saved.source_json, seed_path):
+                role = "fullbody"
         outfit_path, outfit_description = "", ""
         if not override:
-            outfit_path = character_frame or presentation.outfit_path or ""
-            outfit_description = presentation.outfit_description
-            if not outfit_path:
-                if (
-                    presentation.asset_kind in {"actor", "cinematic"}
-                    or presentation.outfit_hash
-                    or outfit_description
-                    or (presentation.asset_kind != "scene" and presentation.identity_path)
-                ):
-                    raise AvatarSourceUnreadableError("当前呈现形象缺失，请先完成素材准备")
-                role, outfit_path = "portrait", seed_path
+            outfit_path = character_frame or (current_outfit.path if current_outfit else seed_path)
+            outfit_description = current_outfit.description if current_outfit else ""
         identity_path = seed_path if role == "fullbody" else avatar.asset_url
     try:
         identity_path = await require_owned_image_path(identity_path, user_id=user_id)

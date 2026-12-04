@@ -24,6 +24,7 @@ import { AssetResultRecovery, useAssetSubmission } from './asset-submission'
 import { useLibraryPages } from './library-pages'
 import { usePageScroll, usePageState } from './page-state'
 import { VisualVersionPreview } from './ResultPreview'
+import { saveWithReadback } from './save-result'
 import { requireCurrentRead, useAlive, useTask, useVisiblePolling } from './tasks'
 import {
   Empty,
@@ -200,6 +201,7 @@ function VisualDetailPanel({
   })
   const alive = useAlive()
   const [showOriginal, setShowOriginal] = useState(Boolean(visual.analysis && !visual.snapshot.source.image_upgrade))
+  const [wallpaperNotice, setWallpaperNotice] = useState('')
   const { check, clearSubmission, reconciled, submit, submitted } = useAssetSubmission(`visual.${visual.id}`, onChanged)
   const jobs = visual.jobs
   const pendingAnalysis = isPendingVisualState(visual.analysis?.state)
@@ -215,6 +217,12 @@ function VisualDetailPanel({
   const shownWidth = original?.original_width ?? visual.width
   const shownHeight = original?.original_height ?? visual.height
   const shownDurationMs = original?.original_duration_ms ?? visual.duration_ms
+  const defaultWallpaper = defaultVisualId === visual.id
+  const canSetDefaultWallpaper =
+    !pendingAnalysis &&
+    (source.kind === 'scene' || source.kind === 'cinematic') &&
+    source.presentation_approved &&
+    (upgraded || visual.clip_kind !== 'once')
   const mediaLabel =
     visual.asset_kind === 'actor'
       ? SECTION_LABELS.sprite
@@ -237,6 +245,30 @@ function VisualDetailPanel({
     )
     if (alive()) {
       setUpgrade({ description: '', requestId: '' })
+    }
+  }
+
+  const changeWallpaper = async (): Promise<void> => {
+    setWallpaperNotice('')
+    const defaultVisualId = defaultWallpaper ? null : visual.id
+    const updated = await saveWithReadback({
+      write: () => api.invoke('companion_visuals.put_presentation', { body: { default_visual_id: defaultVisualId } }),
+      read: () => api.invoke('companion_visuals.get_presentation', {}),
+      matches: latest => latest.default_visual_id === defaultVisualId,
+      isCurrent: alive,
+      onUnconfirmed: onRefresh
+    })
+
+    if (alive()) {
+      const outfit = updated.wallpaper_outfit_changed_name
+      setWallpaperNotice(
+        defaultWallpaper
+          ? '默认壁纸已取消。'
+          : outfit
+            ? `默认壁纸已设置，伙伴已换上「${outfit}」。`
+            : '默认壁纸已设置。'
+      )
+      await onRefresh()
     }
   }
 
@@ -280,6 +312,32 @@ function VisualDetailPanel({
           {showOriginal ? '查看可呈现版本' : '查看原始文件'}
         </button>
       )}
+      {defaultWallpaper || source.kind === 'scene' || source.kind === 'cinematic' ? (
+        <section className="card">
+          <h3>默认桌面壁纸</h3>
+          <p className="muted">
+            {canSetDefaultWallpaper || defaultWallpaper
+              ? kind === 'image'
+                ? '桌面待机时显示这张图片。'
+                : '桌面待机时循环播放这段视频。'
+              : '影像通过呈现审核并支持持续显示后，即可设为默认壁纸。'}
+            {canSetDefaultWallpaper && !defaultWallpaper && source.kind === 'cinematic'
+              ? '如果穿着不同，伙伴会换上影像里的造型。'
+              : null}
+          </p>
+          <button
+            className={defaultWallpaper ? undefined : 'primary'}
+            disabled={busy || (!canSetDefaultWallpaper && !defaultWallpaper)}
+            onClick={() => run(changeWallpaper)}
+            type="button"
+          >
+            {defaultWallpaper ? '取消默认壁纸' : '设为默认壁纸'}
+          </button>
+          <span className="wallpaper-status muted" role="status">
+            {wallpaperNotice}
+          </span>
+        </section>
+      ) : null}
       {upgradeState === 'available' && !activeUpgrade ? (
         <details className="optional-details">
           <summary>升级成视频</summary>

@@ -23,6 +23,7 @@ from features.media.identity_rendering import render_character_appearance
 from features.memory.contracts import MemoryListItem
 from features.scenes.queries import get_scene_state, scene_environment
 from features.topics.store import ranked_topic_summaries
+from features.visuals.queries import WornOutfit, read_worn_outfit
 from features.visuals.schemas import VisualMediaKind
 from infrastructure.ai.decision import DecisionOption, choose_decision, decision_enabled
 from infrastructure.ai.prompt_engineer import LlmAttemptDiagnostic, LlmJsonValidationError, call_llm_json
@@ -168,6 +169,7 @@ class PlanningContext(BaseModel):
 
     language: str = ""
     persona: PersonaContext
+    current_outfit: WornOutfit | None
     life_context: dict[str, Any] = Field(default_factory=dict)
     pursuit_evidence: dict[str, Any] = Field(default_factory=dict)
     scene: SceneContext
@@ -230,6 +232,7 @@ async def _collect_context(
         scene = await get_scene_state(db, user_id)
         visual_media = await available_visual_media(db, user_id) if "visual.generate" not in blocked else []
         observation = await load_visual_observation(db, user_id)
+        outfit = await read_worn_outfit(db, user_id)
         recent_actions = (
             await db.scalars(
                 select(NightlyActivityAction)
@@ -258,6 +261,7 @@ async def _collect_context(
     context = PlanningContext(
         language=language,
         persona=PersonaContext(complete=bool(persona and persona.is_complete), definition=definition),
+        current_outfit=outfit,
         life_context=life_context,
         pursuit_evidence=evidence.prompt_payload(),
         scene=SceneContext(
@@ -633,6 +637,7 @@ async def run_nightly_planning(
                 state={
                     "current_time": payload["current_time"],
                     "persona": str(context.persona.definition)[:180],
+                    "current_outfit_name": context.current_outfit["name"] if context.current_outfit else None,
                     "available_capabilities": [item.name for item in context.available_capabilities],
                 },
                 groups={

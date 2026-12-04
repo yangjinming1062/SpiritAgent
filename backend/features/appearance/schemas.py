@@ -178,6 +178,13 @@ class OutfitResponse(BaseModel):
 
 class OutfitListResponse(BaseModel):
     outfits: list[OutfitResponse]
+    current_outfit_id: ResourceId | None
+
+
+class CurrentOutfitRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    outfit_id: ResourceId
 
 
 class OutfitImageImportRequest(ImageAdoptRequest):

@@ -26,6 +26,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.selectable import CTE
 
+from features.appearance.queries import ready_outfit_snapshot
 from features.assets.service import AssetReference, ensure_asset_references_in_session
 from features.jobs.service import CompletedJob, completion_cte
 
@@ -107,14 +108,27 @@ def _source_ids(job: VisualJob | PublicationTarget) -> dict[str, int | None]:
     return {"outfit_id": job.outfit_id, "scene_id": job.scene_id, "action_id": job.action_id}
 
 
-def _summary(asset: VisualAsset, snapshot: VisualSnapshot) -> dict[str, Any]:
+async def require_source_outfit(db: AsyncSession, user_id: int, snapshot: VisualSnapshot) -> None:
+    source = snapshot.source
+    if source.kind not in {"actor", "cinematic", "analysis"} or source.outfit is None:
+        return
+    if source.outfit.material_id is None:
+        if source.kind == "analysis":
+            return
+        raise VisualStateError("所选影像关联的造型已不可用")
+    outfit = await ready_outfit_snapshot(db, user_id, source.outfit.material_id)
+    if outfit is None or outfit.fullbody_url != source.outfit.path:
+        raise VisualStateError("所选影像关联的造型已不可用")
+
+
+def visual_version_summary(snapshot: VisualSnapshot, media_kind: str, description: str) -> dict[str, Any]:
     source = snapshot.source
     if source.kind == "analysis":
         clip_kind = source.clip_kind
         allowed_triggers = (
             list(source.action.allowed_triggers) if source.action and source.presentation_approved else []
         )
-        if source.presentation_approved and asset.media_kind == "image":
+        if source.presentation_approved and media_kind == "image":
             allowed_triggers = ["manual", "periodic"]
     elif source.kind == "scene":
         clip_kind = source.clip_kind
@@ -126,9 +140,9 @@ def _summary(asset: VisualAsset, snapshot: VisualSnapshot) -> dict[str, Any]:
         )
     return {
         "status": "ready",
-        "description": asset.visual_description,
+        "description": description,
         "asset_kind": snapshot.kind,
-        "clip_kind": clip_kind if asset.media_kind == "video" else None,
+        "clip_kind": clip_kind if media_kind == "video" else None,
         "allowed_triggers": allowed_triggers,
     }
 
@@ -158,7 +172,7 @@ def _publish_entity(
     source = _source_ids(job)
     summary = {
         "current_version_id": allocation.c.version_id,
-        **_summary(asset, snapshot),
+        **visual_version_summary(snapshot, asset.media_kind, asset.visual_description),
         "content_hash": media.content_hash,
         "opening_only": opening_only,
         **source,
@@ -172,25 +186,22 @@ def _publish_entity(
             versions.c.visual_id == job.target_visual_id,
             versions.c.number == job.expected_version,
             versions.c.media_kind == ("image" if image_upgrade else asset.media_kind),
+            versions.c.removed_at.is_(None),
         )
-        target = (items.c.id == allocation.c.item_id, items.c.user_id == job.user_id)
+        write = update(items).where(items.c.id == allocation.c.item_id, items.c.user_id == job.user_id)
         if keep_current:
-            item = select(items).where(*target, base.exists()).cte(f"{prefix}_item")
+            write = write.where(base.exists())
         else:
             if image_upgrade:
                 summary["media_kind"] = asset.media_kind
-            item = (
-                update(items)
-                .where(
-                    *target,
-                    items.c.media_kind == ("image" if image_upgrade else asset.media_kind),
-                    *([] if isinstance(job, PublicationTarget) else [items.c.asset_kind == snapshot.kind]),
-                    items.c.current_version_id.in_(base),
-                )
-                .values(**summary, updated_at=utc_now())
-                .returning(*items.c)
-                .cte(f"{prefix}_item")
-            )
+            write = write.where(
+                items.c.media_kind == ("image" if image_upgrade else asset.media_kind),
+                *([] if isinstance(job, PublicationTarget) else [items.c.asset_kind == snapshot.kind]),
+                items.c.current_version_id.in_(base),
+            ).values(**summary, updated_at=utc_now())
+        item = (
+            write.values(last_version_number=items.c.last_version_number + 1).returning(*items.c).cte(f"{prefix}_item")
+        )
     else:
         payload = {
             "id": allocation.c.item_id,
@@ -209,6 +220,7 @@ def _publish_entity(
                     known.c.user_id == job.user_id,
                     known.c.media_kind == "image",
                     known.c.content_hash == media.content_hash,
+                    known.c.status != "removed",
                     visible_library_work(known.c.library_work_id),
                 )
                 .order_by(known.c.library_work_id.is_not(None), known.c.id)
@@ -223,7 +235,7 @@ def _publish_entity(
         if asset.media_kind == "image":
             item_write = item_write.on_conflict_do_update(
                 index_elements=[items.c.user_id, items.c.content_hash, items.c.library_work_id],
-                index_where=text("media_kind = 'image'"),
+                index_where=text("media_kind = 'image' AND status <> 'removed' AND image_deduplicated"),
                 set_={
                     "content_hash": item_write.excluded.content_hash,
                     "opening_only": items.c.opening_only & item_write.excluded.opening_only,
@@ -237,14 +249,7 @@ def _publish_entity(
         "visual_id": item.c.id,
         "library_work_id": item.c.library_work_id,
         "user_id": job.user_id,
-        "number": (
-            select(func.coalesce(func.max(versions.c.number), 0) + 1)
-            .where(versions.c.visual_id == item.c.id)
-            .correlate(item)
-            .scalar_subquery()
-            if append_version
-            else 1
-        ),
+        "number": item.c.last_version_number if append_version else 1,
         "media_kind": asset.media_kind,
         "description": asset.visual_description,
         "content_hash": media.content_hash,
@@ -326,6 +331,7 @@ async def _publish(
         raise VisualStateError("制作任务不属于当前账户")
     if snapshot.kind != job.asset_kind:
         raise VisualStateError("冻结输入与制作目标类型不一致")
+    await require_source_outfit(db, user_id, snapshot)
     replace = role == "result" and job.purpose in {"regenerate", "upgrade"}
     if replace:
         # 上传分析也能追加版本，编号分配须持有同一作品行锁。
@@ -521,6 +527,7 @@ async def publish_import_revision(
 ) -> int:
     if snapshot.source.original_path is None or snapshot.source.original_content_hash is None:
         raise VisualStateError("分析结果缺少上传来源")
+    await require_source_outfit(db, user_id, snapshot)
     roles = _roles(asset, snapshot)
     references = await ensure_asset_references_in_session(db, user_id, set(roles.values()))
     source = snapshot.source

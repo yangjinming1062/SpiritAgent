@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 
 from features.appearance.identity import VisualIdentityNotReadyError, require_visual_identity
-from features.appearance.queries import avatar_snapshot, initial_outfit_snapshot
+from features.appearance.queries import avatar_snapshot
 from features.companion.proactive_runtime import get_presentation_snapshot
 from features.life.queries import active_pursuit_title
 from features.life.schemas import LifeStateView
@@ -18,15 +18,12 @@ from features.scenes.queries import stage_scene_by_title
 from features.scenes.snapshots import list_scene_snapshots
 from features.visuals.material_selection import preferred_materials
 from features.visuals.outfit_transition import consider_stage_outfit
-from features.visuals.queries import StageRecoveryView, stage_recovery_view
-from features.visuals.schemas import (
-    ComboMaterialRef,
-    SceneMediaRef,
-    StagePresentation,
-)
+from features.visuals.queries import StageRecoveryView, read_current_outfit_reference, stage_recovery_view
+from features.visuals.schemas import SceneMediaRef, StagePresentation
 from features.visuals.stage_selection import project_stage_intent
 from features.visuals.static_presentation import drop_pending_static, present_static
 from features.visuals.static_presentation import record_stage_intent as persist_intent
+from features.visuals.wardrobe import sync_current_outfit
 from infrastructure.ai.decision import decision_enabled
 from infrastructure.assets.asset_store import compute_file_sha256, resolve_asset_reference
 from infrastructure.async_io import KeyedLocks
@@ -96,16 +93,7 @@ async def _fresh_static_snapshot(
     scene_options = []
     scene_title = life.current_scene.get("title") if life.activity_shared_with_user else ""
     async with SESSION_LOCAL() as db:
-        if target.outfit is None:
-            outfit = await initial_outfit_snapshot(db, user_id)
-            if outfit is not None and outfit.fullbody_url:
-                target.outfit = ComboMaterialRef(
-                    material_id=outfit.id,
-                    name=outfit.name,
-                    path=outfit.fullbody_url,
-                    content_hash=await asyncio.to_thread(_hash, outfit.fullbody_url),
-                    description=outfit.description or "",
-                )
+        target.outfit = await read_current_outfit_reference(db, user_id)
         if target.scene is None:
             scene_options = (
                 await list_scene_snapshots(
@@ -166,6 +154,7 @@ async def _evaluate_life_presentation(user_id: int, *, force: bool = False) -> N
             return
         async with _LOCKS[user_id]:
             presence = get_presentation_snapshot(user_id)
+            await sync_current_outfit(user_id)
             if presence is None or presence.surface == "none":
                 return
             async with SESSION_LOCAL() as db:

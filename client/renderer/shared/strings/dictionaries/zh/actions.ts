@@ -188,6 +188,8 @@ export const actions = {
     setDefaultWallpaper: '设为默认壁纸',
     clearDefaultWallpaper: '取消默认壁纸',
     defaultWallpaperSet: '默认壁纸已设置',
+    defaultWallpaperSetWithOutfit: (name: string) => `默认壁纸已设置，伙伴已换上「${name}」。`,
+    defaultWallpaperOutfitHint: '如果穿着不同，伙伴会换上影像里的造型。',
     defaultWallpaperCleared: '默认壁纸已取消',
     defaultWallpaperFailed: '默认壁纸保存失败',
     autoPlayOff: '暂不可自动演出',

@@ -11,7 +11,8 @@ from .schemas import CinematicSource, ComboMaterialRef, StagePresentation
 def confirmed_stage_reference(state: VisualPresentation) -> tuple[ComboMaterialRef | None, str | None]:
     if state.current_static_json:
         static = StagePresentation.model_validate(state.current_static_json)
-        return static.outfit, static.identity_hash
+        if static.outfit is not None and static.identity_hash is not None:
+            return static.outfit, static.identity_hash
     composition = stage_composition(state)
     return (composition.outfit_material, composition.identity_hash) if composition is not None else (None, None)
 
@@ -25,7 +26,7 @@ async def clear_incompatible_wallpaper(
 ) -> None:
     """在确认采用造型的事务中取消失配的人物壁纸。"""
 
-    if state.default_visual_id is None or (outfit is None and not identity_hash):
+    if state.default_visual_id is None:
         return
     wallpaper = await db.scalar(
         select(VisualItem).where(VisualItem.id == state.default_visual_id, VisualItem.user_id == state.user_id)
@@ -34,7 +35,9 @@ async def clear_incompatible_wallpaper(
         return
     source = visual_snapshot(wallpaper).source
     if isinstance(source, CinematicSource) and (
-        (bool(identity_hash) and source.identity_hash != identity_hash)
-        or (outfit is not None and source.outfit.content_hash != outfit.content_hash)
+        outfit is None
+        or source.identity_hash != identity_hash
+        or source.outfit.material_id != outfit.material_id
+        or source.outfit.content_hash != outfit.content_hash
     ):
         state.default_visual_id = None

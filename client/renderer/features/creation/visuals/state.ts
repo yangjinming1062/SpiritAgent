@@ -25,7 +25,7 @@ export const visualsState = {
   detailRequest: null as { id: string; request: Promise<VisualDetail> } | null,
   epoch: 0,
   jobSummaryRequest: 0,
-  presentationRequest: 0,
+  presentationRequest: null as Promise<boolean> | null,
   refreshQuery: null as VisualsListQuery | null,
   refreshQueued: false,
   refreshRequest: null as Promise<void> | null

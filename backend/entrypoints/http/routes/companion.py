@@ -24,7 +24,6 @@ from features.appearance.outfit_service import (
     OutfitError,
     OutfitNotFoundError,
     OutfitStateError,
-    delete_outfit,
     list_outfits,
     prepare_outfit_prompt,
     prepare_outfit_regenerate_prompt,
@@ -35,6 +34,7 @@ from features.appearance.schemas import (
     AvatarGenerateRequest,
     AvatarHistoryResponse,
     AvatarPromptRequest,
+    CurrentOutfitRequest,
     FullbodyAdoptRequest,
     FullbodyCandidateResponse,
     FullbodyConfirmRequest,
@@ -80,6 +80,8 @@ from features.companion.schemas import (
 )
 from features.companion.views import get_persona_view, update_persona_view
 from features.life.episode_media import EPISODE_MEDIA_DIRECTORY, episode_media_file_is_visible
+from features.visuals.queries import read_current_outfit_reference
+from features.visuals.wardrobe import select_current_outfit
 from infrastructure.ai.error_classifier import LLMRuntimeError
 from infrastructure.ai.llm_client import MissingLlmConfigError
 from infrastructure.ai.prompt_engineer import VisualReasoningError
@@ -100,6 +102,7 @@ from infrastructure.logger import get_logger
 from infrastructure.request_errors import RequestError
 from pydantic import ValidationError
 from workflows.companion_reactions import GestureReactionResponse, TapReactionRequest, decide_desktop_tap
+from workflows.outfit_removal import delete_outfit_with_visuals
 
 from entrypoints.http.auth import CurrentUser, OptionalSession
 from entrypoints.http.rate_limit import limiter
@@ -459,7 +462,20 @@ def _outfit_request_error(exc: OutfitError | VisualReasoningError) -> RequestErr
     "/outfits", response_model=OutfitListResponse, openapi_extra=operation_policy(identities=("desktop", "remote"))
 )
 async def get_outfits(user: CurrentUser, db: DbSession) -> OutfitListResponse:
-    return OutfitListResponse(outfits=await list_outfits(db, user.id))
+    current = await read_current_outfit_reference(db, user.id)
+    return OutfitListResponse(
+        outfits=await list_outfits(db, user.id), current_outfit_id=current.material_id if current else None
+    )
+
+
+@router.put(
+    "/outfits/current",
+    response_model=OutfitListResponse,
+    openapi_extra=operation_policy(identities=("desktop", "remote")),
+)
+async def put_current_outfit(user: CurrentUser, body: CurrentOutfitRequest, db: DbSession) -> OutfitListResponse:
+    await select_current_outfit(user.id, body.outfit_id)
+    return await get_outfits(user, db)
 
 
 @router.post(
@@ -575,7 +591,7 @@ async def post_retry_outfit_description(outfit_id: ResourceId, user: CurrentUser
 )
 async def delete_outfit_route(outfit_id: ResourceId, user: CurrentUser, db: DbSession) -> CompanionOperationResponse:
     try:
-        await delete_outfit(db, user.id, outfit_id)
+        await delete_outfit_with_visuals(db, user.id, outfit_id)
     except OutfitError as exc:
         raise _outfit_request_error(exc)
     return CompanionOperationResponse(ok=True)

@@ -6,6 +6,7 @@ from typing import Any, Literal
 from features.appearance.outfit_jobs import read_outfit_creation
 from features.appearance.outfit_service import OutfitError
 from features.media.turn_state import MediaTurnState
+from features.visuals.repository import VisualError
 from infrastructure.ai.prompt_engineer import VisualReasoningError
 from infrastructure.api_ids import ResourceId
 from infrastructure.text import tool_error
@@ -17,6 +18,7 @@ from workflows.outfits_companion import (
     inspect_chat_outfit,
     list_chat_outfits,
     outfit_job_result,
+    wear_chat_outfit,
 )
 
 
@@ -28,7 +30,7 @@ class OutfitCreateInput(BaseModel):
     )
     description: str | None = Field(default=None, min_length=1, max_length=4000, description="完整的着装设计。")
     presentation_ref: str | None = Field(
-        default=None, pattern=r"^[0-9a-f]{64}$", description="当前画面的引用，来自 outfit_list 返回的 current。"
+        default=None, pattern=r"^[0-9a-f]{64}$", description="当前画面的引用，来自 outfit_list 返回的 presentation。"
     )
     media_id: str | None = Field(default=None, min_length=1, max_length=128, description="已交付出镜图片的 media_id。")
 
@@ -40,12 +42,30 @@ class OutfitCreateInput(BaseModel):
         return self
 
 
+class OutfitWearInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    outfit_id: ResourceId = Field(description="outfit_list 返回的已入柜造型 id。")
+    expected_revision: int = Field(ge=0, strict=True, description="最近一次 outfit_list 返回的 wardrobe_revision。")
+
+
 async def outfit_list_tool(
     user_id: ResourceId, outfit_turn: OutfitTurnState, query: str = "", cursor: ResourceId | None = None, **_: Any
 ) -> str:
     if not isinstance(query, str):
         return tool_error("query 须为文字")
     return json.dumps(await list_chat_outfits(user_id, outfit_turn, query=query, cursor=cursor), ensure_ascii=False)
+
+
+async def outfit_wear_tool(user_id: ResourceId, outfit_id: ResourceId, expected_revision: int, **_: Any) -> str:
+    try:
+        args = OutfitWearInput(outfit_id=outfit_id, expected_revision=expected_revision)
+        result = await wear_chat_outfit(user_id, args.outfit_id, expected_revision=args.expected_revision)
+    except ValidationError:
+        return tool_error("请使用 outfit_list 返回的造型 id 和当前修订")
+    except VisualError as exc:
+        return tool_error(str(exc))
+    return json.dumps(result, ensure_ascii=False)
 
 
 async def outfit_inspect_tool(
@@ -131,6 +151,17 @@ def register(registry: ToolsRegistry) -> None:
     )
     registry.register(
         {
+            "name": "outfit_wear",
+            "description": (
+                "换上衣柜里现有的一套造型。先查询衣柜，按当前活动、场合或用户明确提出的换装要求选取。"
+                "只有返回 wearing 才确认已换上。"
+            ),
+            "parameters": OutfitWearInput.model_json_schema(),
+        },
+        outfit_wear_tool,
+    )
+    registry.register(
+        {
             "name": "outfit_inspect",
             "description": "查看一个目标。造型或画面返回可见着装，用于辨认同款。任务返回制作状态和已入柜的造型 id。",
             "parameters": {
@@ -138,7 +169,10 @@ def register(registry: ToolsRegistry) -> None:
                 "properties": {
                     "outfit_id": {"type": "string", "description": "outfit_list 返回的造型 id。"},
                     "job_id": {"type": "string", "description": "outfit_create 返回的制作任务 id。"},
-                    "presentation_ref": {"type": "string", "description": "outfit_list 返回的当前画面引用。"},
+                    "presentation_ref": {
+                        "type": "string",
+                        "description": "outfit_list 的 presentation 返回的画面引用。",
+                    },
                     "media_id": {"type": "string", "description": "当前会话已交付的本人出镜图片的 media_id。"},
                 },
                 "additionalProperties": False,

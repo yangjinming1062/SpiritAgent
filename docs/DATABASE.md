@@ -26,7 +26,7 @@ docker compose exec backend uv run alembic current
 docker compose exec backend uv run alembic heads
 ```
 
-[Alembic 装配](../backend/alembic/env.py)开启类型和服务端默认值比对。部分索引的谓词、索引方法、操作符类以及触发器等 SQL 对象需与实际数据库单独核对。`alembic downgrade base` 会删除业务表及相关 SQL 对象，仅用于隔离库验证。
+[Alembic 装配](../backend/alembic/env.py)开启类型和服务端默认值比对。部分索引的谓词、索引方法、操作符类以及触发器等 SQL 对象需与实际数据库单独核对。
 
 ## 删除与恢复
 

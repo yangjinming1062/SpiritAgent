@@ -22,7 +22,7 @@ from features.companion.planning_queries import planning_persona
 from features.companion.proactive_runtime import get_presentation_snapshot
 from features.companion.rhythm import RhythmView, read_rhythm
 from features.jobs.service import requested_job_id
-from features.life.queries import active_pursuit_title, get_life_state_view
+from features.life.queries import active_pursuit_title, get_life_state_view, referenced_visual_versions
 from features.media.chain import MediaChainState
 from features.media.review_evidence import asset_file_hash
 from features.media.video_queue.contracts import VideoQueueInfo
@@ -41,14 +41,12 @@ from .repository import (
     VisualNotFoundError,
     active_pending_command,
     displayed_rest_transition,
-    presentation_outfit,
     presented_frame,
     presented_item,
     presented_version,
     stage_composition,
     version_view,
     visual_clip_kind,
-    visual_is_short_action,
     visual_job_row,
     visual_playable,
     visual_plays_as_loop,
@@ -118,6 +116,7 @@ from .stage_selection import (
     stage_scene_alias,
 )
 from .wallpaper import confirmed_stage_reference
+from .wardrobe import default_outfit_reference, outfit_reference
 
 _STAGE_PREFERENCE_WINDOW_SECONDS = 4.0
 _STAGE_CINEMATIC_LIMIT = 6
@@ -156,11 +155,14 @@ def _source_matches_stage(source: dict, *, outfit: ComboMaterialRef | None, iden
         and not source.get("scene")
     ):
         return False
+    frozen = source.get("outfit") or {}
     return bool(
         outfit is not None
+        and outfit.material_id is not None
         and identity_hash
         and source.get("identity_hash") == identity_hash
-        and (source.get("outfit") or {}).get("content_hash") == outfit.content_hash
+        and str(frozen.get("material_id")) == str(outfit.material_id)
+        and frozen.get("content_hash") == outfit.content_hash
     )
 
 
@@ -222,7 +224,14 @@ async def creation_request(user_id: int, request_id: str) -> tuple[VisualJobView
 
 
 async def pending_base_preparation_actions(
-    db: AsyncSession, user_id: int, *, identity_hash: str, outfit_hash: str, portrait_hash: str, reference_role: str
+    db: AsyncSession,
+    user_id: int,
+    *,
+    identity_hash: str,
+    outfit_id: int,
+    outfit_hash: str,
+    portrait_hash: str,
+    reference_role: str,
 ) -> list[int]:
     """优先回到当前造型上此前已受理、仍未成功的基础动作。"""
     source = VisualJob.snapshot_json["source"]
@@ -235,6 +244,7 @@ async def pending_base_preparation_actions(
                 VisualJob.state != "succeeded",
                 VisualJob.request_source == "base_preparation",
                 source["identity_hash"].astext == identity_hash,
+                VisualJob.outfit_id == outfit_id,
                 source["outfit"]["content_hash"].astext == outfit_hash,
                 source["portrait_hash"].astext == portrait_hash,
                 source["identity_reference_role"].astext == reference_role,
@@ -257,31 +267,32 @@ async def job_review_reason(user_id: int, job_id: int) -> str:
 
 
 async def current_outfit_reference(user_id: int) -> ComboMaterialRef | None:
-    """只读已经采用的造型；待播目标与衣柜排序不能代替实际采用。"""
+    """读取账户穿着，首次初始化前可读到默认造型。"""
 
     async with SESSION_LOCAL() as db:
         return await read_current_outfit_reference(db, user_id)
 
 
 async def read_current_outfit_reference(db: AsyncSession, user_id: int) -> ComboMaterialRef | None:
-    row = await db.scalar(select(VisualPresentation).where(VisualPresentation.user_id == user_id))
-    if row is None:
-        return None
-    outfit = presentation_outfit(row)
-    if outfit is not None or row.current_static_json:
+    row = await db.get(VisualPresentation, user_id)
+    return await _selected_outfit(db, user_id, row)
+
+
+class WornOutfit(TypedDict):
+    name: str
+    description: str
+
+
+async def read_worn_outfit(db: AsyncSession, user_id: int) -> WornOutfit | None:
+    """供角色理解自己当下的穿着，只提供造型库记录的名称和描述。"""
+    outfit = await read_current_outfit_reference(db, user_id)
+    return WornOutfit(name=outfit.name, description=outfit.description) if outfit else None
+
+
+async def _selected_outfit(db: AsyncSession, user_id: int, row: VisualPresentation | None) -> ComboMaterialRef | None:
+    if row is not None and (outfit := await outfit_reference(db, user_id, row.current_outfit_id)) is not None:
         return outfit
-    composition = stage_composition(row)
-    if composition is None or composition.mode != "layered" or composition.actor is None:
-        return None
-    version = await db.scalar(
-        select(VisualVersion).where(
-            VisualVersion.user_id == user_id,
-            VisualVersion.visual_id == composition.actor.visual_id,
-            VisualVersion.number == composition.actor.version,
-        )
-    )
-    source = VisualSnapshot.model_validate(version.snapshot_json).source if version is not None else None
-    return source.outfit if isinstance(source, ActorClipSource) else None
+    return await default_outfit_reference(db, user_id)
 
 
 async def reusable_actor_clip(
@@ -312,9 +323,11 @@ async def reusable_actor_clip(
                 VisualItem.asset_kind == "actor",
                 VisualItem.media_kind == "video",
                 VisualItem.status == "ready",
-                VisualItem.outfit_id == source.outfit.material_id,
-                VisualItem.action_id == source.action.action_id,
-                *stage_version_conditions(user_id, source.identity_hash, source.outfit.content_hash),
+                VisualVersion.removed_at.is_(None),
+                VisualVersion.action_id == source.action.action_id,
+                *stage_version_conditions(
+                    user_id, source.identity_hash, source.outfit.material_id, source.outfit.content_hash
+                ),
             )
             .order_by(VisualVersion.id.desc())
         )
@@ -786,6 +799,7 @@ async def visual_version(user_id: int, visual_id: int, version_id: int) -> Visua
                     VisualItem.id == visual_id,
                     VisualVersion.user_id == user_id,
                     VisualVersion.id == version_id,
+                    or_(VisualVersion.removed_at.is_(None), VisualVersion.id.in_(referenced_visual_versions(user_id))),
                 )
             )
         ).one_or_none()
@@ -810,7 +824,11 @@ def image_upgrade_state(
 
 async def visual_detail(user_id: int, visual_id: int) -> VisualDetailView:
     async with SESSION_LOCAL() as db:
-        item = await db.scalar(select(VisualItem).where(VisualItem.id == visual_id, VisualItem.user_id == user_id))
+        item = await db.scalar(
+            select(VisualItem).where(
+                VisualItem.id == visual_id, VisualItem.user_id == user_id, VisualItem.status != "removed"
+            )
+        )
         if item is None:
             raise VisualNotFoundError("找不到对应的成品")
         jobs = list(
@@ -1033,8 +1051,13 @@ async def _default_wallpaper(
     if not await scene_reference_usable(db, state.user_id, source.scene):
         return None
     if source.kind == "cinematic":
-        outfit, identity_hash = confirmed_stage_reference(state)
-        if outfit is None or identity_hash != source.identity_hash or outfit.content_hash != source.outfit.content_hash:
+        outfit, identity_hash = frozen_stage_reference(state)
+        if (
+            outfit is None
+            or outfit.material_id != source.outfit.material_id
+            or identity_hash != source.identity_hash
+            or outfit.content_hash != source.outfit.content_hash
+        ):
             return None
         layout = (
             base_composition.layout
@@ -1124,7 +1147,7 @@ async def _stage_materials(
 
 
 def _has_adopted_outfit(row: VisualPresentation) -> bool:
-    outfit = presentation_outfit(row)
+    outfit, _identity_hash = frozen_stage_reference(row)
     return bool(outfit and existing_asset(outfit.path))
 
 
@@ -1167,8 +1190,10 @@ async def presentation_state(user_id: int) -> VisualPresentationView:
         row = await db.get(VisualPresentation, user_id)
         now = utc_now()
         rhythm = await read_rhythm(db, user_id, now=now)
+        outfit = await _selected_outfit(db, user_id, row)
+        current_outfit_id = outfit.material_id if outfit else None
         if row is None:
-            return VisualPresentationView(rhythm=rhythm)
+            return VisualPresentationView(rhythm=rhythm, current_outfit_id=current_outfit_id)
         presence = get_presentation_snapshot(user_id)
         frame = presented_frame(row, presence)
         shown = frame if isinstance(frame, PresentedVisual) else None
@@ -1185,6 +1210,7 @@ async def presentation_state(user_id: int) -> VisualPresentationView:
         wake_from = shown if rhythm.wake is not None and rhythm.wake.expires_at > now else None
         catalog = await ambient_catalog(db, row, intent=intent, rhythm=rhythm, wake_from=wake_from, retained=retained)
         plan = await _stage_playback_plan(db, user_id, catalog, scene, intent, rhythm, now, shown=shown)
+        wallpaper = await _default_wallpaper(db, row, composition)
         view = VisualPresentationView(
             composition=await composition_with_media(db, user_id, composition),
             intent=intent,
@@ -1192,8 +1218,9 @@ async def presentation_state(user_id: int) -> VisualPresentationView:
             stage_plan=plan,
             current_visual=item_view(shown) if shown is not None else None,
             loop_visual=item_view(loop) if loop is not None and loop.user_id == user_id else None,
+            current_outfit_id=current_outfit_id,
             default_visual_id=row.default_visual_id,
-            default_wallpaper=await _default_wallpaper(db, row, composition),
+            default_wallpaper=wallpaper,
             target_width=row.target_width,
             target_height=row.target_height,
             presentation_epoch=presence.revision if presence is not None else row.presentation_epoch,
@@ -1203,7 +1230,10 @@ async def presentation_state(user_id: int) -> VisualPresentationView:
             can_skip_static=bool(
                 row.pending_static_json
                 and _has_adopted_outfit(row)
-                and await _has_committed_scene(db, row, static, composition)
+                and (
+                    (wallpaper is not None and presence is not None and presence.surface == "desktop")
+                    or await _has_committed_scene(db, row, static, composition)
+                )
             ),
         )
     if current is not None:
@@ -1228,6 +1258,8 @@ async def presentation_state(user_id: int) -> VisualPresentationView:
         except TimeoutError:
             if not preference_window.expired():
                 raise
+    if view.stage_plan is not None and view.stage_plan.actor_still_url is None and outfit is not None:
+        view.stage_plan.actor_still_url = outfit.path
     scene_hashes = presentation_scene_hashes(view, desktop=presence is not None and presence.surface == "desktop")
     view.ambient_catalog = _presentation_catalog(catalog, view.stage_plan, intent, rhythm, retained, scene_hashes)
     return view
@@ -1279,6 +1311,7 @@ def _upgrade_image_join(image: type[VisualVersion]) -> ColumnElement[bool]:
         image.id == VisualVersion.input_image_version_id,
         image.visual_id == VisualVersion.visual_id,
         image.media_kind == "image",
+        image.removed_at.is_(None),
         image.snapshot_json["source"]["presentation_approved"].as_boolean().is_(True),
     )
 
@@ -1339,21 +1372,12 @@ def _layer_media(
 
 
 def frozen_stage_reference(state: VisualPresentation) -> tuple[ComboMaterialRef | None, str | None]:
-    """当前有效舞台冻结的造型与身份参照；静态目标与组合取其一。"""
+    """只为账户采用的造型选择舞台素材。"""
 
-    static_raw = state.pending_static_json or state.current_static_json
-    static = StagePresentation.model_validate(static_raw) if static_raw else None
-    if static is not None and static.outfit is not None and static.identity_hash is not None:
-        return static.outfit, static.identity_hash
-    outfit = presentation_outfit(state)
-    current = presented_item(state)
-    source = visual_snapshot(current).source if current else None
-    composition = stage_composition(state)
-    if current is not None and visual_is_short_action(current) and composition is not None:
-        return outfit, composition.identity_hash
-    if source is not None and carries_character(source):
-        return (source.outfit if outfit is None else outfit), source.identity_hash
-    return outfit, composition.identity_hash if composition else None
+    outfit, identity_hash = confirmed_stage_reference(state)
+    if outfit is None or state.current_outfit_id is None or outfit.material_id != state.current_outfit_id:
+        return None, None
+    return outfit, identity_hash
 
 
 def _stage_catalog_priority(candidate: StageMediaCandidate, intent: StageIntent | None) -> int:
@@ -1427,6 +1451,7 @@ async def ambient_catalog(
         .where(
             VisualItem.user_id == state.user_id,
             VisualItem.status == "ready",
+            VisualVersion.removed_at.is_(None),
             asset_kind.in_(("actor", "cinematic")),
             or_(
                 current_version.input_image_id.is_distinct_from(VisualItem.id),
@@ -1435,7 +1460,7 @@ async def ambient_catalog(
             ),
             # 完整场景的静态图片同样是可持续画面；actor 仍只能以视频进入目录。
             or_(VisualVersion.media_kind == "video", asset_kind == "cinematic"),
-            *stage_version_conditions(state.user_id, identity_hash, outfit.content_hash),
+            *stage_version_conditions(state.user_id, identity_hash, outfit.material_id, outfit.content_hash),
         )
     )
     buckets: dict[tuple, list[StageMediaCandidate]] = {
@@ -1626,9 +1651,10 @@ async def _has_idle_actor(db: AsyncSession, state: VisualPresentation) -> bool:
             _frozen_asset_kind() == "actor",
             VisualItem.status == "ready",
             VisualVersion.media_kind == "video",
+            VisualVersion.removed_at.is_(None),
             VisualVersion.action_id == idle.id,
             _frozen_clip_kind() == "loop",
-            *stage_version_conditions(state.user_id, identity_hash, outfit.content_hash),
+            *stage_version_conditions(state.user_id, identity_hash, outfit.material_id, outfit.content_hash),
         )
         .order_by(VisualVersion.id.desc()),
         execution_options={"yield_per": 32},
@@ -2082,7 +2108,11 @@ async def composition_with_media(
             select(VisualItem, VisualVersion, original)
             .join(VisualVersion, VisualVersion.visual_id == VisualItem.id)
             .outerjoin(original, _upgrade_image_join(original))
-            .where(VisualItem.user_id == user_id, tuple_(VisualItem.id, VisualVersion.number).in_(references))
+            .where(
+                VisualItem.user_id == user_id,
+                VisualVersion.removed_at.is_(None),
+                tuple_(VisualItem.id, VisualVersion.number).in_(references),
+            )
             .options(lazyload(VisualItem.current_version))
         )
         media_by_ref = {(item.id, version.number): _layer_media(item, version, image) for item, version, image in rows}

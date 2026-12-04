@@ -23,6 +23,7 @@ from features.companion.proactive_runtime import get_presentation_snapshot
 from features.jobs.service import bind_job_assets, bind_job_request, requested_job_id
 from features.life.schemas import LifeStepRequest
 from features.life.use_cases import presentation_revision_matches, require_step_submission
+from features.media.review_evidence import asset_file_hash
 
 from .eligibility import automatic_media_blocks, existing_asset
 from .generation import (
@@ -37,9 +38,9 @@ from .geometry import visual_aspect_ratio
 from .image_upgrade import read_upgrade_image
 from .life import RECOVERY_PENDING, bind_creation_step, settle_visual_steps
 from .models import VisualImportJob, VisualItem, VisualJob, VisualPlayback, VisualPresentation, VisualVersion
-from .outfit_transition import confirm_outfit_decision, outfit_playback_is_current
 from .policy import visual_autonomous_block_reason
-from .ports import request_base_motion_preparation, scene_reference_exists
+from .ports import scene_reference_exists
+from .publication import require_source_outfit
 from .queries import frozen_stage_reference as _frozen_stage_reference
 from .queries import image_upgrade_state, job_view, presentation_state, scene_reference_usable
 from .repository import (
@@ -75,6 +76,7 @@ from .repository import (
 )
 from .schemas import (
     ActorClipRef,
+    CinematicSource,
     ComboMaterialRef,
     LocalVisualReceipt,
     PlaybackReceiptKind,
@@ -83,6 +85,7 @@ from .schemas import (
     PresentedScene,
     PresentedVisual,
     SceneMediaRef,
+    SceneMediaSource,
     StageComposition,
     StageCompositionLayout,
     StageIntent,
@@ -104,7 +107,7 @@ from .schemas import (
     visual_snapshot_hash,
 )
 from .static_presentation import restore_static_presentation
-from .wallpaper import clear_incompatible_wallpaper, confirmed_stage_reference
+from .wardrobe import change_outfit, ensure_current_outfit, outfit_reference
 
 _LOCKS = KeyedLocks[int]()
 
@@ -212,17 +215,6 @@ def _refresh_stage_composition(
         if item.asset_kind == "cinematic"
         else StageCompositionLayout()
     )
-    if selection == "outfit" and item.asset_kind == "cinematic":
-        state.composition_json = StageComposition(
-            mode="layered",
-            outfit_material=outfit,
-            scene_material=scene,
-            identity_path=identity_path,
-            identity_hash=identity_hash,
-            layout=StageCompositionLayout(),
-            selection_source="base",
-        ).model_dump(mode="json")
-        return
     # 生活上下文只挂在生活驱动且持续播放的整片上；短动作与一次性播放不携带。
     is_life_sustained = (
         selection == "life"
@@ -336,6 +328,7 @@ async def create_visual_job(
     snapshot = _with_feedback(snapshot, feedback, video_feedback)
     combo_hash = visual_snapshot_hash(snapshot)
     async with _lock(user_id), SESSION_LOCAL() as db:
+        await require_presentation_row(db, user_id, lock=True)
         if request_id:
             existing = await _requested_job(db, user_id, request_id, combo_hash)
             if existing is not None:
@@ -343,6 +336,7 @@ async def create_visual_job(
                     raise VisualRequestConflictError("这个创建请求已经用于另一次制作")
                 await bind_creation_step(db, user_id, existing, life_step)
                 return await _commit_visual_admission(db, existing, verify_admission)
+        await require_source_outfit(db, user_id, snapshot)
         await require_step_submission(db, user_id, life_step)
         pending = await db.scalars(
             select(VisualJob).where(
@@ -473,6 +467,7 @@ async def upgrade_image_to_video(user_id: int, visual_id: int, body: VisualImage
             return await _commit_visual_admission(db, pending, None)
         snapshot = visual_snapshot(item)
         source = snapshot.source
+        await require_source_outfit(db, user_id, snapshot)
         analysis = await db.scalar(
             select(VisualImportJob).where(VisualImportJob.user_id == user_id, VisualImportJob.visual_id == visual_id)
         )
@@ -561,10 +556,12 @@ async def regenerate_visual(
     """重做所选影像：沿用冻结组合与已保存要求，通用要求会重新准备起始画面。"""
 
     async with _lock(user_id), SESSION_LOCAL() as db:
+        await require_presentation_row(db, user_id, lock=True)
         item = await visual_item(db, user_id, visual_id, lock=True)
         if item.version != expected_version:
             raise VisualStateError("影像已按新版本更新，请刷新后重试")
         snapshot = visual_snapshot(item)
+        await require_source_outfit(db, user_id, snapshot)
         if not visual_playable(item) and snapshot.source.image_upgrade is None:
             raise VisualStateError("影像文件缺失，无法重做")
         if snapshot.source.analysis_pending:
@@ -650,9 +647,6 @@ async def _life_context_is_current(
 async def _life_playback_is_current(
     db: AsyncSession, user_id: int, state: VisualPresentation, play: VisualPlayback
 ) -> bool:
-    if play.selection == "outfit":
-        item = await presented_version(db, user_id, play.version_id)
-        return item is not None and await outfit_playback_is_current(db, state, item, play.version_id)
     if play.selection != "life":
         return True
     return await _life_context_is_current(db, user_id, state, play.life_revision, play.life_activity_type)
@@ -687,6 +681,7 @@ async def play_visual(
                     VisualVersion.visual_id == visual_id,
                     VisualVersion.user_id == user_id,
                     VisualVersion.number == version,
+                    VisualVersion.removed_at.is_(None),
                 )
             )
             if selected is None:
@@ -776,18 +771,25 @@ async def _validate_default_wallpaper(db: AsyncSession, state: VisualPresentatio
 
     snapshot = visual_snapshot(item)
     source = snapshot.source
-    if not source.presentation_approved:
+    if not isinstance(source, (CinematicSource, SceneMediaSource)) or not source.presentation_approved:
         raise VisualStateError("影像尚未通过呈现审核，可在影像库中预览")
     if not (source.image_upgrade or visual_plays_as_loop(item, snapshot)):
         raise VisualStateError("一次性动作不能作为默认壁纸")
 
-    scene = getattr(source, "scene", None)
-    if scene is None or not existing_asset(scene.path):
+    scene = source.scene
+    if not existing_asset(scene.path):
         raise VisualStateError("默认壁纸的环境素材不可用")
     if scene.scene_id is not None and not await scene_reference_exists(db, state.user_id, scene.scene_id):
         raise VisualStateError("默认壁纸引用的环境已失效")
-    if item.asset_kind == "cinematic":
-        _require_stage_media_match(snapshot, confirmed_stage_reference(state))
+    if isinstance(source, CinematicSource):
+        if (
+            not await visual_identity_is_current(db, state.user_id, source.identity, fullbody_path=source.identity_path)
+            or await asyncio.to_thread(asset_file_hash, source.identity_path) != source.identity_hash
+        ):
+            raise VisualStateError("这份影像与伙伴当前形象不符，请重新制作")
+        outfit = await outfit_reference(db, state.user_id, source.outfit.material_id)
+        if outfit is None or outfit.path != source.outfit.path or outfit.content_hash != source.outfit.content_hash:
+            raise VisualStateError("这份影像关联的造型已不可用")
     return snapshot
 
 
@@ -802,7 +804,11 @@ def _require_stage_media_match(snapshot: VisualSnapshot, reference: tuple[ComboM
         raise VisualStateError("当前舞台尚未准备好，请稍后再试")
     if source.identity_hash != identity_hash:
         raise VisualStateError("这份影像与伙伴当前形象不符，请重新制作")
-    if source.outfit is None or source.outfit.content_hash != outfit.content_hash:
+    if (
+        source.outfit is None
+        or source.outfit.material_id != outfit.material_id
+        or source.outfit.content_hash != outfit.content_hash
+    ):
         raise VisualStateError("这份影像与当前穿着的造型不符，请先换装或重新制作")
 
 
@@ -817,12 +823,21 @@ async def _playback_is_current(
         and ensure_utc(play.expires_at) > utc_now()
         and item is not None
         and item.version == play.visual_version
+        and _playback_outfit_matches(state, item)
         and visual_surface_accepts(presentation.surface, item.asset_kind)
         and bool(play.snapshot_json)
         and play.snapshot_json.get("target_surface") == presentation.surface
         and (presentation.surface != "desktop" or state.default_visual_id is None or play.source != "restore")
         and await _life_playback_is_current(db, state.user_id, state, play)
     )
+
+
+def _playback_outfit_matches(state: VisualPresentation, item: PresentedVisual) -> bool:
+    try:
+        _require_stage_media_match(visual_snapshot(item), _frozen_stage_reference(state))
+    except VisualStateError:
+        return False
+    return True
 
 
 async def claim_playback(user_id: int, play_id: str, *, client_id: str, target_surface: PlayableSurface) -> bool:
@@ -867,9 +882,7 @@ async def restore_presentation(user_id: int) -> VisualPlayCommand | None:
         presence = get_presentation_snapshot(user_id)
         if presence is None or presence.surface == "none":
             raise VisualStateError("桌面呈现上下文尚未就绪")
-        state = await db.get(VisualPresentation, user_id, with_for_update=True, populate_existing=True)
-        if state is None:
-            return None
+        state = await ensure_current_outfit(db, user_id)
         wallpaper_configured = presence.surface == "desktop" and state.default_visual_id is not None
         if state.pending_command_json:
             pending = active_pending_command(state)
@@ -914,7 +927,15 @@ async def restore_presentation(user_id: int) -> VisualPlayCommand | None:
         ):
             # 已结束的生活整片不能作为恢复目标；清掉失效指针后由客户端按当前目录
             # 解析普通基础舞台，避免重连再次派发同一段旧活动影像。
-            state.composition_json = None
+            state.composition_json = StageComposition(
+                mode="layered",
+                outfit_material=composition.outfit_material,
+                scene_material=composition.scene_material,
+                identity_path=composition.identity_path,
+                identity_hash=composition.identity_hash,
+                layout=StageCompositionLayout(),
+                selection_source="base",
+            ).model_dump(mode="json")
             clear_presented_pointers(state)
             await touch_presentation(db, user_id)
             await db.commit()
@@ -936,11 +957,15 @@ async def restore_presentation(user_id: int) -> VisualPlayCommand | None:
             await db.commit()
             return None
         item = await presented_version(db, user_id, version_id)
-        if item is None or not visual_surface_accepts(presence.surface, item.asset_kind):
+        if (
+            item is None
+            or not visual_surface_accepts(presence.surface, item.asset_kind)
+            or not _playback_outfit_matches(state, item)
+        ):
             await db.commit()
             return None
         if item.asset_kind == "cinematic" and composition is not None and composition.mode == "layered":
-            # 换装的过渡片已完成采用，恢复时按最新活动和所选环境重新选片。
+            # 分层组合由当前活动与环境重选整片。
             await db.commit()
             return None
         if visual_is_short_action(item) and not (
@@ -1025,11 +1050,7 @@ async def record_playback(
                 update={"receipt_kind": receipt_kind, "presentation_epoch": play.presentation_epoch}
             )
             snapshot = visual_snapshot(frozen)
-            source = snapshot.source
             continuous = play.selection != "temporary" and visual_plays_as_loop(frozen, snapshot)
-            outfit_changed = (
-                continuous and source.kind in ("actor", "cinematic") and source.outfit != presentation_outfit(state)
-            )
             if continuous:
                 _refresh_stage_composition(
                     state,
@@ -1038,12 +1059,6 @@ async def record_playback(
                     life_revision=play.life_revision,
                     life_activity_type=play.life_activity_type,
                 )
-                if play.selection == "outfit":
-                    confirm_outfit_decision(state)
-                if source.kind in ("actor", "cinematic"):
-                    await clear_incompatible_wallpaper(
-                        db, state, outfit=source.outfit, identity_hash=source.identity_hash
-                    )
             state.current_visual_id = item.id
             state.local_snapshot_json = None
             if continuous:
@@ -1070,11 +1085,7 @@ async def record_playback(
             play.receipt_kind = receipt_kind or play.receipt_kind
             emit_playback_receipt(db, user_id, play_id, "started", receipt_kind)
             await touch_presentation(db, user_id)
-            if outfit_changed:
-                emit_ws_event(db, user_id=user_id, event_type="companion.visual.preparation_requested", payload={})
             await db.commit()
-            if outfit_changed:
-                request_base_motion_preparation(user_id)
             return
         if status == "finished" and play.status != "started":
             raise VisualStateError("影像尚未实际呈现，不能记录完成")
@@ -1397,10 +1408,15 @@ async def update_presentation_preferences(
         state = await require_presentation_row(db, user_id, lock=True)
         changed = False
         size_changed = False
+        outfit_changed_name = None
         if set_default_visual:
             if default_visual_id is not None:
-                item = await visual_item(db, user_id, default_visual_id)
-                await _validate_default_wallpaper(db, state, item)
+                item = await visual_item(db, user_id, default_visual_id, lock=True)
+                source = (await _validate_default_wallpaper(db, state, item)).source
+                if isinstance(source, CinematicSource):
+                    outfit = await change_outfit(db, state, source.outfit.material_id, sync_stage=True)
+                    if outfit is not None:
+                        outfit_changed_name = outfit.name
                 if item.opening_only:
                     item.opening_only = False
                     changed = True
@@ -1431,4 +1447,5 @@ async def update_presentation_preferences(
         elif changed:
             await notify_visuals_updated(db, user_id)
         await db.commit()
-    return await presentation_state(user_id)
+    view = await presentation_state(user_id)
+    return view.model_copy(update={"wallpaper_outfit_changed_name": outfit_changed_name})

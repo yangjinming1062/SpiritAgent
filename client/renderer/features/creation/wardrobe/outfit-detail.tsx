@@ -2,29 +2,42 @@ import { useStore } from '@nanostores/react'
 import type React from 'react'
 import { useState } from 'react'
 
+import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
+import { usePanelAction } from '@/shared/hooks/use-panel-action'
 import { ArrowLeft } from '@/shared/lib/icons'
-import { notifyError } from '@/shared/store/notifications'
 import { useStrings } from '@/shared/strings'
-import { PortraitLightbox } from '@/ui'
-import { BTN_GHOST, BTN_SUBTLE, confirmAction, SettingCard, SettingsContent } from '@/ui'
+import {
+  Badge,
+  BTN_GHOST,
+  BTN_PRIMARY,
+  BTN_SUBTLE,
+  confirmAction,
+  PortraitLightbox,
+  SettingCard,
+  SettingsContent
+} from '@/ui'
 
-import { $outfits, deleteOutfit, hydrateWardrobe, retryOutfitDescription } from './wardrobe-store'
+import {
+  $currentOutfitId,
+  $outfits,
+  $wardrobeStatus,
+  deleteOutfit,
+  hydrateWardrobe,
+  retryOutfitDescription,
+  wearOutfit
+} from './wardrobe-store'
 
 export function OutfitDetail({ outfitId, onBack }: { outfitId: string; onBack: () => void }): React.JSX.Element {
   const outfit = useStore($outfits).find(item => item.id === outfitId)
+  const current = useStore($currentOutfitId) === outfitId
+  const wardrobeStatus = useStore($wardrobeStatus)
   const dict = useStrings()
   const t = dict.living.outfit
-  const [busy, setBusy] = useState(false)
+  const { busy, run } = usePanelAction()
+  const begin = useAsyncGuard()
   const [zoom, setZoom] = useState(false)
   const [failedUrl, setFailedUrl] = useState<string | null>(null)
   const [previewRevision, setPreviewRevision] = useState(0)
-
-  const run = (operation: () => Promise<void>): void => {
-    setBusy(true)
-    void operation()
-      .catch(error => notifyError(error, t.confirmFailed))
-      .finally(() => setBusy(false))
-  }
 
   // 有地址时以图片加载结果为准，尚无地址但有存储路径时提示重新取图。
   const previewFailed = outfit?.fullbodyUrl ? failedUrl === outfit.fullbodyUrl : Boolean(outfit?.fullbodyPath)
@@ -38,7 +51,10 @@ export function OutfitDetail({ outfitId, onBack }: { outfitId: string; onBack: (
       {outfit && (
         <SettingCard>
           <div className="flex flex-col gap-4 p-4">
-            <h2 className="text-sm font-medium">{outfit.name}</h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm font-medium">{outfit.name}</h2>
+              {current ? <Badge tone="accent">{t.currentOutfit}</Badge> : null}
+            </div>
             {outfit.fullbodyUrl && (
               <button className="flex h-80 justify-center" onClick={() => setZoom(true)} type="button">
                 <img
@@ -57,7 +73,7 @@ export function OutfitDetail({ outfitId, onBack }: { outfitId: string; onBack: (
                 disabled={busy}
                 onClick={() => {
                   setPreviewRevision(value => value + 1)
-                  run(() => hydrateWardrobe({ revalidateAssets: true }))
+                  void run(() => hydrateWardrobe({ revalidateAssets: true }), { failure: t.confirmFailed })
                 }}
                 type="button"
               >
@@ -73,11 +89,23 @@ export function OutfitDetail({ outfitId, onBack }: { outfitId: string; onBack: (
             </p>
             {outfit.descriptionError && <p className="text-xs text-danger-fg">{outfit.descriptionError}</p>}
             <div className="flex flex-wrap gap-2">
+              {!current && outfit.status === 'ready' && outfit.fullbodyPath ? (
+                <button
+                  className={BTN_PRIMARY}
+                  disabled={busy || wardrobeStatus !== 'loaded'}
+                  onClick={() => void run(() => wearOutfit(outfit.id), { failure: t.wearFailed })}
+                  type="button"
+                >
+                  {t.actions.wear}
+                </button>
+              ) : null}
               {outfit.descriptionStatus === 'failed' && (
                 <button
                   className={BTN_SUBTLE}
                   disabled={busy}
-                  onClick={() => run(() => retryOutfitDescription(outfit.id))}
+                  onClick={() =>
+                    void run(() => retryOutfitDescription(outfit.id), { failure: t.descriptionRetryFailed })
+                  }
                   type="button"
                 >
                   {t.retryDescription}
@@ -87,17 +115,24 @@ export function OutfitDetail({ outfitId, onBack }: { outfitId: string; onBack: (
                 className={BTN_SUBTLE}
                 disabled={busy}
                 onClick={() => {
+                  const live = begin()
                   void confirmAction({
                     title: t.actions.deleteTitle,
-                    description: outfit.name,
+                    description: outfit.status === 'ready' ? t.deleteLinkedVisuals(outfit.name) : outfit.name,
                     confirmLabel: t.actions.delete,
                     variant: 'destructive'
                   }).then(confirmed => {
-                    if (confirmed) {
-                      run(async () => {
-                        await deleteOutfit(outfit.id)
-                        onBack()
-                      })
+                    if (confirmed && live()) {
+                      void run(
+                        async () => {
+                          await deleteOutfit(outfit.id)
+
+                          if (live()) {
+                            onBack()
+                          }
+                        },
+                        { failure: t.deleteFailed }
+                      )
                     }
                   })
                 }}

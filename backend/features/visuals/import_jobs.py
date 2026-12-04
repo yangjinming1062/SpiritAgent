@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from features.appearance.queries import ready_outfit_snapshot
 from features.assets.lifecycle import enqueue_asset_cleanup
 from features.jobs.service import RETAINED_JOB_ASSET_ROLE, replace_job_assets
 from features.media.character_images import ImageChainState
@@ -29,6 +30,7 @@ from .repository import (
     VisualNotFoundError,
     VisualStateError,
     notify_visuals_updated,
+    require_presentation_row,
     visual_import_entry,
 )
 from .schemas import (
@@ -179,6 +181,7 @@ def import_job_view(job: VisualImportJob) -> ImportAnalysisView:
 
 async def command_import_job(user_id: int, visual_id: int, body: ImportAnalysisRequest) -> ImportAnalysisView:
     async with SESSION_LOCAL() as db:
+        await require_presentation_row(db, user_id, lock=True)
         job = await db.scalar(
             select(VisualImportJob)
             .where(VisualImportJob.user_id == user_id, VisualImportJob.visual_id == visual_id)
@@ -215,6 +218,13 @@ async def command_import_job(user_id: int, visual_id: int, body: ImportAnalysisR
                 raise VisualStateError("所选识别条目已变化")
             for selection in body.selections:
                 component = components[selection.key]
+                if (
+                    selection.command == "existing"
+                    and component.observation.kind == "outfit"
+                    and selection.material_id is not None
+                    and await ready_outfit_snapshot(db, user_id, selection.material_id) is None
+                ):
+                    raise VisualStateError("所选着装不存在或尚未就绪")
                 pending = next(
                     (entry for entry in operations if entry.key == selection.key and entry.state != "failed"), None
                 )
@@ -513,6 +523,8 @@ async def save_import_progress(
     previous_candidates = list(work.candidates) if adopt is not None else None
     try:
         async with SESSION_LOCAL() as db:
+            if adopt is not None:
+                await require_presentation_row(db, work.user_id, lock=True)
             job = await db.scalar(
                 select(VisualImportJob)
                 .where(VisualImportJob.id == work.id, VisualImportJob.user_id == work.user_id)

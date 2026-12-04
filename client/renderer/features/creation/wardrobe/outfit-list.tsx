@@ -5,6 +5,7 @@ import { cn } from '@/shared/lib/utils'
 import {
   AssetLibraryCard,
   AssetLibraryGrid,
+  Badge,
   BTN_SUBTLE,
   confirmAction,
   CreationFeedback,
@@ -33,7 +34,9 @@ export function OutfitList({ model }: { model: OutfitSectionModel }): React.JSX.
     startDesign,
     visibleOutfits,
     busyId,
+    changeOutfit,
     completeDescription,
+    currentOutfitId,
     removeOutfit,
     setZoomUrl,
     setDesigning,
@@ -73,6 +76,9 @@ export function OutfitList({ model }: { model: OutfitSectionModel }): React.JSX.
           query={search.query}
           searchLabel={t.search}
         />
+        {wardrobeStatus === 'loaded' && currentOutfitId === null ? (
+          <p className="text-xs text-muted">{t.noCurrentOutfit}</p>
+        ) : null}
 
         <AssetLibraryGrid>
           {visibleOutfits.map(outfit => {
@@ -88,6 +94,7 @@ export function OutfitList({ model }: { model: OutfitSectionModel }): React.JSX.
                     : (t.statusLabels[outfit.status] ?? '')
 
             const canEdit = outfit.status === 'draft'
+            const current = outfit.id === currentOutfitId
 
             const continueDesign = (): void => {
               selectAppearanceDraft(outfit.id)
@@ -113,12 +120,28 @@ export function OutfitList({ model }: { model: OutfitSectionModel }): React.JSX.
                 }
                 footer={
                   <>
-                    <span className="min-w-0 flex-1 truncate text-[10px] text-faint">
-                      {statusLabel || (outfit.status === 'ready' ? t.saved : '')}
-                    </span>
+                    <div className="min-w-0 flex-1">
+                      {current ? (
+                        <Badge tone="accent">{t.currentOutfit}</Badge>
+                      ) : (
+                        <span className="block truncate text-[10px] text-faint">
+                          {statusLabel || (outfit.status === 'ready' ? t.saved : '')}
+                        </span>
+                      )}
+                    </div>
                     <button className={BTN_SUBTLE} disabled={busyId === outfit.id} onClick={openOutfit} type="button">
                       {canEdit ? t.actions.continueDesign : t.openDetails}
                     </button>
+                    {!current && outfit.status === 'ready' && outfit.fullbodyPath ? (
+                      <button
+                        className={BTN_SUBTLE}
+                        disabled={busyId !== null || wardrobeStatus !== 'loaded'}
+                        onClick={() => changeOutfit(outfit.id)}
+                        type="button"
+                      >
+                        {t.actions.wear}
+                      </button>
+                    ) : null}
 
                     <Disclosure
                       bodyClassName="flex flex-wrap gap-1"
@@ -169,7 +192,7 @@ export function OutfitList({ model }: { model: OutfitSectionModel }): React.JSX.
                           onClick={() => {
                             void confirmAction({
                               title: t.actions.deleteTitle,
-                              description: outfit.name,
+                              description: outfit.status === 'ready' ? t.deleteLinkedVisuals(outfit.name) : outfit.name,
                               confirmLabel: t.actions.delete,
                               variant: 'destructive'
                             }).then(confirmed => {

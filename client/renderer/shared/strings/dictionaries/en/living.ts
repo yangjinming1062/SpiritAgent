@@ -38,6 +38,8 @@ export const living: Pick<Dictionary, 'living'> = {
     outfit: {
       backToWardrobe: 'Back to wardrobe',
       saved: 'Saved',
+      currentOutfit: 'Currently wearing',
+      noCurrentOutfit: 'No current outfit',
       empty: 'No outfits yet. Design your first one to get started.',
       loading: 'Loading outfits…',
       search: 'Search names or descriptions',
@@ -47,6 +49,9 @@ export const living: Pick<Dictionary, 'living'> = {
       openDetails: 'View outfit details',
       zoomOutfit: (name: string) => `View ${name} full size`,
       deleteFailed: "Couldn't delete the outfit",
+      deleteLinkedVisuals: (name: string) =>
+        `Deleting “${name}” also removes versions featuring this outfit from the visual library.`,
+      wearFailed: "Couldn't change the outfit",
       confirmFailed: "Couldn't complete the operation. Try again.",
       retryDescription: 'Complete description',
       descriptionRetryFailed: 'Could not complete the outfit description. Try again.',
@@ -59,7 +64,8 @@ export const living: Pick<Dictionary, 'living'> = {
         continueDesignTitle: 'Refine and redraw this outfit',
         retry: 'Retry',
         delete: 'Delete',
-        deleteTitle: 'Delete this outfit'
+        deleteTitle: 'Delete this outfit',
+        wear: 'Wear this outfit'
       },
       imageAlt: 'Outfit portrait',
       previewPlaceholderDesigning: 'Describe an outfit and the preview will appear here',

@@ -27,7 +27,6 @@ import {
   sendStaticReceipt,
   sendVisualReceipt,
   staticPresentationKey,
-  type VisualActualSnapshot,
   visualPerformancePorts,
   type VisualPlayCommand,
   type VisualsPresentation
@@ -50,15 +49,16 @@ let projectingPlay: string | null = null
 let projectionConsumers = 0
 let staticProjection = false
 
-function applySources(actual: VisualActualSnapshot | null): void {
-  setStageOutfitSource(actual?.outfit_path ? { path: actual.outfit_path, name: actual.outfit_description } : null)
-}
-
 function applyBaseSources(response: VisualsPresentation | null): void {
   const actual = response?.actual
-  const still = $stagePlan.get().actorStillUrl
+  const outfit = response?.composition?.outfit_material ?? response?.static_presentation?.outfit
+  const still = response && $stagePlan.get().actorStillUrl
 
-  applySources(actual && still ? { ...actual, outfit_path: still } : (actual ?? null))
+  if (still) {
+    setStageOutfitSource({ path: still, name: outfit?.name || outfit?.description || actual?.outfit_description || '' })
+  } else {
+    setStageOutfitSource(actual?.outfit_path ? { path: actual.outfit_path, name: actual.outfit_description } : null)
+  }
 }
 
 function releaseVisualProjection(): void {
@@ -70,7 +70,7 @@ function releaseVisualProjection(): void {
   windowCommand = null
   staticProjection = false
   $windowActorMedia.set(null)
-  applySources(null)
+  setStageOutfitSource(null)
 }
 
 function waitForStage(path: string, current: () => boolean): Promise<void> {
@@ -415,23 +415,7 @@ async function settleStaticProjection(response: VisualsPresentation): Promise<vo
       assembleWindowMedia()
 
       if (target.outfit) {
-        applySources({
-          ...response.actual,
-          visual_id: null,
-          visual_version: null,
-          media_kind: null,
-          visual_description: '',
-          visual_path: null,
-          outfit_path: target.outfit.path,
-          outfit_hash: target.outfit.content_hash,
-          outfit_description: target.outfit.description,
-          scene_path: null,
-          scene_hash: null,
-          scene_description: '',
-          identity_path: target.identity_path,
-          identity_hash: target.identity_hash,
-          ready: true
-        })
+        setStageOutfitSource({ path: target.outfit.path, name: target.outfit.name || target.outfit.description })
         await waitForStage(target.outfit.path, current)
       } else {
         throw new Error('Frozen sprite outfit is unavailable')

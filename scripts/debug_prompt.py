@@ -66,7 +66,7 @@ async def _load_from_db(user_id: int, *, preset_id: str, language: str = "zh") -
     from infrastructure.database import SESSION_LOCAL
     from runtime.memory_scope import MemoryScope, validate_memory_scope
     from runtime.tools.registry import REGISTRY
-    from workflows.chat.system_prompt import build_companion_environment_prompt
+    from workflows.chat.system_prompt import build_companion_environment_prompt, build_companion_outfit_prompt
     from workflows.companion_actions import build_action_view
 
     _initialize_debug_runtime()
@@ -80,16 +80,13 @@ async def _load_from_db(user_id: int, *, preset_id: str, language: str = "zh") -
         )
 
         user_profile_extras = await build_user_profile_extras(db, scope, language=language)
-        environment_prompt = (
-            await build_companion_environment_prompt(
-                db,
-                user_id,
-                language=language,
-                action_view=await build_action_view(user_id),
+        environment_prompt = ""
+        if preset_id == "companion":
+            environment = await build_companion_environment_prompt(
+                db, user_id, language=language, action_view=await build_action_view(user_id)
             )
-            if preset_id == "companion"
-            else ""
-        )
+            outfit = await build_companion_outfit_prompt(db, user_id, language=language)
+            environment_prompt = environment + "\n\n" + outfit
         background_memory_extras = await format_background_memory_block(db, scope, language=language)
         proactive_memory_extras = format_proactive_memory_block([], language=language)
 

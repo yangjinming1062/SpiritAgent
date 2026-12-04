@@ -18,6 +18,7 @@ import {
 } from './DrawingInstructions'
 import { MediaReviewButton } from './MediaReviewButton'
 import { usePageScroll, usePageState } from './page-state'
+import { saveWithReadback } from './save-result'
 import { requireCurrentRead, useAlive, useTask, useVisiblePolling } from './tasks'
 import type { Outfit } from './types'
 import {
@@ -32,10 +33,14 @@ import {
   RefreshButton
 } from './ui'
 
+const CURRENT_OUTFIT = '当前穿着'
+const WEAR_OUTFIT = '换上这套'
+
 export function Wardrobe({ api, refresh }: { api: RemoteApi; refresh: number }): ReactElement {
   const { run, runLatest, busy, error } = useTask()
   const alive = useAlive()
   const [outfits, setOutfits] = useState<Outfit[]>([])
+  const [currentOutfitId, setCurrentOutfitId] = useState<string | null>(null)
   const [reviewJobs, setReviewJobs] = useState<ApiSchemas['MediaJobView'][]>([])
   const [loaded, setLoaded] = useState(false)
   // 详情与创建视图随组件生命周期，切 tab 或分区即回一级列表。
@@ -53,6 +58,7 @@ export function Wardrobe({ api, refresh }: { api: RemoteApi; refresh: number }):
     if (alive()) {
       requireCurrentRead(current, revision.current)
       setOutfits(wardrobe.outfits)
+      setCurrentOutfitId(wardrobe.current_outfit_id)
       setReviewJobs(pendingJobs)
       setLoaded(true)
     }
@@ -67,6 +73,29 @@ export function Wardrobe({ api, refresh }: { api: RemoteApi; refresh: number }):
   )
 
   useVisiblePolling(pending, load, runLatest)
+
+  const wear = async (outfitId: string): Promise<void> => {
+    const started = revision.current
+    const wardrobe = await saveWithReadback({
+      write: () => api.invoke('companion.put_current_outfit', { body: { outfit_id: outfitId } }),
+      read: () => api.invoke('companion.get_outfits'),
+      matches: latest => latest.current_outfit_id === outfitId,
+      isCurrent: alive,
+      onUnconfirmed: load
+    })
+
+    if (!alive()) {
+      return
+    }
+    if (started !== revision.current) {
+      await load()
+      return
+    }
+
+    revision.current++
+    setOutfits(wardrobe.outfits)
+    setCurrentOutfitId(wardrobe.current_outfit_id)
+  }
 
   const selected = outfits.find(outfit => outfit.id === selectedId)
   usePageScroll(`outfit.${creating ? 'create' : (selected?.id ?? 'list')}`, loaded)
@@ -91,6 +120,7 @@ export function Wardrobe({ api, refresh }: { api: RemoteApi; refresh: number }):
             </button>
             <RefreshButton busy={busy} label="刷新衣柜" onClick={() => run(load)} />
           </div>
+          {loaded && currentOutfitId === null ? <p className="muted">暂无当前穿着</p> : null}
           {reviewJobs.map(job => (
             <section className="card" key={job.id}>
               <p>{job.slots[0]?.error}</p>
@@ -123,13 +153,14 @@ export function Wardrobe({ api, refresh }: { api: RemoteApi; refresh: number }):
       {error ? (
         <Notice error={error}>
           <button disabled={busy} onClick={() => run(load)} type="button">
-            查看制作结果
+            刷新衣柜
           </button>
         </Notice>
       ) : null}
       {selected ? (
         <OutfitDetail
           api={api}
+          current={selected.id === currentOutfitId}
           key={selected.id}
           onClose={() => {
             setSelectedId(null)
@@ -142,6 +173,7 @@ export function Wardrobe({ api, refresh }: { api: RemoteApi; refresh: number }):
             }
           }}
           onUpdate={load}
+          onWear={wear}
           outfit={selected}
         />
       ) : null}
@@ -150,13 +182,37 @@ export function Wardrobe({ api, refresh }: { api: RemoteApi; refresh: number }):
           {!loaded && !outfits.length ? <GridSkeleton /> : null}
           <div className="asset-grid outfits">
             {outfits.map(outfit => {
+              const current = outfit.id === currentOutfitId
+
               return (
                 <LibraryCard
+                  action={
+                    !current && outfit.status === 'ready' && outfit.fullbody_url ? (
+                      <button
+                        className="outfit-card-wear"
+                        disabled={busy}
+                        onClick={() => run(() => wear(outfit.id))}
+                        type="button"
+                      >
+                        {WEAR_OUTFIT}
+                      </button>
+                    ) : undefined
+                  }
+                  active={current}
                   cardKey={`outfit-${outfit.id}`}
+                  coverMark={current ? CURRENT_OUTFIT : undefined}
                   imageAlt={outfit.name}
                   imageUrl={outfit.fullbody_url}
                   key={outfit.id}
-                  meta={outfit.status === 'ready' ? '已入柜' : outfit.status === 'draft' ? '待确认' : '已过期'}
+                  meta={
+                    current
+                      ? undefined
+                      : outfit.status === 'ready'
+                        ? '已入柜'
+                        : outfit.status === 'draft'
+                          ? '待确认'
+                          : '已过期'
+                  }
                   onSelect={() => {
                     setSelectedId(outfit.id)
                     setCreating(false)
@@ -177,15 +233,19 @@ export function Wardrobe({ api, refresh }: { api: RemoteApi; refresh: number }):
 
 function OutfitDetail({
   api,
+  current,
   outfit,
   onRegenerated,
   onUpdate,
+  onWear,
   onClose
 }: {
   api: RemoteApi
+  current: boolean
   outfit: Outfit
   onRegenerated: (outfit: Outfit) => void
   onUpdate: () => Promise<void>
+  onWear: (id: string) => Promise<void>
   onClose: () => void
 }): ReactElement {
   const { run, busy, error } = useTask()
@@ -298,6 +358,7 @@ function OutfitDetail({
       <AssetSteps step={outfit.status === 'ready' ? 3 : 2} />
       <div className="card-title">
         <h1>{outfit.name || '新的衣服'}</h1>
+        {current ? <span className="muted">{CURRENT_OUTFIT}</span> : null}
       </div>
       {outfit.fullbody_url ? (
         <Media
@@ -312,6 +373,11 @@ function OutfitDetail({
       <p>{outfit.description}</p>
       {outfit.description_error ? <Notice>{outfit.description_error}</Notice> : null}
       {error ? <Notice>{error}</Notice> : null}
+      {outfit.status === 'ready' && !current && outfit.fullbody_url ? (
+        <button className="primary" disabled={locked} onClick={() => run(() => onWear(outfit.id))} type="button">
+          {WEAR_OUTFIT}
+        </button>
+      ) : null}
       {submitted && !busy ? (
         <AssetResultRecovery onCheck={() => run(check)} onContinue={clearSubmission} reconciled={reconciled} />
       ) : null}
@@ -413,7 +479,9 @@ function OutfitDetail({
               run(async () => {
                 if (
                   !window.confirm(
-                    outfit.status === 'draft' ? '放弃这套衣服？制作草稿会被删除。' : '删除这套衣服？删除后无法恢复。'
+                    outfit.status === 'draft'
+                      ? '放弃这套衣服？制作草稿会被删除。'
+                      : '删除这套衣服？影像库中使用这套造型的版本也会移除。'
                   )
                 ) {
                   return

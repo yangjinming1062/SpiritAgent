@@ -16,6 +16,7 @@ from features.visuals.queries import (
     current_outfit_reference,
     job_review_reason,
     pending_base_preparation_actions,
+    read_current_outfit_reference,
     reusable_actor_clip,
 )
 from features.visuals.reviews import visual_review_view
@@ -48,7 +49,13 @@ _SLEEP_REQUIREMENTS = (
 _TASKS = TaskScope("visuals.preparation")
 _STOPPING = False
 
-_PreparationTarget = tuple[str, str, str, CharacterReferenceRole]
+
+class _PreparationTarget(NamedTuple):
+    identity_hash: str
+    outfit_id: int
+    outfit_hash: str
+    portrait_hash: str
+    reference_role: CharacterReferenceRole
 
 
 class _Prepared(NamedTuple):
@@ -71,7 +78,8 @@ def _request_id(snapshot: VisualSnapshot, source: ActorClipSource) -> str:
     }
     if source.opening_frame is not None:
         basis["opening_frame"] = source.opening_frame.content_hash
-    return "base-motion:" + hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()
+    digest = hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()
+    return f"base-motion:{digest}:{source.outfit.material_id}"
 
 
 async def _prepared_actor(
@@ -132,8 +140,9 @@ async def _prepare_action(
             return None
         if current is not None and current.content_hash != source.outfit.content_hash:
             return None
-        selected = (
+        selected = _PreparationTarget(
             source.identity_hash,
+            outfit.id,
             source.outfit.content_hash,
             source.portrait_hash,
             source.identity_reference_role,
@@ -165,7 +174,8 @@ async def _prepare_action(
             context={
                 "preset": key,
                 "index": _PRESETS.index(key),
-                "target": list(selected),
+                "outfit_id": str(selected.outfit_id),
+                "outfit_hash": selected.outfit_hash,
                 "identity": source.identity.model_dump(mode="json"),
             },
         )
@@ -197,10 +207,11 @@ async def _progressive_order(user_id: int, target: _PreparationTarget | None) ->
         known = await pending_base_preparation_actions(
             db,
             user_id,
-            identity_hash=target[0],
-            outfit_hash=target[1],
-            portrait_hash=target[2],
-            reference_role=target[3],
+            identity_hash=target.identity_hash,
+            outfit_id=target.outfit_id,
+            outfit_hash=target.outfit_hash,
+            portrait_hash=target.portrait_hash,
+            reference_role=target.reference_role,
         )
         persona = await planning_persona(db, user_id) if not known and decision_enabled() else None
     keys_by_id = {action.id: key for key, action in actions.items()}
@@ -295,8 +306,12 @@ async def continue_base_preparation(db: AsyncSession, wait: MediaWait) -> dict |
         db, wait.user_id, VisualIdentitySnapshot.model_validate(wait.context_json["identity"])
     ):
         return None
-    outfit = await current_outfit_reference(wait.user_id)
-    if outfit is not None and outfit.content_hash != wait.context_json["target"][1]:
+    outfit = await read_current_outfit_reference(db, wait.user_id)
+    if (
+        outfit is None
+        or str(outfit.material_id) != wait.context_json["outfit_id"]
+        or outfit.content_hash != wait.context_json["outfit_hash"]
+    ):
         return None
     view = await visual_review_view(wait.user_id, wait.dependency_job_id)
     if view.state == "succeeded":

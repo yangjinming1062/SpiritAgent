@@ -18,7 +18,7 @@ from features.media.image_generation import ImageGenerationError
 from features.media.image_jobs import produce_image_batch
 from features.media.review_views import IMAGE_JOB_MAX_SLOTS
 from features.media.turn_state import ImagePlan, MediaArtifact, MediaInspection, MediaTurnState
-from features.visuals.queries import actual_presentation_snapshot
+from features.visuals.queries import actual_presentation_snapshot, current_outfit_reference
 from infrastructure.ai.prompt_engineer import VisualReasoningError, vision_chat
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.assets import asset_store
@@ -73,7 +73,9 @@ async def _freeze_plan(request: ImageRequest, user_id: int) -> ImagePlan:
             size=request.aspect_ratio,
         )
     presentation = await actual_presentation_snapshot(user_id)
-    visual_plan = await load_self_visual_context(user_id, presentation, outfit_override=request.outfit_override)
+    visual_plan = await load_self_visual_context(
+        user_id, presentation, await current_outfit_reference(user_id), outfit_override=request.outfit_override
+    )
     inputs = build_self_image_inputs(visual_plan, request.prompt)
     return ImagePlan(
         request=request.model_dump_json(),

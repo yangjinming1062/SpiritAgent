@@ -77,6 +77,8 @@ async def material_has_external_references(
                 VisualPresentation.composition_json[f"{kind}_material"][ref_key].astext == json_id,
             )
         )
+    if kind == "outfit":
+        on_stage.append(VisualPresentation.current_outfit_id == material_id)
     stage_query = select(VisualPresentation.user_id).where(VisualPresentation.user_id == user_id, or_(*on_stage))
 
     # 用户选用已有素材后，即使同一导入任务的另一条目还在排队，也要保留所选素材。

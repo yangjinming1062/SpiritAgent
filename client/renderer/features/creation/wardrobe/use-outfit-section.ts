@@ -159,10 +159,12 @@ export function useOutfitSection({
   return {
     adoptOutfitSelfSource: (image: PickedImage) => session.adoptImage(text, image),
     busyId: library.busyId,
+    changeOutfit: library.changeOutfit,
     onSelectOutfit,
     common,
     completeDescription: library.completeDescription,
     creationLocked,
+    currentOutfitId: library.currentOutfitId,
     designing,
     dict,
     failedPreview,

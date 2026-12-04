@@ -2516,7 +2516,7 @@ async def _prepare_visual_inputs(
         await _save_progress(user_id, job_id, progress, stage="video")
         if snapshot.kind != "actor":
             async with SESSION_LOCAL() as db:
-                current_job = await visual_job_row(db, user_id, job_id, lock=True)
+                current_job, _ = await publication_rows(db, user_id, job_id)
                 saved = visual_progress(current_job)
                 if (
                     current_job.state not in {"queued", "running"}

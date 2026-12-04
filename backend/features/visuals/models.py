@@ -53,7 +53,7 @@ class VisualItem(LibraryMaterial, ModelBase, TimestampMixin):
             "library_work_id",
             unique=True,
             postgresql_nulls_not_distinct=True,
-            postgresql_where=text("media_kind = 'image'"),
+            postgresql_where=text("media_kind = 'image' AND status <> 'removed' AND image_deduplicated"),
         ),
         Index("ix_visual_items_catalog", "user_id", "status", "media_kind", "asset_kind", "id"),
         CheckConstraint("asset_kind <> 'actor' OR media_kind = 'video'", name="ck_visual_items_actor_video"),
@@ -67,6 +67,8 @@ class VisualItem(LibraryMaterial, ModelBase, TimestampMixin):
     status: Mapped[str] = mapped_column(String(24), default="ready", server_default="ready")
     description: Mapped[str] = mapped_column(Text, default="", server_default="")
     content_hash: Mapped[str] = mapped_column(String(64))
+    # 版本回退可能与另一作品的当前图片同内容；保留两份作品身份。
+    image_deduplicated: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"))
     opening_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     # actor 继承动作定义的播放方式；scene/cinematic 图片恒为持续画面。
     clip_kind: Mapped[str | None] = mapped_column(String(8), nullable=True)
@@ -76,6 +78,7 @@ class VisualItem(LibraryMaterial, ModelBase, TimestampMixin):
     scene_id: Mapped[int | None] = mapped_column(ForeignKey("companion_scenes.id", ondelete="SET NULL"), index=True)
     action_id: Mapped[int | None] = mapped_column(ForeignKey("action_definitions.id", ondelete="SET NULL"), index=True)
     current_version_id: Mapped[int | None] = mapped_column(BigInteger)
+    last_version_number: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
     current_version: Mapped["VisualVersion | None"] = relationship(
         foreign_keys=[current_version_id],
         primaryjoin="VisualItem.current_version_id == VisualVersion.id",
@@ -204,6 +207,7 @@ class VisualVersion(LibraryMaterial, ModelBase):
     input_image_version_id: Mapped[int | None] = mapped_column(BigInteger)
     input_image_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     input_image_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
 
 
@@ -224,8 +228,15 @@ Index(
 )
 
 
-def stage_version_conditions(user_id: int, identity_hash: str, outfit_hash: str) -> tuple[ColumnElement[bool], ...]:
-    return (VisualVersion.user_id == user_id, identity_hash == _STAGE_IDENTITY_HASH, outfit_hash == _STAGE_OUTFIT_HASH)
+def stage_version_conditions(
+    user_id: int, identity_hash: str, outfit_id: int | None, outfit_hash: str
+) -> tuple[ColumnElement[bool], ...]:
+    return (
+        VisualVersion.user_id == user_id,
+        identity_hash == _STAGE_IDENTITY_HASH,
+        VisualVersion.snapshot_json["source"]["outfit"]["material_id"].astext == str(outfit_id),
+        outfit_hash == _STAGE_OUTFIT_HASH,
+    )
 
 
 class VisualVersionAsset(ModelBase):
@@ -356,6 +367,7 @@ class VisualPresentation(ModelBase, TimestampMixin):
     current_static_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     local_snapshot_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    current_outfit_id: Mapped[int | None] = mapped_column(ForeignKey("companion_outfits.id", ondelete="SET NULL"))
     # 当前有效的基础画面组合（layered/cinematic），是呈现配置不是生活事实。
     composition_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     # 生活情境投影：仅在有意义变化时由生活侧更新。
@@ -406,7 +418,7 @@ class VisualPlayback(ModelBase, TimestampMixin):
     presentation_epoch: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
     state_revision: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
     source: Mapped[str] = mapped_column(String(24))
-    # outfit 确认采用新造型，temporary 只显示本次桌面点播。
+    # temporary 只显示本次桌面点播。
     selection: Mapped[str] = mapped_column(String(16), default="base", server_default=text("'base'"))
     # 生活驱动播放在选择时的生活修订与活动类别；用于核对持续画面是否仍与当前生活相符。
     life_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)

@@ -1481,6 +1481,12 @@ dd {
   border: 0;
   border-radius: 0;
 }
+.outfit-card-wear {
+  margin: 0 var(--sp-3) var(--sp-3);
+}
+.wallpaper-status {
+  display: block;
+}
 .asset-detail fieldset {
   margin-block: var(--sp-4);
   padding: var(--sp-3) var(--sp-4) var(--sp-4);

@@ -31,7 +31,9 @@ async def initialize_visuals(user_id: int, _payload: dict[str, Any]) -> None:
     await evaluate_life_presentation(user_id, force=True)
 
 
-async def preparation_context_changed(user_id: int, _payload: dict[str, Any]) -> None:
+async def preparation_context_changed(user_id: int, payload: dict[str, Any]) -> None:
+    if payload.get("outfit_changed") is True:
+        schedule_base_motion_preparation(user_id)
     schedule_stage_preparation(user_id)
 
 

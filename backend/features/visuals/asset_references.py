@@ -52,6 +52,7 @@ async def _automatic_version_ids(db: AsyncSession, user_id: int) -> set[int]:
         .where(
             VisualItem.user_id == user_id,
             VisualItem.status == "ready",
+            VisualVersion.removed_at.is_(None),
             VisualVersion.snapshot_json["source"]["media_semantics"]["auto_selectable"].as_boolean().is_(True),
         )
         .order_by(VisualVersion.id.desc()),
@@ -85,6 +86,7 @@ async def _automatic_version_ids(db: AsyncSession, user_id: int) -> set[int]:
                     source.identity_hash,
                     source.portrait_hash,
                     source.identity_reference_role,
+                    source.outfit.material_id,
                     source.outfit.content_hash,
                     source.action.media_basis() if source.action else None,
                     scene.content_hash if scene else None,

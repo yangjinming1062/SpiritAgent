@@ -193,6 +193,9 @@ export const actions: Pick<Dictionary, 'actions' | 'visuals'> = {
     setDefaultWallpaper: 'Set as default wallpaper',
     clearDefaultWallpaper: 'Clear default wallpaper',
     defaultWallpaperSet: 'Default wallpaper set',
+    defaultWallpaperSetWithOutfit: (name: string) => `Default wallpaper set. Your companion changed into “${name}”.`,
+    defaultWallpaperOutfitHint:
+      'Your companion will change into the outfit shown here if they are wearing something else.',
     defaultWallpaperCleared: 'Default wallpaper cleared',
     defaultWallpaperFailed: "Couldn't save the default wallpaper",
     autoPlayOff: 'Auto-play temporarily unavailable',

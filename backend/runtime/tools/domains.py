@@ -97,10 +97,10 @@ DOMAIN_CATALOG: tuple[ToolDomain, ...] = (
     ),
     ToolDomain(
         id="outfits",
-        description_zh="衣柜造型、当前着装与新造型制作",
-        description_en="Wardrobe, current outfit and outfit creation",
+        description_zh="衣柜造型、换装与新造型制作",
+        description_en="Wardrobe, changing clothes and outfit creation",
         aliases=("outfits", "outfit", "wardrobe", "衣柜", "造型", "着装", "服装", "穿搭"),
-        extra_tools=("outfit_list", "outfit_inspect", "outfit_create"),
+        extra_tools=("outfit_list", "outfit_inspect", "outfit_wear", "outfit_create"),
     ),
     ToolDomain(
         id="actions",

@@ -38,7 +38,7 @@ import type { ActionDefinition, ActionLibraryGroup, ActionMediaEntry } from '@pr
 
 import { composeDescribedInput } from '../../../../../shared/described-input'
 import { $visualsPresentation, visualsApi } from '../visuals'
-import { $presentedOutfit, hydrateWardrobe } from '../wardrobe'
+import { $currentOutfit, hydrateWardrobe } from '../wardrobe'
 
 import { $actionsUi, beginActionInterpretation, updateActionsComposer, updateActionsLibrary } from './actions-state'
 import {
@@ -176,7 +176,7 @@ function ActionsPageContent(): React.JSX.Element {
       })
   }, [navigationRevision, navigationTarget, t.loadFailed])
   const { run, busy, busyKey } = usePanelAction()
-  const defaultOutfit = useStore($presentedOutfit)
+  const defaultOutfit = useStore($currentOutfit)
   const presentation = useStore($visualsPresentation)
 
   const [mediaPanel, setMediaPanel] = useState<{

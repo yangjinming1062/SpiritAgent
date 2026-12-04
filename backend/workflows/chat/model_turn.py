@@ -18,6 +18,7 @@ from infrastructure.logger import get_logger
 from workflows.chat.chat_emitter import Emitter
 from workflows.chat.message_sanitization import reply_repair_history
 from workflows.chat.streaming import generate_provider_response
+from workflows.chat.system_prompt import build_companion_outfit_prompt
 from workflows.chat.turn_errors import CompanionReplyFormatError, FinalReplyStreamError, IncompleteResponseError
 from workflows.chat.turn_inputs import InferenceSettings, TurnInputs
 from workflows.chat.types import LLMTurnResult, ReplyBubbleSink
@@ -70,6 +71,10 @@ async def generate_turn_response(
         reply_format_error: CompanionReplyFormatError | None = None
         while True:
             try:
+                if media_turn.structured_reply and reply_format_error is None:
+                    async with SESSION_LOCAL() as db:
+                        outfit = await build_companion_outfit_prompt(db, user_id, language=inputs.language)
+                    call_context["instructions"] = context["instructions"] + "\n\n" + outfit
                 with collect_llm_usage(usage):
                     result = await generate_provider_response(
                         emitter,

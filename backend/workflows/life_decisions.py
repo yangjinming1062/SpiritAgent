@@ -47,6 +47,7 @@ from features.life.use_cases import (
     share_life_event_in_session,
     update_personal_growth_in_session,
 )
+from features.visuals.queries import read_worn_outfit
 from features.visuals.repository import notify_visuals_updated
 from features.visuals.schemas import VisualMediaKind
 from infrastructure.ai.decision import (
@@ -264,7 +265,7 @@ def _keep_original_action(original: dict[str, Any] | None, repaired: dict[str, A
 _INSTRUCTIONS = {
     "zh": """以 persona 描述的身份决定此刻想怎样过。生活可以继续原样。结合正在做的事、自己形成的认识和已经发生的经历，选择一个真的想作出的决定。相处资料帮助你理解对方，不能代替自己的动机或双方的约定。
 如果需要补读先前事项、主题、私作或某条认识，can_recall 为 true 时先选 recall，只在 lookup 填查询主题或已知 event_id、pursuit_id、growth_id。查资料时，其余决定字段均留空，share 填 null。last_lookup 记录刚已执行的查询，结果在当前生活资料中。根据查回的内容作决定，只有另需新资料时才再查。
-life_context 是当前状态、事项和近期经历；topic_heads 是每个主题的最近片段。recent_exchange 中新的明确安排优先于较早的用户记忆，只影响涉及的事。execution 给出此刻的真实能力与素材。
+life_context 是当前状态、事项和近期经历；topic_heads 是每个主题的最近片段。recent_exchange 中新的明确安排优先于较早的用户记忆，只影响涉及的事。execution 给出此刻的真实能力与素材。current_outfit 记录你现在的穿着，选择身体活动时考虑实际穿戴是否合适，衣柜中的其他造型只是备选。
 {life_facts}
 {life_narrative}
 
@@ -278,7 +279,7 @@ growth 只记录自己因有依据的独处经历或成果而产生的变化。�
 私下经历默认留给自己。愿意分享才填 share，选一个来源，用自己的话写一个愿意公开的标题。life 分享到近况，diary 把文字摘选留给日记。show_activity 只用于这次在 life 分享的新活动。若这件事使你想到对方，可选 chat，把考虑开口的延时和机会有效时长写入 contact。recent_contact_choices 记录已作过的安排；实际发言才构成交流。
 自己想做的造型、环境、动作或影像可以先留在自己手里，next_action.add_to_user_library=false。愿意马上公开才选 true。private_works 是已完成的私下作品。之后愿意展示原件时选该来源和 life，再设 release_work=true；只谈感受不需要公开原件。content.read 可选择需要的资讯和原文，依据笔记及未解问题决定是否再读。用中文输出符合 schema 的决定。""",
     "en": """Decide how you want to spend this moment as the person described by persona. Carrying on is a complete choice. Consider your current activity, personal outlook and recorded experience. Knowing the other person informs how you relate; it supplies neither your motivation nor a mutual agreement.
-Life_context gives your state, pursuits and recent experiences. Topic_heads gives the latest episode in each thread. A new explicit arrangement in recent_exchange overrides an older user memory only on that point. Execution lists actual capabilities and materials.
+Life_context gives your state, pursuits and recent experiences. Topic_heads gives the latest episode in each thread. A new explicit arrangement in recent_exchange overrides an older user memory only on that point. Execution lists actual capabilities and materials. Use current_outfit for what you are wearing when choosing a physical activity. Other outfits in the wardrobe are available choices.
 {life_facts}
 {life_narrative}
 
@@ -591,6 +592,7 @@ async def _consider_life(user_id: int) -> dict[str, object]:
             "fact_type": "virtual_activity",
             "persona": context.persona_extras,
             "setting": life.state.current_scene,
+            "current_outfit": personal["current_outfit"],
             "scene_tags": life.state.scene_tags,
             "available_scenes": execution["scenes"],
             "topic_heads": personal["topic_heads"],
@@ -783,6 +785,7 @@ async def _choose_life(
     async with SESSION_LOCAL() as db:
         evidence = await pursuit_evidence(db, user_id, [item.id for item in life.active_pursuits], include_diary=True)
         recent_contacts = await recent_life_contacts(db, user_id)
+        outfit = await read_worn_outfit(db, user_id)
     instructions = (
         resolve_prompt_text(_INSTRUCTIONS, context.language)
         .replace("{life_facts}", resolve_prompt_text(LIFE_FACT_GUIDANCE, context.language))
@@ -797,6 +800,7 @@ async def _choose_life(
     share_media_capabilities = await episode_media_capabilities(user_id)
     personal = {
         "persona": context.persona_extras,
+        "current_outfit": outfit,
         "topic_heads": [item.trajectory_payload() for item in life.topic_heads],
         "life_context": life.prompt_payload(),
         "memory": context.memory.model_dump(mode="json"),
@@ -877,6 +881,7 @@ async def _choose_life(
             "persona": context.persona_extras[:190],
             "current_time": context.current_time,
             "activity": life.state.current_activity[:120],
+            "current_outfit_name": outfit["name"] if outfit else None,
             "last_lookup": str(personal["last_lookup"] or "")[:95],
             "available_actions": [key for key, available in execution["capabilities"].items() if available],
         },

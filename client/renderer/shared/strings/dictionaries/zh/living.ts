@@ -29,6 +29,8 @@ export const living = {
     outfit: {
       backToWardrobe: '返回衣柜',
       saved: '已入柜',
+      currentOutfit: '当前穿着',
+      noCurrentOutfit: '暂无当前穿着',
       empty: '暂无着装，先设计第一套吧。',
       loading: '加载着装中…',
       search: '搜索名称或描述',
@@ -38,6 +40,8 @@ export const living = {
       openDetails: '查看着装详情',
       zoomOutfit: (name: string) => `查看${name}大图`,
       deleteFailed: '删除着装失败',
+      deleteLinkedVisuals: (name: string) => `删除「${name}」也会从影像库移除使用这套造型的影像版本。`,
+      wearFailed: '换装失败',
       confirmFailed: '操作失败，请重试',
       retryDescription: '补全描述',
       descriptionRetryFailed: '外观描述补全失败，请重试',
@@ -50,7 +54,8 @@ export const living = {
         continueDesignTitle: '微调重绘这套着装',
         retry: '重试',
         delete: '删除',
-        deleteTitle: '删除这套着装'
+        deleteTitle: '删除这套着装',
+        wear: '换上这套'
       },
       imageAlt: '着装立绘',
       previewPlaceholderDesigning: '描述想要的着装，生成后在这里预览',

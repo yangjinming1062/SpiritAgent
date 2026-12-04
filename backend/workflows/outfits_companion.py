@@ -11,15 +11,17 @@ from features.appearance.outfit_jobs import (
     read_outfit_creation,
 )
 from features.appearance.outfit_service import observe_outfit_image
-from features.appearance.queries import ready_outfit_snapshot, search_outfit_snapshots
+from features.appearance.queries import outfit_asset_available, ready_outfit_snapshot, search_outfit_snapshots
 from features.appearance.query_contracts import OutfitSnapshot
 from features.life.schemas import LifeStepRequest
 from features.media.image_jobs import image_job_view
 from features.media.turn_state import MediaTurnState
+from features.visuals.outfit_transition import read_outfit_selection, wear_outfit_from_chat
 from features.visuals.queries import actual_presentation_snapshot
 from features.visuals.schemas import DisplayedOutfit
 from infrastructure.assets.asset_store import normalize_asset_reference
 from infrastructure.database import SESSION_LOCAL
+from infrastructure.library_visibility import library_work
 from infrastructure.request_errors import RequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -61,27 +63,38 @@ async def _saved_displayed_outfit(db: AsyncSession, user_id: int, outfit: Displa
 
 async def list_chat_outfits(user_id: int, turn: OutfitTurnState, *, query: str, cursor: int | None) -> dict:
     displayed = (await actual_presentation_snapshot(user_id)).displayed_outfit
-    async with SESSION_LOCAL() as db:
-        keywords = [query.strip()] if query.strip() else []
-        items, more = await search_outfit_snapshots(db, user_id, keywords, cursor=cursor, limit=_PAGE_SIZE)
-        saved = await _saved_displayed_outfit(db, user_id, displayed) if displayed else None
+    keywords = [query.strip()] if query.strip() else []
+    with library_work(None):
+        async with SESSION_LOCAL() as db:
+            items, more = await search_outfit_snapshots(db, user_id, keywords, cursor=cursor, limit=_PAGE_SIZE)
+            current, revision = await read_outfit_selection(db, user_id)
     next_cursor = items[-1].id if more else None
     if not keywords:
         turn.record_catalog_page(cursor, next_cursor)
-    current = None
-    if displayed:
-        current = {
-            "name": saved.name if saved else displayed.material.name if displayed.material else None,
-            "description": displayed.description or (saved.description if saved else None),
-            "outfit_id": str(saved.id) if saved else None,
-            "presentation_ref": _presentation_ref(displayed),
-        }
     return {
-        "outfits": [_outfit_summary(item) for item in items],
+        "outfits": [_outfit_summary(item) for item in items if outfit_asset_available(item.fullbody_url)],
         "next_cursor": str(next_cursor) if next_cursor is not None else None,
         "filtered": bool(keywords),
-        "current": current,
+        "wardrobe_revision": revision,
+        "current": {
+            "name": current.name,
+            "description": current.description,
+            "outfit_id": str(current.material_id),
+        }
+        if current is not None
+        else None,
+        "presentation": {
+            "description": displayed.description,
+            "presentation_ref": _presentation_ref(displayed),
+        }
+        if displayed is not None
+        else None,
     }
+
+
+async def wear_chat_outfit(user_id: int, outfit_id: int, *, expected_revision: int) -> dict[str, str]:
+    current = await wear_outfit_from_chat(user_id, outfit_id, expected_revision=expected_revision)
+    return {"state": "wearing", "outfit_id": str(outfit_id), "name": current.name}
 
 
 async def _resolve_displayed_outfit(user_id: int, presentation_ref: str) -> DisplayedOutfit:

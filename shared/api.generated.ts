@@ -61,6 +61,7 @@ export interface ApiSchemas {
   "CompanionOperationResponse": { "ok": boolean }
   "CompanionSessionMessageView": { "id": string; "role": "assistant"; "content": (string | null); "subtype": string; "reasoning": (string | null); "timestamp": number; "reply_to": (ApiSchemas["MessageQuote"] | null); "inbox_position": (string | null); "can_replace_reply": boolean; "media": Array<ApiSchemas["ClientMediaEntry"]>; "tool_calls": ApiSchemas["JsonValue"]; "tool_call_id": (string | null); "tool_name": string; "content_type": "companion_reply"; "bubbles": Array<ApiSchemas["ReplyBubbleView"]> }
   "CompressionUsage": { "total_tokens": number; "context_window": number }
+  "CurrentOutfitRequest": { "outfit_id": string }
   "CurrentVoiceRequest": { "voice_id": string }
   "CurrentVoiceResponse": { "voice_id": string }
   "CustomVoiceSummary": { "candidate_id": string; "kind": "design" | "clone"; "voice_id": string; "prompt": string; "preview_audio_url": string; "reference_audio_url": (string | null); "provider": string; "model": string; "version": number; "available": boolean }
@@ -146,7 +147,7 @@ export interface ApiSchemas {
   "OutfitAdoptRequest": { "source": "analysis"; "description"?: (string | null); "image": string; "content_type"?: (string | null) }
   "OutfitCreateRequest": { "source": "generate"; "description"?: (string | null); "image"?: (string | null); "content_type"?: (string | null) }
   "OutfitImageImportRequest": { "image": string; "source": "analysis"; "content_type"?: (string | null) }
-  "OutfitListResponse": { "outfits": Array<ApiSchemas["OutfitResponse"]> }
+  "OutfitListResponse": { "outfits": Array<ApiSchemas["OutfitResponse"]>; "current_outfit_id": (string | null) }
   "OutfitPromptRequest": { "outfit_id"?: (string | null); "feedback"?: (string | null); "description"?: (string | null); "image"?: (string | null); "content_type"?: (string | null) }
   "OutfitRegenerateRequest": { "source": "generate"; "feedback"?: (string | null); "mode": "edit" | "regenerate" }
   "OutfitResponse": { "description_status": "pending" | "processing" | "ready" | "failed"; "description_error": (string | null); "id": string; "name": string; "description": (string | null); "fullbody_url": string; "status": string }
@@ -225,7 +226,7 @@ export interface ApiSchemas {
   "RpcMessageReplacedEvent": { "request_id": (string | null); "replace_reply_message_id": (string | null); "session_id": string; "replaced_message_id": string; "message": ApiSchemas["RpcSessionMessageView"]; "history_revision": number }
   "RpcMessageVoiceEvent": { "request_id": (string | null); "replace_reply_message_id": (string | null); "reply_to": (ApiSchemas["RpcMessageQuote"] | null); "message_id": string; "bubble_index": number; "bubble": ApiSchemas["RpcVoiceBubbleView"]; "session_id": string }
   "RpcMoodEvent": { "mood": string }
-  "RpcOutfitChangedEvent": { "outfit_id": string }
+  "RpcOutfitChangedEvent": { "outfit_id": (string | null) }
   "RpcPlainSessionMessageView": { "id": string; "role": "assistant" | "system" | "tool" | "user"; "content": (string | null); "subtype": string; "reasoning": (string | null); "timestamp": number; "reply_to": (ApiSchemas["RpcMessageQuote"] | null); "inbox_position": (string | null); "can_replace_reply": boolean; "media": Array<ApiSchemas["RpcClientMediaEntry"]>; "tool_calls": ApiSchemas["RpcJsonValue"]; "tool_call_id": (string | null); "tool_name": string; "content_type": "multimodal_v1" | "text"; "call_duration_ms": (number | null) }
   "RpcQuoteTarget": { "message_id": string; "part": "message" | "text" | "bubble" | "attachment"; "index": number }
   "RpcRememberCommandResult": { "memory_id": string; "content": string }
@@ -373,7 +374,7 @@ export interface ApiSchemas {
   "VisualPlayCommand": { "play_id": string; "target_surface": "desktop" | "life" | "sprite"; "status": "queued"; "asset_kind": "actor" | "scene" | "cinematic"; "visual_id": string; "visual_version": number; "media_kind": "image" | "video"; "media_path": string; "poster_path": (string | null); "input_image_hash": (string | null); "clip_kind": ("once" | "loop" | null); "loop": boolean; "transition": "natural" | "fade"; "presentation_epoch": number; "state_revision": number; "source": "manual" | "autonomous" | "life" | "restore"; "origin": "user" | "life" | "restore"; "expires_at": string; "composition": (ApiSchemas["StageComposition"] | null); "outfit": (ApiSchemas["ComboMaterialRef"] | null); "scene": (ApiSchemas["SceneMediaRef"] | null); "body": (ApiSchemas["ActorClipBody"] | null); "day_phase": ("dawn" | "day" | "dusk" | "night" | null) }
   "VisualPreferencesRequest": { "default_visual_id"?: (string | null); "target_width"?: (number | null); "target_height"?: (number | null) }
   "VisualPresentationMarkers": { "current_visual_id": (string | null) }
-  "VisualPresentationResponse": { "composition": (ApiSchemas["StageComposition"] | null); "ambient_catalog": Array<ApiSchemas["AmbientCatalogEntry"]>; "intent": (ApiSchemas["StageIntent"] | null); "rhythm": (ApiSchemas["RhythmView"] | null); "stage_plan": (ApiSchemas["StagePlaybackPlan"] | null); "current_visual": (ApiSchemas["VisualItemView"] | null); "loop_visual": (ApiSchemas["VisualItemView"] | null); "default_visual_id": (string | null); "default_wallpaper": (ApiSchemas["DefaultWallpaperView"] | null); "target_width": (number | null); "target_height": (number | null); "presentation_epoch": number; "state_revision": number; "pending_play": (ApiSchemas["VisualPlayCommand"] | null); "static_presentation": (ApiSchemas["StagePresentation"] | null); "can_skip_static": boolean; "actual": ApiSchemas["ActualPresentationSnapshot"] }
+  "VisualPresentationResponse": { "composition": (ApiSchemas["StageComposition"] | null); "ambient_catalog": Array<ApiSchemas["AmbientCatalogEntry"]>; "intent": (ApiSchemas["StageIntent"] | null); "rhythm": (ApiSchemas["RhythmView"] | null); "stage_plan": (ApiSchemas["StagePlaybackPlan"] | null); "current_visual": (ApiSchemas["VisualItemView"] | null); "loop_visual": (ApiSchemas["VisualItemView"] | null); "current_outfit_id": (string | null); "default_visual_id": (string | null); "wallpaper_outfit_changed_name": (string | null); "default_wallpaper": (ApiSchemas["DefaultWallpaperView"] | null); "target_width": (number | null); "target_height": (number | null); "presentation_epoch": number; "state_revision": number; "pending_play": (ApiSchemas["VisualPlayCommand"] | null); "static_presentation": (ApiSchemas["StagePresentation"] | null); "can_skip_static": boolean; "actual": ApiSchemas["ActualPresentationSnapshot"] }
   "VisualReceiptRequest": { "status": "started" | "finished" | "failed" | "interrupted"; "client_id": string; "receipt_kind"?: ("image" | "video" | "window_static" | null); "error"?: (string | null) }
   "VisualReceiptResponse": { "ok": boolean }
   "VisualRegenerateRequest": { "expected_version": number; "feedback"?: (string | null); "video_feedback"?: (string | null) }
@@ -438,6 +439,7 @@ export interface ApiOperations {
   "companion.post_fullbody_adopt": { path: { "avatar_id": string }; query: Record<string, never>; body: ApiSchemas["FullbodyAdoptRequest"]; input: { path: { "avatar_id": string }; query?: never; body: ApiSchemas["FullbodyAdoptRequest"] }; response: (ApiSchemas["AvatarAssetResponse"] | ApiSchemas["FullbodyCandidateResponse"]) }
   "companion.get_outfits": { path: Record<string, never>; query: Record<string, never>; body: undefined; input: { path?: never; query?: never; body?: never }; response: ApiSchemas["OutfitListResponse"] }
   "companion.post_outfit": { path: Record<string, never>; query: Record<string, never>; body: (ApiSchemas["OutfitCreateRequest"] | ApiSchemas["OutfitAdoptRequest"]); input: { path?: never; query?: never; body: (ApiSchemas["OutfitCreateRequest"] | ApiSchemas["OutfitAdoptRequest"]) }; response: ApiSchemas["OutfitResponse"] }
+  "companion.put_current_outfit": { path: Record<string, never>; query: Record<string, never>; body: ApiSchemas["CurrentOutfitRequest"]; input: { path?: never; query?: never; body: ApiSchemas["CurrentOutfitRequest"] }; response: ApiSchemas["OutfitListResponse"] }
   "companion.post_outfit_prompt": { path: Record<string, never>; query: Record<string, never>; body: ApiSchemas["OutfitPromptRequest"]; input: { path?: never; query?: never; body: ApiSchemas["OutfitPromptRequest"] }; response: ApiSchemas["ImagePromptResponse"] }
   "companion.post_outfit_regenerate": { path: { "outfit_id": string }; query: Record<string, never>; body: (ApiSchemas["OutfitRegenerateRequest"] | ApiSchemas["OutfitImageImportRequest"]); input: { path: { "outfit_id": string }; query?: never; body: (ApiSchemas["OutfitRegenerateRequest"] | ApiSchemas["OutfitImageImportRequest"]) }; response: ApiSchemas["OutfitResponse"] }
   "companion.post_outfit_confirm": { path: { "outfit_id": string }; query: Record<string, never>; body: undefined; input: { path: { "outfit_id": string }; query?: never; body?: never }; response: ApiSchemas["OutfitResponse"] }
@@ -1066,6 +1068,18 @@ export const API_OPERATIONS = {
       "remote"
     ],
     "wait_for_model": true,
+    "ipc": true
+  },
+  "companion.put_current_outfit": {
+    "path": "/api/companion/outfits/current",
+    "method": "PUT",
+    "encoding": "json",
+    "response": "json",
+    "identities": [
+      "desktop",
+      "remote"
+    ],
+    "wait_for_model": false,
     "ipc": true
   },
   "companion.post_outfit_prompt": {

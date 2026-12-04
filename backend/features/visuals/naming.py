@@ -56,7 +56,11 @@ def _reference_image(item: VisualItem) -> str:
 
 
 async def _naming_input(db: AsyncSession, user_id: int, visual_id: int) -> _NamingInput | None:
-    row = await db.scalar(select(VisualItem).where(VisualItem.user_id == user_id, VisualItem.id == visual_id))
+    row = await db.scalar(
+        select(VisualItem).where(
+            VisualItem.user_id == user_id, VisualItem.id == visual_id, VisualItem.status != "removed"
+        )
+    )
     if row is None or row.title.strip():
         return None
     image_path = _reference_image(row)
@@ -153,7 +157,7 @@ async def resume_visual_title_jobs(user_id: int | None = None) -> None:
     async with SESSION_LOCAL() as db:
         query = (
             select(VisualItem.user_id, VisualItem.id, VisualItem.library_work_id)
-            .where(VisualItem.title == "")
+            .where(VisualItem.title == "", VisualItem.status != "removed")
             .execution_options(discover_private_works=True)
         )
         if user_id is not None:

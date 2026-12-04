@@ -15,7 +15,7 @@ from features.action_library.queries import (
     approved_action_planning_materials,
 )
 from features.appearance.identity import load_visual_identity
-from features.appearance.queries import ready_outfit_snapshots
+from features.appearance.queries import available_outfit_snapshots
 from features.appearance.query_contracts import OutfitSnapshot
 from features.companion.persona_service import onboarded_user_ids
 from features.companion.planning_queries import planning_persona
@@ -154,14 +154,7 @@ def _digest(value: object) -> str:
 
 
 async def _available_outfits(db: AsyncSession, user_id: int, current_id: int | None) -> list[OutfitSnapshot]:
-    outfits = []
-    cursor = None
-    while True:
-        page = await ready_outfit_snapshots(db, user_id, limit=100, cursor=cursor)
-        outfits.extend(outfit for outfit in page if existing_asset(outfit.fullbody_url))
-        if len(page) < 100:
-            break
-        cursor = page[-1].id
+    outfits = await available_outfit_snapshots(db, user_id)
     return sorted(outfits, key=lambda outfit: (outfit.id != current_id, not outfit.is_initial, outfit.id))
 
 
@@ -262,7 +255,7 @@ async def _stock(
     rows = await preparation_stock(
         db,
         user_id,
-        outfit_paths=[outfit.fullbody_url for outfit in context.outfits],
+        outfits=[(outfit.id, outfit.fullbody_url) for outfit in context.outfits],
         identity_id=context.identity.avatar_id,
         identity_revision=context.identity.revision,
         target=context.target,
@@ -328,25 +321,25 @@ async def _coverage(
     scene, action_id = context.idle_scene, context.idle_action_id
     if scene is None or action_id is None:
         return None
-    ready = {(row.source.outfit.path, row.source.scene.path) for row in stock if row.is_idle_loop()}
-    ready_outfits = {outfit_path for outfit_path, _ in ready}
+    ready = {(row.source.outfit.material_id, row.source.scene.path) for row in stock if row.is_idle_loop()}
+    ready_outfits = {outfit_id for outfit_id, _ in ready}
     pending = await pending_idle_work(
         db,
         user_id,
-        outfit_paths=[outfit.fullbody_url for outfit in context.outfits],
+        outfits=[(outfit.id, outfit.fullbody_url) for outfit in context.outfits],
         identity_id=context.identity.avatar_id,
         identity_revision=context.identity.revision,
         action_id=action_id,
         target=context.target,
     )
     scene_paths = {material.media_path for material in context.scenes}
-    pending_outfits = {outfit_path for outfit_path, scene_path in pending if scene_path in scene_paths}
+    pending_outfits = {outfit_id for outfit_id, scene_path in pending if scene_path in scene_paths}
     for index, outfit in enumerate(context.outfits):
-        pair = (outfit.fullbody_url, scene.media_path)
+        pair = (outfit.id, scene.media_path)
         covered = (
             pair in ready or pair in pending
             if index == 0
-            else outfit.fullbody_url in ready_outfits or outfit.fullbody_url in pending_outfits
+            else outfit.id in ready_outfits or outfit.id in pending_outfits
         )
         if covered:
             continue
@@ -359,7 +352,7 @@ async def _coverage(
             requirements=_IDLE_REQUIREMENTS,
         )
         snapshot = await _snapshot(db, user_id, context, request)
-        request_id = "stage-idle:" + _digest(_material_basis(snapshot))
+        request_id = f"stage-idle:{_digest(_material_basis(snapshot))}:{outfit.id}"
         if await requested_job_id(db, user_id, request_id) is None:
             return PreparationItem(request=request, snapshot=snapshot, request_id=request_id)
     return None
@@ -519,7 +512,7 @@ async def _variant_request(
     available = None
     waiting = False
     for slot in range(_VARIANT_SLOTS):
-        request_id = f"stage-variant:{basis}:{slot}"
+        request_id = f"stage-variant:{basis}:{slot}:{source.outfit.material_id}"
         binding = await job_request_binding(db, user_id, request_id)
         if binding is None:
             available = available or request_id
@@ -568,6 +561,7 @@ async def _opening(
     for row in rows:
         if (
             row.source.scene.content_hash == frozen.scene.content_hash
+            and row.source.outfit.material_id == frozen.outfit.material_id
             and row.source.outfit.content_hash == frozen.outfit.content_hash
             and (opening := row.first_frame())
             and existing_asset(opening.path)
@@ -622,7 +616,8 @@ async def _submit(
             matching_videos = 0
             for row in stock:
                 if (
-                    row.source.outfit.content_hash != source.outfit.content_hash
+                    row.source.outfit.material_id != source.outfit.material_id
+                    or row.source.outfit.content_hash != source.outfit.content_hash
                     or row.source.scene.content_hash != source.scene.content_hash
                 ):
                     continue

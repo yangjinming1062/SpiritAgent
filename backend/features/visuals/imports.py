@@ -69,10 +69,12 @@ async def _existing_import(db: AsyncSession, user_id: int, digest: str) -> int |
                     VisualItem.media_kind == "video",
                     input_image.media_kind == "image",
                     input_image.content_hash == digest,
+                    input_image.removed_at.is_(None),
                 ),
             )
             .where(
                 VisualItem.user_id == user_id,
+                VisualItem.status != "removed",
                 or_(imported, input_image.id.is_not(None), VisualItem.content_hash == digest),
             )
             .order_by(

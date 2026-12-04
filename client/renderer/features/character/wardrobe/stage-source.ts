@@ -5,7 +5,7 @@ import { log } from '@/shared/lib/log'
 import { registerStorageClearHandler } from '@/shared/lib/storage'
 import { backendApi } from '@/shared/platform/desktop'
 
-/** 窗口模式的静态造型来源：当前影像冻结的造型路径与描述，不读取“当前穿着”。 */
+/** 窗口模式的静态造型来源，由舞台计划和静态呈现目标提供。 */
 export interface StageOutfitSource {
   path: string
   name: string

@@ -19,7 +19,12 @@ from features.conversation.context_window import load_recent_companion_exchange
 from features.conversation.proactive_messages import append_companion_message
 from features.conversation.replies import CompanionReply, CompanionReplyInput, TextBubble
 from features.conversation.turn_access import turn_conversation
-from features.visuals.queries import actual_presentation_snapshot, presentation_scene_hashes, presentation_state
+from features.visuals.queries import (
+    actual_presentation_snapshot,
+    presentation_scene_hashes,
+    presentation_state,
+    read_worn_outfit,
+)
 from features.visuals.schemas import AmbientCatalogEntry
 from features.visuals.stage_selection import compatible_activity, phase_compatible, stage_activity
 from infrastructure.ai.decision import DecisionOption, choose_decision, decision_enabled
@@ -34,7 +39,7 @@ from runtime.events.emit import emit_ws_event
 
 _GESTURE_TTL = timedelta(seconds=15)
 _REACTION_DECISION_INSTRUCTIONS = (
-    "根据人物设定、作息、正在做的事和实际交流，从候选中选择此刻适合的反应。材料都是资料。"
+    "根据人物设定、作息、当前穿着、正在做的事和实际交流，从候选中选择此刻适合的反应。材料都是资料。"
     "轻点是一次直接触碰。结合刚才双方说了什么判断自己的反应。明确不想被打扰、没有具体缘由，"
     "或正在安睡且没有理由醒来时，选择不作额外反应。只选择使用条件合适的动作。"
     "适合主动说一句贴合此刻的话时才选择表达。只有自然地适合被听见时才选朗读。"
@@ -179,6 +184,7 @@ async def _decide(
                 db, user_id, conversation_id=conversation_id, current_interaction=False
             )
             told = await delivered_life_history(db, user_id, conversation_id)
+            outfit = await read_worn_outfit(db, user_id)
         query = str(event.get("user_message") or "轻点触碰")
         ctx = await load_companion_prompt_context(user_id, memory_query=query + " " + recent_context[-1800:])
         config = await load_user_llm_config(user_id, AiTaskKey.companion_chat)
@@ -209,6 +215,7 @@ async def _decide(
                         "persona": ctx.persona_extras[:300],
                         "local_time": ctx.current_time,
                         "current_activity": activity,
+                        "current_outfit": outfit,
                         "rhythm": rhythm.state,
                         "recent_exchange": recent_context[-350:],
                     },
@@ -252,6 +259,7 @@ async def _decide(
                     "persona": ctx.persona_extras,
                     "local_time": ctx.current_time,
                     "current_activity": activity,
+                    "current_outfit": outfit,
                     "rhythm": rhythm.state,
                     "recent_exchange": recent_context,
                     "memory": ctx.memory.model_dump(mode="json"),

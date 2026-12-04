@@ -6,6 +6,7 @@ import {
   silenceInboxPreviews,
   syncSessionHistory
 } from '@/features/conversation'
+import { hydrateWardrobe } from '@/features/creation/wardrobe'
 import { captureAuthScope } from '@/shared/lib/authed-api'
 import type { ConnectionState } from '@/shared/lib/gateway-protocol'
 import { createGatewayView } from '@/shared/lib/gateway-view'
@@ -108,12 +109,21 @@ export function startGatewayView(
       return
     }
 
+    const previous = observedSnapshot
     observedSnapshot = snapshot
     const firstState = observedState === undefined
     const stateChanged = snapshot.state !== observedState
     observedState = snapshot.state
     reportPrimaryGatewayState(snapshot.state, snapshot.activeToolCount)
     onState?.(snapshot)
+
+    if (
+      snapshot.state === 'open' &&
+      snapshot.recovery === 'snapshot_required' &&
+      (stateChanged || previous?.streamId !== snapshot.streamId || previous?.recovery !== snapshot.recovery)
+    ) {
+      void hydrateWardrobe({ force: true })
+    }
 
     if (!snapshot.hasConnected && snapshot.error && !bootFailureNotified) {
       bootFailureNotified = true

@@ -122,11 +122,19 @@ async def control_import_analysis(user_id: int, visual_id: int, request: ImportA
         return await apply_import_result(user_id, visual_id, request.expected_revision)
     view = await command_import_job(user_id, visual_id, request)
     if request.command == "cancel":
-        await _TASKS.cancel_and_wait((user_id, view.id))
+        await cancel_import_job_task(user_id, view.id)
     elif view.state == "queued":
         await _TASKS.wait((user_id, view.id))
         schedule_import_analysis(user_id, view.id)
     return view
+
+
+async def cancel_import_job_task(user_id: int, job_id: int) -> None:
+    await _TASKS.cancel_and_wait((user_id, job_id))
+
+
+def running_import_tasks(user_id: int, job_ids: list[int]) -> list[asyncio.Task[None]]:
+    return [task for job_id in job_ids if (task := _TASKS.running((user_id, job_id))) is not None]
 
 
 async def _hash(reference: str) -> str:
@@ -430,7 +438,7 @@ async def _material_is_referenced(
         component.observation.kind,
         material_id,
         exclude_import_job_id=work.id,
-        exclude_visual_id=work.visual_id,
+        exclude_visual_id=work.visual_id if component.observation.kind != "outfit" else None,
     ) or await material_has_references(db, work.user_id, component.observation.kind, material_id)
 
 
@@ -463,15 +471,18 @@ async def _release_material(
 
 def _change_reference(
     work: ImportWork, component: ImportComponent, material_id: int, *, previous: ImportCreatedMaterial | None = None
-) -> Callable[[AsyncSession], Awaitable[None]] | None:
+) -> Callable[[AsyncSession], Awaitable[None]]:
     old = previous or _current_owned_material(work, component)
-    if old is None or old.material_id == material_id:
-        _mark_reference(work, component, material_id)
-        return None
 
     async def adopt(db: AsyncSession) -> None:
-        note = await _release_material(db, work, component, old)
-        component.reason += "；" + note
+        if (
+            component.observation.kind == "outfit"
+            and await ready_outfit_snapshot(db, work.user_id, material_id) is None
+        ):
+            raise VisualStateError("所选着装不存在或尚未就绪")
+        if old is not None and old.material_id != material_id:
+            note = await _release_material(db, work, component, old)
+            component.reason += "；" + note
         _mark_reference(work, component, material_id)
 
     return adopt

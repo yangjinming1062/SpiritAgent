@@ -353,7 +353,8 @@ export function VisualsPage(): React.JSX.Element {
 
     void run(() => setVisualPreferences({ default_visual_id: clearing ? null : detail.id }), {
       failure: t.defaultWallpaperFailed,
-      success: clearing ? t.defaultWallpaperCleared : t.defaultWallpaperSet
+      success: name =>
+        clearing ? t.defaultWallpaperCleared : name ? t.defaultWallpaperSetWithOutfit(name) : t.defaultWallpaperSet
     })
   }
 

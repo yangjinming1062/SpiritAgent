@@ -69,7 +69,7 @@ def visual_progress(job: VisualJob) -> VisualJobProgress | None:
         raise VisualStateError("制作进度无法读取，请取消该工作项后重新制作") from exc
 
 
-def visual_snapshot(row: VisualItem | VisualJob | PresentedVisual) -> VisualSnapshot:
+def visual_snapshot(row: VisualItem | VisualJob | VisualVersion | PresentedVisual) -> VisualSnapshot:
     return VisualSnapshot.model_validate(row.snapshot_json)
 
 
@@ -207,14 +207,21 @@ async def presented_version(db: AsyncSession, user_id: int, version_id: int) -> 
         await db.execute(
             select(VisualItem, VisualVersion)
             .join(VisualVersion, VisualVersion.visual_id == VisualItem.id)
-            .where(VisualVersion.id == version_id, VisualItem.user_id == user_id)
+            .where(
+                VisualVersion.id == version_id,
+                VisualVersion.removed_at.is_(None),
+                VisualItem.user_id == user_id,
+                VisualItem.status != "removed",
+            )
         )
     ).one_or_none()
     return version_view(*row) if row is not None else None
 
 
 async def visual_item(db: AsyncSession, user_id: int, visual_id: int, *, lock: bool = False) -> VisualItem:
-    query = select(VisualItem).where(VisualItem.id == visual_id, VisualItem.user_id == user_id)
+    query = select(VisualItem).where(
+        VisualItem.id == visual_id, VisualItem.user_id == user_id, VisualItem.status != "removed"
+    )
     if lock:
         query = query.with_for_update(of=VisualItem)
     item = await db.scalar(query.execution_options(populate_existing=True))
@@ -261,6 +268,7 @@ async def visual_import_entry(
             VisualVersion.visual_id == item.id,
             VisualVersion.number == job.expected_version,
             VisualVersion.media_kind == "image",
+            VisualVersion.removed_at.is_(None),
         )
     )
     if original is None:
@@ -279,19 +287,8 @@ async def visual_job_row(db: AsyncSession, user_id: int, job_id: int, *, lock: b
 
 
 async def publication_rows(db: AsyncSession, user_id: int, job_id: int) -> tuple[VisualJob, VisualPresentation]:
-    query = (
-        select(VisualJob, VisualPresentation)
-        .join(VisualPresentation, VisualPresentation.user_id == VisualJob.user_id)
-        .where(VisualJob.id == job_id, VisualJob.user_id == user_id)
-        .with_for_update(of=(VisualJob, VisualPresentation))
-    )
-    row = (await db.execute(query)).one_or_none()
-    if row is None:
-        await require_presentation_row(db, user_id)
-        row = (await db.execute(query)).one_or_none()
-    if row is None:
-        raise VisualNotFoundError("找不到对应的制作工作项")
-    return row[0], row[1]
+    state = await require_presentation_row(db, user_id, lock=True)
+    return await visual_job_row(db, user_id, job_id, lock=True), state
 
 
 async def require_presentation_row(db: AsyncSession, user_id: int, *, lock: bool = False) -> VisualPresentation:
