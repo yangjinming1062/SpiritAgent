@@ -1,4 +1,4 @@
-"""当前造型的有限基础动画准备；不参与生活决策，也不自动重试失败任务。"""
+"""按当前造型准备有限的基础动画，生成与故障恢复由影像工作项负责。"""
 
 import hashlib
 import json
@@ -20,7 +20,7 @@ from features.visuals.queries import (
 )
 from features.visuals.reviews import visual_review_view
 from features.visuals.schemas import ActorClipSource, ActorOpeningFrame, VisualSnapshot
-from features.visuals.service import create_visual_job, resume_job
+from features.visuals.service import create_visual_job
 from infrastructure.ai.decision import DecisionOption, decision_enabled, rank_decision_options
 from infrastructure.assets.write_protection import user_asset_lock
 from infrastructure.database import SESSION_LOCAL
@@ -307,8 +307,6 @@ async def continue_base_preparation(db: AsyncSession, wait: MediaWait) -> dict |
             payload={"job_id": str(wait.dependency_job_id)},
         )
         return {"prepared_job_id": str(wait.dependency_job_id)}
-    if view.stage == "confirmation" and view.ready_slots == view.required_slots:
-        await resume_job(wait.user_id, wait.dependency_job_id)
     return None
 
 

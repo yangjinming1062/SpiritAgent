@@ -32,7 +32,7 @@ import {
 import type { PageFocus } from '@ipc/contracts'
 import type { VisualItem, VisualJob, VisualJobCommand } from '@protocol'
 
-import { isPendingVisualState, showVisualJobActivity, VISUAL_LIBRARY_SECTIONS } from '../../../../../shared/visuals'
+import { isPendingVisualState, showVisualJobRecord, VISUAL_LIBRARY_SECTIONS } from '../../../../../shared/visuals'
 
 import { visualsApi } from './api'
 import {
@@ -97,7 +97,7 @@ export function VisualsPage(): React.JSX.Element {
   const projection = useStore($visualsPresentation)
   const [draftQuery, setDraftQuery] = useState(ui.query)
   const [draftSource, setDraftSource] = useState(ui.source)
-  const [queueOpen, setQueueOpen] = useState(false)
+  const [recordsOpen, setRecordsOpen] = useState(false)
   const [filtersOpen, setFiltersOpen] = useState(false)
   const focusReturn = useRef<string | null>(null)
   const { run, busy } = usePanelAction()
@@ -230,7 +230,9 @@ export function VisualsPage(): React.JSX.Element {
     }
   }
 
-  const activeJobs = [...jobs.values()].filter(showVisualJobActivity)
+  const records = [...jobs.values()].filter(
+    job => (job.asset_kind === 'actor' ? section === 'sprite' : section === 'complete') && showVisualJobRecord(job)
+  )
 
   const submitFilters = (): void => {
     updateVisualsFilters({ query: draftQuery.trim(), page: 0 })
@@ -410,8 +412,8 @@ export function VisualsPage(): React.JSX.Element {
           key={`${editor}:${returnTo}`}
           onCreated={job => {
             selectVisualsSection(job.asset_kind === 'actor' ? 'sprite' : 'complete')
-            setQueueOpen(true)
-            focusReturn.current = 'progress'
+            setRecordsOpen(true)
+            focusReturn.current = 'records'
             void openCreation('visuals', { visualJobId: job.id })
             void refreshVisualJobs()
           }}
@@ -568,30 +570,30 @@ export function VisualsPage(): React.JSX.Element {
           <ErrorBanner message={t.loadFailed} onRetry={() => void refreshVisuals()} retryLabel={dict.common.retry} />
         )}
 
-        {activeJobs.length > 0 && (
+        {records.length > 0 && (
           <section className="rounded-xl border border-line-hairline bg-surface-card">
             <button
-              aria-controls="visual-library-progress"
-              aria-expanded={queueOpen}
+              aria-controls="visual-library-records"
+              aria-expanded={recordsOpen}
               className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left text-xs font-semibold text-strong hover:bg-fill-hover focus-visible:outline-2 focus-visible:outline-accent"
-              data-visual-return="progress"
-              onClick={() => setQueueOpen(value => !value)}
+              data-visual-return="records"
+              onClick={() => setRecordsOpen(value => !value)}
               type="button"
             >
-              {t.jobProgress(activeJobs.length)}
-              <ChevronDown aria-hidden="true" className={cn('size-3.5', queueOpen && 'rotate-180')} />
+              {t.jobsHistoryTitle}
+              <ChevronDown aria-hidden="true" className={cn('size-3.5', recordsOpen && 'rotate-180')} />
             </button>
-            <div hidden={!queueOpen} id="visual-library-progress">
-              {queueOpen && (
+            <div hidden={!recordsOpen} id="visual-library-records">
+              {recordsOpen && (
                 <div className="space-y-2 border-t border-line-hairline p-2">
-                  {activeJobs.map(job => (
+                  {records.map(job => (
                     <VisualJobRow
                       busy={busy}
                       job={job}
                       key={job.id}
                       onCommand={command => jobCommand(job, command)}
                       onOpen={() => {
-                        focusReturn.current = 'progress'
+                        focusReturn.current = 'records'
                         openDetail({ kind: 'job', id: job.id })
                       }}
                       t={t}

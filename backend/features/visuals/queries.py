@@ -4,12 +4,13 @@ import asyncio
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal, Protocol
+from typing import Literal, Protocol, TypedDict
 
 from infrastructure.ai.decision import decision_enabled
 from infrastructure.assets.asset_store import client_asset_url
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.text import utc_now
+from pydantic import ValidationError
 from runtime.presentation import visual_surface_accepts
 from sqlalchemy import and_, case, func, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -85,7 +86,9 @@ from .schemas import (
     VisualDetailView,
     VisualImageUpgradeState,
     VisualItemView,
+    VisualJobCommand,
     VisualJobListResponse,
+    VisualJobRecovery,
     VisualJobState,
     VisualJobView,
     VisualListResponse,
@@ -228,7 +231,7 @@ async def pending_base_preparation_actions(
                 VisualJob.user_id == user_id,
                 VisualJob.action_id.is_not(None),
                 VisualJob.state != "succeeded",
-                VisualJob.checkpoint["source"].astext == "base_preparation",
+                VisualJob.request_source == "base_preparation",
                 source["identity_hash"].astext == identity_hash,
                 source["outfit"]["content_hash"].astext == outfit_hash,
                 source["portrait_hash"].astext == portrait_hash,
@@ -527,20 +530,53 @@ def _job_action_name(snapshot: dict) -> str:
     return ""
 
 
+class _JobActivity(TypedDict):
+    commands: list[VisualJobCommand]
+    recovery: VisualJobRecovery | None
+    next_retry_at: datetime | None
+
+
+def _job_activity(
+    state: str, paused_by_user: bool, recovery: VisualJobRecovery | None, due: datetime | None
+) -> _JobActivity:
+    if state not in {"queued", "running", "paused", "unknown"}:
+        return {"commands": [], "recovery": None, "next_retry_at": None}
+    if paused_by_user:
+        return {"commands": ["resume", "cancel"], "recovery": None, "next_retry_at": None}
+    return {
+        "commands": ["pause", "cancel"],
+        "recovery": recovery,
+        "next_retry_at": due if recovery and recovery not in {"waiting_conditions", "reconciling"} else None,
+    }
+
+
+def _queue_request(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    try:
+        return MediaChainState.model_validate_json(raw).active_queue_request
+    except ValidationError:
+        # 无效检查点由恢复任务结算，读取其它制作记录不依赖这条队列信息。
+        return None
+
+
 def _job_view(job: VisualJob, queue_info: VideoQueueInfo | None = None) -> VisualJobView:
-    checkpoint = job.checkpoint or {}
+    checkpoint = job.checkpoint if isinstance(job.checkpoint, dict) else {}
     return VisualJobView(
         id=job.id,
         target_kind=job.target_kind,
         asset_kind=job.asset_kind,
         action_name=_job_action_name(job.snapshot_json),
-        request_source=checkpoint.get("source"),
+        request_source=job.request_source,
         target_visual_id=job.target_visual_id,
         image_upgrade=job.purpose == "upgrade",
         state=job.state,  # type: ignore[arg-type]
         stage=job.stage,
         error=job.error,
         failure_reason=checkpoint.get("failure_reason") or None,
+        **_job_activity(
+            job.state, checkpoint.get("paused_by_user") is True, checkpoint.get("recovery"), job.not_before
+        ),
         video_queue=queue_info,
         result_visual_id=job.result_visual_id,
         result_version_id=job.result_version_id,
@@ -552,11 +588,9 @@ def _job_view(job: VisualJob, queue_info: VideoQueueInfo | None = None) -> Visua
 
 async def job_views(db: AsyncSession, jobs: list[VisualJob]) -> list[VisualJobView]:
     requests = {
-        job.id: MediaChainState.model_validate_json(
-            (job.checkpoint or {}).get("video_chain_json") or "{}"
-        ).active_queue_request
+        job.id: _queue_request(job.checkpoint.get("video_chain_json"))
         for job in jobs
-        if job.state in {"queued", "running", "unknown"}
+        if job.state in {"queued", "running", "unknown"} and isinstance(job.checkpoint, dict)
     }
     info = await video_attempt_queue_info(db, {request for request in requests.values() if request})
     return [_job_view(job, info.get(requests.get(job.id))) for job in jobs]
@@ -842,12 +876,20 @@ async def list_jobs(
     section: Literal["complete", "sprite"] | None = None,
     cursor: int | None = None,
     limit: int = 50,
+    include_system_history: bool = True,
 ) -> VisualJobListResponse:
     async with SESSION_LOCAL() as db:
         filters = [
             VisualJob.user_id == user_id,
             or_(VisualJob.finished_at.is_(None), VisualJob.finished_at >= utc_now() - timedelta(days=90)),
         ]
+        if not include_system_history:
+            filters.append(
+                or_(
+                    VisualJob.state.in_(("queued", "running", "paused", "unknown")),
+                    VisualJob.request_source == "user_requested",
+                )
+            )
         if section is not None:
             filters.append(VisualJob.asset_kind.in_(_LIBRARY_SECTIONS[section]))
         if states:
@@ -859,13 +901,16 @@ async def list_jobs(
             VisualJob.target_kind,
             VisualJob.asset_kind,
             func.coalesce(VisualJob.snapshot_json["source"]["action"]["name"].astext, "").label("action_name"),
-            VisualJob.checkpoint["source"].as_string().label("request_source"),
+            VisualJob.request_source,
             VisualJob.target_visual_id,
             (VisualJob.purpose == "upgrade").label("image_upgrade"),
             VisualJob.state,
             VisualJob.stage,
             VisualJob.error,
             func.nullif(VisualJob.checkpoint["failure_reason"].as_string(), "").label("failure_reason"),
+            VisualJob.checkpoint["paused_by_user"].as_boolean().label("paused_by_user"),
+            VisualJob.checkpoint["recovery"].as_string().label("recovery"),
+            VisualJob.not_before.label("next_retry_at"),
             case(
                 (
                     VisualJob.state.in_({"queued", "running", "unknown"}),
@@ -890,15 +935,15 @@ async def list_jobs(
             ).mappings()
         )
         requests = {
-            row["id"]: MediaChainState.model_validate_json(row["video_chain_json"]).active_queue_request
-            for row in rows[:limit]
-            if row["video_chain_json"]
+            row["id"]: _queue_request(row["video_chain_json"]) for row in rows[:limit] if row["video_chain_json"]
         }
         queue_info = await video_attempt_queue_info(db, {request for request in requests.values() if request})
         jobs = []
         for row in rows[:limit]:
             values = dict(row)
             values.pop("video_chain_json")
+            paused_by_user = values.pop("paused_by_user") is True
+            values.update(_job_activity(values["state"], paused_by_user, values["recovery"], values["next_retry_at"]))
             values["video_queue"] = queue_info.get(requests.get(row["id"]))
             jobs.append(VisualJobView.model_validate(values))
         return VisualJobListResponse(

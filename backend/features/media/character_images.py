@@ -97,6 +97,7 @@ class SceneImageInput(BaseModel):
     purpose: Literal["scene"] = "scene"
     review_identity_reference: str
     prompt: str
+    review_goal: str | None = None
     size: str
     n: int = Field(default=1, ge=1, le=1)
     target_width: int = Field(gt=0)
@@ -634,6 +635,7 @@ async def generate_reviewed_images(
     size_enforced: bool = False,
     prefer_transparent_background: bool = False,
     nearest_resolution: bool = False,
+    allow_local_correction: bool = True,
 ) -> list[str]:
     """返回已保存的用户资产；恢复只消费冻结输入、已知结果和未提交的链尾。"""
     state = _image_state_for_directory(state, storage_directory)
@@ -708,6 +710,7 @@ async def generate_reviewed_images(
         save_progress=save_progress,
         store_attempts=store_attempts,
         before_submit=before_submit,
+        allow_local_correction=allow_local_correction,
     )
 
 
@@ -719,12 +722,14 @@ async def generate_scene_images(
     target_width: int,
     target_height: int,
     reference_image: str | None = None,
+    review_goal: str | None = None,
     state: ImageChainState | None = None,
     save_progress: ImageProgressWriter | None = None,
     store_attempts: int = 3,
     before_submit: Callable[[], Awaitable[None]] | None = None,
     max_image_bytes: int = REMOTE_ASSET_DOWNLOAD_MAX_BYTES,
     task: AiTaskKey = AiTaskKey.scene,
+    allow_local_correction: bool = True,
 ) -> list[str]:
     """返回通过伙伴重复出镜检查的原始用户资产；画布和每家尝试随任务冻结。"""
     state = _image_state_for_directory(state, storage_directory)
@@ -733,6 +738,7 @@ async def generate_scene_images(
         inputs = SceneImageInput(
             review_identity_reference=await scene_identity_reference(user_id),
             prompt=prompt,
+            review_goal=review_goal,
             size=f"{target_width}x{target_height}",
             target_width=target_width,
             target_height=target_height,
@@ -757,6 +763,7 @@ async def generate_scene_images(
         save_progress=save_progress,
         store_attempts=store_attempts,
         before_submit=before_submit,
+        allow_local_correction=allow_local_correction,
     )
 
 
@@ -799,6 +806,7 @@ async def _run_image_chain(
     save_progress: ImageProgressWriter | None,
     store_attempts: int,
     before_submit: Callable[[], Awaitable[None]] | None,
+    allow_local_correction: bool = True,
 ) -> list[str]:
     inputs = state.inputs
     if inputs is None:
@@ -1027,7 +1035,7 @@ async def _run_image_chain(
                         candidate.review = await review_scene_image(
                             user_id,
                             uri,
-                            generation_prompt=state.daily_goal or inputs.prompt,
+                            generation_prompt=inputs.review_goal or inputs.prompt,
                             reference_uri=review_identity_uri or "",
                             before_submit=before_submit,
                             task=task,
@@ -1087,7 +1095,8 @@ async def _run_image_chain(
                         await _save_progress(state, save_progress)
                         continue
                     repair_planned = (
-                        inputs.n == 1
+                        allow_local_correction
+                        and inputs.n == 1
                         and not review_only
                         and candidate.attempt == state.active_index
                         and state.plan_local_correction(
@@ -1124,7 +1133,7 @@ async def _run_image_chain(
                         candidate.evaluated = False
                     await _save_progress(state, save_progress)
                     continue
-                if state.daily_goal and not state.remaining_slots:
+                if allow_local_correction and state.daily_goal and not state.remaining_slots:
                     repairs = {
                         c.slot: c.review
                         for c in state.candidates

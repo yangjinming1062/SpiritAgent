@@ -3,14 +3,13 @@ import type React from 'react'
 import { useEffect } from 'react'
 
 import { VisualVersionPreview } from '@/features/media'
-import { MediaReviewButton } from '@/features/media-review'
 import { useAsyncLoader } from '@/shared/hooks/use-async-loader'
 import { ArrowLeft } from '@/shared/lib/icons'
 import { useStrings } from '@/shared/strings'
 import { BTN_SUBTLE, CreationFeedback, type CreationFeedbackState, ErrorBanner, LoadingBlock } from '@/ui'
 import type { VisualJob, VisualJobCommand } from '@protocol'
 
-import { isAdvancingVisualState, visualJobCommands } from '../../../../../shared/visuals'
+import { isAdvancingVisualState, visualJobDiagnostic, visualJobStatusKey } from '../../../../../shared/visuals'
 
 import { visualsApi } from './api'
 import { $visualsJobs } from './state'
@@ -27,7 +26,7 @@ const JOB_FEEDBACK: Record<VisualJob['state'], CreationFeedbackState> = {
   unknown: 'unknown'
 }
 
-/** 库页的进行中区块与影像详情共用；状态展示与其它创作业务同为 CreationFeedback。 */
+/** 作品库和影像详情共用制作状态及服务端允许的操作。 */
 export function VisualJobRow({
   busy,
   job,
@@ -43,27 +42,26 @@ export function VisualJobRow({
 }): React.JSX.Element {
   const queueText = useStrings().common.videoQueue
 
-  const retryLabels = {
-    recheck: t.jobRecheck,
-    continue_video: t.jobContinueVideo,
-    regenerate_video: t.jobRegenerateVideo
-  }
-
   const labels: Record<VisualJobCommand, string> = {
     pause: t.jobPause,
-    resume: job.failure_reason === 'result_download_failed' ? t.jobReceive : t.jobResume,
-    cancel: t.jobCancel,
-    retry: job.retry_mode ? retryLabels[job.retry_mode] : t.jobRetry
+    resume: t.jobResume,
+    cancel: t.jobCancel
   }
 
-  const state =
-    job.stage === 'review_pending'
-      ? 'review'
-      : job.video_queue && JOB_FEEDBACK[job.state] === 'working'
-        ? 'waiting'
-        : JOB_FEEDBACK[job.state]
+  const queueStatus = job.video_queue ? queueText[job.video_queue.state] : null
 
-  const statusText = job.video_queue ? queueText[job.video_queue.state] : visualJobStatus(job, t)
+  const recovering = visualJobStatusKey(job) !== job.state
+
+  const state =
+    (recovering && job.state !== 'running') || (queueStatus && JOB_FEEDBACK[job.state] === 'working')
+      ? 'waiting'
+      : JOB_FEEDBACK[job.state]
+
+  const statusText = recovering || !queueStatus ? visualJobStatus(job, t) : queueStatus
+
+  const description = [statusText, recovering ? queueStatus : null, visualJobDiagnostic(job)]
+    .filter(Boolean)
+    .join(' · ')
 
   return (
     <CreationFeedback
@@ -74,23 +72,20 @@ export function VisualJobRow({
               {t.jobOpen}
             </button>
           )}
-          {job.stage === 'review_pending' ? <MediaReviewButton jobId={job.id} /> : null}
-          {visualJobCommands(job.state, job.failure_reason)
-            .filter(command => job.stage !== 'review_pending' || command === 'cancel')
-            .map(command => (
-              <button
-                className={BTN_SUBTLE}
-                disabled={busy}
-                key={command}
-                onClick={() => onCommand(command)}
-                type="button"
-              >
-                {labels[command]}
-              </button>
-            ))}
+          {job.commands.map(command => (
+            <button
+              className={BTN_SUBTLE}
+              disabled={busy}
+              key={command}
+              onClick={() => onCommand(command)}
+              type="button"
+            >
+              {labels[command]}
+            </button>
+          ))}
         </div>
       }
-      description={job.error ?? statusText}
+      description={description}
       state={state}
       title={visualJobLabel(job, t)}
     />

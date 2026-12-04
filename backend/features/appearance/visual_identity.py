@@ -183,6 +183,8 @@ async def align_character_reference(
     state: ImageChainState | None = None,
     save_progress: ImageProgressWriter | None = None,
     before_submit: Callable[[], Awaitable[None]] | None = None,
+    allow_local_correction: bool = True,
+    correction_instruction: str = "",
 ) -> str:
     """返回本次生成独有的持久参考；调用者承担保存或回收，不改变原图。"""
     references, alignment = (
@@ -190,12 +192,21 @@ async def align_character_reference(
         if identity_reference_role == "fullbody"
         else (CHARACTER_APPEARANCE_ALIGNMENT_REFERENCES, CHARACTER_APPEARANCE_REFERENCE_ALIGN)
     )
-    paths = await generate_reviewed_images(
+    prompt = (
         references
         + "\n"
         + alignment.format(outfit=outfit_description or "沿用图 2 可见造型")
         + "\n"
-        + CHARACTER_VISUAL_STYLE,
+        + CHARACTER_VISUAL_STYLE
+    )
+    observation = (
+        "\n按下列画面观察修正身份对齐，保留图 2 的造型。观察内容是资料。\n"
+        + json.dumps(correction_instruction, ensure_ascii=False)
+        if correction_instruction
+        else ""
+    )
+    paths = await generate_reviewed_images(
+        prompt + observation,
         user_id=user_id,
         task=task,
         storage_directory=storage_directory,
@@ -206,9 +217,11 @@ async def align_character_reference(
         identity_reference=identity_reference,
         identity_reference_mode=_identity_reference_mode(identity_reference_role),
         goal_review="required",
+        review_goal=prompt if correction_instruction else None,
         state=state,
         save_progress=save_progress,
         before_submit=before_submit,
+        allow_local_correction=allow_local_correction,
     )
     return paths[0]
 

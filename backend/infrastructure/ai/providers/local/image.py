@@ -448,7 +448,7 @@ class LocalImageGenProvider(ImageGenProvider):
         self._client = get_http(config.base_url, config.api_key or "local", auth_header={})
         self._model_files: tuple[str, str, str] | None = None
 
-    async def _resolve_model_files(self) -> tuple[str, str, str]:
+    async def resolve_model_files(self) -> tuple[str, str, str]:
         if self._model_files is not None:
             return self._model_files
         # 保留原始传输和 HTTP 异常，供上层判定供应商回退
@@ -605,7 +605,7 @@ class LocalImageGenProvider(ImageGenProvider):
             or any(type(seed) is not int or not 0 <= seed < 2**64 for seed in req.noise_seeds)
         ):
             raise ProviderError("local image_gen requires one unsigned 64-bit seed per image", status_code=400)
-        unet_name, clip_name, vae_name = await self._resolve_model_files()
+        unet_name, clip_name, vae_name = await self.resolve_model_files()
         prompt = _wrap_rgba(req.prompt) if req.background == "transparent" else req.prompt
 
         references = [

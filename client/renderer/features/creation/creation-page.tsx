@@ -15,9 +15,7 @@ import { $creationActivity, type CreationActivityItem } from './creation-activit
 import styles from './creation-page.module.css'
 import { ScenePage } from './environment/scene-page'
 import { sceneTaskFeedback } from './environment/scene/task-feedback'
-import { visualJobLabel, visualJobStatus } from './visuals/visual-labels'
 import { VisualsPage } from './visuals/visuals-page'
-import { selectVisualsSection } from './visuals/visuals-state'
 import { AppearancePage } from './wardrobe/appearance-page'
 
 const MATERIALS = [
@@ -109,14 +107,9 @@ function CreationHome({ onLeave }: { onLeave: (entry: HomeEntry) => void }): Rea
   const openTarget = (item: CreationActivityItem): void => {
     onLeave('attention')
 
-    if (item.visualJob) {
-      selectVisualsSection(item.visualJob.asset_kind === 'actor' ? 'sprite' : 'complete')
-    }
-
     void openCreation(item.section, {
       ...(item.actionId ? { actionId: item.actionId } : {}),
-      ...(item.scene ? { sceneId: item.scene.id } : {}),
-      ...(item.visualJob ? { visualJobId: item.visualJob.id } : {})
+      ...(item.scene ? { sceneId: item.scene.id } : {})
     })
   }
 
@@ -203,11 +196,7 @@ function CreationHome({ onLeave }: { onLeave: (entry: HomeEntry) => void }): Rea
               {attention.map(item => (
                 <li key={item.id}>
                   <button onClick={() => openTarget(item)} type="button">
-                    <span>
-                      {item.visualJob
-                        ? visualJobLabel(item.visualJob, strings.visuals)
-                        : item.scene?.title || labels[item.section]}
-                    </span>
+                    <span>{item.scene?.title || labels[item.section]}</span>
                     <span className={styles.attentionStatus}>{activityStateText(item, strings)}</span>
                     <ArrowRight aria-hidden="true" size={16} />
                   </button>
@@ -223,21 +212,13 @@ function CreationHome({ onLeave }: { onLeave: (entry: HomeEntry) => void }): Rea
 
 /** 活动条状态文案：内部状态码按所属分区映射为用户可读词，未识别码原样显示。 */
 function activityStateText(item: CreationActivityItem, strings: ReturnType<typeof useStrings>): string {
-  if (item.visualJob) {
-    return visualJobStatus(item.visualJob, strings.visuals)
-  }
-
   if (item.section === 'actions') {
     return strings.actions.statusLabels[item.state as keyof typeof strings.actions.statusLabels] ?? item.state
   }
 
-  if (item.section === 'environment') {
-    if (item.state === 'creation_unknown') {
-      return strings.creation.unknown
-    }
-
-    return sceneTaskFeedback(item.scene ?? null, strings)?.title ?? strings.living.scene.pendingOverlay
+  if (item.state === 'creation_unknown') {
+    return strings.creation.unknown
   }
 
-  return strings.visuals.jobState[item.state] ?? item.state
+  return sceneTaskFeedback(item.scene ?? null, strings)?.title ?? strings.living.scene.pendingOverlay
 }

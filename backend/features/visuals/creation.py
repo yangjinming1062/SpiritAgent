@@ -33,7 +33,15 @@ from .prompts import (
     VISUAL_OPENING_REPAIR,
 )
 from .repository import VisualStateError, visual_snapshot
-from .schemas import ActorClipSource, CinematicSource, OpeningReview, OutfitCrop, VisualCreationPlan, VisualJobProgress
+from .schemas import (
+    VISUAL_CORRECTION_LIMIT,
+    ActorClipSource,
+    CinematicSource,
+    OpeningReview,
+    OutfitCrop,
+    VisualCreationPlan,
+    VisualJobProgress,
+)
 
 
 class VisualCreationError(VisualStateError):
@@ -139,7 +147,7 @@ async def ensure_creation_plan(
         "personality": snapshot.persona.get("personality", ""),
         "current_mood": snapshot.persona.get("current_mood", ""),
         "character_context": {}
-        if progress.source in {"base_preparation", "stage_preparation"}
+        if job.request_source in {"base_preparation", "stage_preparation"}
         else (await read_planning_context(user_id, snapshot)).model_dump(),
         "action": progress.action_description,
         "requirements": snapshot.requirements,
@@ -174,7 +182,7 @@ async def ensure_creation_plan(
             task=AiTaskKey.visuals,
         )
     if not decision.supported:
-        raise VisualCreationError(decision.reason or "当前角色或环境不适合这个活动，请更换动作", "activity_unsupported")
+        raise VisualCreationError(decision.reason or "当前角色或环境不适合这个活动", "activity_unsupported")
     progress.creation_plan = decision.plan
     progress.small_face_detail = isinstance(decision, _CinematicCreationDecision) and decision.small_face_detail
     progress.reuse_outfit_pose = (
@@ -297,13 +305,16 @@ def opening_requirements(job: VisualJob, progress: VisualJobProgress, *, for_rev
 def opening_image_hash(path: str) -> str:
     resolved = resolve_asset_reference(path)
     if resolved is None:
-        raise VisualStateError("起始画面无法读取")
-    return compute_file_sha256(resolved[0])
+        raise VisualCreationError("起始画面无法读取", "evidence_invalid")
+    try:
+        return compute_file_sha256(resolved[0])
+    except FileNotFoundError as exc:
+        raise VisualCreationError("起始画面文件已失效", "evidence_invalid") from exc
 
 
 def opening_requirements_hash(requirements: str, evidence: ReviewEvidence) -> str:
     if json.loads(evidence.context_json).get("generation_prompt") != requirements:
-        raise VisualCreationError("原检查的制作要求已变化，请重新检查", "evidence_invalid")
+        raise VisualCreationError("原检查的制作要求已变化", "evidence_invalid")
     return hashlib.sha256(requirements.encode()).hexdigest()
 
 
@@ -345,9 +356,9 @@ async def review_existing_opening(
             or opening.requirements_hash != requirements_hash
             or previous.reference_basis != basis
         ):
-            raise VisualCreationError("原检查的图片、参考或要求已变化，请重新检查", "evidence_invalid")
+            raise VisualCreationError("原检查的图片、参考或要求已变化", "evidence_invalid")
         if previous.status == "complete" and (
-            previous.verdict == "pass"
+            previous.model_verdict == "pass"
             or previous.needs_new_portrait_candidate
             or all(d and d.verdict != "review" for d in (previous.identity, previous.goal, previous.quality))
         ):
@@ -426,10 +437,12 @@ def begin_opening_repair(
     repair_portrait: bool = False,
     new_budget: bool = False,
 ) -> None:
-    if job.repair_count >= job.repair_limit and not new_budget:
-        raise VisualCreationError(
-            "这次还未准备好适合活动的画面，可以点击再试一次", "image_unsuitable", repair_reason=reason
-        )
+    if progress.correction_rounds >= VISUAL_CORRECTION_LIMIT or (
+        not new_budget and job.repair_count >= job.repair_limit
+    ):
+        raise VisualCreationError("这次未能准备好适合活动的画面", "image_unsuitable", repair_reason=reason)
+    progress.correction_rounds += 1
+    progress.recovery = "correcting"
     if new_budget:
         job.repair_count = 0
         progress.motion_replan_count = 0

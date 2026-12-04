@@ -79,7 +79,9 @@ async def list_visual_jobs(
     cursor: Annotated[ResourceId | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
 ) -> VisualJobListResponse:
-    return await _visual_queries.list_jobs(user_id=user.id, section=section, cursor=cursor, limit=limit)
+    return await _visual_queries.list_jobs(
+        user_id=user.id, section=section, cursor=cursor, limit=limit, include_system_history=False
+    )
 
 
 @router.get("/jobs/{job_id}", response_model=VisualJobView)

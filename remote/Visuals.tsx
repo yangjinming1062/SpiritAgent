@@ -11,9 +11,9 @@ import {
   isAdvancingVisualState,
   isPendingVisualState,
   latestImageUpgrade,
-  showVisualJobActivity,
+  showVisualJobRecord,
   VISUAL_LIBRARY_SECTIONS,
-  visualJobCommands,
+  visualJobDiagnostic,
   visualJobStatusKey,
   type VisualLibrarySection
 } from '../shared/visuals'
@@ -22,7 +22,6 @@ import type { RemoteApi } from './api'
 import { ApiError } from './api'
 import { AssetResultRecovery, useAssetSubmission } from './asset-submission'
 import { useLibraryPages } from './library-pages'
-import { MediaReviewButton } from './MediaReviewButton'
 import { usePageScroll, usePageState } from './page-state'
 import { VisualVersionPreview } from './ResultPreview'
 import { requireCurrentRead, useAlive, useTask, useVisiblePolling } from './tasks'
@@ -42,13 +41,16 @@ import { VisualAnalysis } from './VisualAnalysis'
 import type { VisualEditor } from './VisualCreate'
 
 const JOB_STATE_TEXT: Record<ReturnType<typeof visualJobStatusKey>, string> = {
-  review_incomplete: '检查待重试',
-  identity_unconfirmed: '画面身份无法确认',
+  correcting: '正在修正画面',
+  rechecking: '正在复查画面',
+  receiving: '正在接收原成品',
+  reconciling: '正在核对原结果',
+  waiting_conditions: '等待制作条件恢复',
   queued: '排队中',
   running: '进行中',
   paused: '已暂停',
   succeeded: '已完成',
-  failed: '失败',
+  failed: '制作未完成',
   cancelled: '已取消',
   unknown: '状态未知'
 }
@@ -60,8 +62,7 @@ function durationText(durationMs: number | null): string {
 const JOB_COMMAND_TEXT: Record<VisualJobCommand, string> = {
   pause: '暂停',
   resume: '继续',
-  cancel: '取消',
-  retry: '重试'
+  cancel: '取消'
 }
 
 const SECTION_LABELS: Record<VisualLibrarySection, string> = { complete: '照片与视频', sprite: '精灵视频' }
@@ -114,23 +115,22 @@ function VisualJobRow({
   visualTitle?: string
 }): ReactElement {
   const { run, busy, error } = useTask()
-  const retryLabels = { recheck: '重新检查', continue_video: '继续制作视频', regenerate_video: '重新制作视频' }
-  const status = job.stage === 'review_pending' ? '等待确认' : JOB_STATE_TEXT[visualJobStatusKey(job)]
-  const commandLabels = {
-    ...JOB_COMMAND_TEXT,
-    resume: job.failure_reason === 'result_download_failed' ? '继续接收原成品' : JOB_COMMAND_TEXT.resume,
-    retry: job.retry_mode ? retryLabels[job.retry_mode] : JOB_COMMAND_TEXT.retry
-  }
+  const queueStatus = job.video_queue ? videoQueueText(job.video_queue) : null
+  const statusKey = visualJobStatusKey(job)
+  const recovering = statusKey !== job.state
+  const status = recovering || !queueStatus ? JOB_STATE_TEXT[statusKey] : queueStatus
+  const diagnostic = visualJobDiagnostic(job)
 
   return (
     <li className="recovery-item">
       <div>
         <strong>{visualJobLabel(job, visualTitle)}</strong>
         <span aria-live="polite" className="pill">
-          {job.video_queue ? videoQueueText(job.video_queue) : status}
+          {status}
         </span>
+        {recovering && queueStatus ? <small>{queueStatus}</small> : null}
         <span className="muted">{timestamp(job.updated_at)}</span>
-        {job.error ? <small>{job.error}</small> : null}
+        {diagnostic ? <small>{diagnostic}</small> : null}
         {job.result_visual_id && job.result_version_id ? (
           <VisualVersionPreview
             api={api}
@@ -149,27 +149,24 @@ function VisualJobRow({
         ) : null}
         {error ? <Notice error={error} /> : null}
       </div>
-      {job.stage === 'review_pending' ? <MediaReviewButton api={api} jobId={job.id} onChanged={onChanged} /> : null}
-      {visualJobCommands(job.state, job.failure_reason)
-        .filter(command => job.stage !== 'review_pending' || command === 'cancel')
-        .map(command => (
-          <button
-            disabled={busy}
-            key={command}
-            onClick={() =>
-              run(async () => {
-                await api.invoke('companion_visuals.command_visual_job', {
-                  path: { job_id: job.id },
-                  body: { command }
-                })
-                await onChanged()
+      {job.commands.map(command => (
+        <button
+          disabled={busy}
+          key={command}
+          onClick={() =>
+            run(async () => {
+              await api.invoke('companion_visuals.command_visual_job', {
+                path: { job_id: job.id },
+                body: { command }
               })
-            }
-            type="button"
-          >
-            {commandLabels[command]}
-          </button>
-        ))}
+              await onChanged()
+            })
+          }
+          type="button"
+        >
+          {JOB_COMMAND_TEXT[command]}
+        </button>
+      ))}
     </li>
   )
 }
@@ -620,7 +617,7 @@ export function Visuals({
         requireCurrentRead(version, revision.current)
         const [list, jobList, presentation, detail] = result
         save(list)
-        setJobPage({ section, jobs: jobList.jobs.filter(showVisualJobActivity) })
+        setJobPage({ section, jobs: jobList.jobs.filter(showVisualJobRecord) })
         setCurrentVisualId(presentation.current_visual?.id ?? null)
         setSelected(previous => (previous?.id === selectedId ? detail : previous))
       }
@@ -747,7 +744,7 @@ export function Visuals({
           </details>
           {jobs.length ? (
             <details className="optional-details">
-              <summary>制作进度 · {jobs.length} 项</summary>
+              <summary>制作记录</summary>
               <ul className="visual-list">
                 {jobs.map(job => (
                   <VisualJobRow

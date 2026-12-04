@@ -10,8 +10,10 @@ import httpx
 
 from infrastructure.ai.config import ProviderCard
 from infrastructure.ai.models import ModelDiscoveryResponse, ModelMetadata, ModelModality
-from infrastructure.ai.providers.base import ServiceType
+from infrastructure.ai.providers.base import ProviderConfig, ProviderError, ServiceType
 from infrastructure.ai.providers.http import get_http
+from infrastructure.ai.providers.local.image import LocalImageGenProvider
+from infrastructure.ai.providers.local.video import LocalVideoGenProvider
 from infrastructure.ai.providers.registry import configured_base_url
 from infrastructure.network import read_capped_response
 
@@ -296,6 +298,29 @@ def _local_image_metadata() -> ModelMetadata:
         input_modalities=[ModelModality.text, ModelModality.image],
         output_modalities=[ModelModality.image],
     )
+
+
+async def configured_model_ready(config: ProviderConfig) -> bool:
+    """只读核对配置端点是否能提供这个模型，不发起生成。"""
+    try:
+        async with asyncio.timeout(5):
+            if config.provider_name == "local" and config.service_type == ServiceType.image_gen:
+                await LocalImageGenProvider(config).resolve_model_files()
+            elif config.provider_name == "local" and config.service_type == ServiceType.video_gen:
+                await LocalVideoGenProvider(config).check_base_weights()
+            else:
+                card = ProviderCard(
+                    id=config.provider_id,
+                    name=config.provider_name,
+                    provider_type=config.provider_name,
+                    base_url=config.base_url,
+                    api_key=config.api_key,
+                )
+                models = await _vendor_models(card, config.service_type)
+                return any(model.model_name == config.model for model in models)
+        return True
+    except (TimeoutError, httpx.HTTPError, ValueError, ProviderError):
+        return False
 
 
 def _local_video_metadata() -> ModelMetadata:

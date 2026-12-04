@@ -215,18 +215,15 @@ async def due_preparation_users(db: AsyncSession, users: Collection[int], now: d
     return set(users) - set(await db.scalars(deferred))
 
 
-async def active_preparation_job(db: AsyncSession, user_id: int) -> bool:
-    return (
-        await db.scalar(
-            select(VisualJob.id)
-            .where(
-                VisualJob.user_id == user_id,
-                VisualJob.checkpoint["source"].astext == "stage_preparation",
-                VisualJob.state.in_(("queued", "running")),
-            )
-            .limit(1)
-        )
-    ) is not None
+async def active_preparation_job(db: AsyncSession, user_id: int, *, exclude_job_id: int | None = None) -> bool:
+    query = select(VisualJob.id).where(
+        VisualJob.user_id == user_id,
+        VisualJob.request_source == "stage_preparation",
+        VisualJob.state.in_(("queued", "running")),
+    )
+    if exclude_job_id is not None:
+        query = query.where(VisualJob.id != exclude_job_id)
+    return await db.scalar(query.limit(1)) is not None
 
 
 async def queue_waiting_preparation(db: AsyncSession, user_id: int) -> int | None:
@@ -234,19 +231,19 @@ async def queue_waiting_preparation(db: AsyncSession, user_id: int) -> int | Non
         select(VisualJob)
         .where(
             VisualJob.user_id == user_id,
-            VisualJob.checkpoint["source"].astext == "stage_preparation",
+            VisualJob.request_source == "stage_preparation",
             VisualJob.state == "paused",
             VisualJob.stage == RESUME_WAITING,
+            VisualJob.checkpoint["paused_by_user"].as_boolean().is_not(True),
         )
         .order_by(VisualJob.id)
         .limit(1)
         .with_for_update()
     )
-    if (
-        job is None
-        or await active_preparation_job(db, user_id)
-        or not await user_is_active(db, user_id, share_lock=True)
-    ):
+    if job is None:
+        return None
+    await preparation_input_revision(db, user_id, lock=True)
+    if await active_preparation_job(db, user_id) or not await user_is_active(db, user_id, share_lock=True):
         return None
     job.state = "queued"
     return job.id

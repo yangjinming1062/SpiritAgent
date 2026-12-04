@@ -200,6 +200,9 @@ class LocalVideoGenProvider(VideoGenProvider):
         )
         return unets, clips, vaes, loras
 
+    async def check_base_weights(self) -> None:
+        _h3_weights(*await self._model_options(), native=False, detail=False)
+
     async def supports_face_refinement(self) -> bool:
         """导引图和连续运动均可制作时才启用这次底片的可选精修。"""
         if not self.supports_reference_images:

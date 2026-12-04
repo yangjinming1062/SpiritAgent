@@ -56,7 +56,7 @@ from features.scenes.reviews import manually_review_scene, run_manual_scene_job,
 from features.scenes.service import schedule_initial_scene
 from features.visuals.import_reviews import import_review_view, manually_review_import
 from features.visuals.ports import configure_visual_hooks
-from features.visuals.reviews import manually_review_visual, run_manual_visual_job, visual_review_view
+from features.visuals.reviews import visual_review_view
 from features.visuals.video_queue import inspect_visual_video_owner
 from infrastructure.ai.configuration_reader import set_configuration_reader
 from infrastructure.ai.providers.base import ServiceType
@@ -194,7 +194,6 @@ def register_all() -> None:
     configure_review_handler("media.image", image_job_view)
     configure_manual_handler("outfit.create", outfit_review_view, manually_review_outfit, run_manual_outfit_job)
     configure_manual_handler("scene.generate", scene_review_view, manually_review_scene, run_manual_scene_job)
-    configure_manual_handler("visual.generate", visual_review_view, manually_review_visual, run_manual_visual_job)
     configure_manual_handler(
         "appearance.fullbody_review", fullbody_review_view, manually_review_fullbody, run_manual_fullbody_job
     )

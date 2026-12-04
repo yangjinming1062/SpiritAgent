@@ -13,7 +13,6 @@ from infrastructure.database import SESSION_LOCAL
 from infrastructure.library_visibility import current_library_work
 from infrastructure.text import ensure_utc, utc_now
 from runtime.events.emit import emit_ws_event
-from runtime.paid_work import GenerationWorkPaused, require_new_generation_call
 from runtime.presentation import PlayableSurface, visual_surface_accepts
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,23 +24,18 @@ from features.jobs.service import bind_job_assets, bind_job_request, requested_j
 from features.life.schemas import LifeStepRequest
 from features.life.use_cases import presentation_revision_matches, require_step_submission
 
-from .creation import begin_opening_repair, can_edit_opening
 from .eligibility import automatic_media_blocks, existing_asset
 from .generation import (
+    cancel_stored_video_attempt,
     cancel_visual_job,
     cinematic_image_block_reason,
     initialize_visual_video_chain,
     pause_visual_job,
-    restart_video_generation,
-    resume_known_result,
     schedule_visual_job,
-    visual_image_chain_exhausted,
-    visual_progress_has_unknown_submission,
-    visual_progress_has_video_work,
 )
 from .geometry import visual_aspect_ratio
 from .image_upgrade import read_upgrade_image
-from .life import RECOVERY_WAITING, RESUME_WAITING, bind_creation_step, restart_visual_steps, settle_visual_steps
+from .life import RECOVERY_PENDING, bind_creation_step, settle_visual_steps
 from .models import VisualImportJob, VisualItem, VisualJob, VisualPlayback, VisualPresentation, VisualVersion
 from .outfit_transition import confirm_outfit_decision, outfit_playback_is_current
 from .policy import visual_autonomous_block_reason
@@ -79,7 +73,6 @@ from .repository import (
     visual_snapshot,
 )
 from .schemas import (
-    VIDEO_REGENERATION_REASONS,
     ActorClipRef,
     LocalVisualReceipt,
     PlaybackReceiptKind,
@@ -106,7 +99,6 @@ from .schemas import (
     carries_character,
     carries_scene,
     video_generation_kind,
-    visual_retry_mode,
     visual_snapshot_hash,
 )
 from .static_presentation import cancel_pending_command, restore_static_presentation
@@ -313,7 +305,7 @@ async def create_visual_job(
     video_feedback: str = "",
     request_id: str | None = None,
     life_step: LifeStepRequest | None = None,
-    verify_admission: Callable[[AsyncSession], Awaitable[None]] | None = None,
+    verify_admission: Callable[[AsyncSession, int], Awaitable[None]] | None = None,
     preferred_opening: VisualFrameRef | None = None,
 ) -> VisualJobView:
     """受理一次新建制作；request_id 作为受理幂等键，重复提交返回同一工作项。"""
@@ -372,7 +364,6 @@ async def create_visual_job(
             generation_id=uuid4().hex,
             target_width=snapshot.target_width,
             target_height=snapshot.target_height,
-            source=source,
             customization_priority=_customization_priority(feedback, video_feedback),
             aspect_ratio=visual_aspect_ratio(snapshot.target_width, snapshot.target_height),
             duration_seconds=_progress_duration(snapshot),
@@ -390,6 +381,7 @@ async def create_visual_job(
         job = VisualJob(
             user_id=user_id,
             purpose="create",
+            request_source=source,
             target_kind=target_kind,
             asset_kind=snapshot.kind,
             snapshot_json=snapshot.model_dump(mode="json"),
@@ -419,13 +411,13 @@ async def create_visual_job(
 
 
 async def _commit_visual_admission(
-    db: AsyncSession, job: VisualJob, verify_admission: Callable[[AsyncSession], Awaitable[None]] | None
+    db: AsyncSession, job: VisualJob, verify_admission: Callable[[AsyncSession, int], Awaitable[None]] | None
 ) -> VisualJobView:
     view = await job_view(db, job)
     if verify_admission is not None:
         # 外键和素材引用先落入事务，核对执行资格之后只提交。
         await db.flush()
-        await verify_admission(db)
+        await verify_admission(db, job.id)
     await db.commit()
     return view
 
@@ -514,7 +506,6 @@ async def upgrade_image_to_video(user_id: int, visual_id: int, body: VisualImage
         )
         progress = VisualJobProgress(
             generation_id=uuid4().hex,
-            source="user_requested",
             customization_priority="video",
             target_width=item.width,
             target_height=item.height,
@@ -530,6 +521,7 @@ async def upgrade_image_to_video(user_id: int, visual_id: int, body: VisualImage
             user_id=user_id,
             target_visual_id=visual_id,
             purpose="upgrade",
+            request_source="user_requested",
             expected_version=item.version,
             target_kind="video",
             asset_kind=snapshot.kind,
@@ -595,7 +587,6 @@ async def regenerate_visual(
             generation_id=uuid4().hex,
             target_width=snapshot.target_width,
             target_height=snapshot.target_height,
-            source="user_requested",
             customization_priority=_customization_priority(feedback, video_feedback),
             image_only=item.media_kind == "image",
             aspect_ratio=visual_aspect_ratio(snapshot.target_width, snapshot.target_height),
@@ -611,6 +602,7 @@ async def regenerate_visual(
             user_id=user_id,
             target_visual_id=item.id,
             purpose="regenerate",
+            request_source="user_requested",
             target_kind=item.media_kind,
             expected_version=expected_version,
             asset_kind=snapshot.kind,
@@ -1218,91 +1210,59 @@ def _settle_short_play(state: VisualPresentation, play: VisualPlayback) -> bool:
 
 
 async def pause_job(user_id: int, job_id: int) -> VisualJobView:
-    async with _lock(user_id), SESSION_LOCAL() as db:
-        job = await visual_job_row(db, user_id, job_id, lock=True)
-        progress = visual_progress(job)
-        if job.state not in {"queued", "running"} or progress is None:
-            return await job_view(db, job)
-        generation_id = progress.generation_id
-    # 让在途任务先保存最后已知的供应商句柄，再写入用户暂停标记。
-    await pause_visual_job(job_id)
-    async with _lock(user_id), SESSION_LOCAL() as db:
-        job = await visual_job_row(db, user_id, job_id, lock=True)
-        progress = visual_progress(job)
-        if progress is not None and progress.generation_id == generation_id and job.state in {"queued", "running"}:
+    async with _lock(user_id):
+        async with SESSION_LOCAL() as db:
+            job = await visual_job_row(db, user_id, job_id, lock=True)
+            progress = visual_progress(job)
+            if (
+                progress is None
+                or job.state not in {"queued", "running", "paused", "unknown"}
+                or progress.paused_by_user
+            ):
+                return await job_view(db, job)
+            if job.state in {"queued", "running"}:
+                progress.recovery_stage = job.stage
+                job.stage = "paused"
             progress.paused_by_user = True
-            progress.submission_unknown = visual_progress_has_unknown_submission(progress)
-            progress.failure_reason = "result_unknown" if progress.submission_unknown else "temporary"
+            job.state = "paused"
             job.checkpoint = progress.model_dump(mode="json")
-            job.state, job.stage, job.error = "paused", "paused", None
             await settle_visual_steps(db, user_id, job)
             await notify_visuals_updated(db, user_id)
-        view = await job_view(db, job)
-        await db.commit()
-        return view
+            await db.commit()
+        await pause_visual_job(job_id, progress=progress)
+        async with SESSION_LOCAL() as db:
+            return await job_view(db, await visual_job_row(db, user_id, job_id))
 
 
 async def resume_job(user_id: int, job_id: int) -> VisualJobView:
     async with _lock(user_id), SESSION_LOCAL() as db:
         job = await visual_job_row(db, user_id, job_id, lock=True)
         progress = visual_progress(job)
-        if job.state in {"queued", "running"}:
+        if job.state != "paused" or progress is None or not progress.paused_by_user:
             return await job_view(db, job)
-        if job.state in {"succeeded", "cancelled"}:
-            raise VisualStateError("这个工作项已结束，请按需重新发起制作")
-        if progress is None:
-            raise VisualStateError("制作草稿已失效")
-        if job.state == "unknown" and progress.failure_reason != "result_download_failed":
-            raise VisualStateError("供应商提交结果尚未确认，请先核对结果或放弃本次制作")
-        if job.stage == "review_pending":
-            raise VisualStateError("候选已保留，请查看候选后采用或重新生成")
-        if progress.failure_reason == "review_blocked":
-            raise VisualStateError("图片检查未通过服务审核，请调整制作要求或参考形象后重新制作")
-        if visual_progress_has_unknown_submission(progress):
-            raise VisualStateError("供应商提交结果尚未确认，请先核对结果或放弃本次制作")
-        if progress.failure_reason in VIDEO_REGENERATION_REASONS:
-            raise VisualStateError("本轮制作已结束，请按需重新制作")
-        await _require_upgrade_target(db, job)
-        allow_model_steps = True
-        try:
-            require_new_generation_call(user_id)
-        except GenerationWorkPaused:
-            if visual_progress_has_video_work(progress):
-                allow_model_steps = False
-            else:
-                raise
-        progress.review_only = False
         progress.paused_by_user = False
-        receiving = progress.failure_reason == "result_download_failed"
-        if receiving:
-            resume_known_result(progress)
-        progress.failure_reason = ""
+        job.stage = RECOVERY_PENDING
+        job.not_before = job.not_before or utc_now()
         job.checkpoint = progress.model_dump(mode="json")
-        if await restart_visual_steps(db, user_id, job):
-            job.state, job.stage, job.error = "running", "download" if receiving else "prepare", None
-        else:
-            job.state, job.stage, job.error = (
-                "queued",
-                RESUME_WAITING if allow_model_steps and not receiving else RECOVERY_WAITING,
-                None,
-            )
-            await settle_visual_steps(db, user_id, job)
+        await settle_visual_steps(db, user_id, job)
         await notify_visuals_updated(db, user_id)
         view = await job_view(db, job)
         await db.commit()
-    schedule_visual_job(user_id, job_id, allow_model_steps=allow_model_steps)
+    schedule_visual_job(user_id, job_id)
     return view
 
 
 async def cancel_job(user_id: int, job_id: int) -> VisualJobView:
     async with _lock(user_id), SESSION_LOCAL() as db:
         job = await visual_job_row(db, user_id, job_id, lock=True)
-        if job.state in {"succeeded", "cancelled"}:
+        if job.state in {"succeeded", "cancelled", "failed"}:
             return await job_view(db, job)
+        progress = visual_progress(job)
         await discard_job_draft(db, user_id, job)
         if job.purpose == "upgrade":
             job.result_image_id = job.result_image_version_id = None
         job.state, job.stage, job.error = "cancelled", "cancelled", None
+        job.not_before = None
         await settle_visual_steps(db, user_id, job)
         await notify_visuals_updated(db, user_id)
         await db.flush()
@@ -1310,6 +1270,8 @@ async def cancel_job(user_id: int, job_id: int) -> VisualJobView:
         view = await job_view(db, job)
         await db.commit()
     cancel_visual_job(job_id)
+    if progress is not None:
+        await cancel_stored_video_attempt(user_id, job_id, progress)
     return view
 
 
@@ -1399,83 +1361,6 @@ async def delete_visual(user_id: int, visual_id: int) -> None:
         await enqueue_asset_cleanup(db, user_id, paths, expedite=True)
         await notify_visuals_updated(db, user_id)
         await db.commit()
-
-
-async def retry_job(user_id: int, job_id: int) -> VisualJobView:
-    async with _lock(user_id), SESSION_LOCAL() as db:
-        job = await visual_job_row(db, user_id, job_id, lock=True)
-        progress = visual_progress(job)
-        if job.state in {"queued", "running"}:
-            return await job_view(db, job)
-        if job.state == "paused":
-            pass  # 交给下面的继续流程
-        elif job.state in {"succeeded", "cancelled"}:
-            raise VisualStateError("这个工作项已结束，请按需重新发起制作")
-        elif (job.state == "unknown" and (progress is None or progress.failure_reason != "result_download_failed")) or (
-            progress is not None and visual_progress_has_unknown_submission(progress)
-        ):
-            raise VisualStateError("供应商提交结果尚未确认，请先核对结果或放弃本次制作")
-        if progress is None:
-            raise VisualStateError("制作草稿已失效")
-        if progress.failure_reason == "activity_unsupported":
-            raise VisualStateError("这个活动当前无法制作，请调整要求后重新发起制作")
-        new_image = job.state == "failed" and (
-            progress.failure_reason in {"image_unsuitable", "reference_unsuitable"}
-            or bool(progress.image_only and visual_image_chain_exhausted(progress))
-        )
-        if visual_retry_mode(job.state, job.target_kind, progress.failure_reason) == "regenerate_video":
-            await _require_upgrade_target(db, job)
-            require_new_generation_call(user_id)
-            snapshot = visual_snapshot(job)
-            clip_kind = video_generation_kind(snapshot.source)
-            await restart_video_generation(db, user_id, clip_kind, progress)
-            stage = "video"
-        elif new_image:
-            require_new_generation_call(user_id)
-            if progress.failure_reason == "reference_unsuitable":
-                progress.reference_alignment_chain_json = None
-                progress.reference_alignment_source_hash = None
-                progress.aligned_outfit_path = None
-                progress.aligned_outfit_hash = None
-            review = progress.opening_review
-            reference = progress.pose_path if review and can_edit_opening(review.report) else None
-            begin_opening_repair(
-                job,
-                progress,
-                reason=progress.repair_reason or job.error or "重新准备满足活动要求的起始画面",
-                reference_path=reference,
-                new_budget=True,
-            )
-            stage = "repairing"
-        else:
-            stage = None
-        if stage is not None:
-            job.checkpoint = progress.model_dump(mode="json")
-            if await restart_visual_steps(db, user_id, job):
-                job.state, job.stage, job.error = "running", stage, None
-            else:
-                job.state, job.stage, job.error = "queued", RESUME_WAITING, None
-                await settle_visual_steps(db, user_id, job)
-            job.finished_at = None
-            await notify_visuals_updated(db, user_id)
-            view = await job_view(db, job)
-            await db.commit()
-        else:
-            view = None
-    if view is None:
-        return await resume_job(user_id, job_id)
-    schedule_visual_job(user_id, job_id)
-    return view
-
-
-async def _require_upgrade_target(db: AsyncSession, job: VisualJob) -> None:
-    if job.target_visual_id is None or visual_snapshot(job).source.image_upgrade is None:
-        return
-    item = await visual_item(db, job.user_id, job.target_visual_id, lock=True)
-    if item.version != job.expected_version:
-        raise VisualStateError("影像版本已更新，请从当前版本发起制作")
-    if await _active_target_job(db, job.user_id, item.id, exclude_job_id=job.id):
-        raise VisualStateError("这份影像已有制作任务，请先查看该任务")
 
 
 async def update_presentation_preferences(

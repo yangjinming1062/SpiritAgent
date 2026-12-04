@@ -84,6 +84,7 @@ async def store_performance_video(
     allow_new: bool,
     save: Callable[[MediaChainState], Awaitable[None]],
     guard: Callable[[], Awaitable[None]],
+    before_submit: Callable[[], Awaitable[None]] | None = None,
     portrait_hash: str | None = None,
     on_queue: Callable[[str, VideoQueueInfo | None], Awaitable[None]] | None = None,
 ) -> str:
@@ -107,6 +108,8 @@ async def store_performance_video(
     if index not in chain.face_refinement_by_attempt:
         if chain.face_request_id or chain.face_motion_source or await find_video_attempt(owner, anchor_index, frozen):
             chain.face_refinement_by_attempt[index] = True
+        elif chain.receive_only:
+            chain.face_refinement_by_attempt[index] = False
         else:
             config = await resolve_frozen_media_provider(owner.user_id, "video_gen", frozen)
             if config is None:
@@ -171,7 +174,7 @@ async def store_performance_video(
         stage: Literal["anchors", "motion"], slot: int, token: str | None, references: tuple[str, ...]
     ) -> tuple[str, str] | None:
         if token is None:
-            await guard()
+            await (before_submit or guard)()
             require_new_generation_call(owner.user_id)
             request = VideoGenRequest(
                 prompt="根据导引画面连续拍摄同一角色的面部局部。按实拍画格中的视线、眼睑开合、嘴形和头部角度衔接，"

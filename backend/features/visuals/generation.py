@@ -3,7 +3,9 @@
 import asyncio
 import hashlib
 import json
+import shutil
 from collections.abc import Awaitable, Callable
+from datetime import timedelta
 from fractions import Fraction
 from functools import partial
 from pathlib import Path
@@ -11,10 +13,11 @@ from typing import Literal, NamedTuple
 from uuid import uuid4
 
 from infrastructure.ai.decision import DecisionOption, choose_decision, decision_enabled
-from infrastructure.ai.error_classifier import LlmCallBlockedError
+from infrastructure.ai.error_classifier import FailoverReason, LlmCallBlockedError, classify_api_error
 from infrastructure.ai.llm_client import build_provider, resolve_provider_chain, resolve_vision_chain
+from infrastructure.ai.model_discovery import configured_model_ready
 from infrastructure.ai.prompt_engineer import VisualReasoningError, vision_chat_json
-from infrastructure.ai.providers.base import VideoGenProvider, VideoGenRequest
+from infrastructure.ai.providers.base import ProviderConfig, VideoGenProvider, VideoGenRequest
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.assets.asset_store import (
     build_data_uri,
@@ -25,7 +28,8 @@ from infrastructure.assets.asset_store import (
     save_image_chain_input_asset_async,
 )
 from infrastructure.assets.references import asset_paths
-from infrastructure.async_io import cancel_and_wait, cancel_tasks, run_blocking
+from infrastructure.async_io import cancel_and_wait, cancel_tasks, run_blocking, wait_for_task
+from infrastructure.config import SETTINGS
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.library_visibility import library_work
 from infrastructure.logger import get_logger
@@ -45,16 +49,18 @@ from infrastructure.video_processing.ffmpeg import (
 )
 from infrastructure.video_processing.image import FrameAspectError, prepare_rgb_frame
 from infrastructure.video_processing.matting import require_matting_model
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from runtime.background import TaskScope
 from runtime.events.emit import emit_ws_event
 from runtime.paid_work import GenerationWorkPaused, require_new_generation_call
 from runtime.presentation import visual_surface_accepts
+from runtime.user_maintenance import is_user_in_maintenance
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 
+from features.accounts.queries import active_account_ids, user_is_active
 from features.appearance.identity import visual_identity_is_current
 from features.appearance.visual_identity import align_character_reference
 from features.assets.lifecycle import cleanup_asset_directories_after_task
@@ -98,8 +104,6 @@ from features.media.review_contracts import (
     ReviewVerdict,
     VisualReview,
     merge_review_evidence,
-    needs_review,
-    optional_quality_choice,
     review_failure_status,
     visual_reference_basis,
 )
@@ -127,10 +131,18 @@ from features.media.video_queue.service import (
     find_video_attempt,
     pause_video_attempt,
     resume_video_attempt,
+    video_provider_recovery_basis,
 )
 from features.media.video_results import receive_video_attempt
 
 from .actor_asset import prepare_actor_asset
+from .correction import (
+    needs_opening_correction,
+    plan_visual_correction,
+    record_visual_image_correction,
+    reserve_visual_correction,
+    video_correction_instruction,
+)
 from .creation import (
     VisualCreationError,
     begin_opening_repair,
@@ -155,7 +167,7 @@ from .geometry import (
     visual_aspect_ratio,
 )
 from .image_upgrade import preserves_image_usage, read_upgrade_image, upgrade_motion_context, upgrade_reference_uri
-from .life import RECOVERY_WAITING, RESUME_WAITING, restart_visual_steps, settle_visual_steps
+from .life import RECOVERY_PENDING, RECOVERY_WAITING, RESUME_WAITING, restart_visual_steps, settle_visual_steps
 from .models import VisualJob
 from .naming import schedule_visual_title
 from .ports import notify_visual_ready, request_base_motion_preparation
@@ -181,6 +193,7 @@ from .publication import PublishedVisual, publish_opening_result, publish_visual
 from .quality import quality_failure_message, unconfirmed_video_identity
 from .repository import (
     VisualCapabilityError,
+    VisualNotFoundError,
     VisualStateError,
     dispatch_play_command,
     notify_visuals_updated,
@@ -193,7 +206,7 @@ from .repository import (
     visual_snapshot,
 )
 from .schemas import (
-    VIDEO_REGENERATION_REASONS,
+    VISUAL_CORRECTION_LIMIT,
     ActorClipSource,
     CinematicSource,
     MediaSemantics,
@@ -206,12 +219,13 @@ from .schemas import (
     VisualCatalogDescription,
     VisualFrameRef,
     VisualJobProgress,
+    VisualJobRecovery,
     VisualJobState,
-    VisualMediaKind,
     VisualSnapshot,
     VisualSourceMetadata,
     video_generation_kind,
 )
+from .stage_preparation import active_preparation_job, preparation_input_revision
 from .video_planning import (
     VisualVideoPlan,
     freeze_visual_video_plans,
@@ -355,20 +369,8 @@ def _unknown_submission_message(progress: VisualJobProgress) -> str:
         or alignment is not None
         and (alignment.phase == "submitting" or alignment.stop_reason == "result_unknown")
     ):
-        return "图片提交结果不确定，请先核对结果或放弃本次制作，系统没有自动重试"
-    return video_failure_message("result_unknown")
-
-
-def visual_image_chain_exhausted(progress: VisualJobProgress) -> bool:
-    if not progress.image_chain_json or visual_progress_has_unknown_submission(progress):
-        return False
-    image = ImageChainState.model_validate_json(progress.image_chain_json)
-    return bool(
-        image.providers
-        and image.phase in {"ready", "storing", "evaluating", "complete"}
-        and (image.stop_reason or image.next_index >= image.attempt_count)
-        and not (image.candidates or image.pending_urls or image.pending_path)
-    )
+        return "图片提交结果待核对，原任务已保留"
+    return "视频提交结果待核对，原任务已保留"
 
 
 def visual_progress_has_video_work(progress: VisualJobProgress) -> bool:
@@ -381,17 +383,18 @@ def visual_progress_has_video_work(progress: VisualJobProgress) -> bool:
 
 
 def _interrupted_failure_reason(progress: VisualJobProgress) -> str:
-    if progress.failure_reason in VIDEO_REGENERATION_REASONS:
-        return progress.failure_reason
-    if visual_progress_has_video_work(progress):
-        return "temporary"
     if progress.video_chain_json:
         chain = MediaChainState.model_validate_json(progress.video_chain_json)
-        if chain.stop_reason == "queue_stopped":
-            return "queue_stopped"
-        if chain.providers and chain.phase in {"ready", "complete"} and chain.next_index >= chain.attempt_count:
-            return "video_exhausted"
-    return "failed"
+        if chain.stop_reason and chain.stop_reason not in {"accepted", "exhausted"}:
+            return chain.stop_reason
+    for raw in (progress.image_chain_json, progress.reference_alignment_chain_json):
+        if raw and (stop := ImageChainState.model_validate_json(raw).stop_reason) in {
+            "content_policy_blocked",
+            "goal_review_blocked",
+            "result_url_unavailable",
+        }:
+            return stop
+    return "temporary"
 
 
 def _freeze_video_chain(
@@ -406,7 +409,7 @@ def _freeze_video_chain(
 
 
 async def restart_video_generation(db: AsyncSession, user_id: int, clip_kind: str, progress: VisualJobProgress) -> None:
-    """显式重做已终止的视频，保留起始图和制作目标，重新选择一轮供应商。"""
+    """为已确认结束的尝试重新冻结一轮供应商。"""
     seconds, providers = await resolve_visual_video_plan(
         db,
         user_id,
@@ -422,6 +425,7 @@ async def restart_video_generation(db: AsyncSession, user_id: int, clip_kind: st
     _freeze_video_chain(progress, seconds, providers)
     progress.source_path = None
     progress.rejected_video_sources = []
+    progress.pending_video_correction = False
     progress.candidate = None
     progress.identity_evidence = None
     progress.video_evidence = None
@@ -447,45 +451,6 @@ def resume_known_result(progress: VisualJobProgress) -> None:
     progress.failure_reason = ""
 
 
-def visual_progress_can_resume(progress: VisualJobProgress) -> bool:
-    if visual_progress_has_unknown_submission(progress) or progress.failure_reason == "review_blocked":
-        return False
-    reason = _interrupted_failure_reason(progress)
-    if reason in VIDEO_REGENERATION_REASONS:
-        return False
-    if reason == "temporary":
-        return True
-    if progress.pose_path:
-        return True
-    if progress.image_chain_json:
-        image = ImageChainState.model_validate_json(progress.image_chain_json)
-        return bool(
-            image.candidates
-            or image.pending_urls
-            or image.pending_path
-            or image.inputs is not None
-            and image.phase == "ready"
-            and not image.stop_reason
-            and image.next_index < image.attempt_count
-        )
-    if progress.aligned_outfit_path:
-        return True
-    if progress.reference_alignment_chain_json:
-        alignment = ImageChainState.model_validate_json(progress.reference_alignment_chain_json)
-        return alignment.can_retry_goal_review() or bool(
-            alignment.best()
-            or alignment.pending_urls
-            or alignment.pending_path
-            or alignment.inputs is None
-            and not alignment.stop_reason
-            or alignment.inputs is not None
-            and alignment.phase == "ready"
-            and not alignment.stop_reason
-            and alignment.next_index < alignment.attempt_count
-        )
-    return progress.creation_plan is not None or bool(progress.previous_pose_path)
-
-
 class JobInputs(NamedTuple):
     job: VisualJob
     snapshot: VisualSnapshot
@@ -504,15 +469,20 @@ async def _job_inputs(user_id: int, job_id: int, generation_id: str, *, before_s
             # 已付费的尝试可继续接收结果，每次新的模型调用须以仍可采纳的原图为目标。
             target = await visual_item(db, user_id, job.target_visual_id)
             if target.version != job.expected_version:
-                progress.failure_reason = "activity_unsupported"
-                job.checkpoint = progress.model_dump(mode="json")
-                job.state, job.stage, job.error = "failed", "failed", "原图版本已更新，请从最新图片发起升级"
+                progress.failure_reason = "stale_target"
+                job.state, job.stage, job.error = "failed", "failed", "原图版本已更新，本次升级已结束"
         if job.state in {"cancelled", "failed"}:
-            await settle_visual_steps(db, user_id, job)
-            await notify_visuals_updated(db, user_id)
-            await db.commit()
+            progress.recovery = None
+            job.not_before = None
+            await _write_recovery(db, job, progress)
             raise LlmCallBlockedError(job.error)
         snapshot = visual_snapshot(job)
+        if before_submit and (stale := await _stale_recovery_reason(db, job, snapshot)):
+            progress.failure_reason, job.error = stale
+            progress.recovery = None
+            job.state, job.stage, job.not_before = "failed", "failed", None
+            await _write_recovery(db, job, progress)
+            raise LlmCallBlockedError(job.error)
         db.expunge(job)
         return JobInputs(job=job, snapshot=snapshot, progress=progress)
 
@@ -530,24 +500,40 @@ async def _save_progress(
     stage: str,
     repair_count: int | None = None,
 ) -> None:
-    async with SESSION_LOCAL() as db:
-        job = await visual_job_row(db, user_id, job_id, lock=True)
-        saved = visual_progress(job)
-        if saved is None or saved.generation_id != progress.generation_id or job.state not in {"queued", "running"}:
-            raise LlmCallBlockedError("影像制作任务已经失效")
-        progress.source = saved.source
-        checkpoint = progress.model_dump(mode="json")
-        paths = asset_paths([job.snapshot_json, checkpoint], user_id)
-        present = {
-            path for path in paths if (resolved := resolve_asset_reference(path)) is not None and resolved[0].is_file()
-        }
-        await bind_job_assets(db, user_id, job.id, present, "dependency")
-        job.checkpoint = checkpoint
-        job.stage = stage
-        if repair_count is not None:
-            job.repair_count = repair_count
-        await notify_visuals_updated(db, user_id)
-        await db.commit()
+    async def persist() -> None:
+        async with SESSION_LOCAL() as db:
+            job = await visual_job_row(db, user_id, job_id, lock=True)
+            saved = visual_progress(job)
+            if saved is None or saved.generation_id != progress.generation_id or job.cancel_requested:
+                raise LlmCallBlockedError("影像制作任务已经失效")
+            paused = job.state == job.stage == "paused" and saved.paused_by_user
+            if paused:
+                # 暂停与供应商回执可能争同一把行锁。保留已返回的结果，在新提交的写前标记处停下。
+                if visual_progress_has_unknown_submission(progress):
+                    raise GenerationWorkPaused
+                progress.paused_by_user = True
+                progress.recovery_stage = stage
+            elif job.state not in {"queued", "running"}:
+                raise LlmCallBlockedError("影像制作任务已经失效")
+            else:
+                job.stage = stage
+            checkpoint = progress.model_dump(mode="json")
+            paths = asset_paths([job.snapshot_json, checkpoint], user_id)
+            present = {
+                path
+                for path in paths
+                if (resolved := resolve_asset_reference(path)) is not None and resolved[0].is_file()
+            }
+            await bind_job_assets(db, user_id, job.id, present, "dependency")
+            job.checkpoint = checkpoint
+            if repair_count is not None:
+                job.repair_count = repair_count
+            await notify_visuals_updated(db, user_id)
+            await db.commit()
+            if paused:
+                raise GenerationWorkPaused
+
+    await wait_for_task(asyncio.create_task(persist()))
 
 
 def _alignment_source_hash(snapshot: ActorClipSource | CinematicSource) -> str:
@@ -561,13 +547,22 @@ def _alignment_source_hash(snapshot: ActorClipSource | CinematicSource) -> str:
     return hashlib.sha256(json.dumps(source, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-def _raise_image_review_failure(exc: ImageGenerationError, state: ImageChainState) -> None:
-    if state.stop_reason == "goal_review_blocked":
+def _raise_image_review_failure(
+    exc: ImageGenerationError, state: ImageChainState, *, rejection_reason: str = "quality_failed"
+) -> None:
+    if state.stop_reason in {"goal_review_blocked", "content_policy_blocked"}:
         raise VisualCreationError(str(exc), "review_blocked") from exc
+    if state.stop_reason == "result_url_unavailable":
+        raise VisualCreationError("原图片下载地址已失效", "result_url_unavailable") from exc
     if state.stop_reason == "goal_review_invalid":
         raise VisualCreationError(str(exc), "review_invalid") from exc
-    if state.optional_candidates():
-        raise VisualCreationError(str(exc), "review_pending") from exc
+    if any(c.review and c.review.status in {"unavailable", "invalid"} for c in state.candidates):
+        raise VisualCreationError(str(exc), "review_unavailable") from exc
+    if isinstance(exc, ImageReviewUnavailableError) and any(
+        c.review and c.review.status == "complete" and c.review.evidence and c.review.model_verdict != "pass"
+        for c in state.candidates
+    ):
+        raise VisualCreationError(str(exc), rejection_reason) from exc
     if isinstance(exc, ImageReviewUnavailableError):
         raise VisualCreationError(str(exc), "review_unavailable") from exc
 
@@ -603,6 +598,7 @@ async def _aligned_outfit_reference(
         return progress.aligned_outfit_path
 
     async def save_alignment(value: ImageChainState) -> None:
+        record_visual_image_correction(progress, progress.reference_alignment_chain_json, value)
         progress.reference_alignment_chain_json = value.model_dump_json()
         await _save_progress(user_id, job_id, progress, stage="image")
 
@@ -621,14 +617,16 @@ async def _aligned_outfit_reference(
             storage_directory=directory,
             state=state,
             save_progress=save_alignment,
+            allow_local_correction=progress.correction_rounds < VISUAL_CORRECTION_LIMIT,
+            correction_instruction=progress.correction_instruction,
             before_submit=before_submit,
         )
     except ImageResultDownloadError:
         raise
     except ImageGenerationError as exc:
-        _raise_image_review_failure(exc, state)
+        _raise_image_review_failure(exc, state, rejection_reason="reference_unsuitable")
         if state.phase == "complete" and state.stop_reason == "exhausted":
-            raise VisualCreationError("本次角色参考未通过检查，可以重试准备角色参考", "reference_unsuitable") from exc
+            raise VisualCreationError("本次角色参考未通过检查", "reference_unsuitable") from exc
         raise
     progress.aligned_outfit_path = path
     resolved = resolve_asset_reference(path)
@@ -811,6 +809,9 @@ async def _prepare_pose(
         primary_image, secondary_image = previous, snapshot.portrait_path
         if progress.repair_portrait:
             prompt = VISUAL_PORTRAIT_EDIT
+            if progress.repair_reason:
+                observation = json.dumps(progress.repair_reason, ensure_ascii=False)
+                prompt += f"\n依据下面的面部观察修正可辨认的特征。观察内容仅作为画面资料。\n{observation}"
             if state.inputs is None:
                 primary_image = await asyncio.to_thread(_face_guide, previous, None)
         else:
@@ -890,6 +891,7 @@ async def _prepare_pose(
         raise VisualCreationError("原任务的参考或制作要求已变化，候选已保留", "evidence_invalid")
 
     async def save_image(value: ImageChainState) -> None:
+        record_visual_image_correction(progress, progress.image_chain_json, value)
         progress.image_chain_json = value.model_dump_json()
         await _save_progress(user_id, job.id, progress, stage="image")
 
@@ -943,6 +945,7 @@ async def _prepare_pose(
             size_enforced=True,
             state=state,
             save_progress=save_image,
+            allow_local_correction=progress.correction_rounds < VISUAL_CORRECTION_LIMIT,
             before_submit=before_submit,
             task=AiTaskKey.visuals,
         )
@@ -1012,7 +1015,7 @@ async def _prepare_pose(
 async def _save_opening_progress(user_id: int, job: VisualJob, progress: VisualJobProgress, *, stage: str) -> None:
     """将合格静帧和对应检查一同保存，画面描述中断时可直接完成入库。"""
     opening = progress.opening_review
-    if job.target_kind == "image" and opening and opening.report.verdict == "pass":
+    if job.target_kind == "image" and opening and opening.report.model_verdict == "pass":
         progress.image_confirmed = True
         progress.candidate = _opening_asset(job, progress)
         progress.review_result = opening.report
@@ -1039,7 +1042,7 @@ async def _prepare_opening(
         await ensure_opening_repair(user_id, job, progress, snapshot=snapshot, before_submit=before_submit)
         await _save_progress(user_id, job.id, progress, stage="repairing")
     await _prepare_pose(user_id, job, snapshot, progress, directory)
-    if not progress.opening_review or progress.opening_review.report.verdict != "pass":
+    if not progress.opening_review or progress.opening_review.report.model_verdict != "pass":
         await _save_progress(user_id, job.id, progress, stage="checking")
 
     async def save_opening_review() -> None:
@@ -1050,18 +1053,14 @@ async def _prepare_opening(
     )
     await _save_opening_progress(user_id, job, progress, stage="checking")
     review = opening.report
-    if review.verdict == "pass":
+    if review.model_verdict == "pass":
         progress.preferred_opening = None
         return
     if review.status == "blocked":
-        raise VisualCreationError("图片检查未通过服务审核，请调整制作要求或参考形象后重试", "review_blocked")
-    if review.status != "complete" or (
-        any(d and d.verdict == "review" for d in (review.identity, review.goal, review.quality))
-        and not review.needs_new_portrait_candidate
-    ):
+        raise VisualCreationError("图片检查受到服务限制，本次制作已结束", "review_blocked")
+    if review.status != "complete":
         raise VisualCreationError(
-            "画面检查暂未完成，可以稍后继续" if review.status == "unavailable" else "画面检查未完成，可以重新准备画面",
-            "review_pending",
+            "画面检查暂未完成", "review_invalid" if review.status == "invalid" else "review_unavailable"
         )
     if progress.preferred_opening is not None:
         progress.preferred_opening = None
@@ -1135,6 +1134,7 @@ async def _prepare_motion(
             "feedback": job.feedback,
             "video_feedback": job.video_feedback,
             "customization_priority": progress.customization_priority,
+            "review_observation": progress.correction_instruction,
             "use_when": snapshot.action.use_when,
             "avoid_when": snapshot.action.avoid_when,
         },
@@ -1353,7 +1353,8 @@ async def _evaluate_candidate(user_id: int, job: VisualJob, progress: VisualJobP
                 "customization_priority": progress.customization_priority,
                 "action_conditions": {"use_when": source.action.use_when, "avoid_when": source.action.avoid_when},
                 "paired_opening": source.opening_frame is not None,
-                "requires_visible_motion": progress.source == "stage_preparation" or source.image_upgrade is not None,
+                "requires_visible_motion": job.request_source == "stage_preparation"
+                or source.image_upgrade is not None,
                 **upgrade_motion_context(source.image_upgrade),
             }
             original_evidence = progress.video_evidence
@@ -1624,16 +1625,13 @@ async def _finish_job(
         saved = visual_progress(job)
         if saved is None or saved.generation_id != progress.generation_id or job.state not in {"queued", "running"}:
             return
-        progress.source = saved.source
         if progress.candidate is None:
             raise VisualStateError("当前制作还没有可用成品")
         failure = quality_failure_message(progress.review_result)
-        if progress.review_result is None or progress.review_result.verdict != "pass":
+        if progress.review_result is None or progress.review_result.model_verdict != "pass":
             raise VisualCreationError(
                 failure or "检查依据尚未完成",
-                "review_pending"
-                if progress.review_result is None or progress.review_result.verdict == "review"
-                else "quality_failed",
+                "review_unavailable" if progress.review_result is None else "quality_failed",
             )
         frozen = visual_snapshot(job)
         if progress.review_result.reference_basis != visual_reference_basis(frozen.source.model_dump(mode="json")):
@@ -1641,15 +1639,7 @@ async def _finish_job(
         if frozen.source.kind in {"actor", "cinematic"} and not await visual_identity_is_current(
             db, user_id, frozen.source.identity
         ):
-            job.state, job.stage, job.error = (
-                "paused",
-                "confirmation",
-                "原任务身份已失效，候选已保留，不能按当前身份采纳",
-            )
-            job.checkpoint = progress.model_dump(mode="json")
-            await notify_visuals_updated(db, user_id)
-            await db.commit()
-            return
+            raise VisualCreationError("原任务身份已变化，制作已结束", "stale_identity")
         if frozen.source.image_upgrade and (usage := frozen.source.image_upgrade.usage):
             actual = progress.candidate.media_semantics
             if actual is None or not preserves_image_usage(usage, actual):
@@ -1660,6 +1650,8 @@ async def _finish_job(
             # 入库与恢复均绑定本次确认的输入图，处理后的首帧只属于视频派生物。
             asset = asset.model_copy(update={"input_image_path": progress.pose_path})
             progress.candidate = asset
+        progress.recovery = None
+        progress.recovery_stage = ""
         checkpoint = progress.model_dump(mode="json")
         emit_ws_event(db, user_id=user_id, event_type="media.review.updated", payload={"job_id": str(job_id)})
         publication = await publish_visual_result(db, user_id, job, asset, snapshot=snapshot, checkpoint=checkpoint)
@@ -1692,7 +1684,7 @@ async def _finish_job(
                 "version": published.version,
             },
             additional_events=[]
-            if progress.source in {"base_preparation", "stage_preparation"}
+            if job.request_source in {"base_preparation", "stage_preparation"}
             else [
                 LifeEventInput(
                     event_key=f"visual:{job.id}:{published.id}:{published.version}",
@@ -1743,29 +1735,17 @@ async def _finish_job(
             request_base_motion_preparation(user_id)
 
 
-async def _pause_visual_job(
-    user_id: int,
-    job_id: int,
-    generation_id: str,
-    *,
-    latest_progress: VisualJobProgress | None = None,
-    by_user: bool = False,
-) -> None:
+async def _pause_visual_job(user_id: int, job_id: int, generation_id: str) -> None:
     async with SESSION_LOCAL() as db:
         job = await visual_job_row(db, user_id, job_id, lock=True)
         saved = visual_progress(job)
         if saved is None or saved.generation_id != generation_id or job.state not in {"queued", "running"}:
             return
-        progress = latest_progress or saved
-        progress.source = saved.source
-        progress.paused_by_user = by_user
-        progress.submission_unknown = visual_progress_has_unknown_submission(progress)
-        progress.failure_reason = "result_unknown" if progress.submission_unknown else "temporary"
-        job.checkpoint = progress.model_dump(mode="json")
-        job.state, job.stage, job.error = "paused", "paused", None
-        await settle_visual_steps(db, user_id, job)
-        await notify_visuals_updated(db, user_id)
-        await db.commit()
+        saved.recovery_stage = job.stage
+        if visual_progress_has_unknown_submission(saved):
+            saved.failure_reason, saved.recovery = "result_unknown", "reconciling"
+        job.state, job.stage, job.error, job.not_before = "paused", RECOVERY_PENDING, None, utc_now()
+        await _write_recovery(db, job, saved)
 
 
 def _visual_job_error(exc: Exception, progress: VisualJobProgress, *, stage: str) -> str:
@@ -1788,7 +1768,7 @@ def _visual_job_error(exc: Exception, progress: VisualJobProgress, *, stage: str
     }.get(stage, "准备素材")
     if isinstance(exc, VisualReasoningError):
         return f"{phase}未完成：{exc}"
-    return f"{phase}时发生异常，已保留当前进度，可点击“再试一次”继续。"
+    return f"{phase}暂未完成，已保留当前进度。"
 
 
 _SCENE_PHASE_TEXT: dict[str, str] = {"dawn": "黎明", "day": "白天", "dusk": "黄昏", "night": "夜间"}
@@ -1820,34 +1800,47 @@ async def _prepare_scene_opening(
         state = ImageChainState.model_validate_json(progress.image_chain_json or "{}")
 
         async def save_image(value: ImageChainState) -> None:
+            record_visual_image_correction(progress, progress.image_chain_json, value)
             progress.image_chain_json = value.model_dump_json()
             await _save_progress(user_id, job.id, progress, stage="image")
 
         async def before_submit() -> None:
             await require_visual_generation_submission(user_id, job.id, progress.generation_id)
 
-        paths = await generate_scene_images(
-            SCENE_PHASE_IMAGE_TEMPLATE.format(
-                context=json.dumps(
-                    {
-                        "requirements": scene_motion_requirements(source),
-                        "feedback": job.feedback,
-                        "video_feedback": job.video_feedback,
-                        "customization_priority": progress.customization_priority,
-                    },
-                    ensure_ascii=False,
-                )
-            ),
-            user_id=user_id,
-            storage_directory=directory,
-            target_width=progress.target_width,
-            target_height=progress.target_height,
-            reference_image=source.scene.path,
-            state=state,
-            save_progress=save_image,
-            before_submit=before_submit,
-            task=AiTaskKey.visuals,
-        )
+        context = {
+            "requirements": scene_motion_requirements(source),
+            "feedback": job.feedback,
+            "video_feedback": job.video_feedback,
+            "customization_priority": progress.customization_priority,
+        }
+        review_goal = SCENE_PHASE_IMAGE_TEMPLATE.format(context=json.dumps(context, ensure_ascii=False))
+        if progress.correction_instruction:
+            context["review_observation"] = progress.correction_instruction
+        prompt = SCENE_PHASE_IMAGE_TEMPLATE.format(context=json.dumps(context, ensure_ascii=False))
+        try:
+            paths = await generate_scene_images(
+                prompt,
+                review_goal=review_goal,
+                user_id=user_id,
+                storage_directory=directory,
+                target_width=progress.target_width,
+                target_height=progress.target_height,
+                reference_image=source.scene.path,
+                state=state,
+                save_progress=save_image,
+                allow_local_correction=progress.correction_rounds < VISUAL_CORRECTION_LIMIT,
+                before_submit=before_submit,
+                task=AiTaskKey.visuals,
+            )
+        except ImageResultDownloadError:
+            raise
+        except ImageGenerationError as exc:
+            if exc.result_unknown:
+                raise
+            _raise_image_review_failure(exc, state)
+            if any(candidate.review for candidate in state.candidates):
+                raise VisualCreationError(str(exc), "quality_failed") from exc
+            raise
         generated = resolve_asset_reference(paths[0])
         if generated is None:
             raise VisualStateError("时段环境画面无法读取")
@@ -1885,6 +1878,7 @@ async def _prepare_scene_motion(
             "feedback": job.feedback,
             "video_feedback": job.video_feedback,
             "customization_priority": progress.customization_priority,
+            "review_observation": progress.correction_instruction,
             "duration_seconds": progress.duration_seconds,
             "kind": video_generation_kind(source),
             **upgrade_motion_context(source.image_upgrade),
@@ -2166,9 +2160,24 @@ async def _review_video_candidate(
     candidate = current_visual_candidate(progress, chain)
     if candidate.review and candidate.review.status == "blocked":
         raise VisualCreationError("本次视频检查被服务拦截", "review_blocked")
-    repair_planned = False
+    if candidate.review and candidate.review.model_verdict == "pass":
+        chain.stop_reason = "accepted"
+        progress.video_chain_json = chain.model_dump_json()
+        await _save_progress(user_id, job.id, progress, stage="review")
+        return "done"
     unconfirmed = unconfirmed_video_identity(candidate.review)
-    if candidate.review and not unconfirmed and not progress.review_only and chain.can_plan_local_correction():
+    reason = "identity_unconfirmed" if unconfirmed else "quality_failed"
+    failure = quality_failure_message(candidate.review) or "视频尚未通过必要检查"
+    if candidate.review is None or candidate.review.status != "complete" or candidate.review.evidence is None:
+        raise VisualCreationError(failure, "review_unavailable")
+    source = snapshot.source
+    if (
+        progress.review_only
+        or progress.correction_rounds >= VISUAL_CORRECTION_LIMIT
+        or needs_opening_correction(job, progress, source, candidate.review)
+    ):
+        raise VisualCreationError(failure, reason)
+    if not unconfirmed and chain.can_plan_local_correction():
         notes = candidate.review.correction_notes()
         if notes:
             choice = await choose_decision(
@@ -2189,30 +2198,12 @@ async def _review_video_candidate(
                 ],
             )
             if choice != "next":
-                repair_planned = chain.plan_local_correction(
-                    notes, instructions={0: candidate.review.correction_instruction}
-                )
-    if (
-        not unconfirmed
-        and not repair_planned
-        and (
-            candidate.review is None
-            or candidate.review.status != "complete"
-            or needs_review(candidate.review)
-            or (not candidate.accepted and chain.correction_left_uncertain(review_finished=unconfirmed_video_identity))
-        )
-    ):
-        raise VisualCreationError("视频尚未通过必要检查", "review_pending")
-    if candidate.accepted or not _continue_after_video_rejection(progress, chain):
-        chain.stop_reason = "accepted" if candidate.accepted else chain.stop_reason or "exhausted"
-        progress.video_chain_json = chain.model_dump_json()
-        await _save_progress(user_id, job.id, progress, stage="review")
-        if unconfirmed:
-            raise VisualCreationError(
-                f"身份检查已完成，现有视频仍无法确认是同一角色：{candidate.review.identity.reason}。可以重新制作视频。",
-                "identity_unconfirmed",
-            )
-        return "done"
+                chain.plan_local_correction(notes, instructions={0: candidate.review.correction_instruction})
+    if not _continue_after_video_rejection(progress, chain):
+        raise VisualCreationError(failure, reason)
+    progress.correction_instruction = video_correction_instruction(candidate.review, failure)
+    progress.pending_video_correction = True
+    progress.recovery = "correcting"
     # 当前候选归 progress；切换后才移入历史，避免同时保存两份检查结论。
     chain.candidates.append(candidate)
     progress.candidate = None
@@ -2225,7 +2216,7 @@ async def _review_video_candidate(
 
 
 def current_visual_candidate(progress: VisualJobProgress, chain: MediaChainState) -> MediaCandidate:
-    """把当前工作候选投影为人工选择项；链内只保存此前候选。"""
+    """在切换尝试前保存上一候选的检查结果。"""
     if progress.candidate is None:
         raise VisualStateError("当前制作还没有可用候选")
     return MediaCandidate(
@@ -2237,25 +2228,6 @@ def current_visual_candidate(progress: VisualJobProgress, chain: MediaChainState
         review=progress.review_result,
         result_json=VisualCandidateResult(asset=progress.candidate).model_dump_json(),
     )
-
-
-def visual_quality_candidates(progress: VisualJobProgress) -> tuple[VisualMediaKind, list[MediaCandidate]]:
-    chain = MediaChainState.model_validate_json(progress.video_chain_json or "{}")
-    if progress.candidate is not None:
-        return progress.candidate.media_kind, [*chain.candidates, current_visual_candidate(progress, chain)]
-    if chain.candidates:
-        return "video", chain.candidates
-    entries = ImageChainState.model_validate_json(progress.image_chain_json or "{}").candidates
-    if progress.pose_path and not any(entry.path == progress.pose_path for entry in entries):
-        entries = [
-            MediaCandidate(
-                path=progress.pose_path,
-                attempt=0,
-                review=progress.opening_review.report if progress.opening_review else None,
-            ),
-            *entries,
-        ]
-    return "image", entries
 
 
 async def _download_video_result(
@@ -2294,23 +2266,35 @@ async def _download_video_result(
             duration=progress.duration_seconds,
             keep_first=True,
             keep_last=loop,
-            allow_new=allow_new and not (chain.receive_only and job.stage == "download"),
+            allow_new=allow_new,
             save=save,
             guard=guard,
+            before_submit=partial(require_visual_generation_submission, user_id, job_id, generation_id),
             on_queue=partial(_notify_video_queue, user_id, job_id, generation_id),
         )
-    except (LlmCallBlockedError, SQLAlchemyError):
+    except (LlmCallBlockedError, SQLAlchemyError, VideoToolUnavailableError):
         raise
     except FacePerformanceRejected as exc:
-        if allow_new and exc.can_fallback and _continue_after_video_rejection(progress, chain):
+        quality = exc.reason == "quality_failed"
+        if (
+            allow_new
+            and exc.can_fallback
+            and (not quality or progress.correction_rounds < VISUAL_CORRECTION_LIMIT)
+            and _continue_after_video_rejection(progress, chain)
+        ):
+            if quality:
+                progress.correction_instruction = str(exc)[:1600]
+                progress.pending_video_correction = True
             await save(chain)
             return
         raise VisualCreationError(str(exc), exc.reason) from exc
     except Exception as exc:
-        raise VisualCreationError(
-            "视频已经完成，但成品暂时无法接收；可以继续接收原成品", "result_download_failed"
-        ) from exc
+        raise VisualCreationError("视频已生成，暂时无法接收原成品", "result_download_failed") from exc
     progress.source_path = stored
+    if chain.receive_only and chain.active_index is not None:
+        # 原成片已持久化。此后只有这个候选的实际检查结论可以启用冻结链的下一项。
+        chain.receive_only = False
+        chain.next_index = chain.active_index + 1
     chain.result_url = None
     progress.video_chain_json = chain.model_dump_json()
     await _save_progress(user_id, job_id, progress, stage="process")
@@ -2365,7 +2349,7 @@ async def _build_video_request(
         snapshot.source.image_upgrade
         and hashlib.sha256(raw_frame).hexdigest() != snapshot.source.image_upgrade.content_hash
     ):
-        raise VisualCreationError("原图文件已变化，请重新选择图片", "activity_unsupported")
+        raise VisualCreationError("原图文件已变化，本次升级已结束", "activity_unsupported")
     normalized, frame_width, frame_height = await asyncio.to_thread(
         prepare_rgb_frame, raw_frame, None, provider.first_frame_size_range
     )
@@ -2455,6 +2439,9 @@ async def _advance_video_chain(
         if request is None:
             return
         await require_visual_generation_submission(user_id, job.id, generation_id)
+        if progress.pending_video_correction:
+            reserve_visual_correction(progress)
+            progress.pending_video_correction = False
         chain.begin(index)
         chain.phase = "ready"
         progress.video_chain_json = chain.model_dump_json()
@@ -2476,7 +2463,7 @@ async def _advance_video_chain(
         on_queue=partial(_notify_video_queue, user_id, job.id, generation_id, chain.queue_request_id),
     )
     if reason and chain.stop_reason:
-        raise VisualStateError(video_failure_message(reason))
+        raise VisualCreationError(video_failure_message(reason), reason)
 
 
 async def _prepare_visual_inputs(
@@ -2642,9 +2629,14 @@ async def _produce_visual_video(
                     or chain.correction_left_uncertain(review_finished=unconfirmed_video_identity)
                 ):
                     raise
+                if progress.correction_rounds >= VISUAL_CORRECTION_LIMIT:
+                    raise
                 chain.plan_local_correction(str(exc)[:240])
                 if not _continue_after_video_rejection(progress, chain):
                     raise
+                progress.recovery = "correcting"
+                progress.pending_video_correction = True
+                progress.correction_instruction = str(exc)[:1600]
                 progress.rejected_video_sources.append(RejectedVisualVideo(path=source_path, reason=str(exc)))
                 progress.video_chain_json = chain.model_dump_json()
                 await _save_progress(user_id, job_id, progress, stage="video")
@@ -2682,6 +2674,392 @@ async def _produce_visual_video(
     await _finish_job(user_id, job_id, progress, allow_followup_work=allow_model_steps)
 
 
+_RECOVERY_DELAYS = (timedelta(minutes=1), timedelta(minutes=5), timedelta(minutes=30))
+_CONDITION_CHECK_INTERVAL = timedelta(minutes=15)
+_TERMINAL_FAILURES: dict[str, str | None] = {
+    "activity_unsupported": None,
+    "stale_identity": None,
+    "identity_changed": "角色身份已变化，本次制作已结束",
+    "stale_target": None,
+    "evidence_invalid": None,
+    "queue_stopped": "本次视频制作已停止",
+    "review_blocked": "审核服务限制了本次检查，制作已结束",
+    "goal_review_blocked": "审核服务限制了本次检查，制作已结束",
+    "content_policy_blocked": "生成服务拦截了本次制作请求",
+    "result_url_unavailable": "原成品的下载地址已失效",
+}
+_CORRECTION_FAILURES = frozenset(
+    {
+        "review_pending",
+        "quality_failed",
+        "identity_unconfirmed",
+        "image_unsuitable",
+        "reference_unsuitable",
+        "material_rejected",
+    }
+)
+
+
+def _has_known_result(progress: VisualJobProgress) -> bool:
+    for raw in (progress.image_chain_json, progress.reference_alignment_chain_json):
+        if raw and ImageChainState.model_validate_json(raw).pending_urls:
+            return True
+    if progress.video_chain_json:
+        return bool(MediaChainState.model_validate_json(progress.video_chain_json).result_url)
+    return False
+
+
+def _recovery_kind(progress: VisualJobProgress) -> VisualJobRecovery:
+    reason = progress.failure_reason
+    if visual_progress_has_unknown_submission(progress) or reason == "result_unknown":
+        return "reconciling"
+    if reason == "result_download_failed":
+        return "receiving"
+    if reason in {"review_invalid", "review_unavailable"}:
+        return "rechecking"
+    return "correcting"
+
+
+def _provider_basis(config: ProviderConfig) -> tuple:
+    return (
+        str(config.model_card_id),
+        str(config.provider_id),
+        config.provider_name,
+        config.model,
+        config.base_url,
+        hashlib.sha256(config.api_key.encode()).hexdigest(),
+        config.context_window,
+        config.max_output_tokens,
+        sorted(config.input_modalities),
+        sorted(config.output_modalities),
+    )
+
+
+class _RecoveryBasis(NamedTuple):
+    signature: str
+    video_success_id: int
+    service_to_probe: list[ProviderConfig]
+
+
+async def _recovery_basis(db: AsyncSession, job: VisualJob, progress: VisualJobProgress) -> _RecoveryBasis:
+    # 质量修正只比较负责审核和下一份候选的模型。技术故障另外记录对应服务的就绪变化。
+    reason = progress.failure_reason
+    quality = reason in _CORRECTION_FAILURES
+    opening = needs_opening_correction(job, progress, visual_snapshot(job).source) if quality else False
+    failed_service = None
+    if reason == "image_provider_unavailable":
+        failed_service = "image_gen"
+    elif reason == "vision_unavailable":
+        failed_service = "llm"
+    elif not quality and progress.recovery_stage in {"video", "download"}:
+        failed_service = "video_gen"
+    if failed_service:
+        services = [failed_service]
+    elif quality:
+        services = ["llm", "image_gen" if opening or job.target_kind == "image" else "video_gen"]
+    else:
+        services = ["llm"]
+        if not progress.image_confirmed:
+            services.append("image_gen")
+        if job.target_kind == "video":
+            services.append("video_gen")
+    inputs: list[object] = []
+    video_success_id = 0
+    to_probe = []
+    for service in services:
+        providers = (
+            await resolve_vision_chain(db, job.user_id, task=AiTaskKey.visuals)
+            if service == "llm"
+            else await resolve_provider_chain(db, job.user_id, service, task=AiTaskKey.visuals)
+        )
+        inputs.append((service, [_provider_basis(config) for config in providers]))
+        if service == failed_service:
+            to_probe = providers
+            if service == "video_gen":
+                video_success_id = await video_provider_recovery_basis(db, job.user_id, providers, job.id)
+    if quality:
+        inputs.append(
+            (
+                SETTINGS.decision_base_url,
+                hashlib.sha256(SETTINGS.decision_api_key.encode()).hexdigest(),
+                (SCENE_PHASE_IMAGE_TEMPLATE, VISUAL_PORTRAIT_EDIT)
+                if opening
+                else (VISUAL_MOTION_DESIGN, SCENE_MOTION_DESIGN),
+            )
+        )
+    return _RecoveryBasis(
+        hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest(), video_success_id, to_probe
+    )
+
+
+async def _unavailable_models(providers: list[ProviderConfig]) -> list[str]:
+    ready = await asyncio.gather(*(configured_model_ready(config) for config in providers))
+    return [str(config.model_card_id) for config, available in zip(providers, ready, strict=True) if not available]
+
+
+async def _park_for_conditions(db: AsyncSession, job: VisualJob, progress: VisualJobProgress) -> None:
+    progress.recovery = "waiting_conditions"
+    job.not_before = utc_now() + _CONDITION_CHECK_INTERVAL
+    if progress.failure_reason == "media_tool_unavailable":
+        return
+    basis, success_id, providers = await _recovery_basis(db, job, progress)
+    if basis != progress.recovery_basis:
+        progress.recovery_video_success_id = success_id
+    else:
+        progress.recovery_video_success_id = max(progress.recovery_video_success_id, success_id)
+    progress.recovery_basis = basis
+    progress.recovery_unavailable_models = await _unavailable_models(providers)
+
+
+async def _record_visual_failure(db: AsyncSession, job: VisualJob, progress: VisualJobProgress, exc: Exception) -> None:
+    stage = job.stage
+    classified = classify_api_error(exc).reason
+    if classified == FailoverReason.content_policy_blocked:
+        reason = "content_policy_blocked"
+    elif isinstance(exc, VisualCreationError):
+        reason = exc.failure_reason
+    elif isinstance(exc, ImageResultDownloadError):
+        reason = "result_download_failed"
+    elif isinstance(exc, VideoToolUnavailableError):
+        reason = "media_tool_unavailable"
+    elif isinstance(exc, VideoProcessError):
+        reason = "material_rejected"
+    elif isinstance(exc, VideoQueueStoppedError):
+        reason = "queue_stopped"
+    else:
+        reason = _interrupted_failure_reason(progress)
+        if reason in {"temporary", "failed"}:
+            if isinstance(exc, ImageGenerationError):
+                reason = "image_provider_unavailable"
+            elif isinstance(exc, VisualReasoningError):
+                reason = "vision_unavailable"
+            else:
+                reason = "temporary"
+    progress.submission_unknown = (
+        visual_progress_has_unknown_submission(progress)
+        or isinstance(exc, ImageGenerationError)
+        and exc.result_unknown
+        or classified == FailoverReason.result_unknown
+        and _queued_video_request(progress) is not None
+    )
+    progress.failure_reason = "result_unknown" if progress.submission_unknown else reason
+    if isinstance(exc, VisualCreationError) and exc.repair_reason:
+        progress.repair_reason = exc.repair_reason
+    progress.recovery_stage = stage
+    job.error = _visual_job_error(exc, progress, stage=stage)
+    if reason in _CORRECTION_FAILURES:
+        job.error = quality_failure_message(progress.review_result) or job.error
+    if progress.failure_reason in _TERMINAL_FAILURES:
+        job.error = _TERMINAL_FAILURES[progress.failure_reason] or job.error
+        progress.recovery = None
+        job.state, job.stage, job.not_before = "failed", "failed", None
+    else:
+        job.state, job.stage = "paused", RECOVERY_PENDING
+        progress.recovery = _recovery_kind(progress)
+        if progress.recovery == "reconciling":
+            job.not_before = utc_now()
+        elif reason in _CORRECTION_FAILURES:
+            if progress.correction_rounds >= VISUAL_CORRECTION_LIMIT:
+                await _park_for_conditions(db, job, progress)
+            else:
+                job.not_before = utc_now() + _RECOVERY_DELAYS[0]
+        elif progress.recovery_failures >= len(_RECOVERY_DELAYS):
+            if progress.recovery in {"receiving", "rechecking"}:
+                job.not_before = utc_now() + _CONDITION_CHECK_INTERVAL
+            else:
+                await _park_for_conditions(db, job, progress)
+        else:
+            job.not_before = utc_now() + _RECOVERY_DELAYS[progress.recovery_failures]
+    job.checkpoint = progress.model_dump(mode="json")
+
+
+async def _stale_recovery_reason(
+    db: AsyncSession, job: VisualJob, snapshot: VisualSnapshot, *, check_replacement: bool = False
+) -> tuple[str, str] | None:
+    if job.purpose in {"regenerate", "upgrade"}:
+        if job.target_visual_id is None:
+            return "stale_target", "制作目标已删除"
+        target = await visual_item(db, job.user_id, job.target_visual_id)
+        if target.version != job.expected_version:
+            return "stale_target", "制作目标已更新"
+        if check_replacement and await db.scalar(
+            select(VisualJob.id)
+            .where(
+                VisualJob.user_id == job.user_id,
+                VisualJob.target_visual_id == job.target_visual_id,
+                VisualJob.id > job.id,
+                VisualJob.state.in_(("queued", "running", "paused", "unknown")),
+            )
+            .limit(1)
+        ):
+            return "stale_target", "已有更新的制作任务"
+    source = snapshot.source
+    if source.kind in {"actor", "cinematic"} and not await visual_identity_is_current(db, job.user_id, source.identity):
+        return "stale_identity", "原任务身份已变化"
+    return None
+
+
+async def _write_recovery(db: AsyncSession, job: VisualJob, progress: VisualJobProgress) -> None:
+    job.checkpoint = progress.model_dump(mode="json")
+    await settle_visual_steps(db, job.user_id, job)
+    await notify_visuals_updated(db, job.user_id)
+    await db.commit()
+
+
+async def _claim_visual_recovery(db: AsyncSession, job: VisualJob, progress: VisualJobProgress) -> bool:
+    """同一工作项持锁认领续作，付费代次与预算同事务落盘。"""
+    if job.not_before and job.not_before > utc_now() or not await user_is_active(db, job.user_id):
+        return False
+    require_new_generation_call(job.user_id)
+    snapshot = visual_snapshot(job)
+    old_stage = progress.recovery_stage or "prepare"
+    kind = _recovery_kind(progress)
+    if kind == "reconciling":
+        image_unknown = any(
+            raw and ImageChainState.model_validate_json(raw).unknown_submission()
+            for raw in (progress.image_chain_json, progress.reference_alignment_chain_json)
+        )
+        if not image_unknown and not _queued_video_request(progress):
+            await reattach_visual_video_attempt(job.user_id, job.id, progress)
+        # 图片提交没有可核对句柄。视频已登记的尝试交回原队列等待。
+        if image_unknown or not _queued_video_request(progress):
+            progress.recovery = "reconciling"
+            job.not_before = utc_now() + _CONDITION_CHECK_INTERVAL
+            await _write_recovery(db, job, progress)
+            return False
+        chain = MediaChainState.model_validate_json(progress.video_chain_json)
+        if chain.queue_request_id and chain.unknown_submission():
+            chain.phase, chain.stop_reason = "processing", ""
+            progress.video_chain_json = chain.model_dump_json()
+        progress.submission_unknown = False
+        old_stage = "video"
+    elif stale := await _stale_recovery_reason(db, job, snapshot, check_replacement=True):
+        progress.failure_reason, job.error = stale
+        progress.recovery = None
+        job.state, job.stage, job.not_before = "failed", "failed", None
+        await _write_recovery(db, job, progress)
+        return False
+    elif progress.failure_reason in _TERMINAL_FAILURES:
+        job.error = _TERMINAL_FAILURES[progress.failure_reason] or job.error
+        progress.recovery = None
+        job.state, job.stage, job.not_before = "failed", "failed", None
+        await _write_recovery(db, job, progress)
+        return False
+    if progress.recovery == "waiting_conditions":
+        if progress.failure_reason == "media_tool_unavailable":
+            ready = all(shutil.which(tool) for tool in ("ffmpeg", "ffprobe"))
+            if ready and snapshot.kind == "actor":
+                try:
+                    await asyncio.to_thread(require_matting_model)
+                except VideoToolUnavailableError:
+                    ready = False
+        else:
+            basis, success_id, providers = await _recovery_basis(db, job, progress)
+            ready = basis != progress.recovery_basis or success_id > progress.recovery_video_success_id
+            if not ready and progress.recovery_unavailable_models:
+                unavailable = await _unavailable_models(providers)
+                ready = bool(set(progress.recovery_unavailable_models).difference(unavailable))
+        if not ready:
+            job.not_before = utc_now() + _CONDITION_CHECK_INTERVAL
+            await db.commit()
+            return False
+        if progress.failure_reason in _CORRECTION_FAILURES:
+            progress.correction_rounds = 0
+        progress.recovery_failures = 0
+        progress.recovery_unavailable_models = []
+    if job.request_source == "stage_preparation":
+        await preparation_input_revision(db, job.user_id, lock=True)
+        if await active_preparation_job(db, job.user_id):
+            job.not_before = utc_now() + _RECOVERY_DELAYS[0]
+            await db.commit()
+            return False
+    if progress.failure_reason in _CORRECTION_FAILURES:
+        correction = plan_visual_correction(job, progress)
+        if correction == "video":
+            await restart_video_generation(db, job.user_id, video_generation_kind(snapshot.source), progress)
+            old_stage = "video"
+        elif correction == "opening":
+            progress.generation_id = uuid4().hex
+            progress.video_chain_json = None
+            old_stage = "repairing"
+        else:
+            await _park_for_conditions(db, job, progress)
+            await _write_recovery(db, job, progress)
+            return False
+        progress.recovery, progress.recovery_failures = "correcting", 0
+    elif kind == "receiving":
+        if not _has_known_result(progress):
+            progress.failure_reason = "result_url_unavailable"
+            progress.recovery = None
+            job.state, job.stage, job.not_before = "failed", "failed", None
+            await _write_recovery(db, job, progress)
+            return False
+        resume_known_result(progress)
+        progress.recovery = "receiving"
+        progress.recovery_failures = min(len(_RECOVERY_DELAYS), progress.recovery_failures + 1)
+        old_stage = "download"
+    elif progress.failure_reason and kind != "reconciling":
+        # 技术重试优先保留原检查点。明确终止的供应商链才重新冻结配置。
+        if (
+            progress.video_chain_json
+            and not visual_progress_has_video_work(progress)
+            and progress.failure_reason != "media_tool_unavailable"
+        ):
+            chain = MediaChainState.model_validate_json(progress.video_chain_json)
+            if chain.stop_reason or chain.next_index >= chain.attempt_count:
+                await restart_video_generation(db, job.user_id, video_generation_kind(snapshot.source), progress)
+                old_stage = "video"
+        for field in ("image_chain_json", "reference_alignment_chain_json"):
+            if not (raw := getattr(progress, field)):
+                continue
+            chain_image = ImageChainState.model_validate_json(raw)
+            if (
+                chain_image.phase in {"ready", "complete"}
+                and (chain_image.stop_reason or chain_image.next_index >= chain_image.attempt_count)
+                and not (chain_image.candidates or chain_image.pending_urls or chain_image.pending_path)
+            ):
+                setattr(progress, field, None)
+        progress.recovery_failures = min(len(_RECOVERY_DELAYS), progress.recovery_failures + 1)
+    if progress.failure_reason or kind == "reconciling" or progress.recovery == "waiting_conditions":
+        progress.recovery = kind
+    progress.recovery_stage = progress.failure_reason = ""
+    progress.submission_unknown = progress.review_only = False
+    job.checkpoint = progress.model_dump(mode="json")
+    job.state, job.stage, job.not_before, job.error = "running", old_stage, None, None
+    if not await restart_visual_steps(db, job.user_id, job):
+        job.state, job.stage = "queued", RESUME_WAITING
+    await _write_recovery(db, job, progress)
+    return True
+
+
+async def _checked_recovery_progress(db: AsyncSession, job: VisualJob) -> VisualJobProgress | None:
+    """隔离缺少恢复依据的记录，后续工作可以继续认领。"""
+    try:
+        progress = visual_progress(job)
+        if progress is None or job.request_source is None:
+            raise VisualStateError("制作缺少检查点或请求来源")
+        visual_snapshot(job)
+        for raw in (progress.image_chain_json, progress.reference_alignment_chain_json):
+            if raw:
+                ImageChainState.model_validate_json(raw)
+        if progress.video_chain_json:
+            MediaChainState.model_validate_json(progress.video_chain_json)
+        return progress
+    except (ValidationError, VisualStateError) as exc:
+        logger.warning(
+            "Visual job cannot be recovered from its checkpoint",
+            extra={"job_id": job.id, "error_type": type(exc).__name__},
+        )
+        job.state, job.stage, job.not_before = "failed", "failed", None
+        job.error = "原制作资料不完整，无法继续制作"
+        if isinstance(job.checkpoint, dict):
+            job.checkpoint = {**job.checkpoint, "failure_reason": "evidence_invalid", "recovery": None}
+        await settle_visual_steps(db, job.user_id, job)
+        await notify_visuals_updated(db, job.user_id)
+        await db.commit()
+        return None
+
+
 async def _run_visual_job(user_id: int, job_id: int, *, allow_model_steps: bool = True) -> None:
     generation_id = ""
     directory = ""
@@ -2690,8 +3068,30 @@ async def _run_visual_job(user_id: int, job_id: int, *, allow_model_steps: bool 
         while True:
             async with SESSION_LOCAL() as db:
                 row = await visual_job_row(db, user_id, job_id, lock=True)
-                initial = visual_progress(row)
-                if initial is None or initial.paused_by_user or row.state not in {"queued", "running"}:
+                if row.cancel_requested or (
+                    row.state not in {"queued", "running"} and (row.state, row.stage) != ("paused", RECOVERY_PENDING)
+                ):
+                    return
+                initial = await _checked_recovery_progress(db, row)
+                if initial is None or initial.paused_by_user:
+                    return
+                if row.state == "paused" and row.stage == RECOVERY_PENDING:
+                    generation_id = initial.generation_id
+                    try:
+                        claimed = await _claim_visual_recovery(db, row, initial)
+                    except GenerationWorkPaused:
+                        return
+                    except (VisualStateError, ImageGenerationError):
+                        # 配置暂时无法重新冻结，等相关能力变化再认领。
+                        initial = visual_progress(await visual_job_row(db, user_id, job_id, lock=True))
+                        if initial is None:
+                            return
+                        await _park_for_conditions(db, row, initial)
+                        await _write_recovery(db, row, initial)
+                        return
+                    if not claimed:
+                        return
+                if row.state not in {"queued", "running"}:
                     return
                 if initial.review_only or row.stage == RECOVERY_WAITING:
                     allow_model_steps = False
@@ -2757,10 +3157,8 @@ async def _run_visual_job(user_id: int, job_id: int, *, allow_model_steps: bool 
             await _pause_visual_job(user_id, job_id, generation_id)
         logger.info("Visual generation paused before new model calls", extra={"job_id": job_id})
     except asyncio.CancelledError as exc:
-        if exc.args == ("paused",) and progress is not None:
-            await _pause_visual_job(user_id, job_id, generation_id, latest_progress=progress, by_user=True)
-            if request_id := _queued_video_request(progress):
-                await pause_video_attempt(request_id)
+        if exc.args == ("paused",) and progress is not None and (request_id := _queued_video_request(progress)):
+            await pause_video_attempt(request_id)
         if exc.args == ("discarded",) and progress is not None:
             try:
                 if request_id := _queued_video_request(progress):
@@ -2768,55 +3166,15 @@ async def _run_visual_job(user_id: int, job_id: int, *, allow_model_steps: bool 
             except Exception:
                 logger.warning("Visual video cancellation unavailable", extra={"job_id": job_id}, exc_info=True)
         raise
+    except VisualNotFoundError:
+        return
     except Exception as exc:
         logger.warning("Visual job failed", extra={"job_id": job_id}, exc_info=True)
         async with SESSION_LOCAL() as db:
             row = await visual_job_row(db, user_id, job_id, lock=True)
             saved = visual_progress(row)
             if saved is not None and saved.generation_id == generation_id and row.state in {"queued", "running"}:
-                if isinstance(exc, VisualCreationError) and exc.repair_reason:
-                    saved.repair_reason = exc.repair_reason
-                saved.submission_unknown = visual_progress_has_unknown_submission(saved) or (
-                    isinstance(exc, ImageGenerationError) and exc.result_unknown
-                )
-                saved.failure_reason = (
-                    exc.failure_reason
-                    if isinstance(exc, VisualCreationError)
-                    else "result_download_failed"
-                    if isinstance(exc, ImageResultDownloadError)
-                    else "queue_stopped"
-                    if isinstance(exc, VideoQueueStoppedError)
-                    else "result_unknown"
-                    if saved.submission_unknown
-                    else "material_rejected"
-                    if isinstance(exc, VideoProcessError) and not isinstance(exc, VideoToolUnavailableError)
-                    else _interrupted_failure_reason(saved)
-                )
-                pending_review = (
-                    saved.source == "user_requested"
-                    and not saved.submission_unknown
-                    and saved.failure_reason in {"review_pending", "quality_failed", "identity_unconfirmed"}
-                    and any(
-                        not c.excluded and optional_quality_choice(c.review)
-                        for c in visual_quality_candidates(saved)[1]
-                    )
-                )
-                row.state = (
-                    "paused"
-                    if pending_review
-                    else "unknown"
-                    if saved.submission_unknown or saved.failure_reason == "result_download_failed"
-                    else "failed"
-                )
-                if pending_review:
-                    row.stage = "review_pending"
-                    saved.failure_reason = "review_pending"
-                elif row.state == "failed" and saved.failure_reason == "review_pending":
-                    saved.failure_reason = "quality_failed"
-                row.error = _visual_job_error(exc, saved, stage=row.stage)
-                if row.state == "failed" and saved.failure_reason == "quality_failed":
-                    row.error = quality_failure_message(saved.review_result) or row.error
-                row.checkpoint = saved.model_dump(mode="json")
+                await _record_visual_failure(db, row, saved, exc)
                 await settle_visual_steps(db, user_id, row)
                 await notify_visuals_updated(db, user_id)
                 await db.commit()
@@ -2862,180 +3220,58 @@ async def wait_visual_job(user_id: int, job_id: int) -> VisualJobState:
         return (await visual_job_row(db, user_id, job_id)).state
 
 
-async def pause_visual_job(job_id: int) -> None:
+async def pause_visual_job(job_id: int, *, progress: VisualJobProgress) -> None:
     _JOBS.drop(job_id)
     await cancel_and_wait((_JOBS.running(job_id),), message="paused")
+    if request_id := _queued_video_request(progress):
+        await pause_video_attempt(request_id)
+
+
+async def cancel_stored_video_attempt(user_id: int, job_id: int, progress: VisualJobProgress) -> None:
+    try:
+        if not _queued_video_request(progress):
+            progress = progress.model_copy(update={"paused_by_user": False})
+            await reattach_visual_video_attempt(user_id, job_id, progress)
+        if request_id := _queued_video_request(progress):
+            await cancel_video_attempt(request_id)
+    except Exception:
+        logger.warning("Visual video cancellation deferred", extra={"job_id": job_id}, exc_info=True)
 
 
 async def resume_visual_jobs(user_id: int | None = None) -> None:
+    """接回到期制作与没有执行者的在途任务。"""
     async with SESSION_LOCAL() as db:
-        query = select(VisualJob).where(VisualJob.state.in_(("queued", "running", "unknown", "paused")))
+        due = (
+            (VisualJob.state == "paused")
+            & (VisualJob.stage == RECOVERY_PENDING)
+            & (VisualJob.not_before <= utc_now())
+            & VisualJob.checkpoint["paused_by_user"].as_boolean().is_not(True)
+        )
+        available = due | VisualJob.state.in_(("queued", "running"))
+        query = (
+            select(VisualJob.id, VisualJob.user_id, VisualJob.library_work_id, VisualJob.state)
+            .where(
+                available,
+                VisualJob.id.not_in([job_id for job_id in _JOBS if _JOBS.running(job_id) is not None]),
+                VisualJob.user_id.in_(active_account_ids()),
+                VisualJob.cancel_requested.is_(False),
+            )
+            .order_by(VisualJob.not_before.nulls_first(), VisualJob.id)
+            .execution_options(discover_private_works=True)
+        )
         if user_id is not None:
             query = query.where(VisualJob.user_id == user_id)
-        rows = list(await db.scalars(query.execution_options(discover_private_works=True)))
-    for row in rows:
-        with library_work(row.library_work_id):
-            await _resume_stored_visual_job(row)
-
-
-async def _resume_stored_visual_job(row: VisualJob) -> None:
-    try:
-        progress = visual_progress(row)
-    except VisualStateError:
-        logger.warning("Cannot resume invalid visual job checkpoint", extra={"job_id": row.id})
-        return
-    if row.state == "paused":
-        async with SESSION_LOCAL() as db:
-            current = await visual_job_row(db, row.user_id, row.id, lock=True)
-            if current.state == "paused":
-                await settle_visual_steps(db, row.user_id, current)
-                await db.commit()
-        return
-    if row.state == "queued" and row.stage in {RESUME_WAITING, RECOVERY_WAITING}:
-        schedule_visual_job(row.user_id, row.id, allow_model_steps=row.stage == RESUME_WAITING)
-        return
-    if progress is not None and await reattach_visual_video_attempt(row.user_id, row.id, progress):
-        async with SESSION_LOCAL() as db:
-            current = await visual_job_row(db, row.user_id, row.id, lock=True)
-            saved = visual_progress(current)
-            if (
-                current.state not in {"queued", "running", "unknown"}
-                or saved is None
-                or saved.generation_id != progress.generation_id
-                or saved.paused_by_user
-                or current.revision != row.revision
-            ):
-                return
-            current.checkpoint = progress.model_dump(mode="json")
-            if await restart_visual_steps(db, row.user_id, current):
-                current.state, current.stage, current.error = "running", "video", None
-            else:
-                current.state, current.stage, current.error = "queued", RECOVERY_WAITING, None
-                await settle_visual_steps(db, row.user_id, current)
-            await notify_visuals_updated(db, row.user_id)
-            await db.commit()
-        schedule_visual_job(row.user_id, row.id, allow_model_steps=False)
-        return
-    if row.stage in {"review", "reviewing", "checking"}:
-        resume_candidate = False
-        async with SESSION_LOCAL() as db:
-            current = await visual_job_row(db, row.user_id, row.id, lock=True)
-            if (
-                current.state not in {"queued", "running"}
-                or current.revision != row.revision
-                or not progress
-                or progress.paused_by_user
-            ):
-                return
-            chain = MediaChainState.model_validate_json(progress.video_chain_json or "{}")
-            review = progress.review_result
-            video = progress.candidate is not None and progress.candidate.media_kind == "video"
-            if progress.candidate and review and review.verdict == "pass":
-                resume_candidate = True
-            elif video and unconfirmed_video_identity(review):
-                # 已完成的检查保留原预算；重启后由用户决定是否继续付费制作。
-                progress.failure_reason = (
-                    "temporary"
-                    if chain.needs_next() or _can_recheck_video_identity(progress, chain)
-                    else "identity_unconfirmed"
-                )
-                current.state, current.stage, current.error = "failed", "review", review.identity.reason
-            elif video and not chain.review_retried and (not review or review.status != "blocked"):
-                chain.resume_download()
-                chain.review_retried = True
-                progress.video_chain_json = chain.model_dump_json()
-                current.state, current.stage = "running", "review"
-                resume_candidate = True
-            elif progress.source == "user_requested" and any(
-                optional_quality_choice(c.review) for c in visual_quality_candidates(progress)[1]
-            ):
-                current.state, current.stage = "paused", "review_pending"
-            else:
-                if review and review.status == "blocked":
-                    progress.failure_reason, current.error = "review_blocked", "本次检查被服务拦截"
-                elif review and review.status == "complete" and review.verdict == "fail":
-                    progress.failure_reason, current.error = "quality_failed", quality_failure_message(review)
-                else:
-                    progress.failure_reason, current.error = "review_unavailable", "制作检查已中断"
-                current.state, current.stage = "failed", "failed"
-            current.checkpoint = progress.model_dump(mode="json")
-            await settle_visual_steps(db, row.user_id, current)
-            await notify_visuals_updated(db, row.user_id)
-            await db.commit()
-        if resume_candidate:
-            schedule_visual_job(
-                row.user_id,
-                row.id,
-                allow_model_steps=not (progress.review_result and progress.review_result.verdict == "pass"),
-            )
-        return
-    if progress is not None and progress.paused_by_user:
-        return
-    if row.state == "unknown":
-        if (
-            progress is None
-            or progress.failure_reason != "result_download_failed"
-            or not visual_progress_has_video_work(progress)
-        ):
-            return
-        async with SESSION_LOCAL() as db:
-            current = await visual_job_row(db, row.user_id, row.id, lock=True)
-            saved = visual_progress(current)
-            if (
-                current.state != "unknown"
-                or saved is None
-                or saved.generation_id != progress.generation_id
-                or saved.failure_reason != "result_download_failed"
-            ):
-                return
-            resume_known_result(saved)
-            current.checkpoint = saved.model_dump(mode="json")
-            if await restart_visual_steps(db, row.user_id, current):
-                current.state, current.stage, current.error = "running", "download", None
-            else:
-                current.state, current.stage, current.error = "queued", RECOVERY_WAITING, None
-                await settle_visual_steps(db, row.user_id, current)
-            await notify_visuals_updated(db, row.user_id)
-            await db.commit()
-        schedule_visual_job(row.user_id, row.id, allow_model_steps=False)
-        return
-    safe_resume = (
-        progress is not None
-        and not visual_progress_has_unknown_submission(progress)
-        and visual_progress_has_video_work(progress)
-    )
-    if safe_resume:
-        schedule_visual_job(row.user_id, row.id, allow_model_steps=False)
-    elif progress is not None and visual_progress_can_resume(progress):
-        if progress.candidate is not None and progress.review_result is not None:
-            schedule_visual_job(row.user_id, row.id, allow_model_steps=False)
-        else:
-            await _pause_visual_job(row.user_id, row.id, progress.generation_id)
-    else:
-        async with SESSION_LOCAL() as db:
-            current = await visual_job_row(db, row.user_id, row.id, lock=True)
-            saved = visual_progress(current)
-            if current.state not in {"queued", "running"} or (saved.generation_id if saved else None) != (
-                progress.generation_id if progress else None
-            ):
-                return
-            progress = saved
-            current.state = (
-                "unknown" if progress is not None and visual_progress_has_unknown_submission(progress) else "failed"
-            )
-            if progress is not None:
-                progress.failure_reason = (
-                    "result_unknown" if current.state == "unknown" else _interrupted_failure_reason(progress)
-                )
-                current.checkpoint = progress.model_dump(mode="json")
-            current.error = (
-                "制作已中断，请手动继续"
-                if not progress or not progress.submission_unknown
-                else _unknown_submission_message(progress)
-            )
-            await settle_visual_steps(db, row.user_id, current)
-            await notify_visuals_updated(db, row.user_id)
-            await db.commit()
+        rows = (await db.execute(query)).all()
+    scheduled: set[int] = set()
+    for job_id, owner_id, work_id, state in rows:
+        if is_user_in_maintenance(owner_id) or _JOBS.running(job_id) is not None:
+            continue
+        if state == "paused" and owner_id in scheduled:
+            continue
+        with library_work(work_id):
+            schedule_visual_job(owner_id, job_id)
+        if state == "paused":
+            scheduled.add(owner_id)
 
 
 async def drain() -> None:

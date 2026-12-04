@@ -46,6 +46,7 @@ from features.life.use_cases import pending_presentation_users
 from features.memory.memory_learning import list_memory_review_scopes
 from features.memory.memory_review import review_memories
 from features.topics.store import collecting_batches, has_unshared_topics
+from features.visuals.generation import resume_visual_jobs
 from features.visuals.stage_preparation import due_preparation_users
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.ai.user_config import resolve_user_llm_config
@@ -329,11 +330,16 @@ async def _discover_gc() -> list[ScheduledWork]:
     return [ScheduledWork("outbox", run_outbox_gc)]
 
 
+async def _discover_visual_recovery() -> list[ScheduledWork]:
+    return [ScheduledWork("recover", resume_visual_jobs)]
+
+
 async def run_tick() -> None:
     """登记周期扫描并派发到期 job；扫描在后台执行，不阻塞 tick。"""
     _SCANS.every("companion_waits", interval=0, discover=_discover_companion_waits)
     _SCANS.every("contact_reviews", interval=60, discover=_discover_contact_reviews)
     _SCANS.every("life_state", interval=60, discover=_discover_life_work)
+    _SCANS.every("visual_recovery", interval=30, discover=_discover_visual_recovery)
     _SCANS.every(
         "nightly_activity", interval=SETTINGS.nightly_scan_interval_seconds, discover=_discover_nightly_activity
     )

@@ -27,7 +27,7 @@ from pydantic import TypeAdapter
 from runtime.background import BackgroundTask, TaskScope
 from runtime.paid_work import GenerationWorkPaused
 from runtime.user_maintenance import is_user_in_maintenance
-from sqlalchemy import delete, select, text, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
@@ -249,6 +249,29 @@ async def video_attempt_queue_info(db: AsyncSession, request_ids: Collection[str
         .where(ProviderAttempt.token.in_(request_ids))
     )
     return {row.token: _queue_info(row, lane) for row, lane in rows}
+
+
+async def video_provider_recovery_basis(
+    db: AsyncSession, user_id: int, providers: list[ProviderConfig], exclude_job_id: int
+) -> int:
+    """已配置视频端点的新成功记录可证明之前不可用的生成能力已恢复。"""
+    successes = []
+    for config in providers:
+        latest = await db.scalar(
+            select(func.max(ProviderAttempt.id))
+            .join(ProviderLane, ProviderLane.id == ProviderAttempt.lane_id)
+            .where(
+                ProviderAttempt.user_id == user_id,
+                ProviderAttempt.job_id.is_distinct_from(exclude_job_id),
+                ProviderAttempt.state == "succeeded",
+                ProviderAttempt.model == config.model,
+                ProviderAttempt.frozen_json["base_url"].astext == config.base_url,
+                ProviderLane.provider == config.provider_name,
+                ProviderLane.credential_fingerprint == sha256_hex(config.api_key),
+            )
+        )
+        successes.append(latest or 0)
+    return max(successes, default=0)
 
 
 async def get_video_attempt_status(request_id: str) -> VideoJobStatus | None:

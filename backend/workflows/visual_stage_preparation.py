@@ -617,12 +617,14 @@ async def _submit(
         item.skipped = True
         return "done"
 
-    async def verify_admission(db: AsyncSession) -> None:
+    async def verify_admission(db: AsyncSession, job_id: int) -> None:
         refreshed = await _context(db, user_id)
         if refreshed is None or refreshed.basis != context.basis:
             raise _PreparationChanged
         # 持锁直至工作项提交，已开始等待的上下文写入只能排在此次受理之后。
-        if not await lock_current_preparation(db, user_id, saved):
+        if not await lock_current_preparation(db, user_id, saved) or await active_preparation_job(
+            db, user_id, exclude_job_id=job_id
+        ):
             raise _PreparationChanged
 
     try:

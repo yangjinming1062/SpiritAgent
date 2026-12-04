@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from infrastructure.api_ids import ResourceId
-from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from runtime.presentation import PlayableSurface
 
 from features.action_library.schemas import ActionAssetDesign, ActionAssetView
@@ -49,10 +49,9 @@ VisualCatalogDescription = Annotated[
 VisualCreationSource = Literal["user_requested", "autonomous", "base_preparation", "stage_preparation"]
 ActionClipKind = Literal["once", "loop"]
 VisualJobState = Literal["queued", "running", "paused", "succeeded", "failed", "cancelled", "unknown"]
-VisualRetryMode = Literal["recheck", "continue_video", "regenerate_video"]
-VIDEO_REGENERATION_REASONS = frozenset(
-    {"identity_unconfirmed", "quality_failed", "material_rejected", "queue_stopped", "video_exhausted"}
-)
+VisualJobCommand = Literal["pause", "resume", "cancel"]
+VisualJobRecovery = Literal["correcting", "rechecking", "receiving", "reconciling", "waiting_conditions"]
+VISUAL_CORRECTION_LIMIT = 3
 ImportAnalysisState = VisualJobState | Literal["awaiting_input"]
 PlaybackStatus = Literal["queued", "claimed", "started", "finished", "failed", "expired"]
 PlaybackReceiptKind = Literal["image", "video", "window_static"]
@@ -644,7 +643,6 @@ class VisualJobProgress(BaseModel):
     generation_id: str
     target_width: int = Field(gt=0, le=VISUAL_MAX_EDGE, strict=True)
     target_height: int = Field(gt=0, le=VISUAL_MAX_EDGE, strict=True)
-    source: VisualCreationSource
     # 通用要求与视频要求分别保存；最近一次修改的一方在冲突维度上优先。
     customization_priority: Literal["general", "video"] = "general"
     image_only: bool = False
@@ -669,6 +667,15 @@ class VisualJobProgress(BaseModel):
     repair_reason: str = ""
     repair_portrait: bool = False
     repair_description: str = ""
+    correction_rounds: int = Field(default=0, ge=0, le=VISUAL_CORRECTION_LIMIT, strict=True)
+    correction_instruction: str = Field(default="", max_length=1600)
+    recovery: VisualJobRecovery | None = None
+    recovery_stage: str = ""
+    recovery_basis: str = ""
+    recovery_unavailable_models: list[str] = Field(default_factory=list)
+    recovery_video_success_id: int = 0
+    pending_video_correction: bool = False
+    recovery_failures: int = Field(default=0, ge=0, strict=True)
     motion_replan_count: int = Field(default=0, ge=0, le=1, strict=True)
     motion_prompt: str = ""
     pose_path: str = ""
@@ -773,19 +780,6 @@ class StageCompositionMedia(BaseModel):
     cinematic: StageLayerMedia | None = None
 
 
-def visual_retry_mode(state: str, target_kind: str, failure_reason: str | None) -> VisualRetryMode | None:
-    if state != "failed":
-        return None
-    if failure_reason in {"review_unavailable", "review_invalid"}:
-        return "recheck"
-    if target_kind == "video":
-        if failure_reason in VIDEO_REGENERATION_REASONS:
-            return "regenerate_video"
-        if failure_reason == "temporary":
-            return "continue_video"
-    return None
-
-
 class VisualJobView(BaseModel):
     """制作工作项对外视图。"""
 
@@ -803,17 +797,15 @@ class VisualJobView(BaseModel):
     stage: str
     error: str | None = None
     failure_reason: str | None = None
+    commands: list[VisualJobCommand] = Field(default_factory=list)
+    recovery: VisualJobRecovery | None = None
+    next_retry_at: datetime | None = None
     video_queue: VideoQueueInfo | None = None
     result_visual_id: ResourceId | None = None
     result_version_id: ResourceId | None = None
     result_image_id: ResourceId | None = None
     result_image_version_id: ResourceId | None = None
     updated_at: datetime
-
-    @computed_field
-    @property
-    def retry_mode(self) -> VisualRetryMode | None:
-        return visual_retry_mode(self.state, self.target_kind, self.failure_reason)
 
 
 class VisualDetailView(VisualItemView):
@@ -1251,11 +1243,11 @@ class VisualJobListResponse(BaseModel):
 
 
 class VisualJobCommandRequest(BaseModel):
-    """工作项命令：暂停、继续、取消和显式重试。"""
+    """工作项命令：用户暂停、继续和取消。"""
 
     model_config = ConfigDict(extra="forbid")
 
-    command: Literal["pause", "resume", "cancel", "retry"]
+    command: VisualJobCommand
 
 
 class VisualClaimRequest(BaseModel):

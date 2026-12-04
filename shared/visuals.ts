@@ -1,5 +1,4 @@
 import type { ApiSchemas } from './api.generated'
-import type { VisualJobCommand, VisualJobState } from './protocol'
 
 export const VISUAL_LIBRARY_SECTIONS = ['complete', 'sprite'] as const
 export type VisualLibrarySection = (typeof VISUAL_LIBRARY_SECTIONS)[number]
@@ -57,42 +56,15 @@ export function latestImageUpgrade(
   return jobs.find(activeImageUpgrade) ?? jobs.find(job => job.image_upgrade && job.state === 'failed')
 }
 
-export function showVisualJobActivity(job: Pick<ApiSchemas['VisualJobView'], 'state' | 'request_source'>): boolean {
-  const recoverableSource = job.request_source === 'user_requested' || job.request_source === 'stage_preparation'
-
-  return (
-    job.state !== 'succeeded' &&
-    job.state !== 'cancelled' &&
-    ((job.state !== 'failed' && job.state !== 'unknown') || recoverableSource)
-  )
+export function showVisualJobRecord(job: Pick<ApiSchemas['VisualJobView'], 'state' | 'request_source'>): boolean {
+  return job.request_source === 'user_requested' || isPendingVisualState(job.state) || job.state === 'unknown'
 }
 
-type RetryableJob = Pick<ApiSchemas['VisualJobView'], 'state' | 'failure_reason' | 'retry_mode'>
-
-export function visualJobStatusKey(job: RetryableJob): VisualJobState | 'review_incomplete' | 'identity_unconfirmed' {
-  if (job.retry_mode === 'recheck') {
-    return 'review_incomplete'
-  }
-  if (job.state === 'failed' && job.failure_reason === 'identity_unconfirmed') {
-    return 'identity_unconfirmed'
-  }
-  return job.state
+export function visualJobStatusKey(job: Pick<ApiSchemas['VisualJobView'], 'state' | 'recovery' | 'commands'>) {
+  const recovering = isPendingVisualState(job.state) || job.state === 'unknown'
+  return recovering && !job.commands.includes('resume') ? (job.recovery ?? job.state) : job.state
 }
 
-/** 两端共用工作项的状态操作；具体失败原因仍由服务端校验。 */
-export function visualJobCommands(state: VisualJobState, failureReason?: string | null): VisualJobCommand[] {
-  switch (state) {
-    case 'queued':
-    case 'running':
-      return ['pause', 'cancel']
-    case 'paused':
-      return ['resume', 'cancel']
-    case 'failed':
-      return failureReason === 'activity_unsupported' ? ['cancel'] : ['retry', 'cancel']
-    case 'unknown':
-      return failureReason === 'result_download_failed' ? ['resume', 'cancel'] : ['cancel']
-    case 'succeeded':
-    case 'cancelled':
-      return []
-  }
+export function visualJobDiagnostic(job: Pick<ApiSchemas['VisualJobView'], 'state' | 'error'>): string | null {
+  return job.state === 'failed' || job.state === 'cancelled' ? job.error : null
 }

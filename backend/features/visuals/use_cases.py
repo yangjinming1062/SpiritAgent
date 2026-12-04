@@ -72,9 +72,7 @@ async def job_command(user_id: int, job_id: int, body: VisualJobCommandRequest) 
         return await service.pause_job(user_id, job_id)
     if body.command == "resume":
         return await service.resume_job(user_id, job_id)
-    if body.command == "cancel":
-        return await service.cancel_job(user_id, job_id)
-    return await service.retry_job(user_id, job_id)
+    return await service.cancel_job(user_id, job_id)
 
 
 async def regenerate(user_id: int, visual_id: int, body: VisualRegenerateRequest) -> VisualJobView:

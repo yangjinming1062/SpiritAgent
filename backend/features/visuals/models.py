@@ -276,6 +276,7 @@ class VisualJob(JobRecord):
     target_visual_id: Mapped[int | None] = mapped_column(
         ForeignKey("visual_items.id", ondelete="SET NULL"), nullable=True, index=True
     )
+    request_source: Mapped[str | None] = mapped_column(String(24))
     purpose: Mapped[str] = mapped_column(String(16), default="create", server_default=text("'create'"))
     target_kind: Mapped[str] = mapped_column(String(8), default="video", server_default=text("'video'"))
     expected_version: Mapped[int | None] = mapped_column(Integer, nullable=True)

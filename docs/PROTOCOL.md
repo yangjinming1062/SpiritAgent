@@ -76,11 +76,12 @@
 | 对象 | 跨端约定 | 源码入口 |
 |---|---|---|
 | 成品与任务 | 透明主体、环境媒体和完整场景有各自使用资格。制作冻结输入与版本。失败、暂停、取消期间保留已发布成品，迟到更新核对目标和修订 | [影像路由](../backend/entrypoints/http/routes/companion_visuals.py) · [影像 schema](../backend/features/visuals/schemas.py) · [制作入口](PIPELINE.md#组合影像制作) |
+| 后台恢复 | 两端展示后台修正、原结果核对和等待条件恢复的状态。用户可以暂停、继续自己暂停的任务或取消制作。自动恢复沿原任务接续，审核全部通过后入库 | [影像 schema](../backend/features/visuals/schemas.py) · [制作完成与恢复](../backend/features/visuals/generation.py) |
 | 摆放与呈现 | 窗口精灵使用透明主体或静态形象，桌面与生活区可使用完整场景或环境。正式播放绑定账户、版本、宿主和呈现代次，以实际开播回执确认。预览与本地轮换独立 | [呈现运行态](../backend/runtime/presentation.py) · [客户端消费](../client/renderer/app/workflows/visual-presentation.ts) · [静态呈现](../backend/features/visuals/static_presentation.py) |
 
 ### 媒体检查与发布
 
-文件、身份、用途和画质按任务需要独立校验。人工采纳有业务与版本限制，保留原检查判断。原件收藏和自动呈现资格分别结算。分槽制作保留各自结果。[检查契约](../backend/features/media/review_contracts.py) · [人工采纳](../backend/features/media/manual_reviews.py)
+文件、身份、用途和画质按任务需要独立校验。支持人工采纳的业务保留原检查判断和版本限制。影像制作候选由后台复查和修正。原件收藏和自动呈现资格分别结算。分槽制作保留各自结果。[检查契约](../backend/features/media/review_contracts.py) · [人工采纳](../backend/features/media/manual_reviews.py)
 
 ### 日记
 

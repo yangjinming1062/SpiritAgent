@@ -1,13 +1,8 @@
 import { computed } from 'nanostores'
 
-import type { CreationSection } from '@ipc/contracts'
-import type { VisualJob } from '@protocol'
-
-import { showVisualJobActivity } from '../../../../shared/visuals'
-
 import { $actionActivity, refreshActionActivity } from './actions'
 import { $sceneCreationIssue, $sceneTasks, type SceneAsset } from './environment'
-import { $visualsJobs, refreshVisualJobs } from './visuals'
+import { refreshVisualJobs } from './visuals'
 
 /** 活动条目的用户可读分组：进行中的制作与需要用户处理的事项。 */
 type CreationActivityGroup = 'working' | 'attention'
@@ -17,34 +12,16 @@ export interface CreationActivityItem {
   group: CreationActivityGroup
   /** 内部状态码原样保留，展示文案由消费方映射。 */
   state: string
-  section: Exclude<CreationSection, 'home'>
-  visualJob?: VisualJob
+  section: 'actions' | 'environment'
   actionId?: string
   scene?: SceneAsset
 }
 
-/**
- * 创作任务的统一投影：只合并各业务模块已有的状态，不新增状态源与轮询。
- * 进行中的工作和需要处理的失败分组展示。手动制作的可选候选由素材详情呈现。
- */
+/** 创作首页读取素材任务，影像制作进展在作品库呈现。 */
 export const $creationActivity = computed(
-  [$actionActivity, $visualsJobs, $sceneTasks, $sceneCreationIssue],
-  (unlistedActions, jobs, sceneTasks, creationIssue) => {
+  [$actionActivity, $sceneTasks, $sceneCreationIssue],
+  (unlistedActions, sceneTasks, creationIssue) => {
     const items: CreationActivityItem[] = []
-
-    for (const job of jobs) {
-      if (!showVisualJobActivity(job) || job.stage === 'review_pending') {
-        continue
-      }
-
-      items.push({
-        id: `visual:${job.id}`,
-        group: job.state === 'failed' || job.state === 'unknown' ? 'attention' : 'working',
-        state: job.state,
-        section: 'visuals',
-        visualJob: job
-      })
-    }
 
     for (const action of unlistedActions) {
       const working = action.status === 'pending' || action.status === 'reviewing'

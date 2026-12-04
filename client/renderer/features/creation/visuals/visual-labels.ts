@@ -32,7 +32,7 @@ export function visualJobLabel(job: VisualJob, t: VisualsCopy): string {
 }
 
 export function visualJobStatus(job: VisualJob, t: VisualsCopy): string {
-  return t.jobState[visualJobStatusKey(job)] ?? job.state
+  return t.jobState[visualJobStatusKey(job)]
 }
 
 export function visualDisplayTitle(item: VisualItem, t: VisualsCopy): string {
