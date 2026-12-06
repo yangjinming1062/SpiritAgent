@@ -108,12 +108,27 @@ class BrowserManager:
     def __init__(self, current_config: Callable[[], ToolContext]) -> None:
         self._current_config = current_config
         self._lifecycle = threading.Lock()
+        self._command = threading.Lock()
         self._session: SessionInfo | None = None
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._closed = False
         self.camofox = CamofoxState()
+
+    @contextmanager
+    def command(self) -> Iterator[None]:
+        """一次工具调用独占活动标签页，直到最后一个浏览器操作完成。"""
+        cancel = current_context().cancel_event
+        while not self._command.acquire(timeout=0.05):
+            if cancel.is_set():
+                raise InterruptedError("Browser command cancelled before it could start")
+        try:
+            if cancel.is_set():
+                raise InterruptedError("Browser command cancelled before it could start")
+            yield
+        finally:
+            self._command.release()
 
     def start(self) -> None:
         with self._lock:

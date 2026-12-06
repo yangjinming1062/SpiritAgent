@@ -27,7 +27,7 @@ interface GatewayOptions {
   getTools: () => RunnerTools
   dispatchCall: (request: RunnerCallRequest) => Promise<RunnerCallOutcome>
   queryCall: (callId: string) => Promise<RunnerResponse<'calls.get'>>
-  cancelCall: (callId: string) => Promise<unknown>
+  cancelCall: (callId: string) => Promise<boolean>
   mintWsTicket: (baseUrl: string, token: string, streamId?: string) => Promise<string>
   syncTimezone: (baseUrl: string, token: string) => Promise<void>
   onEvent: (event: GatewayEvent, authSessionId: string) => void
@@ -61,6 +61,12 @@ function emptySnapshot(): DesktopGatewaySnapshot {
   return { state: 'idle', error: null, hasConnected: false, activeToolCount: 0, recovery: null, streamId: null }
 }
 
+type CallControl = {
+  deadline: number
+  running: boolean
+  timer?: ReturnType<typeof setTimeout>
+} & ({ action: 'cancel' } | { action: 'recover'; missingUntil: number })
+
 export function createDesktopGateway(options: GatewayOptions) {
   let authSessionId: string | null = null
   let revision = 0
@@ -74,8 +80,7 @@ export function createDesktopGateway(options: GatewayOptions) {
   const delivering = new Set<string>()
   const completed = new Set<string>()
   const cancelled = new Set<string>()
-  const recovering = new Set<string>()
-  const recoveryTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const callControls = new Map<string, CallControl>()
   const receiptTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
   const isCurrent = (epoch: number): boolean =>
@@ -144,82 +149,102 @@ export function createDesktopGateway(options: GatewayOptions) {
     }
   }
 
-  async function recoverCall(callId: string, epoch: number): Promise<void> {
-    if (
-      !isCurrent(epoch) ||
-      connection?.client.connectionState !== 'open' ||
-      active.has(callId) ||
-      receipts.has(callId) ||
-      completed.has(callId) ||
-      recovering.has(callId) ||
-      cancelled.has(callId)
-    ) {
+  async function pollCall(callId: string, epoch: number): Promise<void> {
+    const control = callControls.get(callId)
+
+    if (!isCurrent(epoch) || !control || control.running) {
       return
     }
 
-    recovering.add(callId)
+    clearTimeout(control.timer)
+    control.running = true
+    const ownsControl = () => isCurrent(epoch) && callControls.get(callId) === control
+    let result: JsonValue | undefined
+    let settled = false
 
     try {
-      const recorded = await options.queryCall(callId)
+      if (control.action === 'cancel') {
+        settled = await options.cancelCall(callId)
 
-      if (!isCurrent(epoch)) {
-        return
+        if (!ownsControl()) {
+          return
+        }
       }
 
-      if (recorded.status === 'claimed') {
-        const client = connection?.client
+      if (!settled) {
+        const recorded = await options.queryCall(callId)
 
-        if (client?.connectionState !== 'open') {
+        if (!ownsControl()) {
           return
         }
 
-        const status = await client.request('gateway.resume', { stream_id: client.streamId, last_seq: client.sequence })
-
-        if (!isCurrent(epoch) || cancelled.has(callId) || !status.pending_calls.includes(callId)) {
-          return
+        if (recorded.status === 'completed') {
+          settled = true
+          result = callResult({ status: 'completed', result: recorded.result })
+        } else if (recorded.status === 'failed') {
+          settled = true
+          result = callResult({
+            status: 'failed',
+            error: recorded.error ?? 'Runner reported that the tool call failed.'
+          })
+        } else if (recorded.status === 'unknown') {
+          settled = true
+          result = recorded.error ? { ok: false, error: recorded.error } : callResult({ status: 'unknown' })
+        } else if (
+          control.action === 'recover' &&
+          recorded.status === 'not_found' &&
+          performance.now() >= control.missingUntil
+        ) {
+          settled = true
         }
-
-        const timer = setTimeout(() => {
-          recoveryTimers.delete(callId)
-          void recoverCall(callId, epoch)
-        }, CLIENT_LIMITS.gatewayRetryDelayMs)
-
-        recoveryTimers.set(callId, timer)
-
-        return
       }
-
-      receipts.set(
-        callId,
-        recorded.status === 'completed' && isJsonValue(recorded.result)
-          ? recorded.result
-          : {
-              ok: false,
-              error:
-                recorded.error ??
-                'The original tool result is unavailable. Its effects are unknown; do not rerun it automatically.'
-            }
-      )
-      await deliver(callId, epoch)
     } catch (error) {
-      if (isCurrent(epoch)) {
-        options.log('[gateway] tool journal query failed: ' + errorMessage(error))
-
-        if (connection?.client.connectionState === 'open' && !recoveryTimers.has(callId)) {
-          recoveryTimers.set(
-            callId,
-            setTimeout(() => {
-              recoveryTimers.delete(callId)
-              void recoverCall(callId, epoch)
-            }, CLIENT_LIMITS.gatewayRetryDelayMs)
-          )
-        }
-      }
-    } finally {
-      if (isCurrent(epoch)) {
-        recovering.delete(callId)
+      if (ownsControl()) {
+        options.log(`[gateway] tool ${control.action} pending for ${callId}: ${errorMessage(error)}`)
       }
     }
+
+    if (!ownsControl()) {
+      return
+    }
+
+    const remaining = control.deadline - performance.now()
+
+    if (!settled && remaining > 0) {
+      control.running = false
+      control.timer = setTimeout(
+        () => void pollCall(callId, epoch),
+        Math.min(remaining, CLIENT_LIMITS.gatewayRetryDelayMs)
+      )
+
+      return
+    }
+
+    callControls.delete(callId)
+
+    if (control.action === 'recover') {
+      active.delete(callId)
+      receipts.set(callId, result === undefined ? callResult({ status: 'unknown' }) : result)
+      publish(snapshot.state)
+      void deliver(callId, epoch)
+    } else if (!settled) {
+      options.log(`[gateway] Runner did not confirm cancellation for ${callId}`)
+    }
+  }
+
+  function recoverCall(callId: string, epoch: number, startedAt = performance.now()): void {
+    if (callControls.has(callId) || cancelled.has(callId) || receipts.has(callId) || completed.has(callId)) {
+      return
+    }
+
+    const deadline = startedAt + CLIENT_LIMITS.runnerToolTimeoutMs + CLIENT_LIMITS.runnerRecoveryGraceMs
+    callControls.set(callId, {
+      action: 'recover',
+      deadline,
+      missingUntil: Math.min(deadline, performance.now() + CLIENT_LIMITS.runnerRecoveryGraceMs),
+      running: false
+    })
+    void pollCall(callId, epoch)
   }
 
   function reconcile(): void {
@@ -229,8 +254,14 @@ export function createDesktopGateway(options: GatewayOptions) {
       void deliver(callId, epoch)
     }
 
+    for (const callId of callControls.keys()) {
+      void pollCall(callId, epoch)
+    }
+
     for (const callId of connection?.client.lastRecovery?.pending_calls ?? []) {
-      void recoverCall(callId, epoch)
+      if (!active.has(callId)) {
+        recoverCall(callId, epoch)
+      }
     }
   }
 
@@ -309,19 +340,32 @@ export function createDesktopGateway(options: GatewayOptions) {
 
     if (event.type === 'tool.cancel') {
       const callId = event.payload.call_id
+
+      if (cancelled.has(callId) || completed.has(callId)) {
+        return
+      }
+
       cancelled.add(callId)
-      clearTimeout(recoveryTimers.get(callId))
-      recoveryTimers.delete(callId)
+      const prior = callControls.get(callId)
+      clearTimeout(prior?.timer)
+      callControls.set(callId, {
+        action: 'cancel',
+        deadline: performance.now() + CLIENT_LIMITS.runnerRecoveryGraceMs,
+        running: false
+      })
       const call = active.get(callId)
 
       if (call) {
         call.cancelled = true
+
+        if (prior?.action === 'recover') {
+          active.delete(callId)
+        }
+
         publish(snapshot.state)
       }
 
-      void options
-        .cancelCall(callId)
-        .catch(error => options.log('[gateway] cancellation failed: ' + errorMessage(error)))
+      void pollCall(callId, epoch)
 
       return
     }
@@ -341,43 +385,52 @@ export function createDesktopGateway(options: GatewayOptions) {
       return
     }
 
-    if (active.has(callId) || completed.has(callId)) {
+    if (active.has(callId) || completed.has(callId) || callControls.has(callId)) {
       return
     }
 
     if (cancelled.has(callId)) {
-      receipts.set(callId, { ok: false, error: 'The call was cancelled before dispatch.' })
+      receipts.set(callId, { ok: false, error: 'The call was cancelled. Check its effects before rerunning it.' })
       void deliver(callId, epoch)
 
       return
     }
 
     const call = { cancelled: false, headless: payload.headless }
+    const startedAt = performance.now()
     active.set(callId, call)
     publish(snapshot.state)
 
     void (async () => {
+      let outcome: RunnerCallOutcome
+
       try {
-        const outcome = await options.dispatchCall({
+        outcome = await options.dispatchCall({
           callId,
           name: payload.name,
           args: payload.args
         })
-
-        if (isCurrent(epoch)) {
-          receipts.set(callId, callResult(outcome))
-          await deliver(callId, epoch)
-        }
       } catch (error) {
-        if (isCurrent(epoch)) {
-          receipts.set(callId, { ok: false, error: 'The tool result is unknown: ' + errorMessage(error) })
-          await deliver(callId, epoch)
-        }
-      } finally {
-        if (isCurrent(epoch) && active.get(callId) === call) {
-          active.delete(callId)
-          publish(snapshot.state)
-        }
+        options.log('[gateway] tool dispatch interrupted: ' + errorMessage(error))
+        outcome = { status: 'unknown' }
+      }
+
+      if (!isCurrent(epoch)) {
+        return
+      }
+
+      if (!call.cancelled && outcome.status === 'unknown') {
+        recoverCall(callId, epoch, startedAt)
+
+        return
+      }
+
+      active.delete(callId)
+      publish(snapshot.state)
+
+      if (!call.cancelled) {
+        receipts.set(callId, callResult(outcome))
+        void deliver(callId, epoch)
       }
     })()
   }
@@ -411,15 +464,15 @@ export function createDesktopGateway(options: GatewayOptions) {
   }
 
   function clearAllTimers(): void {
-    for (const timer of recoveryTimers.values()) {
-      clearTimeout(timer)
+    for (const control of callControls.values()) {
+      clearTimeout(control.timer)
     }
 
     for (const timer of receiptTimers.values()) {
       clearTimeout(timer)
     }
 
-    recoveryTimers.clear()
+    callControls.clear()
     receiptTimers.clear()
   }
 
@@ -435,7 +488,7 @@ export function createDesktopGateway(options: GatewayOptions) {
     connection = null
     prior?.close()
 
-    for (const callId of active.keys()) {
+    for (const callId of new Set([...active.keys(), ...callControls.keys()])) {
       void options.cancelCall(callId).catch(error => options.log(errorMessage(error)))
     }
 
@@ -445,7 +498,6 @@ export function createDesktopGateway(options: GatewayOptions) {
     delivering.clear()
     completed.clear()
     cancelled.clear()
-    recovering.clear()
     authSessionId = next?.sessionId ?? null
     snapshot = emptySnapshot()
     toolsSignature = null

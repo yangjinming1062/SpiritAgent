@@ -63,8 +63,10 @@ class PageState:
 
     def reset_connection(self) -> None:
         with self._lock:
-            self.set_session(page=None, active=None)
+            self.set_session(page=None, active=None, root_frame="")
             self._attached_targets.clear()
+            self._frames.clear()
+        self._note_navigation()
 
     def record_attachment(self, target_id: str, session_id: str, frame_id: str = "") -> None:
         with self._lock:
@@ -73,6 +75,22 @@ class PageState:
     def frame_tree(self) -> dict[str, Any]:
         with self._lock:
             return self._frame_tree_locked()
+
+    def is_frame_in_selected_tab(self, frame_id: str, session_id: str) -> bool:
+        with self._lock:
+            session = self.current_session()
+            root = session.root_frame
+            if not root or (session.active or session.page) != session_id:
+                return False
+            seen: set[str] = set()
+            current: str | None = frame_id
+            while current and current not in seen:
+                if current == root:
+                    return True
+                seen.add(current)
+                frame = self._frames.get(current)
+                current = frame.parent_frame_id if frame is not None else None
+            return False
 
     def record_root_frame(self, frame: dict[str, Any]) -> None:
         with self._lock:

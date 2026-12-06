@@ -2,7 +2,6 @@ import asyncio
 import contextlib
 import itertools
 import logging
-import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -10,7 +9,7 @@ from typing import Any
 
 from spirit_agent_runner.features.browser.batch import BatchOperations
 from spirit_agent_runner.features.browser.capture import CaptureOperations
-from spirit_agent_runner.features.browser.connection import CdpConnection
+from spirit_agent_runner.features.browser.connection import CdpConnection, CdpEffectUnknown
 from spirit_agent_runner.features.browser.dialog_manager import (
     DEFAULT_DIALOG_POLICY,
     DEFAULT_DIALOG_TIMEOUT_S,
@@ -125,21 +124,28 @@ class CDPSupervisor:
         return SupervisorSnapshot(pending_dialogs=pending, recent_dialogs=recent, frame_tree=ft, active=active)
 
     def send_cdp(
-        self, method: str, params: dict[str, Any] | None = None, *, timeout: float = 10.0, session_id: str | None = None
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float = 10.0,
+        session_id: str | None = None,
+        browser_scope: bool = False,
     ) -> dict[str, Any]:
         loop = self.connection.loop
         if loop is None or not loop.is_running():
             return {"ok": False, "error": "supervisor loop is not running"}
 
-        sid = session_id or (sids := self.pages.current_session()).active or sids.page
+        sids = self.pages.current_session()
+        sid = None if browser_scope else session_id or sids.active or sids.page
 
         async def _do_send() -> dict[str, Any]:
             return await self.connection.send(method, params, session_id=sid, timeout=timeout)
 
+        fut = safe_schedule_threadsafe(_do_send(), loop)
+        if fut is None:
+            return {"ok": False, "error": "supervisor loop unavailable"}
         try:
-            fut = safe_schedule_threadsafe(_do_send(), loop)
-            if fut is None:
-                return {"ok": False, "error": "supervisor loop unavailable"}
             res = fut.result(timeout=timeout + 2)
             return {"ok": True, "result": res["result"]}
         except DialogBlockedError as exc:
@@ -149,11 +155,24 @@ class CDPSupervisor:
                 "dialog": exc.dialog.to_dict(),
                 "dialog_opened_by_call": exc.opened_by_call,
             }
+        except (TimeoutError, CdpEffectUnknown) as exc:
+            fut.cancel()
+            return {
+                "ok": False,
+                "error": f"{exc}; the browser action may have taken effect. Inspect before retrying.",
+                "outcome_unknown": True,
+            }
         except Exception as exc:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     def evaluate_runtime(
-        self, expression: str, *, await_promise: bool = True, return_by_value: bool = True, timeout: float = 10.0
+        self,
+        expression: str,
+        *,
+        await_promise: bool = True,
+        return_by_value: bool = True,
+        timeout: float = 10.0,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         res = self.send_cdp(
             "Runtime.evaluate",
@@ -164,6 +183,7 @@ class CDPSupervisor:
                 "userGesture": True,
             },
             timeout=timeout,
+            session_id=session_id,
         )
         if not res.get("ok"):
             return res
@@ -255,7 +275,7 @@ class CDPSupervisor:
             fut.cancel()
             raise TimeoutError(f"Navigation to {url} did not finish within {timeout}s") from None
 
-    def wait_for_page_stable(self, timeout_s: float = 2.0) -> bool:
+    def wait_for_page_stable(self, timeout_s: float = 2.0, *, session_id: str | None = None) -> bool:
         """等待 DOM 变动沉降与页面渲染稳定。"""
         loop = self.connection.loop
         if loop is None or not loop.is_running():
@@ -265,7 +285,8 @@ class CDPSupervisor:
         debounce_ms = min(200, max(50, int(round(max_wait_ms / 3))))
 
         async def _do_wait() -> bool:
-            sid = (sids := self.pages.current_session()).active or sids.page
+            sids = self.pages.current_session()
+            sid = session_id or sids.active or sids.page
             try:
                 res = await self.connection.send(
                     "Runtime.evaluate",
@@ -301,6 +322,35 @@ class CDPSupervisor:
     def click_ref(self, ref: str, *, wait_stable: bool = True, timeout_s: float = 0.2) -> dict[str, Any]:
         return self._input.click_ref(ref, wait_stable=wait_stable, timeout_s=timeout_s)
 
+    def download_link(self, ref: str, session_id: str) -> str | None:
+        _, _, object_id = self._refs.resolve_ref_center(ref, scroll_into_view=False, session_id=session_id)
+        if object_id is None:
+            return None
+        result = self.send_cdp(
+            "Runtime.callFunctionOn",
+            {
+                "objectId": object_id,
+                "functionDeclaration": (
+                    "function() {"
+                    "  const node = this.nodeType === 1 ? this : this.parentElement;"
+                    "  const link = node?.closest('a[href], area[href]');"
+                    "  const href = link?.getAttribute('href')?.trim();"
+                    "  if (!href || href.startsWith('#')) return null;"
+                    "  try {"
+                    "    const url = new URL(href, link.baseURI);"
+                    "    return ['http:', 'https:', 'blob:'].includes(url.protocol) ? url.href : null;"
+                    "  } catch { return null; }"
+                    "}"
+                ),
+                "returnByValue": True,
+            },
+            session_id=session_id,
+        )
+        if not result.get("ok"):
+            raise RuntimeError(result.get("error", "Could not identify the browser download link"))
+        url = result.get("result", {}).get("result", {}).get("value")
+        return url if isinstance(url, str) else None
+
     def type_ref(self, ref: str, text: str, *, wait_stable: bool = True, timeout_s: float = 0.2) -> dict[str, Any]:
         """先聚焦并清空元素，再输入新文本。"""
         return self._input.type_ref(ref, text, wait_stable=wait_stable, timeout_s=timeout_s)
@@ -312,7 +362,15 @@ class CDPSupervisor:
             self._refs.require_current_ref(ref)
         except ValueError as exc:
             return {"success": False, "error": str(exc)}
-        return select_option_with_eval(self.evaluate_runtime, ref, value=value, label=label, index=index)
+        sids = self.pages.current_session()
+        sid = sids.active or sids.page
+        return select_option_with_eval(
+            lambda expression: self.evaluate_runtime(expression, session_id=sid),
+            ref,
+            value=value,
+            label=label,
+            index=index,
+        )
 
     def scroll_page(self, direction: str = "down", pixels: int = 500) -> dict[str, Any]:
         return self._input.scroll_page(direction, pixels)
@@ -401,10 +459,6 @@ class CDPSupervisor:
         await self._enable_page_domains(page_sid)
         await self.connection.send("Page.bringToFront", session_id=page_sid)
         await self.connection.send(
-            "Browser.setDownloadBehavior",
-            {"behavior": "allow", "eventsEnabled": True, "downloadPath": tempfile.gettempdir()},
-        )
-        await self.connection.send(
             "Target.setAutoAttach",
             {"autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True},
             session_id=page_sid,
@@ -436,6 +490,8 @@ class CDPSupervisor:
             self.downloads.begin(params)
         elif method == "Browser.downloadProgress":
             self.downloads.progress(params)
+        elif method == "Network.requestWillBeSent":
+            self.downloads.redirect(params)
 
     def _on_dialog_opening(self, params: dict[str, Any], session_id: str | None) -> None:
         dialog = PendingDialog(

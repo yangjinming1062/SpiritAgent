@@ -12,6 +12,10 @@ class ToolError(Exception):
     """工具执行前拒绝或已确认的执行失败。"""
 
 
+class ToolOutcomeUnknown(ToolError):
+    """工具已开始执行，无法确认结果或副作用。"""
+
+
 @dataclass(frozen=True, slots=True)
 class ToolContext:
     config: dict[str, Any] = field(default_factory=dict)

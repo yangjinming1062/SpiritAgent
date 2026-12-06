@@ -18,6 +18,7 @@ import {
 
 import { IPC, type SpiritAgentUiTheme } from '@ipc/contracts'
 
+import { CLIENT_LIMITS } from '../../shared/constants'
 import { createBackendClient, isRetryableBackendError } from '../backend/client'
 import { createEnsureBackend } from '../backend/ensure-backend'
 import { createDesktopGateway } from '../backend/gateway'
@@ -375,7 +376,7 @@ export function createEntryServices(): EntryServices {
         return Promise.reject(new Error('Runner is not available for result recovery'))
       }
 
-      return bridge.dispatch('calls.get', { call_id: callId })
+      return bridge.dispatch('calls.get', { call_id: callId }, { timeoutMs: CLIENT_LIMITS.backendRequestTimeoutMs })
     },
     cancelCall: callId => runnerHost.cancelCall(callId),
     mintWsTicket: backendHttp.mintWsTicket,

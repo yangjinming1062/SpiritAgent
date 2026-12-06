@@ -2,6 +2,7 @@ import asyncio
 import base64
 import contextlib
 import importlib.util
+import io
 import json
 import logging
 import os
@@ -17,6 +18,7 @@ from typing import Any
 from mcp import ClientSession, McpError, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import CONNECTION_CLOSED
+from PIL import Image
 from pydantic import BaseModel, ConfigDict
 
 from spirit_agent_runner.contracts.config import cfg_get, load_config
@@ -148,34 +150,6 @@ def _parse_elements(
             UIElement(index=idx, role=str(raw.get("role") or ""), label=str(raw.get("label") or ""), bounds=bounds)
         )
     return elements, refs
-
-
-def _image_dimensions_from_bytes(raw: bytes) -> tuple[int, int]:
-    if raw.startswith(b"\x89PNG\r\n\x1a\n") and len(raw) >= 24:
-        w, h = int.from_bytes(raw[16:20], "big"), int.from_bytes(raw[20:24], "big")
-        if w > 0 and h > 0:
-            return w, h
-    if raw.startswith(b"\xff\xd8"):
-        i, n = 2, len(raw)
-        while i + 9 < n:
-            if raw[i] != 0xFF:
-                i += 1
-                continue
-            marker, i = raw[i + 1], i + 2
-            if marker in {0xD8, 0xD9} or 0xD0 <= marker <= 0xD7:
-                continue
-            if i + 2 > n or (seg_len := int.from_bytes(raw[i : i + 2], "big")) < 2 or i + seg_len > n:
-                break
-            if marker in {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}:
-                if (
-                    seg_len >= 7
-                    and (w := int.from_bytes(raw[i + 5 : i + 7], "big")) > 0
-                    and (h := int.from_bytes(raw[i + 3 : i + 5], "big")) > 0
-                ):
-                    return w, h
-                break
-            i += seg_len
-    return 0, 0
 
 
 def _extract_tool_result(mcp_result: Any) -> dict[str, Any]:
@@ -478,7 +452,6 @@ class CuaDriverBackend(ComputerUseBackend):
                 )
         elif not (windows := self._list_windows()):
             raise LookupError("no on-screen window to capture")
-        self._set_target(windows[0])
         return self._capture_window(windows[0], mode)
 
     def recapture(self) -> CaptureResult:
@@ -511,13 +484,19 @@ class CuaDriverBackend(ComputerUseBackend):
             window_title=target.title,
             note=str(structured.get("degraded_reason") or ""),
         )
-        if mode != "ax" and out["images"]:
+        if mode != "ax":
+            if not out["images"]:
+                reason = capture.note or "the driver returned no image"
+                raise RuntimeError(f"Could not capture {target.app_name}: {reason}")
             capture.png_b64, capture.image_mime_type = out["images"][0]
-            capture.width, capture.height = _image_dimensions_from_bytes(base64.b64decode(capture.png_b64))
+            with Image.open(
+                io.BytesIO(base64.b64decode(capture.png_b64, validate=True)), formats=("PNG", "JPEG")
+            ) as image:
+                capture.width, capture.height = image.size
         with self._state_lock:
-            if self._target == target:
-                self._element_refs = refs
-                self._last_capture_mode = mode
+            self._target = target
+            self._element_refs = refs
+            self._last_capture_mode = mode
         return capture
 
     def _action(self, name: str, args: dict[str, Any]) -> ActionResult:

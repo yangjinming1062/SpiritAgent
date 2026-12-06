@@ -14,20 +14,17 @@ import uuid
 from typing import Any
 
 from spirit_agent_runner.contracts.config import cfg_int
-from spirit_agent_runner.contracts.interrupt import is_interrupted
 from spirit_agent_runner.contracts.tooling import ToolDefinition
 from spirit_agent_runner.features.execution.api import BaseEnvironment, get_env_config, use_environment
 from spirit_agent_runner.features.execution.code.child_api import generate_spiritagent_tools_module
 from spirit_agent_runner.features.execution.code.output import (
     MAX_STDERR_BYTES,
     MAX_STDOUT_BYTES,
-    STDOUT_HEAD_BYTES,
-    STDOUT_TAIL_BYTES,
     build_result,
+    decode_stdout,
     drain_capped,
     drain_head_tail,
     error_result,
-    truncation_notice,
 )
 from spirit_agent_runner.features.execution.code.rpc import RpcWorker, run_file_rpc, run_socket_rpc, ship_file_to_remote
 from spirit_agent_runner.features.execution.code.selection import (
@@ -40,6 +37,7 @@ from spirit_agent_runner.features.execution.code.selection import (
     resolve_child_python,
     timezone_setting,
 )
+from spirit_agent_runner.features.execution.streams import wait_for_exit
 from spirit_agent_runner.infrastructure.constants import CREATE_NO_WINDOW, IS_WINDOWS
 from spirit_agent_runner.infrastructure.process_tree import terminate_tree
 
@@ -54,13 +52,15 @@ def _execute_remote(code: str, timeout: int, max_tool_calls: int) -> dict[str, A
     rpc_thread: RpcWorker | None = None
     env: BaseEnvironment | None = None
     sandbox_dir: str | None = None
+    script_result: dict[str, Any] | None = None
+    script_started = False
     # 持有环境直到远端暂存目录清理完。
     held_env = contextlib.ExitStack()
     try:
         env = held_env.enter_context(use_environment())
         env_type = env.env_type
-        py_check = env.execute("command -v python3 >/dev/null 2>&1 && echo OK", timeout=15)
-        if "OK" not in py_check.get("output", ""):
+        py_check = env.execute("command -v python3 >/dev/null 2>&1", timeout=15)
+        if py_check.get("returncode") != 0:
             return error_result(
                 (
                     f"Python 3 is not available in the {env_type} terminal environment. "
@@ -73,7 +73,7 @@ def _execute_remote(code: str, timeout: int, max_tool_calls: int) -> dict[str, A
         candidate_dir = f"{env.get_temp_dir().rstrip('/')}/spiritagent_exec_{uuid.uuid4().hex[:12]}"
         rpc_dir = f"{candidate_dir}/rpc"
         # 0700 且不带 -p：防其他用户读写或抢占目录名。
-        mkdir_result = env.execute(
+        mkdir_result = env.execute_control(
             f"mkdir -m 700 {shlex.quote(candidate_dir)} && mkdir {shlex.quote(rpc_dir)}", timeout=10
         )
         if mkdir_result.get("returncode") != 0:
@@ -90,7 +90,12 @@ def _execute_remote(code: str, timeout: int, max_tool_calls: int) -> dict[str, A
             env_prefix += f" TZ={shlex.quote(tz)}"
         logger.info("Executing code on %s backend...", env_type)
         # 脚本在终端会话目录运行，spiritagent_tools 随脚本目录进入 sys.path。
-        script_result = env.execute(f"{env_prefix} python3 {shlex.quote(f'{sandbox_dir}/script.py')}", timeout=timeout)
+        script_started = True
+        script_result = env.execute(
+            f"{env_prefix} python3 {shlex.quote(f'{sandbox_dir}/script.py')}",
+            timeout=timeout,
+            max_output_chars=MAX_STDOUT_BYTES,
+        )
     except Exception as exc:
         duration = round(time.monotonic() - exec_start, 2)
         logger.error(
@@ -106,30 +111,35 @@ def _execute_remote(code: str, timeout: int, max_tool_calls: int) -> dict[str, A
         stop_event.set()
         if rpc_thread is not None:
             rpc_thread.close()
-        if sandbox_dir is not None:
+        known_exit = (
+            script_result is not None and not script_result.get("termination") and script_result["returncode"] != 255
+        )
+        if env is not None and sandbox_dir is not None and (not script_started or known_exit):
             try:
-                env.execute(f"rm -rf {shlex.quote(sandbox_dir)}", timeout=15)
+                cleanup = env.execute_control(f"rm -rf {shlex.quote(sandbox_dir)}", timeout=15)
+                if cleanup["returncode"] != 0:
+                    logger.warning("Remote staging cleanup failed for %s: %s", sandbox_dir, cleanup["returncode"])
             except Exception:
                 logger.warning("Failed to clean up remote staging directory %s", sandbox_dir, exc_info=True)
         held_env.close()
     duration = round(time.monotonic() - exec_start, 2)
-    stdout_text = script_result.get("output", "")
-    if len(stdout_text) > MAX_STDOUT_BYTES:
-        omitted = len(stdout_text) - MAX_STDOUT_BYTES
-        stdout_text = (
-            stdout_text[:STDOUT_HEAD_BYTES]
-            + truncation_notice(omitted, len(stdout_text))
-            + stdout_text[-STDOUT_TAIL_BYTES:]
-        )
+    assert script_result is not None
     exit_code = script_result.get("returncode", -1)
+    if exit_code == 255 and not script_result.get("termination"):
+        return error_result(
+            "SSH connection was lost or the script exited with code 255. Recheck its final state.",
+            tool_call_counter[0],
+            duration,
+        )
     return build_result(
-        status={124: "timeout", 130: "interrupted"}.get(exit_code, "success"),
-        output=stdout_text,
+        status=script_result.get("termination", "success"),
+        output=script_result.get("output", ""),
         stderr="",
         exit_code=exit_code,
         timeout=timeout,
         tool_calls=tool_call_counter[0],
         duration=duration,
+        termination_confirmed=False,
     )
 
 
@@ -197,37 +207,22 @@ def _execute_local(code: str, timeout: int, max_tool_calls: int, mode: str) -> d
         for reader in (stdout_reader, stderr_reader):
             reader.start()
             output_readers.append(reader)
-        deadline = time.monotonic() + timeout
-        status = "success"
-        while proc.poll() is None:
-            if is_interrupted():
-                status = "interrupted"
-                break
-            if time.monotonic() > deadline:
-                status = "timeout"
-                break
-            time.sleep(0.2)
+        status = wait_for_exit(proc, timeout) or "success"
         if status != "success":
             _kill_process_group(proc)
+        stop_event.set()
         output_stop.set()
         for reader in output_readers:
             reader.join()
-        stdout_head = b"".join(stdout_head_chunks).decode("utf-8", errors="replace")
-        stdout_tail = b"".join(stdout_tail_chunks).decode("utf-8", errors="replace")
-        total_stdout = stdout_total_bytes[0]
-        if total_stdout > MAX_STDOUT_BYTES and stdout_tail:
-            omitted = total_stdout - len(stdout_head) - len(stdout_tail)
-            stdout_text = stdout_head + truncation_notice(omitted, total_stdout) + stdout_tail
-        else:
-            stdout_text = stdout_head + stdout_tail
         return build_result(
             status=status,
-            output=stdout_text,
+            output=decode_stdout(stdout_head_chunks, stdout_tail_chunks, stdout_total_bytes[0]),
             stderr=b"".join(stderr_chunks).decode("utf-8", errors="replace"),
             exit_code=proc.returncode if proc.returncode is not None else -1,
             timeout=timeout,
             tool_calls=tool_call_counter[0],
             duration=round(time.monotonic() - exec_start, 2),
+            termination_confirmed=proc.poll() is not None,
         )
     except Exception as exc:
         duration = round(time.monotonic() - exec_start, 2)

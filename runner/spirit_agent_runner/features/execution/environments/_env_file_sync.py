@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import logging
 import os
@@ -10,8 +11,10 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
+from typing import BinaryIO
 
 from spirit_agent_runner.contracts.config import cfg_get, load_config
+from spirit_agent_runner.contracts.interrupt import is_interrupted
 from spirit_agent_runner.infrastructure.constants import get_spiritagent_home
 from spirit_agent_runner.infrastructure.file_io import replace_credential_contents
 
@@ -31,9 +34,13 @@ type DeleteFn = Callable[[list[str]], None]
 type CacheSnapshotFn = Callable[[], dict[str, bytes] | None]
 
 
-def _file_mtime_key(host_path: Path) -> tuple[float, int] | None:
+type FileVersion = tuple[int, int, int, int, int]
+
+
+def _file_version(host_path: Path) -> FileVersion | None:
     try:
-        return ((st := host_path.stat()).st_mtime, st.st_size)
+        st = host_path.stat()
+        return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size
     except OSError:
         return None
 
@@ -90,7 +97,47 @@ def _sha256_file(path: Path) -> str:
 
 _SYNC_BACK_MAX_RETRIES = 3
 _SYNC_BACK_BACKOFF = (2, 4, 8)
-_SYNC_BACK_MAX_BYTES = 2 * 1024 * 1024 * 1024
+# A peer can hold the lock through both a remote manifest read and an archive download.
+_SYNC_BACK_LOCK_TIMEOUT = 300.0
+_WINDOWS_LOCK_VIOLATION = 33
+SYNC_BACK_MAX_BYTES = 2 * 1024 * 1024 * 1024
+
+
+class SyncArchiveTooLargeError(RuntimeError):
+    pass
+
+
+class SyncBackLockUnavailable(TimeoutError):
+    pass
+
+
+def _acquire_sync_back_lock(lock_file: BinaryIO) -> None:
+    deadline = time.monotonic() + _SYNC_BACK_LOCK_TIMEOUT
+    windows = sys.platform == "win32"
+    while True:
+        try:
+            if windows:
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError as error:
+            if windows:
+                # LK_NBLCK reports a lock violation as EACCES when no native error is exposed.
+                native_error = getattr(error, "winerror", None)
+                contended = (
+                    error.errno == errno.EACCES if native_error is None else (native_error == _WINDOWS_LOCK_VIOLATION)
+                )
+            else:
+                contended = isinstance(error, BlockingIOError)
+            if not contended:
+                raise
+            if is_interrupted():
+                raise SyncBackLockUnavailable("SSH file sync lock is still held during cancellation") from error
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SyncBackLockUnavailable("Timed out waiting for another SSH file sync to finish") from error
+            time.sleep(min(0.2, remaining))
 
 
 class FileSyncManager:
@@ -110,7 +157,7 @@ class FileSyncManager:
         self._delete_fn = delete_fn
         self._cache_snapshot_fn = cache_snapshot_fn
         self._initial_cache: dict[str, bytes] | None = None
-        self._synced_files: dict[str, tuple[float, int]] = {}
+        self._synced_files: dict[str, FileVersion] = {}
         self._pushed_hashes: dict[str, str] = {}
         self._last_sync_time: float = 0.0
 
@@ -128,29 +175,37 @@ class FileSyncManager:
             return
         files = _sync_files(self._home)
         current_versions = {
-            name: version for name, path in files.items() if (version := _file_mtime_key(path)) is not None
+            name: version
+            for name, path in files.items()
+            if (version := _file_version(path) or self._synced_files.get(name)) is not None
         }
         to_upload = {
-            name: files[name] for name, version in current_versions.items() if self._synced_files.get(name) != version
+            name: files[name]
+            for name, version in current_versions.items()
+            if self._synced_files.get(name) != version
+            or (force and _sha256_file(files[name]) != self._pushed_hashes.get(name))
         }
         to_delete = sorted(self._synced_files.keys() - files.keys())
         if not to_upload and not to_delete:
             self._last_sync_time = time.monotonic()
             return
-        try:
-            uploaded_hashes = self._bulk_upload_fn(to_upload) if to_upload else {}
-            if to_delete:
-                self._delete_fn(to_delete)
-            # hash 来自实际上传副本；源文件晚改时仍保留采集前版本，下一轮会补传。
-            pushed_hashes = self._pushed_hashes | uploaded_hashes
-            for p in to_delete:
-                pushed_hashes.pop(p, None)
-            self._synced_files, self._pushed_hashes = current_versions, pushed_hashes
-            if self._initial_cache is not None:
-                for name in (*to_upload, *to_delete):
+        # Commit each completed transfer independently so a failed delete does not repeat an upload.
+        if to_upload:
+            uploaded_hashes = self._bulk_upload_fn(to_upload)
+            if uploaded_hashes.keys() != to_upload.keys():
+                raise RuntimeError("SSH upload did not include all requested files")
+            for name in to_upload:
+                self._synced_files[name] = current_versions[name]
+                self._pushed_hashes[name] = uploaded_hashes[name]
+                if self._initial_cache is not None:
                     self._initial_cache.pop(name, None)
-        except Exception as exc:
-            logger.warning("file_sync: sync failed, kept previous state: %s", exc)
+        if to_delete:
+            self._delete_fn(to_delete)
+            for name in to_delete:
+                self._synced_files.pop(name, None)
+                self._pushed_hashes.pop(name, None)
+                if self._initial_cache is not None:
+                    self._initial_cache.pop(name, None)
         self._last_sync_time = time.monotonic()
 
     def sync_back(self) -> None:
@@ -158,9 +213,11 @@ class FileSyncManager:
             try:
                 self._sync_back_once(self._home / ".sync.lock")
                 return
-            except Exception as exc:
+            except (SyncArchiveTooLargeError, SyncBackLockUnavailable):
+                raise
+            except Exception:
                 if attempt == _SYNC_BACK_MAX_RETRIES - 1:
-                    logger.warning("sync_back: all attempts failed: %s", exc)
+                    raise
                 else:
                     logger.warning("sync_back: attempt %d failed, retrying...", attempt + 1)
                     time.sleep(_SYNC_BACK_BACKOFF[attempt])
@@ -191,11 +248,8 @@ class FileSyncManager:
                 f.write(b"\x00")
                 f.flush()
             f.seek(0)
+            _acquire_sync_back_lock(f)
             try:
-                if sys.platform == "win32":
-                    msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
-                else:
-                    fcntl.flock(f, fcntl.LOCK_EX)
                 self._sync_back_impl()
             finally:
                 try:
@@ -222,9 +276,8 @@ class FileSyncManager:
         with tempfile.TemporaryDirectory(prefix="spiritagent-sync-back-") as tmp:
             archive = Path(tmp) / "remote.tar"
             self._bulk_download_fn(archive, sorted(names))
-            if (size := archive.stat().st_size) > _SYNC_BACK_MAX_BYTES:
-                logger.warning("sync_back: remote tar %d bytes exceeds cap", size)
-                return
+            if archive.stat().st_size > SYNC_BACK_MAX_BYTES:
+                raise SyncArchiveTooLargeError(f"Remote sync archive exceeds the {SYNC_BACK_MAX_BYTES}-byte limit")
             staging = Path(tmp) / "files"
             with tarfile.open(archive) as tar:
                 members = (
@@ -259,10 +312,13 @@ class FileSyncManager:
                 if name in credentials:
                     replace_credential_contents(staged, host)
                 else:
-                    with tempfile.NamedTemporaryFile(dir=host.parent, delete_on_close=False) as pending:
-                        pending.close()
-                        shutil.copy2(staged, pending.name)
-                        os.replace(pending.name, host)
+                    with tempfile.NamedTemporaryFile(dir=host.parent, delete=False) as pending:
+                        path = Path(pending.name)
+                    try:
+                        shutil.copy2(staged, path)
+                        os.replace(path, host)
+                    finally:
+                        path.unlink(missing_ok=True)
                 applied += 1
             if applied:
                 logger.info("sync_back: applied %d changed file(s)", applied)

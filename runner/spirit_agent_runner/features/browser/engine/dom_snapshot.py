@@ -43,7 +43,7 @@ def _get_node_property(node: dict[str, Any], prop_name: str) -> Any:
 
 
 def build_snapshot_text(
-    nodes: list[dict[str, Any]], *, interactive_only: bool = False, max_depth: int = 50
+    nodes: list[dict[str, Any]], *, interactive_only: bool = False, max_depth: int = 50, ref_prefix: str = "e"
 ) -> tuple[str, dict[str, dict[str, Any]]]:
     """遍历 AXTree 节点列表，构建紧凑或完整的可访问性树文本快照，并返回 ref 映射表。"""
     if not nodes:
@@ -65,13 +65,14 @@ def build_snapshot_text(
     ref_counter = 0
     refs_map: dict[str, dict[str, Any]] = {}
     lines: list[str] = []
-    effective_max_depth = max_depth
+    visited: set[str] = set()
 
     def _traverse(node_id: str, depth: int) -> None:
         nonlocal ref_counter
         node = node_by_id.get(node_id)
-        if not node:
+        if not node or node_id in visited or depth > max_depth:
             return
+        visited.add(node_id)
 
         is_ignored = bool(node.get("ignored", False))
         role = str(_get_ax_value(node.get("role")) or "")
@@ -99,17 +100,13 @@ def build_snapshot_text(
                 _traverse(str(child_id), depth)
             return
 
-        if depth > effective_max_depth:
-            return
-
         ref_id: str | None = None
         if is_interactive or (not interactive_only and name and not should_skip_role):
             ref_counter += 1
-            ref_num = f"e{ref_counter}"
+            ref_num = f"{ref_prefix}{ref_counter}"
             ref_id = ref_num
             info = {"ref": ref_num, "backendNodeId": backend_id, "role": role, "name": name}
             refs_map[ref_num] = info
-            refs_map[f"@{ref_num}"] = info
 
         prop_parts: list[str] = []
 
@@ -145,13 +142,13 @@ def build_snapshot_text(
 
         indent = "  " * depth
         escaped_name = name.replace("\\", "\\\\").replace('"', '\\"')
-        ref_prefix = f"[ref={ref_id}] " if ref_id else ""
+        ref_label = f"[ref={ref_id}] " if ref_id else ""
         props_suffix = f"  [{' '.join(prop_parts)}]" if prop_parts else ""
 
         line = (
-            f'{indent}{ref_prefix}{role} "{escaped_name}"{props_suffix}'
+            f'{indent}{ref_label}{role} "{escaped_name}"{props_suffix}'
             if name
-            else f"{indent}{ref_prefix}{role}{props_suffix}"
+            else f"{indent}{ref_label}{role}{props_suffix}"
         )
         lines.append(line)
 

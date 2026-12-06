@@ -26,8 +26,11 @@ def screenshot_multimodal_result(screenshot_path: str, annotation_context: str =
 
 def _safe_save_name(save_as: str | None, default: str) -> str:
     """仅保留 save_as 的 basename，防 LLM 用绝对路径或 ``..`` 越界写入缓存目录外。"""
-    name = Path(save_as or "").name
-    return name or default
+    for value in (save_as, default):
+        name = Path((value or "").replace("\\", "/")).name
+        if name and name not in {".", ".."}:
+            return name
+    return "downloaded_file"
 
 
 def _get_downloads_dir() -> Path:

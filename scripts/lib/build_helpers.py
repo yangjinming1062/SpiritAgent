@@ -33,10 +33,13 @@ def set_version(version: str, repo_root: Path | None = None) -> None:
         data["version"] = version
         p.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
 
-    for p in (root / "installer" / "src-tauri" / "Cargo.toml", root / "runner" / "pyproject.toml"):
-        text = p.read_text(encoding="utf-8")
-        text = re.sub(r'^version = "[^"]+"', f'version = "{version}"', text, count=1, flags=re.MULTILINE)
-        p.write_text(text, encoding="utf-8", newline="\n")
+    runner_manifest = root / "runner" / "pyproject.toml"
+    for p in (root / "installer" / "src-tauri" / "Cargo.toml", runner_manifest):
+        previous = p.read_text(encoding="utf-8")
+        updated = re.sub(r'^version = "[^"]+"', f'version = "{version}"', previous, count=1, flags=re.MULTILINE)
+        if updated != previous:
+            p.write_text(updated, encoding="utf-8", newline="\n")
+    subprocess.run(["uv", "lock"], cwd=runner_manifest.parent, check=True)
 
 
 def stage_payload(root: Path, desktop: Path, wheel: Path) -> None:

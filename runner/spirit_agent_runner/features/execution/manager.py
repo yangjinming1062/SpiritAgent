@@ -11,6 +11,7 @@ from spirit_agent_runner.contracts.context import bind_context, invocation_scope
 from spirit_agent_runner.contracts.tooling import ToolContext
 from spirit_agent_runner.features.execution.api import EXECUTION_MANAGER, EnvironmentBusyError
 from spirit_agent_runner.features.execution.environments._env_base import BaseEnvironment, EnvironmentSpec
+from spirit_agent_runner.features.execution.environments._env_file_sync import SyncBackLockUnavailable
 from spirit_agent_runner.features.execution.environments.config import environment_spec, normalize_environment_config
 from spirit_agent_runner.features.execution.environments.factory import create_environment
 from spirit_agent_runner.features.execution.process.registry import ProcessRegistry
@@ -80,7 +81,6 @@ class ExecutionManager:
                     if environment.spec is not None and environment.spec.target == spec.target:
                         return self._lease(environment)
                     raise EnvironmentBusyError(_TARGET_BUSY_MESSAGE)
-                self._environment = None
             if environment is not None:
                 self._stop_environment(environment)
             environment = create_environment(spec)
@@ -88,7 +88,7 @@ class ExecutionManager:
                 if not self._closed:
                     self._environment = environment
                     return self._lease(environment)
-            self._stop_environment(environment)
+            self._stop_environment(environment, final=True)
             raise RuntimeError("Execution manager was closed while creating an environment")
 
     @contextmanager
@@ -102,16 +102,24 @@ class ExecutionManager:
                 if self._environment is environment:
                     self._last_activity = time.monotonic()
 
-    def _stop_environment(self, environment: BaseEnvironment) -> None:
-        if self._cleanup_environment is not None:
-            try:
-                self._cleanup_environment()
-            except Exception:
-                logger.warning("File state cleanup failed", exc_info=True)
+    def _stop_environment(self, environment: BaseEnvironment, *, final: bool = False) -> None:
+        keep_for_retry = False
         try:
-            environment.cleanup()
-        except Exception:
-            logger.warning("Environment cleanup failed", exc_info=True)
+            environment.cleanup(final=final)
+        except SyncBackLockUnavailable:
+            keep_for_retry = not final
+            raise
+        finally:
+            if not keep_for_retry:
+                with self._environment_lock:
+                    was_current = self._environment is environment
+                    if was_current:
+                        self._environment = None
+                if was_current and self._cleanup_environment is not None:
+                    try:
+                        self._cleanup_environment()
+                    except Exception:
+                        logger.warning("File state cleanup failed", exc_info=True)
 
     def cleanup_inactive(self, lifetime_seconds: int) -> None:
         with self._creation_lock:
@@ -125,14 +133,16 @@ class ExecutionManager:
                     return
                 if now - self._last_activity <= lifetime_seconds:
                     return
-                self._environment = None
             self._stop_environment(environment)
 
     def _cleanup_worker(self) -> None:
         while not self._stop_event.is_set():
             try:
                 config = self._get_config()
-                with bind_context(EXECUTION_MANAGER, self), invocation_scope(ToolContext(config=config)):
+                with (
+                    bind_context(EXECUTION_MANAGER, self),
+                    invocation_scope(ToolContext(config=config, cancel_event=self._stop_event)),
+                ):
                     self.cleanup_inactive(normalize_environment_config(config)["lifetime_seconds"])
             except Exception:
                 logger.warning("Execution idle cleanup failed", exc_info=True)
@@ -146,10 +156,12 @@ class ExecutionManager:
         self._stop_event.set()
         if self._cleanup_thread is not None:
             self._cleanup_thread.join()
-        with bind_context(EXECUTION_MANAGER, self), invocation_scope(ToolContext(config=self._get_config())):
-            self.processes.close()
-            with self._environment_lock:
-                environment = self._environment
-                self._environment = None
-            if environment is not None:
-                self._stop_environment(environment)
+        config = self._get_config()
+        with bind_context(EXECUTION_MANAGER, self):
+            with invocation_scope(ToolContext(config=config)):
+                self.processes.close()
+            with self._creation_lock, invocation_scope(ToolContext(config=config, cancel_event=self._stop_event)):
+                with self._environment_lock:
+                    environment = self._environment
+                if environment is not None:
+                    self._stop_environment(environment, final=True)

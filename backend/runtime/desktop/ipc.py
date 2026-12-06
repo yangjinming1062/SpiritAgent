@@ -3,9 +3,13 @@ import contextlib
 import json
 from typing import Any
 
+from infrastructure.async_io import wait_for_task
 from infrastructure.config import SETTINGS
+from infrastructure.logger import get_logger
 
 from runtime.desktop.connection import MANAGER
+
+logger = get_logger(__name__)
 
 _PENDING: dict[tuple[int, str], asyncio.Future[str]] = {}
 
@@ -45,13 +49,27 @@ async def dispatch_device_call(user_id: int, call_id: str, payload: dict[str, An
             )
     except asyncio.CancelledError:
         # 回合被中断（停止对话等）时请桌面取消这次调用；取消只是请求，不撤销已发生的本机副作用。
-        if (current := MANAGER.get_dispatcher(user_id)) is not None:
-            await current.enqueue_event("tool.cancel", {"call_id": call_id})
+        fut.cancel()
+        await wait_for_task(asyncio.create_task(_send_tool_cancel(user_id, call_id)))
         raise
     finally:
         # 覆盖成功 / 未入队 / 超时 / 外部取消：不清理会在 _PENDING 里留下永久句柄。
         if _PENDING.get(key) is fut:
             del _PENDING[key]
+
+
+async def _send_tool_cancel(user_id: int, call_id: str) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + min(5.0, SETTINGS.desktop_disconnect_grace_seconds)
+    try:
+        async with asyncio.timeout_at(deadline):
+            while (current := MANAGER.get_dispatcher(user_id)) is not None:
+                if await current.enqueue_event("tool.cancel", {"call_id": call_id}):
+                    return
+                await asyncio.sleep(0.25)
+    except TimeoutError:
+        pass
+    logger.warning("tool cancellation could not be queued", extra={"user_id": user_id, "call_id": call_id})
 
 
 def resolve_future(user_id: int, call_id: str, result: str) -> bool:

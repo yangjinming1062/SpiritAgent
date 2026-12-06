@@ -1,12 +1,12 @@
 """refs/ref-cache；_lock 保护 _last_refs/_generation，禁止跨越 CDP I/O（锁内快照→释放→I/O→写回）。"""
 
 import asyncio
-import copy
 import json
 import logging
 import re
+import secrets
 import threading
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -16,7 +16,6 @@ from spirit_agent_runner.infrastructure.async_bridge import safe_schedule_thread
 
 logger = logging.getLogger(__name__)
 
-AX_REF_PATTERN = re.compile(r"^@?e\d+$")
 COORD_REF_PATTERN = re.compile(r"^@?(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$")
 _SCROLL_OFFSET_EXPR = "({x: window.pageXOffset||0, y: window.pageYOffset||0})"
 # StaticText 无 scrollIntoView，滚其父元素。
@@ -67,23 +66,24 @@ class Refs:
             self._generation += 1
             self._last_refs.clear()
 
-    def record_som(self, elements: list[dict[str, Any]]) -> None:
-        """写入 SoM ref（覆盖 is_visual）。"""
+    def generation(self) -> int:
         with self._lock:
-            self._last_refs = {
-                k: v for k, v in self._last_refs.items() if not (isinstance(v, dict) and v.get("is_visual"))
-            }
+            return self._generation
+
+    def record_som(self, elements: list[dict[str, Any]], generation: int) -> bool:
+        with self._lock:
+            if generation != self._generation:
+                return False
+            self._last_refs = {key: entry for key, entry in self._last_refs.items() if not entry.get("is_visual")}
             for el in elements:
-                if isinstance(el, dict) and "ref_raw" in el and "ref" in el:
-                    for key in (el["ref_raw"], el["ref"]):
-                        entry = copy.deepcopy(el)
-                        entry["is_visual"] = True
-                        self._last_refs[key] = entry
+                if isinstance(key := el.get("ref_raw"), str):
+                    self._last_refs[key] = el | {"is_visual": True}
+            return True
 
     def require_current_ref(self, ref: str) -> None:
         normalized = str(ref).strip().removeprefix("@")
         with self._lock:
-            if normalized not in self._last_refs and f"@{normalized}" not in self._last_refs:
+            if normalized not in self._last_refs:
                 raise ValueError(f"Element {ref} is not in the current page snapshot; take a new snapshot first.")
 
     def snapshot_axtree(self, *, interactive_only: bool = False, max_depth: int = 50) -> dict[str, Any]:
@@ -96,26 +96,28 @@ class Refs:
             for _ in range(2):
                 sids = self._session_ids_provider()
                 sid = sids.active or sids.page
-                with self._lock:
-                    generation = self._generation
+                if sid is None:
+                    return {"ok": False, "error": "No active browser tab"}
+                generation = self.generation()
                 ax_resp = await self._cdp_async("Accessibility.getFullAXTree", {}, session_id=sid, timeout=15.0)
-                nodes = ax_resp.get("result", {}).get("nodes", [])
-                text, refs = build_snapshot_text(nodes, interactive_only=interactive_only, max_depth=max_depth)
+                if not isinstance(nodes := ax_resp.get("result", {}).get("nodes"), list):
+                    return {"ok": False, "error": "Browser did not return an accessibility tree"}
+                text, refs = build_snapshot_text(
+                    nodes,
+                    interactive_only=interactive_only,
+                    max_depth=max_depth,
+                    ref_prefix=f"e{secrets.token_hex(4)}-",
+                )
+                await self._inject_aria_refs_async(refs, session_id=sid)
                 with self._lock:
                     current = self._session_ids_provider()
                     if generation == self._generation and sid == (current.active or current.page):
-                        self._last_refs = {k: v for k, v in self._last_refs.items() if not AX_REF_PATTERN.match(str(k))}
+                        self._last_refs = {
+                            key: entry for key, entry in self._last_refs.items() if entry.get("is_visual")
+                        }
                         self._last_refs.update(refs)
-                        break
-            else:
-                return {"ok": False, "error": "Page kept navigating while taking the snapshot; try again."}
-
-            await self._inject_aria_refs_async(refs, session_id=sid, generation=generation)
-            with self._lock:
-                if generation != self._generation:
-                    return {"ok": False, "error": "The page changed while taking the snapshot; try again."}
-
-            return {"ok": True, "snapshot": text, "element_count": len(refs) // 2 if refs else 0}
+                        return {"ok": True, "snapshot": text, "element_count": len(refs)}
+            return {"ok": False, "error": "Page kept navigating while taking the snapshot; try again."}
 
         fut = safe_schedule_threadsafe(_do_snapshot(), loop)
         if fut is None:
@@ -128,77 +130,68 @@ class Refs:
             fut.cancel()
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
-    async def _inject_aria_refs_async(
-        self, refs_map: dict[str, dict[str, Any]], session_id: str | None, generation: int
-    ) -> None:
-        """给快照节点写入 ``aria-ref`` 属性并缓存中心坐标，供 DOM 查询与坐标兜底解析 ref；逐元素失败不影响其余。"""
-        sem = asyncio.Semaphore(16)
+    async def _inject_aria_refs_async(self, refs: dict[str, dict[str, Any]], session_id: str) -> None:
+        """把 AX 节点批量映射到 DOM，定位动作时按需计算坐标。"""
+        by_backend: dict[int, str] = {}
+        for key, ref in refs.items():
+            if isinstance(backend_id := ref.get("backendNodeId"), int) and backend_id > 0:
+                by_backend.setdefault(backend_id, key)
+        if not by_backend:
+            return
+
+        node_ids = [0] * len(by_backend)
         try:
-            scroll_res = await self._cdp_async(
-                "Runtime.evaluate",
-                {"expression": _SCROLL_OFFSET_EXPR, "returnByValue": True},
+            await self._cdp_async("DOM.getDocument", {"depth": 0}, session_id=session_id, timeout=2.0)
+            response = await self._cdp_async(
+                "DOM.pushNodesByBackendIdsToFrontend",
+                {"backendNodeIds": list(by_backend)},
                 session_id=session_id,
                 timeout=2.0,
             )
-            scroll_obj = scroll_res.get("result", {}).get("result", {}).get("value", {})
-            scroll_x, scroll_y = int(scroll_obj.get("x", 0)), int(scroll_obj.get("y", 0))
-        except Exception as e:
-            logger.debug("scroll offset for aria-ref coordinates unavailable: %s", e)
-            scroll_x = scroll_y = None
+            pushed = response.get("result", {}).get("nodeIds", [])
+            if len(pushed) == len(by_backend):
+                node_ids = pushed
+        except Exception as exc:
+            logger.debug("Bulk AX node mapping unavailable: %s", exc)
 
-        async def _inject_one(ref_key: str, backend_id: int) -> None:
-            async with sem:
+        semaphore = asyncio.Semaphore(16)
+
+        async def mark(node_id: int, backend_id: int, key: str) -> None:
+            async with semaphore:
                 try:
-                    obj = await self._cdp_async(
-                        "DOM.resolveNode", {"backendNodeId": backend_id}, session_id=session_id, timeout=2.0
-                    )
-                    object_id = obj.get("result", {}).get("object", {}).get("objectId")
-                    if not object_id:
-                        return
-                    await self._cdp_async(
-                        "Runtime.callFunctionOn",
-                        {
-                            "objectId": object_id,
-                            "functionDeclaration": f"function() {{ this.setAttribute('aria-ref', {json.dumps(ref_key)}); }}",
-                            "returnByValue": True,
-                        },
-                        session_id=session_id,
-                        timeout=2.0,
-                    )
-                    if scroll_x is None or scroll_y is None:
-                        return
-                    box = await self._cdp_async(
-                        "DOM.getBoxModel", {"objectId": object_id}, session_id=session_id, timeout=1.0
-                    )
-                except Exception as e:
-                    logger.debug("aria-ref inject failed for %s: %s", ref_key, e)
-                    return
-                content = box.get("result", {}).get("model", {}).get("content", [])
-                if len(content) < 8:
-                    return
-                with self._lock:
-                    if generation != self._generation:
-                        return
-                    for key in (ref_key, f"@{ref_key}"):
-                        if (entry := self._last_refs.get(key)) is not None:
-                            entry.update(
-                                page_cx=round((content[0] + content[2]) / 2.0) + scroll_x,
-                                page_cy=round((content[1] + content[5]) / 2.0) + scroll_y,
+                    if node_id:
+                        await self._cdp_async(
+                            "DOM.setAttributeValue",
+                            {"nodeId": node_id, "name": "aria-ref", "value": key},
+                            session_id=session_id,
+                            timeout=2.0,
+                        )
+                    else:
+                        obj = await self._cdp_async(
+                            "DOM.resolveNode",
+                            {"backendNodeId": backend_id},
+                            session_id=session_id,
+                            timeout=2.0,
+                        )
+                        if object_id := obj.get("result", {}).get("object", {}).get("objectId"):
+                            await self._cdp_async(
+                                "Runtime.callFunctionOn",
+                                {
+                                    "objectId": object_id,
+                                    "functionDeclaration": f"function() {{ this.setAttribute('aria-ref', {json.dumps(key)}); }}",
+                                },
+                                session_id=session_id,
+                                timeout=2.0,
                             )
+                except Exception as exc:
+                    logger.debug("aria-ref injection failed for %s: %s", key, exc)
 
-        seen_backends: set[int] = set()
-        jobs: list[Coroutine[Any, Any, None]] = []
-        for ref_key, info in refs_map.items():
-            if ref_key.startswith("@"):
-                continue
-            backend_id = info.get("backendNodeId")
-            if not backend_id or backend_id in seen_backends:
-                continue
-            seen_backends.add(backend_id)
-            jobs.append(_inject_one(ref_key, backend_id))
-
-        if jobs:
-            await asyncio.gather(*jobs)
+        await asyncio.gather(
+            *(
+                mark(node_id, backend_id, key)
+                for node_id, (backend_id, key) in zip(node_ids, by_backend.items(), strict=True)
+            )
+        )
 
     @staticmethod
     def _raise_if_blocked(res: dict[str, Any]) -> None:
@@ -222,32 +215,41 @@ class Refs:
             return None
         return (content[0] + content[2]) / 2.0, (content[1] + content[5]) / 2.0
 
-    def resolve_ref_center(self, ref: str, *, scroll_into_view: bool = True) -> tuple[float, float, str | None]:
-        """解析 ref 为视口坐标（backendNodeId → aria-ref/SoM → 坐标兜底）；失败抛 ValueError。"""
+    def resolve_ref_center(
+        self, ref: str, *, scroll_into_view: bool = True, session_id: str | None = None
+    ) -> tuple[float, float, str | None]:
+        """解析当前标签页的 ref；AX 节点消失时要求重新检查页面。"""
         ref_str = str(ref).strip()
         if not ref_str:
             raise ValueError("Empty ref string")
+        sids = self._session_ids_provider()
+        sid = sids.active or sids.page
+        if sid is None or (session_id is not None and session_id != sid):
+            raise ValueError("The selected browser tab changed; take a new snapshot first")
 
         coord_m = COORD_REF_PATTERN.match(ref_str)
         if coord_m:
             return max(0.0, float(coord_m.group(1))), max(0.0, float(coord_m.group(2))), None
 
         normalized = ref_str[1:] if ref_str.startswith("@") else ref_str
-        self.require_current_ref(ref_str)
         with self._lock:
-            info = (
-                self._last_refs.get(ref_str) or self._last_refs.get(normalized) or self._last_refs.get(f"@{normalized}")
-            )
-        backend_id = info.get("backendNodeId") if info else None
-        sids = self._session_ids_provider()
-        sid = sids.active or sids.page
+            info = self._last_refs.get(normalized)
+            generation = self._generation
+        if info is None:
+            raise ValueError(f"Element {ref} is not in the current page snapshot; take a new snapshot first.")
 
-        if backend_id:
+        def current_center(center: tuple[float, float], object_id: str | None) -> tuple[float, float, str | None]:
+            current = self._session_ids_provider()
+            if generation != self.generation() or (current.active or current.page) != sid:
+                raise ValueError("The browser page changed while resolving the element; take a new snapshot first")
+            return *center, object_id
+
+        if backend_id := info.get("backendNodeId"):
             res = self._send_cdp("DOM.resolveNode", {"backendNodeId": backend_id}, session_id=sid, timeout=3.0)
             self._raise_if_blocked(res)
             obj_id = res["result"].get("object", {}).get("objectId") if res.get("ok") else None
             if obj_id and (center := self._object_center(obj_id, sid, scroll_into_view=scroll_into_view)):
-                return center[0], center[1], obj_id
+                return current_center(center, obj_id)
 
         safe_ref = json.dumps(normalized)
         eval_res = self._send_cdp(
@@ -268,27 +270,17 @@ class Refs:
                 and res_val.get("subtype") != "null"
                 and (center := self._object_center(obj_id, sid, scroll_into_view=scroll_into_view))
             ):
-                return center[0], center[1], obj_id
+                return current_center(center, obj_id)
 
-        if info and "page_cx" in info and "page_cy" in info:
-            scroll_res = self._evaluate_runtime(_SCROLL_OFFSET_EXPR)
+        if info.get("is_visual") and "page_cx" in info and "page_cy" in info:
+            scroll_res = self._evaluate_runtime(_SCROLL_OFFSET_EXPR, session_id=sid)
             if not (scroll_res.get("ok") and isinstance(scroll_res.get("result"), dict)):
                 raise ValueError(f"Element '{ref}' coordinate fallback failed: unable to evaluate page scroll offset")
             cur_sx, cur_sy = float(scroll_res["result"].get("x", 0)), float(scroll_res["result"].get("y", 0))
             adj_cx, adj_cy = float(info["page_cx"]) - cur_sx, float(info["page_cy"]) - cur_sy
-            logger.debug(
-                "Self-healing fallback: using page coordinates (%s, %s) with scroll (%s, %s) -> (%s, %s) for %s",
-                info["page_cx"],
-                info["page_cy"],
-                cur_sx,
-                cur_sy,
-                adj_cx,
-                adj_cy,
-                ref_str,
-            )
-            return adj_cx, adj_cy, None
+            return current_center((adj_cx, adj_cy), None)
 
-        raise ValueError(f"Element {ref} not found in DOM or coordinate cache")
+        raise ValueError(f"Element {ref} is no longer in the DOM; take a new snapshot first")
 
     def find_by_text(self, query: str, *, ref_only: bool = True, cap: int = 200) -> dict[str, Any]:
         safe_q = json.dumps(query.lower())
@@ -314,8 +306,14 @@ class Refs:
         if not res.get("ok"):
             return {"ok": False, "error": res.get("error", "DOM search failed")}
         items = res.get("result", [])
-        if ref_only and isinstance(items, list):
-            items = [item.get("ref") for item in items if isinstance(item, dict) and item.get("ref")]
+        if not isinstance(items, list):
+            return {"ok": False, "error": "Browser did not return search results"}
+        with self._lock:
+            for item in items:
+                if isinstance(item, dict) and item.get("ref") not in self._last_refs:
+                    item["ref"] = ""
+        if ref_only:
+            items = [item["ref"] for item in items if isinstance(item, dict) and item.get("ref")]
         return {"ok": True, "matches": items}
 
     def get_images(self) -> dict[str, Any]:

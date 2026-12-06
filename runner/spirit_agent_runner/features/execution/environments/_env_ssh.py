@@ -13,7 +13,10 @@ from typing import BinaryIO
 from spirit_agent_runner.features.execution.environments._env_base import BaseEnvironment, _popen_bash
 from spirit_agent_runner.features.execution.environments._env_file_sync import (
     CACHE_DIRS,
+    SYNC_BACK_MAX_BYTES,
     FileSyncManager,
+    SyncArchiveTooLargeError,
+    SyncBackLockUnavailable,
     is_cache_file,
 )
 from spirit_agent_runner.infrastructure.constants import CREATE_NO_WINDOW, IS_WINDOWS
@@ -151,7 +154,7 @@ class SSHEnvironment(BaseEnvironment):
         dirs = [f"{self._remote_base}/credentials", f"{self._remote_base}/cache"]
         res = self._run_ssh(f"mkdir -p {shlex.join(dirs)}", timeout=10)
         if res.returncode != 0:
-            logger.warning("SSH: creating remote sync directories failed: %s", res.stderr.strip())
+            raise RuntimeError(f"Could not create remote synchronization directories: {res.stderr.strip()}")
 
     def _ssh_bulk_upload(self, files: dict[str, Path]) -> dict[str, str]:
         # 只归档实际文件，远端 tar 会创建父目录。校验值取自发出的归档，宿主文件可在上传期间继续编辑。
@@ -241,10 +244,17 @@ done
         [[ ! -L $parent ]] || continue 2
     done
     printf '%s\\0' "./$file"
-done | COPYFILE_DISABLE=1 tar -cf - --null -T -
+done | COPYFILE_DISABLE=1 tar -cf - --null -T - | head -c {SYNC_BACK_MAX_BYTES + 1}
 """
-        with dest.open("wb") as output:
-            self._run_sync_script(script, output=output)
+        try:
+            with dest.open("wb") as output:
+                self._run_sync_script(script, output=output)
+        except RuntimeError as error:
+            if dest.stat().st_size > SYNC_BACK_MAX_BYTES:
+                raise SyncArchiveTooLargeError(
+                    f"Remote sync archive exceeds the {SYNC_BACK_MAX_BYTES}-byte limit"
+                ) from error
+            raise
 
     def _ssh_delete(self, names: list[str]) -> None:
         paths = shlex.join(f"./{name}" for name in names)
@@ -291,13 +301,17 @@ done | COPYFILE_DISABLE=1 tar -cf - --null -T -
                 self._askpass.unlink(missing_ok=True)
             self._askpass = None
 
-    def cleanup(self) -> None:
+    def cleanup(self, *, final: bool = False) -> None:
         if self._closed:
             return
-        self._closed = True
         logger.info("SSH: syncing files from remote...")
+        keep_for_retry = False
         try:
             self._sync_manager.sync_back()
-        except Exception as e:
-            logger.warning("SSH: sync_back failed: %s", e)
-        self._close_connection()
+        except SyncBackLockUnavailable:
+            keep_for_retry = not final
+            raise
+        finally:
+            if not keep_for_retry:
+                self._closed = True
+                self._close_connection()

@@ -1,6 +1,7 @@
 """Browser tool assembly and lifecycle entry points."""
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import Any
 
@@ -24,12 +25,12 @@ from spirit_agent_runner.features.browser.tools import (
 )
 
 
-def _bind_handler(
-    manager: BrowserManager, handler: Callable[[ToolContext, dict[str, Any]], Any]
-) -> Callable[[ToolContext, dict[str, Any]], Any]:
+def _bind_handler(manager: BrowserManager, definition: ToolDefinition) -> Callable[[ToolContext, dict[str, Any]], Any]:
     def invoke(context: ToolContext, args: dict[str, Any]) -> Any:
-        with bind_context(BROWSER_MANAGER, manager):
-            return handler(context, args)
+        # 弹窗应答可解开另一个调用的等待。
+        scope = nullcontext() if definition.name == "browser_dialog" else manager.command()
+        with bind_context(BROWSER_MANAGER, manager), scope:
+            return definition.handler(context, args)
 
     return invoke
 
@@ -51,5 +52,5 @@ def get_tool_definitions(manager: BrowserManager) -> list[ToolDefinition]:
         vision,
     ):
         for definition in module.get_tool_definitions():
-            definitions.append(replace(definition, handler=_bind_handler(manager, definition.handler)))
+            definitions.append(replace(definition, handler=_bind_handler(manager, definition)))
     return definitions

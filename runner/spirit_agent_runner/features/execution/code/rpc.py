@@ -56,14 +56,14 @@ class RpcWorker:
             self._thread.join()
 
 
-_RPC_POLL_SECONDS = 0.2
+_RPC_POLL_SECONDS = 0.025
 
 
 _TERMINAL_BLOCKED_PARAMS = {"background", "pty"}
 
 
 def _token_matches(candidate: object, expected_token: str) -> bool:
-    return isinstance(candidate, str) and secrets.compare_digest(candidate.encode(), expected_token.encode())
+    return isinstance(candidate, str) and candidate.isascii() and secrets.compare_digest(candidate, expected_token)
 
 
 def _dispatch_sandbox_call(request: object, tool_call_counter: list[int], max_tool_calls: int) -> Any:
@@ -90,31 +90,43 @@ def _dispatch_sandbox_call(request: object, tool_call_counter: list[int], max_to
     return result
 
 
-def _read_conn_line(conn: socket.socket, buf: bytes, stop_event: threading.Event) -> tuple[bytes | None, bytes]:
+def _wire_result(request: object, tool_call_counter: list[int], max_tool_calls: int) -> bytes:
+    try:
+        result = _dispatch_sandbox_call(request, tool_call_counter, max_tool_calls)
+        return json.dumps(result, ensure_ascii=False).encode("utf-8")
+    except Exception:
+        logger.exception("execute_code RPC: tool response failed")
+        return json.dumps(tool_error("Tool result is unknown. Verify the original call before retrying.")).encode()
+
+
+def _read_conn_line(conn: socket.socket, stop_event: threading.Event) -> tuple[bytes | None, bytes]:
     """鉴权首帧共享五秒预算，分段接收仍须响应脚本关闭。"""
     deadline = time.monotonic() + 5.0
-    while b"\n" not in buf:
+    buf = bytearray()
+    while len(buf) <= 4096:
         remaining = deadline - time.monotonic()
         if stop_event.is_set() or remaining <= 0:
-            return None, buf
+            break
         conn.settimeout(min(_RPC_POLL_SECONDS, remaining))
         try:
             chunk = conn.recv(65536)
         except TimeoutError:
             continue
         except OSError:
-            return None, buf
+            break
         if not chunk:
-            return None, buf
-        buf += chunk
-    line, rest = buf.split(b"\n", 1)
-    return line, rest
+            break
+        previous_size = len(buf)
+        buf.extend(chunk)
+        if 0 <= (line_end := buf.find(b"\n", previous_size)) <= 4096:
+            return bytes(buf[:line_end]), bytes(buf[line_end + 1 :])
+    return None, b""
 
 
 def _is_auth_frame(line: bytes, expected_token: str) -> bool:
     try:
         frame = json.loads(line)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         return False
     return isinstance(frame, dict) and _token_matches(frame.get("auth"), expected_token)
 
@@ -128,7 +140,7 @@ def run_socket_rpc(
 ) -> None:
     """本机子进程的父端 RPC：只接受首帧携带本次 token 的一条连接，串行派发工具调用，直到脚本结束。"""
     conn: socket.socket | None = None
-    buf = b""
+    pending = b""
     try:
         server_sock.settimeout(_RPC_POLL_SECONDS)
         while conn is None:
@@ -139,34 +151,37 @@ def run_socket_rpc(
             except TimeoutError:
                 continue
             # Windows 用 loopback TCP；首帧鉴权失败立即断开。
-            line, buf = _read_conn_line(candidate, b"", stop_event)
+            line, pending = _read_conn_line(candidate, stop_event)
             if line is not None and _is_auth_frame(line, expected_token):
                 conn = candidate
             else:
                 logger.debug("execute_code RPC: rejected unauthenticated connection")
                 candidate.close()
         # 连接保持打开以便大结果；select 轮询停止信号。
-        conn.settimeout(None)
-        while True:
+        conn.settimeout(1.0)
+        buf = bytearray(pending)
+        search_start = 0
+        while not stop_event.is_set():
             # 先消费可能与鉴权行一同到达的请求行，再等新数据。
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
+            while not stop_event.is_set() and (line_end := buf.find(b"\n", search_start)) >= 0:
+                line = buf[:line_end]
+                del buf[: line_end + 1]
+                search_start = 0
                 if not (line := line.strip()):
                     continue
                 try:
                     request = json.loads(line)
-                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-                    result = tool_error(f"Invalid RPC request: {exc}")
+                except (ValueError, RecursionError) as exc:
+                    wire = json.dumps(tool_error(f"Invalid RPC request: {exc}")).encode()
                 else:
-                    result = _dispatch_sandbox_call(request, tool_call_counter, max_tool_calls)
-                conn.sendall((json.dumps(result, ensure_ascii=False) + "\n").encode())
+                    wire = _wire_result(request, tool_call_counter, max_tool_calls)
+                conn.sendall(wire + b"\n")
             if not select.select([conn], [], [], _RPC_POLL_SECONDS)[0]:
-                if stop_event.is_set():
-                    return
                 continue
             if not (chunk := conn.recv(65536)):
                 return
-            buf += chunk
+            search_start = len(buf)
+            buf.extend(chunk)
     except OSError as e:
         logger.debug("execute_code RPC listener stopped: %s", e, exc_info=True)
     finally:
@@ -178,7 +193,7 @@ def run_socket_rpc(
 def ship_file_to_remote(env: BaseEnvironment, remote_path: str, content: str) -> None:
     """把文本写到远端 remote_path；经 base64 + stdin 传输，避开转义与命令行长度限制。"""
     encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
-    result = env.execute(f"base64 -d > {shlex.quote(remote_path)}", stdin_data=encoded, timeout=30)
+    result = env.execute_control(f"base64 -d > {shlex.quote(remote_path)}", stdin_data=encoded, timeout=30)
     if result.get("returncode") != 0:
         raise RuntimeError(f"Failed to write {remote_path}: {result.get('output', '').strip()}")
 
@@ -190,29 +205,44 @@ def _serve_remote_request(
     tool_call_counter: list[int],
     max_tool_calls: int,
     expected_token: str,
+    replies: dict[int, str | None],
 ) -> None:
     quoted_req_file = shlex.quote(req_file)
-    raw = env.execute(f"cat {quoted_req_file}", timeout=10).get("output", "")
-    # 读到即删：后续任一步失败都不会让同一请求在下一轮轮询被重复执行。
-    env.execute(f"rm -f {quoted_req_file}", timeout=5)
-    try:
-        request = json.loads(raw)
-    except json.JSONDecodeError:
-        logger.debug("Malformed RPC request in %s", req_file)
-        return
-    if not isinstance(request, dict) or not _token_matches(request.get("token"), expected_token):
-        logger.debug("execute_code RPC: dropped unauthenticated request %s", req_file)
-        return
-    if type(seq := request.get("seq")) is not int or seq < 0:
-        logger.debug("execute_code RPC: dropped request %s without a valid seq", req_file)
-        return
-    tool_result = _dispatch_sandbox_call(request, tool_call_counter, max_tool_calls)
-    quoted_res_file = shlex.quote(f"{rpc_dir}/res_{seq:06d}")
-    env.execute(
-        f"base64 -d > {quoted_res_file}.tmp && mv {quoted_res_file}.tmp {quoted_res_file}",
-        stdin_data=base64.b64encode(json.dumps(tool_result, ensure_ascii=False).encode("utf-8")).decode("ascii"),
-        timeout=60,
-    )
+    seq = int(req_file.removeprefix(f"{rpc_dir}/req_"))
+    if seq not in replies:
+        raw = _remote_control(env, f"cat {quoted_req_file}", timeout=10)
+        try:
+            request = json.loads(raw)
+        except (ValueError, RecursionError):
+            request = None
+        if (
+            not isinstance(request, dict)
+            or not _token_matches(request.get("token"), expected_token)
+            or type(request.get("seq")) is not int
+            or request["seq"] != seq
+        ):
+            logger.warning("execute_code RPC: invalid request sequence %s", seq)
+            _remote_control(env, f"rm -f {quoted_req_file}", timeout=5)
+            return
+        # Keep the response before the next remote operation. Retry publication, never dispatch.
+        replies[seq] = base64.b64encode(_wire_result(request, tool_call_counter, max_tool_calls)).decode("ascii")
+    if (reply := replies[seq]) is not None:
+        quoted_res_file = shlex.quote(f"{rpc_dir}/res_{seq:06d}")
+        _remote_control(
+            env,
+            f"base64 -d > {quoted_res_file}.tmp && mv {quoted_res_file}.tmp {quoted_res_file}",
+            stdin_data=reply,
+            timeout=60,
+        )
+        replies[seq] = None
+    _remote_control(env, f"rm -f {quoted_req_file}", timeout=5)
+
+
+def _remote_control(env: BaseEnvironment, command: str, *, timeout: int, stdin_data: str | None = None) -> str:
+    result = env.execute_control(command, timeout=timeout, stdin_data=stdin_data)
+    if result["returncode"] != 0:
+        raise OSError(f"SSH RPC operation exited with code {result['returncode']}")
+    return result["output"]
 
 
 def run_file_rpc(
@@ -224,22 +254,31 @@ def run_file_rpc(
     expected_token: str,
 ) -> None:
     """轮询远端脚本的 RPC 请求文件，派发工具调用并写回响应文件。"""
-    poll_interval = 0.1
     quoted_rpc_dir = shlex.quote(rpc_dir)
     req_prefix = f"{rpc_dir}/req_"
+    replies: dict[int, str | None] = {}
     while not stop_event.is_set():
         try:
-            listing = env.execute(f"ls -1 {quoted_rpc_dir}/req_* 2>/dev/null || true", timeout=10).get("output", "")
-            req_files = sorted(
-                f
-                for raw in listing.splitlines()
-                if (f := raw.strip()).startswith(req_prefix) and not f.endswith(".tmp")
+            listing = _remote_control(
+                env,
+                f"for file in {quoted_rpc_dir}/req_*; do [[ ! -f $file ]] || printf '%s\\n' \"$file\"; done",
+                timeout=10,
             )
-            for req_file in req_files:
+            for req_file in listing.splitlines():
                 if stop_event.is_set():
                     break
-                _serve_remote_request(env, rpc_dir, req_file, tool_call_counter, max_tool_calls, expected_token)
+                suffix = req_file.removeprefix(req_prefix)
+                if (
+                    req_file.startswith(req_prefix)
+                    and 6 <= len(suffix) <= 12
+                    and suffix.isascii()
+                    and suffix.isdecimal()
+                    and suffix == f"{int(suffix):06d}"
+                ):
+                    _serve_remote_request(
+                        env, rpc_dir, req_file, tool_call_counter, max_tool_calls, expected_token, replies
+                    )
         except Exception as e:
             if not stop_event.is_set():
                 logger.debug("RPC poll error: %s", e, exc_info=True)
-        stop_event.wait(poll_interval)
+        stop_event.wait(0.1)

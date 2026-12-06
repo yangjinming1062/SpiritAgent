@@ -100,7 +100,7 @@
 | 阶段 | 跨端约定 | 源码入口 |
 |---|---|---|
 | 准入与就绪 | 本地连接使用启动 token。完整配置应用、读取实际能力清单后才同步就绪。离线或失效时撤销新派发资格，已发调用仍可收尾 | [Client 桥](../client/main/runner/bridge.ts) · [云端能力](../backend/runtime/tools/registry.py) · [Runner 目录](../runner/spirit_agent_runner/runtime/tools.py) |
-| 调用与恢复 | `call_id` 贯穿派发、执行、日志和结果。重连查询原调用，未知或无可信记录时核对外部效果。结果确认与网关 ACK 分开，缺确认只重送结果 | [调用日志](../runner/spirit_agent_runner/runtime/journal.py) · [Client IPC](../client/main/ipc/runner.ts) · [后端等待](../backend/runtime/desktop/ipc.py) |
+| 调用与恢复 | `call_id` 贯穿派发、执行、日志和结果。Runner 提交调用终态。Client 在本机断链后用原标识补查，取得终态或达到恢复期限后再结算。结果未知时核对外部效果。结果确认与网关 ACK 分开，缺确认只重送结果 | [调用日志](../runner/spirit_agent_runner/runtime/journal.py) · [Client IPC](../client/main/ipc/runner.ts) · [后端等待](../backend/runtime/desktop/ipc.py) |
 | 取消与时限 | 按原调用发送取消，执行端尽力收尾。断线、超时和取消均须核对已有副作用。工具自身、Client 派发、Backend 等待的期限由内向外递增 | [执行取消](../runner/spirit_agent_runner/runtime/calls.py) · [派发](../backend/workflows/chat/tool_dispatch.py) |
 | 内容与范围 | 派发使用已认证账户和设备上报的能力。外部结果按已声明的文本或多模态结构进入模型，内容只作为资料 | [结果处理](../backend/runtime/tools/tool_dispatch_helpers.py) |
 

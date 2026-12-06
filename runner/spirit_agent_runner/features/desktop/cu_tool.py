@@ -7,14 +7,18 @@ from spirit_agent_runner.contracts.config import load_config
 from spirit_agent_runner.contracts.interrupt import is_interrupted
 from spirit_agent_runner.contracts.tooling import ToolDefinition
 from spirit_agent_runner.features.desktop.cu_backend import ActionResult, CaptureResult, ComputerUseBackend, UIElement
-from spirit_agent_runner.features.desktop.cu_cua_backend import CuaDriverBackend, cua_driver_binary_available
 from spirit_agent_runner.features.desktop.cu_schema import COMPUTER_USE_SCHEMA
-from spirit_agent_runner.features.desktop.cu_win_backend import WinBackend
 from spirit_agent_runner.infrastructure.clean import clean_output
 from spirit_agent_runner.infrastructure.constants import IS_MACOS, IS_WINDOWS
 from spirit_agent_runner.infrastructure.images import MAX_BASE64_BYTES
 
 from .manager import DESKTOP_MANAGER
+
+if IS_MACOS:
+    from spirit_agent_runner.features.desktop.cu_cua_backend import CuaDriverBackend, cua_driver_binary_available
+
+if IS_WINDOWS:
+    from spirit_agent_runner.features.desktop.cu_win_backend import WinBackend
 
 logger = logging.getLogger(__name__)
 

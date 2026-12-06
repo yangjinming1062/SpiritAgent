@@ -84,9 +84,8 @@ def get_tool_definitions() -> list[ToolDefinition]:
         ),
         _tool(
             "system.is_screen_locked",
-            "Take one point-in-time probe and return {locked: boolean}. True means the workstation session is detected "
-            "as locked. False means unlocked or unavailable detection; it does not by itself prove the desktop is "
-            "available or that the user welcomes contact.",
+            "Take one point-in-time probe and return {locked: boolean|null}. True means locked, false means unlocked, "
+            "and null means unavailable.",
             lambda _ctx, _args: {"locked": is_screen_locked()},
         ),
         _tool(
@@ -98,16 +97,16 @@ def get_tool_definitions() -> list[ToolDefinition]:
         ),
         _tool(
             "system.is_fullscreen",
-            "Take one point-in-time probe and return {fullscreen: boolean}. True when the foreground window covers its "
-            "entire display, as fullscreen video, games and presentations do; maximized windows that leave the taskbar "
-            "or menu bar visible are not fullscreen. False also covers unknown detection.",
+            "Take one point-in-time probe and return {fullscreen: boolean|null}. True when the foreground window covers "
+            "its entire display. Maximized windows that leave the taskbar or menu bar visible are not fullscreen. "
+            "Null means unavailable.",
             lambda _ctx, _args: {"fullscreen": is_fullscreen()},
         ),
         _tool(
             "system.snapshot",
             "Take one point-in-time probe and return {idle_seconds, locked, focused_app, fullscreen} in one call — the "
             "same data as the four individual system.* probes. Fallbacks match those probes: idle_seconds=-1, "
-            "focused_app={}, and locked/fullscreen=false when unavailable. Use this call when all four signals are "
+            "focused_app={}, and locked/fullscreen=null when unavailable. Use this call when all four signals are "
             "needed; do not loop without a bound.",
             lambda _ctx, _args: _snapshot(),
         ),

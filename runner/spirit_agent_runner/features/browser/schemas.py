@@ -20,7 +20,7 @@ BROWSER_NAVIGATE_SCHEMA: dict[str, Any] = {
 BROWSER_SNAPSHOT_SCHEMA: dict[str, Any] = {
     "name": "browser_snapshot",
     "description": (
-        "Read the current page accessibility tree. Use returned refs (e.g. '@e5') for actions in the active tab and "
+        "Read the current page accessibility tree. Use returned refs (e.g. '@e4d1b6ef8-5') for actions in the active tab and "
         "root frame. full=true includes page text; the default lists interactive elements. Navigation, tab switches "
         "and root-frame changes invalidate refs, so snapshot again before acting. Results also include pending dialogs "
         "and frame information."
@@ -43,7 +43,7 @@ BROWSER_SNAPSHOT_SCHEMA: dict[str, Any] = {
 BROWSER_CLICK_SCHEMA: dict[str, Any] = {
     "name": "browser_click",
     "description": (
-        "Click a ref from the latest snapshot ('@e5') or annotated vision ('@vN'), or viewport coordinates 'x,y'. "
+        "Click a ref from the latest snapshot ('@e4d1b6ef8-5') or annotated vision ('@v…-N'), or viewport coordinates 'x,y'. "
         "Refresh refs after navigation, back, tab switch or root-frame change. After a failure inspect the page "
         "before retrying because the click may have partly occurred."
     ),
@@ -53,7 +53,7 @@ BROWSER_CLICK_SCHEMA: dict[str, Any] = {
             "ref": {
                 "type": "string",
                 "description": (
-                    "Element ref ('@e5') from the latest snapshot, annotated screenshot ref ('@v3') from the "
+                    "Element ref ('@e4d1b6ef8-5') from the latest snapshot, annotated screenshot ref ('@v2c3ab4c3-3') from the "
                     "latest browser_vision result, or viewport coordinates 'x,y' (e.g. '240,480')."
                 ),
             }
@@ -71,7 +71,7 @@ BROWSER_TYPE_SCHEMA: dict[str, Any] = {
     "parameters": {
         "type": "object",
         "properties": {
-            "ref": {"type": "string", "description": "The element reference from the snapshot (e.g., '@e3')"},
+            "ref": {"type": "string", "description": "The element reference from the snapshot (e.g., '@e4d1b6ef8-3')"},
             "text": {"type": "string", "description": "The text to type into the field"},
         },
         "required": ["ref", "text"],
@@ -119,7 +119,10 @@ BROWSER_HOVER_SCHEMA: dict[str, Any] = {
     "parameters": {
         "type": "object",
         "properties": {
-            "ref": {"type": "string", "description": "Element ref from the snapshot (e.g. '@e5') or 'x,y' coordinates."}
+            "ref": {
+                "type": "string",
+                "description": "Element ref from the snapshot (e.g. '@e4d1b6ef8-5') or 'x,y' coordinates.",
+            }
         },
         "required": ["ref"],
     },
@@ -189,8 +192,14 @@ BROWSER_DRAG_SCHEMA: dict[str, Any] = {
     "parameters": {
         "type": "object",
         "properties": {
-            "from_ref": {"type": "string", "description": "Source element ref (e.g. '@e3') or 'x,y' coordinates."},
-            "to_ref": {"type": "string", "description": "Target element ref (e.g. '@e7') or 'x,y' coordinates."},
+            "from_ref": {
+                "type": "string",
+                "description": "Source element ref (e.g. '@e4d1b6ef8-3') or 'x,y' coordinates.",
+            },
+            "to_ref": {
+                "type": "string",
+                "description": "Target element ref (e.g. '@e4d1b6ef8-7') or 'x,y' coordinates.",
+            },
             "hold_key": {
                 "type": "string",
                 "enum": ["shift", "ctrl", "alt"],
@@ -212,7 +221,7 @@ BROWSER_SELECT_SCHEMA: dict[str, Any] = {
         "properties": {
             "ref": {
                 "type": "string",
-                "description": "Element ref of the <select> or custom dropdown trigger (e.g. '@e4').",
+                "description": "Element ref of the <select> or custom dropdown trigger (e.g. '@e4d1b6ef8-4').",
             },
             "value": {"type": "string", "description": "Exact option value, or exact option text."},
             "label": {
@@ -229,15 +238,16 @@ BROWSER_SELECT_SCHEMA: dict[str, Any] = {
 BROWSER_DOWNLOAD_SCHEMA: dict[str, Any] = {
     "name": "browser_download",
     "description": (
-        "Download by clicking a link ref or opening a URL; returns the local path after completion. A timeout or "
-        "error may still have triggered the download, so inspect page state or downloads before retrying."
+        "Download by clicking a link ref or opening a URL; returns the local path after completion. A concrete link "
+        "address must match the download or its redirects. For links without one, avoid concurrent downloads in the "
+        "same tab. A timeout or error may still have triggered the download, so inspect downloads before retrying."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "ref_or_url": {
                 "type": "string",
-                "description": "A snapshot ref (@e5) to click, or a full URL to navigate to.",
+                "description": "A snapshot ref (@e4d1b6ef8-5) to click, or a full URL to navigate to.",
             },
             "save_as": {
                 "type": "string",
@@ -293,7 +303,7 @@ BROWSER_SCREENSHOT_ELEMENT_SCHEMA: dict[str, Any] = {
     "parameters": {
         "type": "object",
         "properties": {
-            "ref": {"type": "string", "description": "Element ref from browser_snapshot (e.g. '@e5')."},
+            "ref": {"type": "string", "description": "Element ref from browser_snapshot (e.g. '@e4d1b6ef8-5')."},
             "save_as": {
                 "type": "string",
                 "description": "Optional file name (directory parts are ignored). Defaults to element_<id>.png.",
@@ -472,8 +482,8 @@ BROWSER_VISION_SCHEMA: dict[str, Any] = {
                 "default": False,
                 "description": (
                     "If true, overlay numbered [N] badges on interactive elements and list each badge "
-                    "with its ref '@vN' and viewport coordinates, followed by a compact snapshot. Use "
-                    "'@vN' refs with click, type and other element tools; '@eN' refs from browser_snapshot "
+                    "with its ref '@v…-N' and viewport coordinates, followed by a compact snapshot. Use "
+                    "'@v…-N' refs with click, type and other element tools; '@e…-N' refs from browser_snapshot "
                     "stay valid alongside them."
                 ),
             }
@@ -739,8 +749,8 @@ BROWSER_BATCH_SCHEMA: dict[str, Any] = {
                 "type": "array",
                 "minItems": 1,
                 "description": (
-                    "Action objects to execute in order, e.g. [{'action': 'click', 'ref': '@e2'}, "
-                    "{'action': 'type', 'ref': '@e3', 'text': 'search'}, {'action': 'press', 'key': 'Enter'}]."
+                    "Action objects to execute in order, e.g. [{'action': 'click', 'ref': '@e4d1b6ef8-2'}, "
+                    "{'action': 'type', 'ref': '@e4d1b6ef8-3', 'text': 'search'}, {'action': 'press', 'key': 'Enter'}]."
                 ),
                 "items": {
                     "type": "object",

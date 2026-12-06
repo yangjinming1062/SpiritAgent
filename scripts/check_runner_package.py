@@ -2,6 +2,7 @@
 """构建期门禁：在仓库外隔离安装 Runner wheel，验证模块入口、版本、依赖与静态工具定义。"""
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -12,15 +13,18 @@ import zipfile
 from email.parser import BytesParser
 from pathlib import Path
 
+from build_runner import LOCK_MEMBER, locked_requirements
+
 PACKAGE = "spirit_agent_runner"
 PACKAGE_DIR = Path(__file__).resolve().parent.parent / "runner" / PACKAGE
+INSTALLER = PACKAGE_DIR.parent.parent / "installer" / "install_runner.py"
 
 
 def find_latest_wheel(runner_dir: Path) -> Path:
     dist = runner_dir / "dist"
     wheels = sorted(dist.glob("spirit_agent-*.whl"), key=lambda p: p.stat().st_mtime)
     if not wheels:
-        raise SystemExit(f"no spirit_agent wheel found in {dist} (run uv build first)")
+        raise SystemExit(f"no spirit_agent wheel found in {dist} (run scripts/build_runner.py first)")
     return wheels[-1]
 
 
@@ -61,6 +65,8 @@ def wheel_version(wheel: Path, package_dir: Path = PACKAGE_DIR) -> str:
         stale_source = [name for name, path in source_files.items() if archive.read(name) != path.read_bytes()]
         if stale_source:
             raise SystemExit(f"wheel contains stale package source: {stale_source}")
+        if LOCK_MEMBER not in names or archive.read(LOCK_MEMBER) != locked_requirements(package_dir.parent):
+            raise SystemExit("wheel must contain runtime dependencies exported from the current Runner lock")
         metadata_files = [name for name in names if name.endswith(".dist-info/METADATA")]
         if len(metadata_files) != 1:
             raise SystemExit("wheel must contain exactly one distribution metadata file")
@@ -83,13 +89,23 @@ def check(wheel: Path) -> None:
 
     with tempfile.TemporaryDirectory(prefix="spiritagent-package-") as tmp:
         tmp_path = Path(tmp)
-        venv_dir = tmp_path / "venv"
+        wheel_dir = tmp_path / "wheel"
+        wheel_dir.mkdir()
+        shutil.copy2(wheel, wheel_dir)
+        with wheel.open("rb") as source:
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+        install_root = tmp_path / "install"
+        venv_dir = install_root / "runner" / "envs" / digest
         env = {key: value for key, value in os.environ.items() if key not in {"PYTHONHOME", "PYTHONPATH"}}
         env["SPIRITAGENT_HOME"] = str(tmp_path / "home")
         print(f"==> check_runner_package: {wheel.name}", flush=True)
-        subprocess.run([uv, "venv", "--python", "3.13", str(venv_dir)], cwd=tmp_path, env=env, check=True)
+        subprocess.run(
+            [sys.executable, "-I", str(INSTALLER), str(wheel_dir), str(install_root), "--prepare", uv],
+            cwd=tmp_path,
+            env=env,
+            check=True,
+        )
         python = venv_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
-        subprocess.run([uv, "pip", "install", "--python", str(python), str(wheel)], cwd=tmp_path, env=env, check=True)
         command = [str(python), "-I", "-m", "spirit_agent_runner"]
         version = subprocess.run(
             [*command, "--version"],

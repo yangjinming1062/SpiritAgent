@@ -184,9 +184,9 @@ function maybePushTierOverride(): void {
 // Runner 活动快照聚合：一次 system.snapshot 取回四项信号，单项探针失败时返回与各独立工具相同的默认值。
 interface SystemSnapshot {
   idle_seconds?: number
-  locked?: boolean
+  locked?: boolean | null
   focused_app?: FocusedAppInfo | Record<string, never>
-  fullscreen?: boolean
+  fullscreen?: boolean | null
 }
 
 async function reportCompanionSignal(available: boolean, context: string | null = null): Promise<void> {
@@ -280,8 +280,8 @@ async function pollSnapshot(generation: number): Promise<void> {
 
   const snapshot = snapshotResult as SystemSnapshot
 
-  if (snapshot.locked !== undefined) {
-    $screenLocked.set(Boolean(snapshot.locked))
+  if (typeof snapshot.locked === 'boolean') {
+    $screenLocked.set(snapshot.locked)
   }
 
   const idleSeconds = Number(snapshot.idle_seconds ?? -1)
@@ -294,9 +294,8 @@ async function pollSnapshot(generation: number): Promise<void> {
   }
 
   // 全屏位独立于聚焦分类跟踪，分类缺失时全屏仍压制主动表达。
-  const fullscreenProbeOk = snapshot.fullscreen !== undefined
-
-  const fullscreen = fullscreenProbeOk ? Boolean(snapshot.fullscreen) : ($focusContext.get()?.fullscreen ?? false)
+  const fullscreenProbeOk = typeof snapshot.fullscreen === 'boolean'
+  const fullscreen = snapshot.fullscreen ?? $focusContext.get()?.fullscreen ?? false
 
   if (snapshot.focused_app && Object.keys(snapshot.focused_app).length > 0) {
     const focused = snapshot.focused_app as FocusedAppInfo

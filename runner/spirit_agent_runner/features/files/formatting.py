@@ -94,12 +94,14 @@ def build_read_result(text: str, offset: int, limit: int, total_lines: int, file
         text, _ = _strip_bom(text)
     text = text.removesuffix("\n")
     numbered: list[str] = []
+    line_truncated = False
     if text:
         max_len = get_max_line_length()
         for i, line in enumerate(text.split("\n"), start=offset):
             line = line.removesuffix("\r")
             if len(line) > max_len:
                 line = line[:max_len] + "... [truncated]"
+                line_truncated = True
             numbered.append(f"{i}|{line}")
     end_line = offset + limit - 1
     truncated = total_lines > end_line
@@ -108,6 +110,7 @@ def build_read_result(text: str, offset: int, limit: int, total_lines: int, file
         total_lines=total_lines,
         file_size=file_size,
         truncated=truncated,
+        line_truncated=True if line_truncated else None,
         hint=(
             f"Use offset={end_line + 1} to continue reading (showing {offset}-{end_line} of {total_lines} lines)"
             if truncated

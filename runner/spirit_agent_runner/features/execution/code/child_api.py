@@ -41,7 +41,7 @@ _TOOL_STUBS: dict[str, tuple[str, str, str]] = {
     "terminal": (
         "command: str, timeout: int = None, workdir: str = None",
         '"""Run a shell command (foreground only). Returns dict with "output" and "exit_code"."""',
-        '{"command": command, "timeout": timeout, "workdir": workdir}',
+        '{"command": command, **{k: v for k, v in {"timeout": timeout, "workdir": workdir}.items() if v is not None}}',
     ),
 }
 
@@ -132,12 +132,12 @@ def _call(tool_name, args):
     with _call_lock:
         conn = _connect()
         conn.sendall(request.encode())
-        buf = b""
+        buf = bytearray()
         while True:
             chunk = conn.recv(65536)
             if not chunk:
                 raise RuntimeError("Agent process disconnected")
-            buf += chunk
+            buf.extend(chunk)
             if buf.endswith(b"\\n"):
                 break
     raw = buf.decode().strip()

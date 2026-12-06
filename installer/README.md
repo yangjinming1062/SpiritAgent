@@ -20,7 +20,7 @@ Tauri 安装器负责首装、覆盖安装和修复。macOS 在现有环境健�
 | 桌面应用 | Windows `%LOCALAPPDATA%\Programs\SpiritAgent`，macOS `/Applications/SpiritAgent.app` |
 | Runner 环境 | Home 下 `runner/envs/`，由桌面包中的 `runner-wheel.sha256` 定位 |
 
-- 安装器内含桌面包、Runner wheel 和安装脚本。准备 uv、Python 和依赖可能需要联网。改路径同时核对安装器、两端脚本和桌面端定位。
+- 安装器内含桌面包、Runner wheel 和安装脚本。Runner wheel 内嵌锁定的运行依赖及文件哈希，安装时按目标平台安装并校验。准备 uv、Python 和依赖可能需要联网。改路径同时核对安装器、两端脚本和桌面端定位。
 - 桌面切换失败时保留原应用匹配的 Runner。Windows NSIS 已开始替换时等待当前阶段结束再取消。重试重新检查实际产物。PowerShell 5.1 入口保留 UTF-8 BOM。
 - Windows 卸载会清除默认 Home 及其内容。自定义 Home 需单独处理，Explorer 锁住的 DLL 可在重启后清理。
 

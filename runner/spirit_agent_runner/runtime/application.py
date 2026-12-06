@@ -1,5 +1,5 @@
 import asyncio
-import os
+import logging
 from typing import Any
 
 from pydantic import ValidationError
@@ -13,21 +13,25 @@ from spirit_agent_runner.contracts.rpc import (
     RpcError,
     ToolExecuteRequest,
 )
+from spirit_agent_runner.infrastructure.async_bridge import run_in_thread
 
-from . import journal
 from .calls import CallManager
 from .config import ConfigStore
+from .journal import CallJournal, JournalUnavailable
 from .tools import ToolExecutor
+
+logger = logging.getLogger(__name__)
 
 
 class RunnerRuntime:
     def __init__(self, config: ConfigStore, executor: ToolExecutor) -> None:
         self.config = config
         self.executor = executor
-        self.calls = CallManager(executor, config)
+        self.journal = CallJournal()
+        self.calls = CallManager(executor, config, self.journal)
         self.config_lock = asyncio.Lock()
 
-    async def handle(self, connection_id: str, req_id: object, method: str, params: object) -> Any:
+    async def handle(self, connection_id: str, req_id: str | int, method: str, params: object) -> Any:
         contract = RUNNER_CONTRACTS.get(method)
         if contract is None:
             raise RpcError(-32601, "Method not found")
@@ -44,17 +48,25 @@ class RunnerRuntime:
         if isinstance(request, ConfigReplaceRequest):
             async with self.config_lock:
                 self.config.update(request.config)
-                self.executor.catalog.availability.invalidate()
+                self.executor.catalog.invalidate_probes()
             return {"ok": True}
         if isinstance(request, CallGetRequest):
-            record = await asyncio.to_thread(journal.lookup, request.call_id)
-            return record.model_dump() if record is not None else {"call_id": request.call_id, "status": "not_found"}
+            try:
+                return await self.journal.run(self.journal.lookup, request.call_id)
+            except ValueError as error:
+                raise RpcError(-32602, str(error)) from error
+            except JournalUnavailable as error:
+                raise RpcError(-32000, str(error), {"disposition": "journal_unavailable"}) from error
         async with self.config_lock:
             context = self.config.context()
-            return {"tools": await asyncio.to_thread(self.executor.schemas, context)}
+            return {"tools": await run_in_thread(self.executor.schemas, context)}
 
     async def start(self) -> None:
-        await asyncio.to_thread(journal.sweep_stale_claims, os.getpid())
+        try:
+            await self.journal.run(self.journal.open)
+        except JournalUnavailable:
+            logger.warning("Runner will retry call journal initialization on demand")
 
     async def close(self) -> None:
         await self.calls.close()
+        await self.journal.close()

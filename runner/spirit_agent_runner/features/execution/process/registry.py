@@ -19,9 +19,10 @@ from spirit_agent_runner.contracts.thread_context import propagate_context_to_th
 from spirit_agent_runner.contracts.tooling import DEFAULT_MAX_RESULT_SIZE_CHARS
 from spirit_agent_runner.features.execution.api import BaseEnvironment, get_env_config
 from spirit_agent_runner.features.execution.environments._env_local import local_run_env
+from spirit_agent_runner.features.execution.streams import OutputTail, pipe_chunks
 from spirit_agent_runner.infrastructure.clean import clean_output
 from spirit_agent_runner.infrastructure.constants import CREATE_NO_WINDOW, IS_WINDOWS
-from spirit_agent_runner.infrastructure.path_helpers import find_bash, resolve_safe_cwd
+from spirit_agent_runner.infrastructure.path_helpers import find_bash
 from spirit_agent_runner.infrastructure.process_tree import terminate_tree
 
 if IS_WINDOWS:
@@ -61,21 +62,34 @@ class ProcessSession:
     finished_at: float = 0.0  # 已结束 session 的 TTL 起点
     exited: bool = False
     exit_code: int | None = None  # 未结束或无法得知时为 None
-    output_buffer: str = ""  # 最近 MAX_OUTPUT_CHARS 个字符
+    _output: OutputTail[str] = field(default_factory=lambda: OutputTail(MAX_OUTPUT_CHARS), repr=False)
+    _log_truncated: bool = False
+    _probe_failed: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _stdin_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _stop_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    _exit_event: threading.Event = field(default_factory=threading.Event, repr=False)
     _reader_thread: threading.Thread | None = field(default=None, repr=False)
     _pty: Any = field(default=None, repr=False)  # ptyprocess / pywinpty 句柄（本机 PTY 模式）
 
     def append_output(self, text: str) -> None:
         with self._lock:
-            self.output_buffer = (self.output_buffer + text)[-MAX_OUTPUT_CHARS:]
+            self._output.append(text)
+
+    def replace_output(self, text: str, *, truncated: bool) -> None:
+        with self._lock:
+            self._output = OutputTail(MAX_OUTPUT_CHARS)
+            self._output.append(text)
+            self._log_truncated = truncated
+
+    @property
+    def status(self) -> str:
+        return "exited" if self.exited else "unknown" if self._probe_failed else "running"
 
     def output_tail(self, limit: int) -> str:
         # 先脱敏再截断，避免凭据残片漏网。
         with self._lock:
-            window = self.output_buffer[-(limit + 8192) :]
+            window = "".join(self._output.suffix(limit + 8192))
         return clean_output(window, config=load_config())[-limit:] if window else ""
 
     def uptime_seconds(self) -> int:
@@ -92,7 +106,20 @@ class ProcessRegistry:
     def __init__(self) -> None:
         self._running: dict[str, ProcessSession] = {}
         self._finished: dict[str, ProcessSession] = {}
+        self._starting: set[str] = set()
         self._lock = threading.Lock()
+
+    @contextmanager
+    def _reserve_slot(self, session: ProcessSession) -> Iterator[None]:
+        with self._lock:
+            if len(self._running) + len(self._starting) >= MAX_PROCESSES:
+                raise RuntimeError(f"Too many active background processes ({MAX_PROCESSES})")
+            self._starting.add(session.id)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._starting.discard(session.id)
 
     @staticmethod
     def _clean_shell_noise(text: str) -> str:
@@ -106,6 +133,7 @@ class ProcessRegistry:
         """先登记再启动读线程：读线程可能立即结束并把 session 移入 finished。"""
         with self._lock:
             self._prune_if_needed()
+            self._starting.discard(session.id)
             self._running[session.id] = session
         context = replace(current_context(), cancel_event=session._stop_event)
 
@@ -131,10 +159,15 @@ class ProcessRegistry:
 
     def spawn_local(self, command: str, cwd: str, use_pty: bool) -> ProcessSession:
         """在本机派生后台进程；``use_pty=True`` 在伪终端中运行，供交互式 CLI 使用。"""
-        session = ProcessSession(
-            id=f"proc_{uuid.uuid4().hex[:12]}", command=command, cwd=resolve_safe_cwd(cwd), started_at=time.time()
-        )
-        argv = [find_bash(config=load_config()), "-lic", f"set +m; {command}"]
+        if not os.path.isdir(cwd):
+            raise FileNotFoundError(f"Working directory does not exist: {cwd}")
+        session = ProcessSession(id=f"proc_{uuid.uuid4().hex[:12]}", command=command, cwd=cwd, started_at=time.time())
+        with self._reserve_slot(session):
+            self._start_local(session, use_pty)
+        return session
+
+    def _start_local(self, session: ProcessSession, use_pty: bool) -> None:
+        argv = [find_bash(config=load_config()), "-lic", f"set +m; {session.command}"]
         # 强制无缓冲，否则非 TTY 上 poll 看不到进度。
         run_env = local_run_env() | {"PYTHONUNBUFFERED": "1"}
         if use_pty:
@@ -142,7 +175,7 @@ class ProcessRegistry:
             session.pid = pty_proc.pid
             session._pty = pty_proc
             self._track(session, self._pty_reader_loop, "proc-pty-reader")
-            return session
+            return
         proc = subprocess.Popen(
             argv,
             text=True,
@@ -160,42 +193,52 @@ class ProcessRegistry:
         session.process = proc
         session.pid = proc.pid
         self._track(session, self._reader_loop, "proc-reader")
-        return session
 
     def spawn_via_env(self, env: BaseEnvironment, command: str, cwd: str) -> ProcessSession:
         """SSH 派生后台进程（nohup+临时文件轮询）；不支持实时管道与 stdin。"""
         session = ProcessSession(
             id=f"proc_{uuid.uuid4().hex[:12]}", command=command, cwd=cwd, started_at=time.time(), env_ref=env
         )
+        with self._reserve_slot(session):
+            self._start_remote(session, env)
+        return session
+
+    def _start_remote(self, session: ProcessSession, env: BaseEnvironment) -> None:
         temp_dir = env.get_temp_dir().rstrip("/") or "/"
         log_path = f"{temp_dir}/spiritagent_bg_{session.id}.log"
-        pid_path = f"{temp_dir}/spiritagent_bg_{session.id}.pid"
         exit_path = f"{temp_dir}/spiritagent_bg_{session.id}.exit"
         quoted_log_path = shlex.quote(log_path)
-        quoted_pid_path = shlex.quote(pid_path)
+        quoted_exit_path = shlex.quote(exit_path)
+        pid_prefix = f"SPIRITAGENT_BG_PID_{session.id}="
         bg_command = (
-            f"mkdir -p {shlex.quote(temp_dir)} && "
-            f"( nohup bash -lc {shlex.quote(command)} > {quoted_log_path} 2>&1; "
-            f"rc=$?; printf '%s\\n' \"$rc\" > {shlex.quote(exit_path)} ) & "
-            f"echo $! > {quoted_pid_path} && cat {quoted_pid_path}"
+            f"( trap '' HUP; bash -lc {shlex.quote(session.command)} > {quoted_log_path} 2>&1; "
+            f"rc=$?; printf '%s\\n' \"$rc\" > {quoted_exit_path}.tmp && mv {quoted_exit_path}.tmp {quoted_exit_path} "
+            f") </dev/null >/dev/null 2>&1 & printf '\\n%s%s\\n' {shlex.quote(pid_prefix)} \"$!\""
         )
-        result = env.execute(bg_command, cwd=cwd, timeout=10, rewrite_compound_background=False)
-        output = result.get("output", "").strip()
-        session.pid = next((int(line) for line in map(str.strip, output.splitlines()) if line.isdigit()), None)
+        result = env.execute(bg_command, cwd=session.cwd, timeout=10)
+        output = result["output"].strip()
+        if result["returncode"] != 0:
+            raise RuntimeError(f"Remote start outcome unknown (exit {result['returncode']}): {output[-500:]}")
+        for line in output.splitlines():
+            if line.startswith(pid_prefix):
+                pid_text = line.removeprefix(pid_prefix)
+                if pid_text.isascii() and pid_text.isdecimal():
+                    session.pid = int(pid_text)
+                    break
         if session.pid is None:
             # 无 PID 按启动失败处理，不伪装成运行中。
             raise RuntimeError(f"remote start failed (exit code {result.get('returncode')}): {output[-500:]}")
-        self._track(session, lambda s: self._env_poller_loop(s, env, log_path, pid_path, exit_path), "proc-poller")
-        return session
+        self._track(session, lambda s: self._env_poller_loop(s, env, log_path, exit_path), "proc-poller")
 
     def _reader_loop(self, session: ProcessSession) -> None:
         """读线程：直接读管道 fd，有数据即追加（文本流的 read(n) 要攒满 n 个字符或遇到 EOF 才返回）。"""
         proc = session.process
+        if proc is None or proc.stdout is None:
+            return
         decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")(errors="replace"), translate=True)
         first_chunk = True
         try:
-            fd = proc.stdout.fileno()
-            while chunk := os.read(fd, 4096):
+            for chunk in pipe_chunks(proc.stdout, session._stop_event):
                 if not (text := decoder.decode(chunk)):
                     continue
                 if first_chunk:
@@ -205,18 +248,25 @@ class ProcessRegistry:
             if tail := decoder.decode(b"", final=True):
                 session.append_output(tail)
         except (OSError, ValueError) as e:
-            logger.debug("Process stdout reader for %s ended: %s", session.id, e)
+            logger.warning("Process stdout reader for %s ended early: %s", session.id, e)
         finally:
             # EOF 后回收；子进程关 stdout 仍算运行中。
-            self._mark_exited(session, proc.wait())
+            if not session._stop_event.is_set() or proc.poll() is not None:
+                self._mark_exited(session, proc.wait())
 
-    def _env_poller_loop(
-        self, session: ProcessSession, env: BaseEnvironment, log_path: str, pid_path: str, exit_path: str
-    ) -> None:
-        """轮询线程（SSH）：每 2 秒读取远端日志与存活状态。"""
+    def _env_poller_loop(self, session: ProcessSession, env: BaseEnvironment, log_path: str, exit_path: str) -> None:
+        """Fetch status and the bounded log tail together. Keep ownership during outages."""
         quoted_log_path = shlex.quote(log_path)
-        quoted_pid_path = shlex.quote(pid_path)
         quoted_exit_path = shlex.quote(exit_path)
+        max_bytes = MAX_OUTPUT_CHARS * 4 + 3
+        status_prefix = f"SPIRITAGENT_BG_STATUS_{session.id}="
+        poll_command = (
+            f"if kill -0 {session.pid} 2>/dev/null; then status=running; else status=gone; fi\n"
+            f"if [[ -f {quoted_exit_path} ]]; then IFS= read -r status < {quoted_exit_path} || exit 1; fi\n"
+            f"printf '\\n%s%s\\n' {shlex.quote(status_prefix)} \"$status\"\n"
+            f"if [[ -f {quoted_log_path} ]]; then wc -c < {quoted_log_path} && tail -c {max_bytes} {quoted_log_path}; "
+            "else printf '0\\n'; fi"
+        )
         while not session.exited:
             if session._stop_event.wait(2):
                 return
@@ -224,38 +274,34 @@ class ProcessRegistry:
             if session.exited:
                 return
             try:
-                result = env.execute(f"cat {quoted_log_path} 2>/dev/null", timeout=10)
-                # 非 0 退出时输出是错误信息，不能覆盖缓冲。
-                if result["returncode"] == 0 and result["output"]:
-                    with session._lock:
-                        session.output_buffer = result["output"][-MAX_OUTPUT_CHARS:]
-                check = env.execute(f'kill -0 "$(cat {quoted_pid_path} 2>/dev/null)" 2>/dev/null', timeout=5)
-                # kill -0：0 存活，1 已退出，其他下一轮重试。
-                if check["returncode"] != 1:
-                    continue
-                exit_result = env.execute(f"cat {quoted_exit_path} 2>/dev/null", timeout=5)
-                try:
-                    exit_code = int(exit_result["output"].split()[-1]) if exit_result["returncode"] == 0 else None
-                except (ValueError, IndexError):
-                    exit_code = None
-                self._mark_exited(session, exit_code)
-                return
+                result = env.execute_control(poll_command, timeout=10)
+                if result["returncode"] != 0:
+                    raise RuntimeError(f"status probe exited with {result['returncode']}")
+                _, marker, report = result["output"].partition(f"\n{status_prefix}")
+                if not marker:
+                    raise RuntimeError("Remote process status marker is missing")
+                status, size, output = report.split("\n", 2)
+                session.replace_output(output, truncated=int(size) > max_bytes)
+                if status != "running":
+                    self._mark_exited(session, None if status == "gone" else int(status))
+                    return
+                session._probe_failed = False
             except Exception as e:
-                logger.warning(
-                    "Polling remote process %s failed; marking it exited with unknown status: %s", session.id, e
-                )
-                self._mark_exited(session, None)
-                return
+                if not session._probe_failed:
+                    logger.warning("Remote process %s status is temporarily unknown: %s", session.id, e)
+                session._probe_failed = True
 
     def _pty_reader_loop(self, session: ProcessSession) -> None:
         """读线程：从 PTY 读输出。"""
         pty = session._pty
         try:
-            while pty.isalive():
+            while not session._stop_event.is_set():
                 chunk = pty.read(4096)
                 if chunk:
                     text = chunk if isinstance(chunk, str) else chunk.decode("utf-8", errors="replace")
                     session.append_output(text)
+                elif not pty.isalive():
+                    break
         except EOFError:
             pass
         except Exception as e:
@@ -277,6 +323,7 @@ class ProcessRegistry:
             if not session.finished_at:
                 session.finished_at = time.time()
             self._finished[session.id] = session
+        session._exit_event.set()
 
     def get(self, session_id: str) -> ProcessSession | None:
         """根据 ID 取 session（运行中 / 已结束均可）。"""
@@ -288,6 +335,7 @@ class ProcessRegistry:
         if session.exited or (proc := session.process) is None or (rc := proc.poll()) is None:
             return
         if session._reader_thread is not None:
+            session._stop_event.set()
             session._reader_thread.join(timeout=0.2)
         if session.exited:
             return
@@ -307,7 +355,7 @@ class ProcessRegistry:
         result = {
             "session_id": session.id,
             "command": session.command,
-            "status": "exited" if session.exited else "running",
+            "status": session.status,
             "pid": session.pid,
             "uptime_seconds": session.uptime_seconds(),
             "output_preview": session.output_tail(1000),
@@ -317,12 +365,13 @@ class ProcessRegistry:
         return result
 
     def read_log(self, session_id: str, offset: int, limit: int) -> dict:
-        """读取完整输出日志，按行分页（offset=0 返回末尾 limit 行）。"""
+        """Read the retained process log, with offset=0 returning the latest lines."""
         session = self.get(session_id)
         if session is None:
             return {"status": "not_found", "error": f"No process with ID {session_id}"}
         with session._lock:
-            buffer = session.output_buffer
+            buffer = "".join(session._output.suffix())
+            log_truncated = session._log_truncated or session._output.total > MAX_OUTPUT_CHARS
         lines = clean_output(buffer, config=load_config()).splitlines()
         # offset=0 表示"末尾 limit 行"，否则按行窗口分页。
         selected = lines[-limit:] if offset == 0 else lines[offset : offset + limit]
@@ -331,7 +380,7 @@ class ProcessRegistry:
         max_chars = DEFAULT_MAX_RESULT_SIZE_CHARS
         result = {
             "session_id": session.id,
-            "status": "exited" if session.exited else "running",
+            "status": session.status,
             "output": joined[:max_chars],
             "total_lines": len(lines),
             "showing": f"{len(selected)} lines",
@@ -339,6 +388,8 @@ class ProcessRegistry:
         if len(joined) > max_chars:
             result["truncated"] = True
             result["hint"] = f"Output exceeded {max_chars} chars; truncated. Use offset to page through earlier lines."
+        if log_truncated:
+            result["earlier_output_discarded"] = True
         return result
 
     def wait(self, session_id: str, timeout: int | None = None) -> dict:
@@ -366,11 +417,15 @@ class ProcessRegistry:
                     "note": "Caller cancelled the wait",
                 }
                 break
-            if time.monotonic() >= deadline:
-                result = {"status": "timeout", "output": session.output_tail(1000)}
-                timeout_note = timeout_note or f"Waited {effective_timeout}s, process still running"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                result = {
+                    "status": "unknown" if session._probe_failed else "timeout",
+                    "output": session.output_tail(1000),
+                }
+                timeout_note = timeout_note or f"Waited {effective_timeout}s without observing process exit"
                 break
-            time.sleep(1)
+            session._exit_event.wait(min(remaining, 0.1))
         if timeout_note:
             result["timeout_note"] = timeout_note
         return result
@@ -383,8 +438,12 @@ class ProcessRegistry:
             except Exception as e:
                 logger.debug("PTY terminate failed for %s (%s); killing process tree", session.id, e)
                 terminate_tree(session._pty.pid, graceful_timeout=0.5, force_timeout=1.0, escalate=True)
+            if session._pty.isalive():
+                raise RuntimeError("PTY process is still running after termination")
         elif session.process is not None:
             terminate_tree(session.process, graceful_timeout=0.5, force_timeout=1.0, escalate=True)
+            if session.process.poll() is None:
+                raise RuntimeError("Process is still running after termination")
         elif session.env_ref is not None and session.pid is not None:
             # pid 是包裹 shell，先 TERM 再 KILL 其子树。
             env = session.env_ref
@@ -399,7 +458,7 @@ class ProcessRegistry:
 
     @staticmethod
     def _remote_process_alive(env: BaseEnvironment, command: str) -> bool:
-        result = env.execute(command, timeout=5)
+        result = env.execute_control(command, timeout=5)
         if result["returncode"] not in (0, 1):
             raise RuntimeError(
                 f"Could not check remote process: {clean_output(result['output'], config=load_config()).strip()}"
@@ -408,7 +467,7 @@ class ProcessRegistry:
 
     @staticmethod
     def _remote_signal(env: BaseEnvironment, command: str) -> None:
-        result = env.execute(command, timeout=5)
+        result = env.execute_control(command, timeout=5)
         # 信号和退出可能同时发生；1 须由后续探活确认，传输失败不能当作已停止。
         if result["returncode"] not in (0, 1):
             raise RuntimeError(
@@ -466,18 +525,23 @@ class ProcessRegistry:
                     for i in range(0, len(payload), 4096):
                         chunk = payload[i : i + 4096]
                         retries = 2 if IS_WINDOWS else 3
-                        while True:
+                        while chunk:
                             self._check_stdin_budget(deadline)
                             try:
-                                session._pty.write(chunk)
-                                bytes_written += len(chunk.encode("utf-8") if isinstance(chunk, str) else chunk)
-                                time.sleep(0.001)
-                                break
+                                written = session._pty.write(chunk)
                             except (OSError, ValueError) as exc:
                                 retries -= 1
                                 if retries == 0:
                                     raise PTYBufferFull(f"PTY buffer full: {exc}") from exc
                                 time.sleep(0.01)
+                                continue
+                            if IS_WINDOWS:
+                                bytes_written += len(chunk.encode("utf-8"))
+                                break
+                            if not 0 < written <= len(chunk):
+                                raise PTYBufferFull("PTY stopped accepting input")
+                            bytes_written += written
+                            chunk = chunk[written:]
                 else:
                     if session.process is None or session.process.stdin is None:
                         return {"status": "error", "error": _STDIN_UNAVAILABLE}
@@ -541,7 +605,7 @@ class ProcessRegistry:
                 "pid": s.pid,
                 "started_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(s.started_at)),
                 "uptime_seconds": s.uptime_seconds(),
-                "status": "exited" if s.exited else "running",
+                "status": s.status,
                 "output_preview": s.output_tail(200),
             }
             if s.exited:
@@ -552,7 +616,7 @@ class ProcessRegistry:
     def has_active_processes(self) -> bool:
         """是否还有运行中后台进程（环境清理据此续命）。"""
         with self._lock:
-            return any(not s.exited for s in self._running.values())
+            return bool(self._starting) or any(not s.exited for s in self._running.values())
 
     def kill_all(self) -> int:
         """终止全部运行中进程，返回成功终止的条数。"""

@@ -1,6 +1,7 @@
 import os
 import posixpath
 import re
+from collections.abc import Iterable
 from typing import Any
 
 from spirit_agent_runner.contracts.config import load_config
@@ -190,7 +191,44 @@ class ShellFileOperations(FileOperations):
         )
 
     def exists(self, path: str) -> bool:
-        return self._exec(f"test -e {self._escape_shell_arg(self._expand_path(path))}").exit_code == 0
+        quoted = self._escape_shell_arg(self._expand_path(path))
+        return self._exec(f"test -e {quoted} || test -L {quoted}").exit_code == 0
+
+    def patch_path_keys(self, paths: Iterable[str]) -> dict[str, str]:
+        parts = {path: posixpath.split(self._expand_path(path).rstrip("/") or "/") for path in paths}
+        parents = dict.fromkeys(directory or "." for directory, _ in parts.values())
+        targets = " ".join(self._escape_shell_arg(parent) for parent in parents)
+        # 先物理解析父目录中的链接和 ..，再归一化尚未创建的目录。
+        result = self._exec(
+            f"(builtin printf '\\0'; for target in {targets}; do "
+            '[[ $target = /* ]] || target="$PWD/$target"; missing=; '
+            'until physical=$(CDPATH= builtin cd -P -- "$target" 2>/dev/null && builtin printf "%s." "$PWD"); do '
+            '[[ $target != / ]] || exit 1; missing="/${target##*/}$missing"; target=${target%/*}; target=${target:-/}; '
+            'done; physical=${physical%.}; resolved="${physical%/}$missing"; '
+            'builtin printf "%s\\0" "${resolved:-/}"; done)',
+            timeout=30,
+        )
+        records = result.stdout.split("\0")[1:-1]
+        if result.exit_code or len(records) != len(parents) or not all(parent.startswith("/") for parent in records):
+            raise ValueError("Could not resolve SSH patch directories")
+        resolved = dict(zip(parents, records, strict=True))
+        keys = {}
+        for original, (directory, name) in parts.items():
+            key = posixpath.normpath(posixpath.join(resolved[directory or "."], name))
+            keys[original] = key + "/" if original.endswith("/") and not key.endswith("/") else key
+        return keys
+
+    def read_link(self, path: str) -> str | None:
+        quoted = self._escape_shell_arg(self._expand_path(path))
+        result = self._exec(
+            f"(builtin printf '\\0'; if test -L {quoted}; then command readlink -- {quoted} || exit 1; fi; "
+            "builtin printf '\\0')",
+            timeout=30,
+        )
+        records = result.stdout.split("\0")[1:-1]
+        if result.exit_code or len(records) != 1:
+            raise ValueError(f"{path}: could not read SSH link destination")
+        return records[0].removesuffix("\n") or None
 
     def delete_file(self, path: str) -> WriteResult:
         path = self._expand_path(path)

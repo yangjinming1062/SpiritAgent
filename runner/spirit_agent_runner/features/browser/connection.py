@@ -19,6 +19,10 @@ _DIALOG_BLOCK_GRACE_S = 1.0
 _NAVIGATION_METHODS = frozenset({"Page.navigate", "Page.navigateToHistoryEntry", "Page.reload"})
 
 
+class CdpEffectUnknown(RuntimeError):
+    """CDP 请求失去响应，无法判断浏览器是否执行。"""
+
+
 class CdpConnection:
     """Own one CDP socket, event-loop thread, requests and reconnect lifecycle."""
 
@@ -171,7 +175,7 @@ class CdpConnection:
                     await reader_task
                 for fut in list(self._pending_calls.values()):
                     if not fut.done():
-                        fut.set_exception(RuntimeError("CDP connection lost"))
+                        fut.set_exception(CdpEffectUnknown("CDP connection lost"))
                 self._pending_calls.clear()
                 self._ws = None
                 with contextlib.suppress(Exception):
@@ -223,6 +227,8 @@ class CdpConnection:
                 pre_existing_id=pre_existing.id if pre_existing is not None else None,
                 tolerated_id=tolerated,
             )
+        except (OSError, TimeoutError, websockets.exceptions.ConnectionClosed) as exc:
+            raise CdpEffectUnknown(f"CDP did not acknowledge {method}: {exc}") from exc
         finally:
             self._pending_calls.pop(call_id, None)
 

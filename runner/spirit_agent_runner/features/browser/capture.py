@@ -1,5 +1,6 @@
 import base64
 import contextlib
+import json
 import logging
 import tempfile
 import threading
@@ -40,20 +41,21 @@ class CaptureOperations:
         self, path: str | Path | None = None, *, full_page: bool = False, annotate: bool = False
     ) -> dict[str, Any]:
         sid = (sids := self._session_ids()).active or sids.page
+        generation = self._refs.generation()
         elements: list[dict[str, Any]] = []
         annotation_context = ""
 
         with self._som_lock if annotate else contextlib.nullcontext():
             try:
                 if annotate:
-                    self.wait_for_page_stable(timeout_s=1.0)
-                    inject_res = self.evaluate_runtime(SOM_INJECT_SCRIPT, timeout=5.0)
+                    self.wait_for_page_stable(timeout_s=1.0, session_id=sid)
+                    prefix = json.dumps(f"v{uuid.uuid4().hex[:12]}-")
+                    inject_res = self.evaluate_runtime(f"{SOM_INJECT_SCRIPT}({prefix})", timeout=5.0, session_id=sid)
                     if not inject_res.get("ok"):
                         return {"ok": False, "error": f"SoM injection failed: {inject_res.get('error')}"}
                     raw_som = inject_res.get("result", "")
                     elements = parse_som_results(raw_som)
                     annotation_context = format_som_annotation_context(elements)
-                    self._refs.record_som(elements)
 
                 params: dict[str, Any] = {"format": "png", "captureBeyondViewport": full_page}
                 res = self.send_cdp("Page.captureScreenshot", params, session_id=sid, timeout=15.0)
@@ -66,6 +68,8 @@ class CaptureOperations:
                     return {"ok": False, "error": "No screenshot data returned from CDP"}
 
                 raw_bytes = base64.b64decode(data_b64)
+                if annotate and not self._refs.record_som(elements, generation):
+                    return {"ok": False, "error": "The browser page changed while taking the screenshot; try again"}
                 name_suffix = uuid.uuid4().hex[:8]
                 out_path = Path(path) if path else Path(tempfile.gettempdir()) / f"screenshot_{name_suffix}.png"
                 out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -77,13 +81,16 @@ class CaptureOperations:
                     result["annotation_context"] = annotation_context
                 return result
             finally:
-                if annotate and not (cleanup := self.evaluate_runtime(SOM_REMOVE_SCRIPT, timeout=3.0)).get("ok"):
+                if annotate and not (
+                    cleanup := self.evaluate_runtime(SOM_REMOVE_SCRIPT, timeout=3.0, session_id=sid)
+                ).get("ok"):
                     logger.warning("SoM cleanup failed; badges may remain on the page: %s", cleanup.get("error"))
 
     def screenshot_element(self, ref: str, path: str | Path | None = None) -> dict[str, Any]:
+        sid = (sids := self._session_ids()).active or sids.page
         try:
             # 先滚入视口再截。
-            _, _, obj_id = self._refs.resolve_ref_center(ref, scroll_into_view=True)
+            _, _, obj_id = self._refs.resolve_ref_center(ref, scroll_into_view=True, session_id=sid)
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -92,7 +99,6 @@ class CaptureOperations:
                 "ok": False,
                 "error": f"Element '{ref}' could not be resolved to a DOM element (coordinate-based refs or elements no longer in the DOM cannot be used for screenshot_element)",
             }
-        sid = (sids := self._session_ids()).active or sids.page
         box = self.send_cdp("DOM.getBoxModel", {"objectId": obj_id}, session_id=sid)
         if not box.get("ok"):
             return {"ok": False, "error": f"Failed to get box model for {ref}: {box.get('error')}"}
@@ -127,10 +133,12 @@ class CaptureOperations:
         res = self.send_cdp("Page.captureScreenshot", {"format": "png", "clip": clip}, session_id=sid, timeout=15.0)
         if not res.get("ok"):
             return res
+        if not (data := res.get("result", {}).get("data")):
+            return {"ok": False, "error": "No element screenshot data returned by the browser"}
 
         out_path = Path(path) if path else Path(tempfile.gettempdir()) / f"element_{uuid.uuid4().hex[:8]}.png"
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        raw_bytes = base64.b64decode(res.get("result", {}).get("data", ""))
+        raw_bytes = base64.b64decode(data, validate=True)
         out_path.write_bytes(raw_bytes)
         return {"ok": True, "path": str(out_path), "bytes": len(raw_bytes)}
 
@@ -156,8 +164,10 @@ class CaptureOperations:
         )
         if not res.get("ok"):
             return res
+        if not (data := res.get("result", {}).get("data")):
+            return {"ok": False, "error": "No PDF data returned by the browser"}
 
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_bytes(base64.b64decode(res.get("result", {}).get("data", "")))
+        out_path.write_bytes(base64.b64decode(data, validate=True))
         return {"ok": True, "path": str(out_path), "bytes": out_path.stat().st_size}

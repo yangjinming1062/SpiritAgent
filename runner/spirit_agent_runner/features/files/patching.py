@@ -1,15 +1,21 @@
 import re
-from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
-from spirit_agent_runner.features.files.formatting import _restore_line_endings, _to_lf, _unified_diff
+from spirit_agent_runner.features.files.formatting import (
+    _restore_line_endings,
+    _strip_bom,
+    _to_lf,
+    _unified_diff,
+    match_existing_format,
+)
 from spirit_agent_runner.features.files.models import (
     Hunk,
     HunkLine,
     OperationType,
     PatchOperation,
     PatchResult,
-    _OpOutcome,
+    WriteResult,
 )
 from spirit_agent_runner.features.files.operations import FileOperations
 from spirit_agent_runner.infrastructure.text_edits import format_no_match_hint, fuzzy_find_and_replace
@@ -167,75 +173,133 @@ def _apply_hunks(content: str, hunks: list[Hunk]) -> tuple[str, str | None]:
     return content, None
 
 
-def _validate_operations(operations: list[PatchOperation], file_ops: FileOperations) -> list[str]:
-    """不落盘地模拟整份补丁，返回全部错误。"""
-    errors: list[str] = []
-    for op in operations:
+@dataclass(slots=True)
+class _FileState:
+    source: str | None = None
+    text: str | None = None
+    link_target: str | None = None
+
+
+@dataclass(slots=True)
+class _PlannedChange:
+    operation: PatchOperation
+    content: str = ""
+    before: _FileState | None = None
+
+    def apply(self, files: FileOperations) -> WriteResult:
+        op, path = self.operation, self.operation.file_path
+        expected = self.before.text if self.before is not None else None
+        link_target = self.before.link_target if self.before is not None else None
+        if link_target is not None and op.operation in (OperationType.DELETE, OperationType.MOVE):
+            if files.read_link(path) != link_target:
+                return WriteResult(error="Link changed after preflight")
+        elif expected is not None:
+            current = files.read_file_raw(path)
+            if current.error or current.content != expected:
+                return WriteResult(error=current.error or "File changed after preflight")
         match op.operation:
-            case OperationType.UPDATE:
-                read_result = file_ops.read_file_raw(op.file_path)
-                if read_result.error:
-                    errors.append(f"{op.file_path}: {read_result.error}")
-                elif (error := _apply_hunks(_to_lf(read_result.content)[0], op.hunks)[1]) is not None:
-                    errors.append(f"{op.file_path}: {error}")
             case OperationType.ADD:
-                if file_ops.exists(op.file_path):
-                    errors.append(f"{op.file_path}: already exists — use '*** Update File:' to modify it")
+                if files.exists(path):
+                    return WriteResult(error="Destination appeared after preflight")
+                return files.write_file(path, self.content)
+            case OperationType.UPDATE:
+                return files.write_file(path, self.content)
             case OperationType.DELETE:
-                if not file_ops.exists(op.file_path):
-                    errors.append(f"{op.file_path}: file not found for deletion")
+                if expected is None and not files.exists(path):
+                    return WriteResult(error="File disappeared after preflight")
+                return files.delete_file(path)
             case OperationType.MOVE:
-                if not file_ops.exists(op.file_path):
-                    errors.append(f"{op.file_path}: source file not found for move")
-                if op.new_path and file_ops.exists(op.new_path):
-                    errors.append(f"{op.new_path}: destination already exists — move would overwrite")
-    return errors
+                assert op.new_path is not None
+                if (expected is None and not files.exists(path)) or files.exists(op.new_path):
+                    return WriteResult(error="Source or destination changed after preflight")
+                return files.move_file(path, op.new_path)
+
+    def diff(self) -> str:
+        op, path = self.operation, self.operation.file_path
+        before = self.before.text if self.before is not None else None
+        match op.operation:
+            case OperationType.ADD:
+                lines = _to_lf(self.content)[0].removesuffix("\n").split("\n") if self.content else []
+                return f"--- /dev/null\n+++ b/{path}\n" + "\n".join(f"+{line}" for line in lines)
+            case OperationType.UPDATE:
+                return _unified_diff(_to_lf(before or "")[0], _to_lf(self.content)[0], path)
+            case OperationType.DELETE:
+                return _unified_diff(before, "", path) if before else f"# Deleted: {path}"
+            case OperationType.MOVE:
+                return f"# Moved: {path} -> {op.new_path}"
 
 
-def _apply_add(op: PatchOperation, file_ops: FileOperations) -> _OpOutcome:
-    lines = [line.content for h in op.hunks for line in h.lines if line.prefix == "+"]
-    content = "\n".join(lines) + "\n" if lines else ""
-    if (result := file_ops.write_file(op.file_path, content)).error:
-        return _OpOutcome(error=result.error)
-    diff = f"--- /dev/null\n+++ b/{op.file_path}\n" + "\n".join(f"+{line}" for line in lines)
-    return _OpOutcome(diff=diff, lint=result.lint)
+def _plan_operations(operations: list[PatchOperation], files: FileOperations) -> list[_PlannedChange]:
+    """在虚拟文件状态上按顺序准备整份补丁。"""
+    staged: dict[str, _FileState | None] = {}
+    changes: list[_PlannedChange] = []
+    paths = dict.fromkeys(path for op in operations for path in (op.file_path, op.new_path) if path is not None)
+    keys = files.patch_path_keys(paths)
 
+    def state(path: str) -> _FileState | None:
+        key = keys[path]
+        if key not in staged:
+            staged[key] = _FileState(source=path, link_target=files.read_link(path)) if files.exists(path) else None
+        return staged[key]
 
-def _apply_delete(op: PatchOperation, file_ops: FileOperations) -> _OpOutcome:
-    before = file_ops.read_file_raw(op.file_path)
-    if (result := file_ops.delete_file(op.file_path)).error:
-        return _OpOutcome(error=result.error)
-    diff = "" if before.error else _unified_diff(before.content, "", op.file_path)
-    return _OpOutcome(diff=diff or f"# Deleted: {op.file_path}")
-
-
-def _apply_move(op: PatchOperation, file_ops: FileOperations) -> _OpOutcome:
-    if op.new_path is None:
-        return _OpOutcome(error="missing destination path")
-    if (result := file_ops.move_file(op.file_path, op.new_path)).error:
-        return _OpOutcome(error=result.error)
-    return _OpOutcome(diff=f"# Moved: {op.file_path} -> {op.new_path}")
-
-
-def _apply_update(op: PatchOperation, file_ops: FileOperations) -> _OpOutcome:
-    read_result = file_ops.read_file_raw(op.file_path)
-    if read_result.error:
-        return _OpOutcome(error=f"Cannot read file: {read_result.error}")
-    content, ending = _to_lf(read_result.content)
-    new_content, error = _apply_hunks(content, op.hunks)
-    if error is not None:
-        return _OpOutcome(error=f"Could not apply {error}")
-    if (write_result := file_ops.write_file(op.file_path, _restore_line_endings(new_content, ending))).error:
-        return _OpOutcome(error=write_result.error)
-    return _OpOutcome(diff=_unified_diff(content, new_content, op.file_path), lint=write_result.lint)
-
-
-_APPLY: dict[OperationType, Callable[[PatchOperation, FileOperations], _OpOutcome]] = {
-    OperationType.ADD: _apply_add,
-    OperationType.UPDATE: _apply_update,
-    OperationType.DELETE: _apply_delete,
-    OperationType.MOVE: _apply_move,
-}
+    for op in operations:
+        path = op.file_path
+        key = keys[path]
+        if op.operation == OperationType.UPDATE and key not in staged:
+            read = files.read_file_raw(path)
+            if read.error:
+                raise ValueError(f"{path}: {read.error}")
+            staged[key] = _FileState(source=path, text=read.content)
+        current = state(path)
+        if op.operation == OperationType.ADD:
+            if current is not None:
+                raise ValueError(f"{path}: already exists")
+            added = [line.content for hunk in op.hunks for line in hunk.lines if line.prefix == "+"]
+            content = "\n".join(added) + "\n" if added else ""
+            staged[key] = _FileState(text=_strip_bom(content)[0])
+            changes.append(_PlannedChange(op, content))
+            continue
+        if current is None:
+            raise ValueError(f"{path}: file not found")
+        if op.operation == OperationType.MOVE:
+            if not op.new_path or state(op.new_path) is not None:
+                raise ValueError(f"{op.new_path or path}: invalid or existing move destination")
+            staged[key] = None
+            staged[keys[op.new_path]] = current
+            changes.append(_PlannedChange(op, before=current))
+            continue
+        if (
+            current.source is not None
+            and current.text is None
+            and (op.operation == OperationType.UPDATE or current.link_target is None)
+        ):
+            read = files.read_file_raw(current.source)
+            if read.error:
+                if op.operation == OperationType.UPDATE:
+                    raise ValueError(f"{path}: {read.error}")
+            else:
+                current.text = read.content
+        if op.operation == OperationType.DELETE:
+            staged[key] = None
+            changes.append(_PlannedChange(op, before=current))
+            continue
+        assert current.text is not None
+        before, ending = _to_lf(current.text)
+        after, error = _apply_hunks(before, op.hunks)
+        if error is not None:
+            raise ValueError(f"{path}: {error}")
+        content = _restore_line_endings(after, ending)
+        if (
+            changes
+            and keys[(previous := changes[-1]).operation.file_path] == key
+            and previous.operation.operation in (OperationType.ADD, OperationType.UPDATE)
+        ):
+            previous.content = match_existing_format(content, previous.content)
+            content = previous.content
+        else:
+            changes.append(_PlannedChange(op, content, current))
+        staged[key] = _FileState(text=_strip_bom(content)[0])
+    return changes
 
 
 def apply_v4a_operations(operations: list[PatchOperation], file_ops: FileOperations) -> PatchResult:
@@ -244,20 +308,20 @@ def apply_v4a_operations(operations: list[PatchOperation], file_ops: FileOperati
         return PatchResult(
             error="Patch contained no operations (missing `*** Begin Patch` header or no file sections)."
         )
-    if errors := _validate_operations(operations, file_ops):
-        return PatchResult(
-            error="Patch validation failed (no files were modified):\n" + "\n".join(f"  • {e}" for e in errors)
-        )
+    try:
+        changes = _plan_operations(operations, file_ops)
+    except ValueError as error:
+        return PatchResult(error=f"Patch validation failed (no files were modified): {error}")
     files_modified: list[str] = []
     files_created: list[str] = []
     files_deleted: list[str] = []
     all_diffs: list[str] = []
     lint: dict[str, Any] = {}
     apply_errors: list[str] = []
-    for op in operations:
-        # 失败不中断，最后统一汇报。
+    for change in changes:
+        op = change.operation
         try:
-            outcome = _APPLY[op.operation](op, file_ops)
+            outcome = change.apply(file_ops)
         except Exception as e:
             apply_errors.append(f"Error processing {op.file_path}: {e}")
             continue
@@ -275,7 +339,7 @@ def apply_v4a_operations(operations: list[PatchOperation], file_ops: FileOperati
                 files_modified.append(op.file_path)
         if outcome.lint is not None:
             lint[op.file_path] = outcome.lint
-        all_diffs.append(outcome.diff)
+        all_diffs.append(change.diff())
     return PatchResult(
         success=not apply_errors,
         diff="\n".join(all_diffs),

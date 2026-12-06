@@ -5,7 +5,7 @@ from spirit_agent_runner.infrastructure.constants import IS_WINDOWS
 # Win 真实键鼠；mac 后台投递且不画编号。
 if IS_WINDOWS:
     _INPUT_BEHAVIOR = (
-        "Input uses the real mouse and keyboard: clicks land on whatever is visible at that screen position, and "
+        "Input uses the real mouse and keyboard: pointer actions require the selected point to be visible, and "
         "type/key are refused unless the target window is in the foreground. Raise it first with focus_app and "
         "bring_to_front=true when it is covered or typing is needed, then capture again. Raising a window "
         "interrupts the user. Stop input if the mouse abort gesture is triggered."

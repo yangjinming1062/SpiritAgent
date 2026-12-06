@@ -6,7 +6,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 SOM_INJECT_SCRIPT = r"""
-(() => {
+((prefix) => {
   // 清理可能残留的旧角标与命名空间属性
   const oldContainer = document.getElementById('spiritagent-som-container');
   if (oldContainer) oldContainer.remove();
@@ -112,7 +112,7 @@ SOM_INJECT_SCRIPT = r"""
 
   let index = 1;
   for (const { el, rect } of validItems) {
-    const refKey = 'v' + index;
+    const refKey = prefix + index;
     el.setAttribute('data-spiritagent-som', refKey);
 
     const badge = document.createElement('div');
@@ -177,7 +177,7 @@ SOM_INJECT_SCRIPT = r"""
 
   document.documentElement.appendChild(container);
   return JSON.stringify(results);
-})();
+})
 """
 
 # 只删角标；data-spiritagent-som 保留供 @vN 解析。

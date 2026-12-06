@@ -98,45 +98,43 @@ class InputDispatch:
         if opened := _dialog_opened_by(pressed):
             return {"ok": True, "dialog": opened}
         if not pressed.get("ok"):
-            return {"ok": False, "error": pressed.get("error", "Input.dispatchMouseEvent mousePressed failed")}
+            return pressed
         release_params = {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1}
         released = self._send_cdp("Input.dispatchMouseEvent", release_params, session_id=sid)
         if opened := _dialog_opened_by(released):
             return {"ok": True, "dialog": opened}
         if released.get("ok"):
             return {"ok": True}
-        if released.get("dialog"):
-            return {"ok": False, "error": released.get("error", "Input.dispatchMouseEvent mouseReleased failed")}
-        retry = self._send_cdp("Input.dispatchMouseEvent", release_params, session_id=sid, timeout=2.0)
-        if retry.get("ok"):
-            return {"ok": True, "warning": released.get("error", "mouseReleased response lost; retry succeeded")}
-        return {"ok": False, "error": released.get("error", "Input.dispatchMouseEvent mouseReleased failed")}
+        return released
 
     def click_ref(self, ref: str, *, wait_stable: bool = True, timeout_s: float = 0.2) -> dict[str, Any]:
+        sid = self._session_id_provider()
+        if sid is None:
+            return {"ok": False, "error": "No active browser tab"}
         try:
-            cx, cy, _ = self._resolve_ref(ref)
+            cx, cy, _ = self._resolve_ref(ref, session_id=sid)
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-        sid = self._session_id_provider()
         res = self._dispatch_left_click(sid, cx, cy)
         if not res.get("ok"):
             return res
         if dialog := res.get("dialog"):
             return {"ok": True, "clicked": ref, "dialog": dialog}
         if wait_stable:
-            self._wait_for_page_stable(timeout_s=timeout_s)
+            self._wait_for_page_stable(timeout_s=timeout_s, session_id=sid)
         return {"ok": True, "clicked": ref}
 
     def type_ref(self, ref: str, text: str, *, wait_stable: bool = True, timeout_s: float = 0.2) -> dict[str, Any]:
         """先聚焦并清空元素，再输入新文本。"""
 
+        sid = self._session_id_provider()
+        if sid is None:
+            return {"ok": False, "error": "No active browser tab"}
         try:
-            cx, cy, obj_id = self._resolve_ref(ref)
+            cx, cy, obj_id = self._resolve_ref(ref, session_id=sid)
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
-
-        sid = self._session_id_provider()
 
         if obj_id:
             eval_clear = self._send_cdp(
@@ -171,7 +169,7 @@ class InputDispatch:
                 session_id=sid,
             )
             if not eval_clear.get("ok"):
-                return {"ok": False, "error": eval_clear.get("error", "Failed to focus and clear the input")}
+                return eval_clear
             clear_result = eval_clear.get("result", {})
             if clear_result.get("exceptionDetails"):
                 return {"ok": False, "error": "Failed to focus and clear the editable input"}
@@ -221,21 +219,23 @@ class InputDispatch:
             ):
                 res = self._send_cdp("Input.dispatchKeyEvent", evt, session_id=sid)
                 if not res.get("ok"):
-                    return {"ok": False, "error": res.get("error", f"Input.dispatchKeyEvent {evt['type']} failed")}
+                    return res
 
         if text:
             ins = self._send_cdp("Input.insertText", {"text": text}, session_id=sid)
             if opened := _dialog_opened_by(ins):
                 return {"ok": True, "typed": text, "ref": ref, "dialog": opened}
             if not ins.get("ok"):
-                return {"ok": False, "error": ins.get("error", "Input.insertText failed")}
+                return ins
 
         if wait_stable:
-            self._wait_for_page_stable(timeout_s=timeout_s)
+            self._wait_for_page_stable(timeout_s=timeout_s, session_id=sid)
         return {"ok": True, "typed": text, "ref": ref}
 
     def scroll_page(self, direction: str = "down", pixels: int = 500) -> dict[str, Any]:
         sid = self._session_id_provider()
+        if sid is None:
+            return {"ok": False, "error": "No active browser tab"}
         d = direction.strip().lower()
         amount = max(0, min(int(pixels), 5000))
         if not (delta := _SCROLL_DELTAS.get(d)):
@@ -246,34 +246,38 @@ class InputDispatch:
             session_id=sid,
         )
         if not res.get("ok"):
-            return {"ok": False, "error": res.get("error", "Input.dispatchMouseEvent mouseWheel failed")}
+            return res
         return {"ok": True, "direction": d, "pixels": amount}
 
     def hover_ref(self, ref: str) -> dict[str, Any]:
+        sid = self._session_id_provider()
+        if sid is None:
+            return {"ok": False, "error": "No active browser tab"}
         try:
-            cx, cy, _ = self._resolve_ref(ref)
+            cx, cy, _ = self._resolve_ref(ref, session_id=sid)
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-        sid = self._session_id_provider()
         res = self._send_cdp("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": cx, "y": cy}, session_id=sid)
         if not res.get("ok"):
-            return {"ok": False, "error": res.get("error", "Input.dispatchMouseEvent mouseMoved failed")}
+            return res
         return {"ok": True, "hovered": ref}
 
     def drag_refs(self, from_ref: str, to_ref: str, *, hold_key: str | None = None, steps: int = 10) -> dict[str, Any]:
+        sid = self._session_id_provider()
+        if sid is None:
+            return {"ok": False, "error": "No active browser tab"}
         try:
-            fx, fy, _ = self._resolve_ref(from_ref)
-            tx, ty, _ = self._resolve_ref(to_ref)
+            fx, fy, _ = self._resolve_ref(from_ref, session_id=sid)
+            tx, ty, _ = self._resolve_ref(to_ref, session_id=sid)
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-        sid = self._session_id_provider()
         modifier = _DRAG_MODIFIERS.get((hold_key or "").lower())
         mask = modifier[0] if modifier else 0
         first_error: dict[str, Any] | None = None
         mouse_pressed = False
-        mouse_released = False
+        release_attempted = False
         release_x, release_y = fx, fy
         try:
             if modifier:
@@ -319,6 +323,7 @@ class InputDispatch:
                 time.sleep(0.02)
 
             if mouse_pressed:
+                release_attempted = True
                 res = self._send_cdp(
                     "Input.dispatchMouseEvent",
                     {
@@ -331,15 +336,14 @@ class InputDispatch:
                     },
                     session_id=sid,
                 )
-                mouse_released = bool(res.get("ok"))
-                if not mouse_released and first_error is None:
+                if not res.get("ok") and first_error is None:
                     first_error = res
         except Exception as exc:
             if first_error is None:
                 first_error = {"error": f"{type(exc).__name__}: {exc}"}
         finally:
             # 异常路径也补抬键，防卡住。
-            if mouse_pressed and not mouse_released:
+            if mouse_pressed and not release_attempted:
                 with contextlib.suppress(Exception):
                     self._send_cdp(
                         "Input.dispatchMouseEvent",
@@ -360,7 +364,7 @@ class InputDispatch:
                     if first_error is None:
                         first_error = {"error": f"{type(exc).__name__}: {exc}"}
         if first_error is not None:
-            return {"ok": False, "error": first_error.get("error", "drag_refs: CDP dispatch failed")}
+            return first_error | {"ok": False, "error": first_error.get("error", "drag_refs: CDP dispatch failed")}
         return {"ok": True, "from": from_ref, "to": to_ref}
 
     def press_key(self, key: str, modifiers: int = 0) -> dict[str, Any]:
@@ -378,20 +382,23 @@ class InputDispatch:
         }
         if text:
             down_evt |= {"text": text, "unmodifiedText": text}
-        down = self._send_cdp("Input.dispatchKeyEvent", down_evt, session_id=self._session_id_provider())
+        sid = self._session_id_provider()
+        if sid is None:
+            return {"ok": False, "error": "No active browser tab"}
+        down = self._send_cdp("Input.dispatchKeyEvent", down_evt, session_id=sid)
         if opened := _dialog_opened_by(down):
             return {"ok": True, "pressed": key, "dialog": opened}
         if not down.get("ok"):
-            return {"ok": False, "error": down.get("error", f"Input.dispatchKeyEvent {down_evt['type']} failed")}
+            return down
         up = self._send_cdp(
             "Input.dispatchKeyEvent",
             {"type": "keyUp", "windowsVirtualKeyCode": vk, "modifiers": modifiers, "key": dom_key, "code": code},
-            session_id=self._session_id_provider(),
+            session_id=sid,
         )
         if opened := _dialog_opened_by(up):
             return {"ok": True, "pressed": key, "dialog": opened}
         if not up.get("ok"):
-            return {"ok": False, "error": up.get("error", "Input.dispatchKeyEvent keyUp failed")}
+            return up
         return {"ok": True, "pressed": key}
 
     def wait_for(

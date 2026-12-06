@@ -31,13 +31,10 @@ export interface RunnerHost {
   getBridge: () => null | RunnerBridge
   registerIpc: (ipcMain: IpcMain) => void
   dispatchCall: (request: RunnerCallRequest) => Promise<RunnerCallOutcome>
-  cancelCall: (callId: string) => Promise<unknown>
+  cancelCall: (callId: string) => Promise<boolean>
   onStatus: (handler: (event: RunnerBridgeEvent) => void) => () => void
   restartForCurrentSession: () => Promise<void>
 }
-
-// 模型派发的设备调用上限：须长于 Runner 工具自身的最长时限（终端前台上限 600 秒），并短于 Backend 的等待上限（`ipc_future_timeout_seconds`），工具自己的超时结果才能带着已有输出先到达模型。
-const TOOL_CALL_TIMEOUT_MS = 11 * 60_000
 
 // Runner 已给出确定结局的拒绝：工具报错或执行前被拒（failed）、同一 call_id 的参数冲突、非法标识；其余错误（取消、超时、断连、他处持有、日志判定未知）都不能证明工具没有产生副作用。
 const DEFINITE_FAILURE_DISPOSITIONS = new Set(['conflict', 'failed', 'invalid_call_id'])
@@ -62,9 +59,6 @@ export function createRunnerHost(options: RunnerHostOptions): RunnerHost {
   let runnerBridge: null | RunnerBridge = null
   let appliedConfig: null | string = null
   let configGeneration = 0
-  // 在途的模型派发调用：call_id → 本次 Runner 请求 id，供按调用取消（calls.cancel 的 req_id）。
-  const inflightCalls = new Map<string, string>()
-  let nextCallRequestId = 1
   const statusHandlers = new Set<(event: RunnerBridgeEvent) => void>()
 
   function ensureRunnerBridge(): RunnerBridge {
@@ -225,18 +219,13 @@ export function createRunnerHost(options: RunnerHostOptions): RunnerHost {
     }
 
     const bridge = ensureRunnerBridge()
-    const requestId = `tool_${nextCallRequestId++}`
     const args = request.args ?? {}
 
     if (!isJsonValue(args)) {
       return { status: 'failed', error: 'Runner arguments must contain JSON values' }
     }
 
-    inflightCalls.set(callId, requestId)
-
     try {
-      const dispatchOptions = { id: requestId, timeoutMs: TOOL_CALL_TIMEOUT_MS }
-
       const result = await bridge.dispatch(
         'tools.execute',
         {
@@ -244,34 +233,29 @@ export function createRunnerHost(options: RunnerHostOptions): RunnerHost {
           args,
           call_id: callId
         },
-        dispatchOptions
+        { timeoutMs: CLIENT_LIMITS.runnerToolTimeoutMs }
       )
 
       return { result, status: 'completed' }
     } catch (error: unknown) {
       return runnerCallOutcomeFromError(error)
-    } finally {
-      if (inflightCalls.get(callId) === requestId) {
-        inflightCalls.delete(callId)
-      }
     }
   }
 
-  async function cancelCall(callId: string): Promise<unknown> {
-    const requestId = typeof callId === 'string' ? inflightCalls.get(callId) : undefined
+  async function cancelCall(callId: string): Promise<boolean> {
     const bridge = runnerBridge
 
-    if (!bridge) {
-      return { noop: true, ok: true }
+    if (!bridge?.getStatus().wsServer?.connected) {
+      return false
     }
 
-    const status = bridge.getStatus()
+    const reply = await bridge.dispatch(
+      'calls.cancel',
+      { call_id: callId },
+      { timeoutMs: CLIENT_LIMITS.backendRequestTimeoutMs }
+    )
 
-    if (!status.wsServer?.connected) {
-      return { noop: true, ok: true }
-    }
-
-    return bridge.dispatch('calls.cancel', requestId ? { req_id: requestId } : { call_id: callId })
+    return reply.ok
   }
 
   function registerIpc(ipcMain: IpcMain): void {

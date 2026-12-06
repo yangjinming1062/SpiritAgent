@@ -1,296 +1,221 @@
-"""本机调用日志：原子认领执行权，持久化终态并支持中断后的结果查询。"""
+"""调用日志在独立线程中原子发布认领与终态。"""
 
 import asyncio
-import contextlib
 import hashlib
 import json
 import logging
 import os
-import threading
+import re
+import sqlite3
 import time
-import uuid
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Literal, Self
+from functools import partial
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+import psutil
 
 from spirit_agent_runner.infrastructure.constants import get_spiritagent_home
-from spirit_agent_runner.infrastructure.file_io import atomic_replace
-from spirit_agent_runner.infrastructure.pid import pid_exists
 
 logger = logging.getLogger(__name__)
+_CALL_ID = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+_RETENTION_SECONDS = 7 * 86400
+_OWNER_LOST = "Runner stopped before confirming completion; side effects are unverified"
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS calls (
+    call_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, owner_pid INTEGER NOT NULL, owner_started REAL NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('claimed','completed','failed','unknown')),
+    claimed_at REAL NOT NULL, finished_at REAL, result TEXT, error TEXT
+);
+CREATE INDEX IF NOT EXISTS calls_finished ON calls(finished_at) WHERE finished_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS calls_owner ON calls(owner_pid, owner_started) WHERE status = 'claimed';
+"""
 
-JOURNAL_RETENTION_DAYS: float = 7.0
-_CALL_ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
-_TERMINAL_STATUSES = frozenset({"completed", "failed", "unknown"})
-# 取消与完成可能在不同线程落盘，校验终态和写入必须在同一临界区。
-_UPDATE_LOCK = threading.Lock()
-
-type CallStatus = Literal["claimed", "completed", "failed", "unknown"]
-type ClaimDisposition = Literal[
-    "claimed",
-    "journal_unavailable",
-    "completed",
-    "failed",
-    "unknown",
-    "conflict",
-    "claimed_elsewhere",
-    "invalid_call_id",
-]
+type TerminalStatus = Literal["completed", "failed", "unknown"]
 
 
-class _JournalRecord(BaseModel):
-    model_config = ConfigDict(strict=True, extra="allow")
+class JournalUnavailable(Exception):
+    pass
 
-    call_id: str
-    status: CallStatus
-    fingerprint: str | None = None
-    owner_pid: int | None = Field(default=None, gt=0)
-    claim_token: str | None = None
-    claimed_at: int | float | None = None
-    finished_at: int | float | None = None
+
+@dataclass(frozen=True, slots=True)
+class Claim:
+    disposition: str
     result: Any = None
     error: str | None = None
 
-    @field_validator("fingerprint", "owner_pid", "claim_token", "claimed_at", "finished_at", "error", mode="before")
-    @classmethod
-    def _reject_explicit_null(cls, value: Any) -> Any:
-        # 磁盘字段可省略，显式 null 属损坏记录；result 则允许 null。
-        if value is None:
-            raise ValueError("journal metadata cannot be null")
-        return value
 
-    @model_validator(mode="after")
-    def _validate_status_fields(self) -> Self:
-        if self.status != "unknown" and self.fingerprint is None:
-            raise ValueError("journal fingerprint is required")
-        if self.status == "claimed" and self.owner_pid is None:
-            raise ValueError("claimed journal record requires an owner")
-        if self.status == "completed" and "result" not in self.model_fields_set:
-            raise ValueError("completed journal record requires a result")
-        return self
-
-
-class CallResult(BaseModel):
-    model_config = ConfigDict(strict=True)
-
-    call_id: str
-    status: CallStatus
-    result: Any
-    error: str | None
-    claimed_at: int | float | None
-    finished_at: int | float | None
-
-
-@dataclass(slots=True)
-class ClaimOutcome:
-    disposition: ClaimDisposition
-    claim_token: str | None = None
-    result: Any = None
-    error: str | None = None
-
-    @property
-    def should_execute(self) -> bool:
-        return self.disposition in {"claimed", "journal_unavailable"}
-
-
-def _journal_dir() -> Path:
-    return get_spiritagent_home() / "call-journal"
-
-
-def _safe_call_id(call_id: str) -> Path | None:
-    if not call_id or len(call_id) > 128 or any(c not in _CALL_ID_CHARS for c in call_id):
-        return None
-    return _journal_dir() / f"{call_id}.json"
-
-
-def _args_fingerprint(name: str, args: dict[str, Any]) -> str:
-    canonical = json.dumps({"name": name, "args": args}, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-def _unreadable_record(path: Path) -> _JournalRecord:
-    # 无法读取不等于从未认领；向恢复方报告待核对，避免重跑可能已发生的副作用。
-    return _JournalRecord(
-        call_id=path.stem, status="unknown", error="journal record unreadable; side effects unverified"
-    )
-
-
-def _read_record(path: Path) -> _JournalRecord | None:
-    try:
-        with path.open(encoding="utf-8") as fh:
-            data = json.load(fh)
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError):
-        return _unreadable_record(path)
-    try:
-        record = _JournalRecord.model_validate(data)
-    except ValidationError:
-        return _unreadable_record(path)
-    return record if record.call_id == path.stem else _unreadable_record(path)
-
-
-def claim(call_id: str, name: str, args: dict[str, Any], owner_pid: int) -> ClaimOutcome:
-    """原子认领；不可写时允许执行但不授予日志写入凭据，已有记录只重放或拒绝。"""
-    path = _safe_call_id(call_id)
-    if path is None:
-        return ClaimOutcome("invalid_call_id", error="call_id contains unsupported characters")
-    fingerprint = _args_fingerprint(name, args)
-    if (record := _read_record(path)) is not None:
-        return _resolve_existing(record, path, fingerprint)
-
-    claim_token = uuid.uuid4().hex
-    payload = _JournalRecord(
-        call_id=call_id,
-        fingerprint=fingerprint,
-        status="claimed",
-        owner_pid=owner_pid,
-        claim_token=claim_token,
-        claimed_at=time.time(),
-    )
-    try:
-        # 记录含工具参数与结果，目录与文件都仅本人可读；终态改写沿用文件权限。
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            record = _read_record(path)
-            if record is None:
-                return ClaimOutcome("unknown", error="journal record disappeared during claim; side effects unverified")
-            return _resolve_existing(record, path, fingerprint)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload.model_dump(exclude_unset=True), fh, ensure_ascii=False)
-            fh.flush()
-            os.fsync(fh.fileno())
-    except OSError as e:
-        logger.warning("call journal claim failed for %s: %s", call_id, e)
-        return ClaimOutcome("journal_unavailable")
-    return ClaimOutcome("claimed", claim_token=claim_token)
-
-
-def _resolve_existing(record: _JournalRecord, path: Path, fingerprint: str) -> ClaimOutcome:
-    if record.fingerprint is not None and record.fingerprint != fingerprint:
-        return ClaimOutcome("conflict", error="same call_id already used with a different tool or arguments")
-    record = _resolve_owner(record, path)
-    match record.status:
-        case "completed":
-            return ClaimOutcome("completed", result=record.result)
-        case "failed":
-            return ClaimOutcome("failed", error=record.error or "tool failed (details lost)")
-        case "unknown":
-            return ClaimOutcome(
-                "unknown", error=record.error or "interrupted before completion; side effects unverified"
-            )
-        case "claimed":
-            return ClaimOutcome("claimed_elsewhere", error="call is already claimed by a live process")
-
-
-def _resolve_owner(record: _JournalRecord, path: Path) -> _JournalRecord:
-    if record.status == "claimed" and record.owner_pid is not None and not pid_exists(record.owner_pid):
-        return _mark_stale(record, path)
-    return record
-
-
-def _mark_stale(record: _JournalRecord, path: Path) -> _JournalRecord:
-    record = record.model_copy(update={"status": "unknown", "finished_at": time.time()})
-    _atomic_write(path, record)
-    return record
-
-
-def mark_completed(call_id: str, claim_token: str, result: Any) -> None:
-    """仅认领者保存完整结果，不在重放路径另行截断或改写。"""
-    _finalize(call_id, claim_token, "completed", result=result)
-
-
-def mark_failed(call_id: str, claim_token: str, error: str) -> None:
-    """错误脱敏由执行边界负责；日志原样保存其错误摘要。"""
-    _finalize(call_id, claim_token, "failed", error=error)
-
-
-def mark_unknown(call_id: str, claim_token: str) -> None:
-    """取消不保证工作线程或外部副作用停止，禁止自动重跑。"""
-    _finalize(call_id, claim_token, "unknown", error="interrupted before completion; side effects unverified")
-
-
-async def settle_cancelled_claim(call_id: str, claim_task: asyncio.Task[ClaimOutcome]) -> None:
-    """等认领和待核对写入收尾；重复取消不能再次中断这段资源回收。"""
-
-    async def settle() -> None:
-        outcome = await claim_task
-        if outcome.claim_token is not None:
-            await asyncio.to_thread(mark_unknown, call_id, outcome.claim_token)
-
-    cleanup = asyncio.create_task(settle())
-    while not cleanup.done():
-        with contextlib.suppress(asyncio.CancelledError):
-            await asyncio.shield(cleanup)
-    cleanup.result()
-
-
-def _finalize(
-    call_id: str, claim_token: str, status: CallStatus, *, result: Any = None, error: str | None = None
-) -> None:
-    path = _safe_call_id(call_id)
-    if path is None:
-        return
-    with _UPDATE_LOCK:
-        record = _read_record(path)
-        if record is None or record.status != "claimed" or record.claim_token != claim_token:
-            return
-        record.status = status
-        record.finished_at = time.time()
-        if status == "completed":
-            record.result = result
-        elif error is not None:
-            record.error = error
-        _atomic_write(path, record)
-
-
-def lookup(call_id: str) -> CallResult | None:
-    """仅不存在返回 None；损坏、不可读或持有者已死的记录报告待核对。"""
-    path = _safe_call_id(call_id)
-    if path is None:
+def validate_call_id(call_id: str) -> None:
+    if not _CALL_ID.fullmatch(call_id):
         raise ValueError("call_id contains unsupported characters")
-    record = _read_record(path)
-    if record is None:
-        return None
-    record = _resolve_owner(record, path)
-    return CallResult(
-        call_id=call_id,
-        status=record.status,
-        result=record.result,
-        error=record.error,
-        claimed_at=record.claimed_at,
-        finished_at=record.finished_at,
-    )
 
 
-def sweep_stale_claims(owner_pid: int) -> int:
-    """启动时核对死进程或本次启动复用 PID 的认领，按终态产生时间保留七天。"""
-    cutoff = time.time() - JOURNAL_RETENTION_DAYS * 86400
-    updated = 0
+def _owner_alive(pid: int, started: float) -> bool:
     try:
-        for entry in _journal_dir().glob("*.json"):
-            record = _read_record(entry)
-            if record is None:
-                continue
-            if record.status in _TERMINAL_STATUSES:
-                finished = record.finished_at or record.claimed_at
-                if finished is not None and finished < cutoff:
-                    with contextlib.suppress(OSError):
-                        entry.unlink(missing_ok=True)
-            elif record.owner_pid is not None and (record.owner_pid == owner_pid or not pid_exists(record.owner_pid)):
-                _mark_stale(record, entry)
-                updated += 1
-    except OSError as e:
-        logger.warning("call journal sweep aborted: %s", e)
-    return updated
+        return psutil.Process(pid).create_time() == started
+    except psutil.NoSuchProcess:
+        return False
+    except (psutil.Error, OSError):
+        # 暂时无法查询进程时保留认领。
+        return True
 
 
-def _atomic_write(path: Path, record: _JournalRecord) -> None:
-    try:
-        atomic_replace(str(path), record.model_dump_json(exclude_unset=True))
-    except OSError as e:
-        logger.warning("call journal write failed for %s: %s", path.name, e)
+class CallJournal:
+    def __init__(self) -> None:
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="call-journal")
+        self._db: sqlite3.Connection | None = None
+        self._owner = (os.getpid(), psutil.Process().create_time())
+        self._pending: dict[str, tuple[TerminalStatus, float, str | None, str | None]] = {}
+        self._closed = False
+
+    async def run[T](self, operation: Callable[..., T], *args: Any) -> T:
+        if self._closed:
+            raise JournalUnavailable("Call journal is closed")
+        try:
+            return await asyncio.get_running_loop().run_in_executor(self._pool, partial(operation, *args))
+        except (sqlite3.Error, OSError) as error:
+            logger.warning("Call journal operation failed: %s", error)
+            raise JournalUnavailable("Call journal is temporarily unavailable") from error
+
+    def open(self) -> sqlite3.Connection:
+        if self._db is not None:
+            return self._db
+        directory = get_spiritagent_home() / "call-journal"
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = directory / "calls.sqlite3"
+        os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
+        db = sqlite3.connect(path, timeout=0.05)
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA journal_mode = WAL")
+            db.execute("PRAGMA synchronous = FULL")
+            db.executescript(_SCHEMA)
+            with db:
+                now = time.time()
+                db.execute(
+                    "DELETE FROM calls WHERE finished_at IS NOT NULL AND finished_at < ?", (now - _RETENTION_SECONDS,)
+                )
+                owners = db.execute("SELECT DISTINCT owner_pid, owner_started FROM calls WHERE status = 'claimed'")
+                for pid, started in owners.fetchall():
+                    if not _owner_alive(pid, started):
+                        db.execute(
+                            "UPDATE calls SET status = 'unknown', finished_at = ?, error = ? "
+                            "WHERE status = 'claimed' AND owner_pid = ? AND owner_started = ?",
+                            (now, _OWNER_LOST, pid, started),
+                        )
+        except BaseException:
+            db.close()
+            raise
+        self._db = db
+        return db
+
+    def claim(self, call_id: str, name: str, args: dict[str, Any]) -> Claim:
+        validate_call_id(call_id)
+        canonical = json.dumps([name, args], sort_keys=True, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+        fingerprint = hashlib.sha256(canonical.encode()).hexdigest()
+        db = self.open()
+        self._retry_pending(db)
+        row = self._get(call_id)
+        if row is None:
+            if self._pending:
+                raise JournalUnavailable("Call journal is waiting to persist previous results")
+            with db:
+                added = db.execute(
+                    "INSERT INTO calls (call_id, fingerprint, owner_pid, owner_started, status, claimed_at) "
+                    "VALUES (?, ?, ?, ?, 'claimed', ?) ON CONFLICT(call_id) DO NOTHING",
+                    (call_id, fingerprint, *self._owner, time.time()),
+                ).rowcount
+            if added:
+                return Claim("claimed")
+            row = self._get(call_id)
+            if row is None:
+                raise JournalUnavailable("Call journal record disappeared during claim")
+        if row["fingerprint"] != fingerprint:
+            return Claim("conflict", error="This call_id already has a different tool or arguments")
+        if row["status"] == "claimed":
+            return Claim("claimed_elsewhere", error="The original call is still awaiting a terminal result")
+        return Claim(row["status"], json.loads(row["result"]) if row["result"] is not None else None, row["error"])
+
+    def _get(self, call_id: str) -> sqlite3.Row | None:
+        db = self.open()
+        row = db.execute("SELECT * FROM calls WHERE call_id = ?", (call_id,)).fetchone()
+        if row is not None and row["status"] == "claimed":
+            owner = (row["owner_pid"], row["owner_started"])
+            if owner != self._owner and not _owner_alive(*owner):
+                with db:
+                    db.execute(
+                        "UPDATE calls SET status = 'unknown', finished_at = ?, error = ? "
+                        "WHERE call_id = ? AND status = 'claimed' AND owner_pid = ? AND owner_started = ?",
+                        (time.time(), _OWNER_LOST, call_id, *owner),
+                    )
+                return db.execute("SELECT * FROM calls WHERE call_id = ?", (call_id,)).fetchone()
+        return row
+
+    def lookup(self, call_id: str) -> dict[str, Any]:
+        validate_call_id(call_id)
+        self._retry_pending(self.open(), call_id)
+        row = self._get(call_id)
+        if row is None:
+            return {"call_id": call_id, "status": "not_found"}
+        return {
+            "call_id": call_id,
+            "status": row["status"],
+            "result": json.loads(row["result"]) if row["result"] is not None else None,
+            "error": row["error"],
+            "claimed_at": row["claimed_at"],
+            "finished_at": row["finished_at"],
+        }
+
+    def _commit(self, db: sqlite3.Connection, call_id: str) -> None:
+        receipt = self._pending[call_id]
+        with db:
+            updated = db.execute(
+                "UPDATE calls SET status = ?, finished_at = ?, result = ?, error = ? "
+                "WHERE call_id = ? AND status = 'claimed' AND owner_pid = ? AND owner_started = ?",
+                (*receipt, call_id, *self._owner),
+            ).rowcount
+        if not updated:
+            row = db.execute(
+                "SELECT status, finished_at, result, error FROM calls WHERE call_id = ?", (call_id,)
+            ).fetchone()
+            if row is None or tuple(row) != receipt:
+                del self._pending[call_id]
+                raise JournalUnavailable("The original call no longer owns its journal record")
+        del self._pending[call_id]
+
+    def _retry_pending(self, db: sqlite3.Connection, call_id: str | None = None) -> None:
+        pending = (call_id,) if call_id is not None else tuple(self._pending)
+        for key in pending:
+            if key in self._pending:
+                try:
+                    self._commit(db, key)
+                except (sqlite3.Error, OSError, JournalUnavailable):
+                    # 保留结果，并在下次查询或关闭时尝试提交。
+                    break
+
+    def finish(self, call_id: str, status: TerminalStatus, result: Any, error: str | None) -> None:
+        encoded = (
+            json.dumps(result, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+            if status == "completed"
+            else None
+        )
+        self._pending[call_id] = (status, time.time(), encoded, error)
+        self._commit(self.open(), call_id)
+
+    def _close(self) -> None:
+        if self._db is not None:
+            try:
+                self._retry_pending(self._db)
+            finally:
+                self._db.close()
+        if self._pending:
+            logger.error("Call journal closed with %d results awaiting persistence", len(self._pending))
+
+    async def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            try:
+                await asyncio.shield(asyncio.get_running_loop().run_in_executor(self._pool, self._close))
+            finally:
+                self._pool.shutdown(wait=False)

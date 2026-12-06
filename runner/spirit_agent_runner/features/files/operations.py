@@ -1,5 +1,6 @@
 import os
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 from typing import Any, Protocol
 
 from spirit_agent_runner.features.files.formatting import _restore_line_endings, _strip_bom, _to_lf, _unified_diff
@@ -47,6 +48,14 @@ class FileOperations(ABC):
 
     @abstractmethod
     def exists(self, path: str) -> bool: ...
+
+    @abstractmethod
+    def patch_path_keys(self, paths: Iterable[str]) -> dict[str, str]:
+        """供补丁预检比较路径别名，实际 I/O 继续使用操作路径。"""
+
+    @abstractmethod
+    def read_link(self, path: str) -> str | None:
+        """返回末级链接保存的目标，不跟随链接。"""
 
     @abstractmethod
     def delete_file(self, path: str) -> WriteResult: ...

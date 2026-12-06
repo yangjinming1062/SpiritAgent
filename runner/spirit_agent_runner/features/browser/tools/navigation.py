@@ -1,9 +1,10 @@
 import logging
 from typing import Any
 
-from spirit_agent_runner.contracts.tooling import ToolDefinition
+from spirit_agent_runner.contracts.tooling import ToolDefinition, ToolOutcomeUnknown
 from spirit_agent_runner.features.browser.camofox import camofox_back, camofox_navigate, is_camofox_mode
 from spirit_agent_runner.features.browser.check import check_browser_native_requirements
+from spirit_agent_runner.features.browser.connection import CdpEffectUnknown
 from spirit_agent_runner.features.browser.schemas import BROWSER_BACK_SCHEMA, BROWSER_NAVIGATE_SCHEMA
 from spirit_agent_runner.features.browser.session import allow_private_urls
 from spirit_agent_runner.features.browser.tools._common import (
@@ -78,6 +79,8 @@ def browser_navigate(url: str) -> dict[str, Any]:
             response.update(compact_snapshot(supervisor))
             return response
 
+    except CdpEffectUnknown as exc:
+        raise ToolOutcomeUnknown(f"{exc}; verify the current page before retrying") from exc
     except Exception as e:
         logger.warning("browser_navigate failed: %s: %s", type(e).__name__, e)
         return {"success": False, "error": f"{type(e).__name__}: {e}"}

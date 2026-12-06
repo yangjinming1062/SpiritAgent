@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 
@@ -34,7 +35,12 @@ def prepare(wheel: Path, target: Path, uv: str) -> None:
     with tempfile.TemporaryDirectory(prefix=".prepare-", dir=target.parent) as directory:
         staged = Path(directory) / "venv"
         subprocess.run([uv, "venv", "--relocatable", "--python", sys.executable, str(staged)], check=True)
-        install = [uv, "pip", "install", "--python", str(python_in(staged)), str(wheel)]
+        requirements = staged.parent / "requirements.lock.txt"
+        with zipfile.ZipFile(wheel) as archive:
+            requirements.write_bytes(archive.read("spirit_agent_runner/requirements.lock.txt"))
+        install = [
+            uv, "pip", "install", "--python", str(python_in(staged)), "--require-hashes", "-r", str(requirements)
+        ]
         if subprocess.run(install, check=False).returncode:
             index = (
                 os.getenv("SPIRITAGENT_PYPI_INDEX_URL")
@@ -42,6 +48,7 @@ def prepare(wheel: Path, target: Path, uv: str) -> None:
                 or "https://mirrors.aliyun.com/pypi/simple/"
             )
             subprocess.run([*install, "--index-url", index], check=True)
+        subprocess.run([uv, "pip", "install", "--python", str(python_in(staged)), "--no-deps", str(wheel)], check=True)
         if not healthy(staged):
             raise RuntimeError("Runner health check failed")
         if not target.exists():

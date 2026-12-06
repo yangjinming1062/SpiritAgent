@@ -2,19 +2,23 @@ import base64
 import contextlib
 import ctypes
 import ctypes.wintypes
-import functools
 import io
 import logging
-import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from typing import Any
 
 import psutil
-import pyperclip
 from PIL import Image, ImageDraw, ImageFont
 
-from spirit_agent_runner.features.desktop.activity import class_name, enum_windows, window_pid, window_text
+from spirit_agent_runner.features.desktop.activity import (
+    class_name,
+    enum_windows,
+    window_at_point,
+    window_pid,
+    window_region_unobstructed,
+    window_text,
+)
 from spirit_agent_runner.features.desktop.cu_backend import (
     DESKTOP_SENTINELS,
     ActionResult,
@@ -27,24 +31,48 @@ from spirit_agent_runner.infrastructure.constants import IS_WINDOWS
 if IS_WINDOWS:
     import mss
     import pyautogui
+    import pyperclip
     import pywinauto
 
     ctypes.windll.user32.GetForegroundWindow.restype = ctypes.wintypes.HWND
+    for _dll, _name, _argtypes, _restype in (
+        (ctypes.windll.user32, "GetDC", [ctypes.wintypes.HWND], ctypes.wintypes.HDC),
+        (ctypes.windll.user32, "ReleaseDC", [ctypes.wintypes.HWND, ctypes.wintypes.HDC], ctypes.c_int),
+        (
+            ctypes.windll.user32,
+            "PrintWindow",
+            [ctypes.wintypes.HWND, ctypes.wintypes.HDC, ctypes.wintypes.UINT],
+            ctypes.wintypes.BOOL,
+        ),
+        (ctypes.windll.gdi32, "CreateCompatibleDC", [ctypes.wintypes.HDC], ctypes.wintypes.HDC),
+        (
+            ctypes.windll.gdi32,
+            "CreateCompatibleBitmap",
+            [ctypes.wintypes.HDC, ctypes.c_int, ctypes.c_int],
+            ctypes.wintypes.HBITMAP,
+        ),
+        (ctypes.windll.gdi32, "SelectObject", [ctypes.wintypes.HDC, ctypes.wintypes.HGDIOBJ], ctypes.wintypes.HGDIOBJ),
+        (ctypes.windll.gdi32, "DeleteObject", [ctypes.wintypes.HGDIOBJ], ctypes.wintypes.BOOL),
+        (ctypes.windll.gdi32, "DeleteDC", [ctypes.wintypes.HDC], ctypes.wintypes.BOOL),
+        (
+            ctypes.windll.gdi32,
+            "GetDIBits",
+            [
+                ctypes.wintypes.HDC,
+                ctypes.wintypes.HBITMAP,
+                ctypes.wintypes.UINT,
+                ctypes.wintypes.UINT,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.wintypes.UINT,
+            ],
+            ctypes.c_int,
+        ),
+    ):
+        _winapi = getattr(_dll, _name)
+        _winapi.argtypes, _winapi.restype = _argtypes, _restype
 
 logger = logging.getLogger(__name__)
-
-# 桌面自动化不能并发执行。
-_serial_lock = threading.RLock()
-
-
-def _serialized[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
-    @functools.wraps(fn)
-    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-        with _serial_lock:
-            return fn(*args, **kwargs)
-
-    return wrapper
-
 
 # 规范键名映射到 pyautogui。
 _WINDOWS_KEY_MAP = {"option": "alt", "return": "enter"}
@@ -90,22 +118,33 @@ def _capture_screen_region(x: int, y: int, w: int, h: int) -> bytes:
 
 
 def _capture_window_printwindow(hwnd: int, width: int, height: int) -> bytes | None:
-    hdc_window = ctypes.windll.user32.GetDC(hwnd)
-    hdc_mem = ctypes.windll.gdi32.CreateCompatibleDC(hdc_window)
-    hbitmap = ctypes.windll.gdi32.CreateCompatibleBitmap(hdc_window, width, height)
+    user, gdi = ctypes.windll.user32, ctypes.windll.gdi32
+    if not (hdc_window := user.GetDC(hwnd)):
+        return None
+    hdc_mem, hbitmap = None, None
     try:
-        ctypes.windll.gdi32.SelectObject(hdc_mem, hbitmap)
-        if not ctypes.windll.user32.PrintWindow(hwnd, hdc_mem, _PW_RENDERFULLCONTENT):
+        hdc_mem = gdi.CreateCompatibleDC(hdc_window)
+        hbitmap = gdi.CreateCompatibleBitmap(hdc_window, width, height)
+        if not hdc_mem or not hbitmap:
             return None
+        original = gdi.SelectObject(hdc_mem, hbitmap)
+        if not original or original == ctypes.c_void_p(-1).value:
+            return None
+        try:
+            if not user.PrintWindow(hwnd, hdc_mem, _PW_RENDERFULLCONTENT):
+                return None
+        finally:
+            gdi.SelectObject(hdc_mem, original)
         return _bitmap_to_png(hdc_mem, hbitmap, width, height)
     finally:
-        # 抛错也须释放 GDI 句柄。
-        ctypes.windll.gdi32.DeleteObject(hbitmap)
-        ctypes.windll.gdi32.DeleteDC(hdc_mem)
-        ctypes.windll.user32.ReleaseDC(hwnd, hdc_window)
+        if hbitmap:
+            gdi.DeleteObject(hbitmap)
+        if hdc_mem:
+            gdi.DeleteDC(hdc_mem)
+        user.ReleaseDC(hwnd, hdc_window)
 
 
-def _bitmap_to_png(hdc_mem: int, hbitmap: int, width: int, height: int) -> bytes:
+def _bitmap_to_png(hdc_mem: int, hbitmap: int, width: int, height: int) -> bytes | None:
     class BITMAPINFOHEADER(ctypes.Structure):
         _fields_ = [
             ("biSize", ctypes.wintypes.DWORD),
@@ -130,9 +169,10 @@ def _bitmap_to_png(hdc_mem: int, hbitmap: int, width: int, height: int) -> bytes
     bmi.biCompression = 0
 
     buf = ctypes.create_string_buffer(width * height * 4)
-    ctypes.windll.gdi32.GetDIBits(hdc_mem, hbitmap, 0, height, buf, ctypes.byref(bmi), 0)
+    if ctypes.windll.gdi32.GetDIBits(hdc_mem, hbitmap, 0, height, buf, ctypes.byref(bmi), 0) != height:
+        return None
 
-    with Image.frombuffer("RGBA", (width, height), buf.raw, "raw", "BGRA", 0, 1) as img, io.BytesIO() as png_io:
+    with Image.frombuffer("RGB", (width, height), buf.raw, "raw", "BGRX", 0, 1) as img, io.BytesIO() as png_io:
         img.save(png_io, format="PNG")
         return png_io.getvalue()
 
@@ -231,7 +271,6 @@ class WinBackend(ComputerUseBackend):
         with mss.MSS() as sct:
             return len(sct.monitors) > 1
 
-    @_serialized
     def capture(self, mode: str, app: str | None) -> CaptureResult:
         if app and app.lower() in DESKTOP_SENTINELS:
             hwnd, name = self._find_shell_window()
@@ -248,7 +287,6 @@ class WinBackend(ComputerUseBackend):
         self._set_target(hwnd, name)
         return self._capture_target(mode)
 
-    @_serialized
     def recapture(self) -> CaptureResult:
         if self._hwnd is None:
             raise LookupError("no window has been captured yet; call capture first")
@@ -279,13 +317,23 @@ class WinBackend(ComputerUseBackend):
             capture.elements = self._elements
 
         if mode != "ax":
+            png = None
             try:
-                png = _capture_screen_region(left, top, width, height)
+                if window_region_unobstructed(hwnd, rect):
+                    png = _capture_screen_region(left, top, width, height)
+                    if _window_rect(hwnd) != rect or not window_region_unobstructed(hwnd, rect):
+                        png = None
             except Exception as e:
+                png = None
                 logger.debug("mss capture failed, falling back to PrintWindow: %s", e)
+            if png is None:
+                if _window_rect(hwnd) != rect:
+                    raise RuntimeError("the target window moved or resized during capture; try again")
                 png = _capture_window_printwindow(hwnd, width, height)
             if png is None:
-                raise RuntimeError("could not capture the window image")
+                raise RuntimeError(
+                    "could not capture the target window image; bring it to the foreground and try again"
+                )
             if mode == "som" and self._elements:
                 png = _draw_som_overlay(png, self._elements)
             capture.png_b64 = base64.b64encode(png).decode()
@@ -325,7 +373,16 @@ class WinBackend(ComputerUseBackend):
     def _to_screen(self, x: int, y: int) -> tuple[int, int]:
         if self._hwnd is None or (rect := _window_rect(self._hwnd)) is None:
             raise LookupError("no captured window to place the coordinates in; call capture first")
-        return rect[0] + x, rect[1] + y
+        left, top, width, height = rect
+        if not (0 <= x < width and 0 <= y < height):
+            raise ValueError("the point is outside the target window; capture again")
+        return left + x, top + y
+
+    def _require_pointer_target(self, point: tuple[int, int]) -> None:
+        if self._hwnd is None or window_at_point(*point) != self._hwnd:
+            raise LookupError(
+                "the point is covered by another window; bring the target to the foreground and try again"
+            )
 
     def _screen_point(self, element: int | None, xy: tuple[int, int] | None) -> tuple[int, int]:
         if element is not None:
@@ -352,7 +409,6 @@ class WinBackend(ComputerUseBackend):
             "window. Call focus_app with bring_to_front=true first.",
         )
 
-    @_serialized
     def click(
         self,
         *,
@@ -365,14 +421,15 @@ class WinBackend(ComputerUseBackend):
     ) -> ActionResult:
         try:
             sx, sy = self._screen_point(element, (x, y) if x is not None and y is not None else None)
+            self._require_pointer_target((sx, sy))
             _move_pointer((sx, sy))
             with _held_keys(modifiers):
+                self._require_pointer_target((sx, sy))
                 pyautogui.click(clicks=click_count, button=button, _pause=False)
         except Exception as e:
             return _failed("click", e)
         return ActionResult(ok=True, action="click", message=f"clicked {button} x{click_count} at screen ({sx}, {sy})")
 
-    @_serialized
     def drag(
         self,
         *,
@@ -386,10 +443,13 @@ class WinBackend(ComputerUseBackend):
         try:
             start = self._screen_point(from_element, from_xy)
             end = self._screen_point(to_element, to_xy)
+            self._require_pointer_target(start)
+            self._require_pointer_target(end)
             if pyautogui.FAILSAFE and end in pyautogui.FAILSAFE_POINTS:
                 raise ValueError(f"screen point {end} is a screen corner reserved for the user's abort gesture")
             _move_pointer(start)
             with _held_keys(modifiers):
+                self._require_pointer_target(start)
                 pyautogui.mouseDown(button=button, _pause=False)
                 try:
                     pyautogui.dragTo(*end, duration=0.5, button=button, mouseDownUp=False, _pause=False)
@@ -401,7 +461,6 @@ class WinBackend(ComputerUseBackend):
             return _failed("drag", e)
         return ActionResult(ok=True, action="drag", message=f"dragged screen {start} -> {end}")
 
-    @_serialized
     def scroll(
         self,
         *,
@@ -419,17 +478,18 @@ class WinBackend(ComputerUseBackend):
             xy = (x, y) if x is not None and y is not None else None
             if element is not None or xy:
                 sx, sy = self._screen_point(element, xy)
+                self._require_pointer_target((sx, sy))
                 _move_pointer((sx, sy))
             else:
                 sx, sy = pyautogui.position()
             with _held_keys(modifiers):
+                self._require_pointer_target((sx, sy))
                 # 直接发整格滚轮，绕开 pyautogui 1/120 限制。
                 ctypes.windll.user32.mouse_event(flag, 0, 0, delta, 0)
         except Exception as e:
             return _failed("scroll", e)
         return ActionResult(ok=True, action="scroll", message=f"scrolled {direction} x{ticks} at screen ({sx}, {sy})")
 
-    @_serialized
     def type_text(self, text: str) -> ActionResult:
         if refusal := self._foreground_refusal("type"):
             return refusal
@@ -453,7 +513,6 @@ class WinBackend(ComputerUseBackend):
             return _failed("type", e)
         return ActionResult(ok=True, action="type", message=f"typed {len(text)} chars")
 
-    @_serialized
     def key(self, keys: list[str]) -> ActionResult:
         mapped = [_map_key(k) for k in keys]
         if invalid := [k for k in mapped if not pyautogui.isValidKey(k)]:
@@ -466,7 +525,6 @@ class WinBackend(ComputerUseBackend):
             return _failed("key", e)
         return ActionResult(ok=True, action="key", message=f"pressed {'+'.join(mapped)}")
 
-    @_serialized
     def list_apps(self) -> list[dict[str, Any]]:
         apps = []
         for pid, hwnds in _visible_windows_by_pid().items():
@@ -477,7 +535,6 @@ class WinBackend(ComputerUseBackend):
             apps.append({"name": name, "pid": pid, "window_count": len(hwnds)})
         return apps
 
-    @_serialized
     def focus_app(self, app: str, bring_to_front: bool) -> ActionResult:
         hwnd, name = self._find_window_by_app(app)
         if hwnd is None:
@@ -487,8 +544,8 @@ class WinBackend(ComputerUseBackend):
             return ActionResult(
                 ok=True,
                 action="focus_app",
-                message=f"Selected {name} as the target without raising it. Clicks land on whatever is visible at the "
-                "target position; type and key are refused until the window is in the foreground "
+                message=f"Selected {name} as the target without raising it. Pointer input requires the selected point "
+                "to be visible; type and key require the window to be in the foreground "
                 "(focus_app with bring_to_front=true).",
             )
         try:
@@ -497,7 +554,6 @@ class WinBackend(ComputerUseBackend):
             return ActionResult(ok=False, action="focus_app", message=f"Failed to raise {name}: {e}")
         return ActionResult(ok=True, action="focus_app", message=f"Raised and focused {name}.")
 
-    @_serialized
     def set_value(self, value: str, element: int | None) -> ActionResult:
         if element is None:
             return ActionResult(ok=False, action="set_value", message="set_value requires element.")

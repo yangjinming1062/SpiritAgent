@@ -42,7 +42,8 @@ _PREFIX_PATTERNS: tuple[str, ...] = (
 # \b 锚 token 两端；代价是 _ 开头的 token 会漏。
 SECRET_PREFIX_RE = re.compile(r"\b(" + "|".join(_PREFIX_PATTERNS) + r")\b")
 
-_SECRET_ENV_NAMES = r"(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|BEARER)"
+_SECRET_ENV_MARKERS = ("APIKEY", "API_KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "BEARER")
+_SECRET_ENV_NAMES = "(?:" + "|".join(_SECRET_ENV_MARKERS) + ")"
 _ENV_ASSIGN_RE = re.compile(
     rf"([A-Za-z_][A-Za-z0-9_]{{0,50}}{_SECRET_ENV_NAMES}[A-Za-z0-9_]{{0,50}})\s*=\s*(['\"]?)(\S+)\2"
 )
@@ -82,7 +83,8 @@ def _redact(text: str) -> str:
     out = _PRIVATE_KEY_RE.sub("***PRIVATE_KEY***", text)
     out = _DB_CONNSTR_RE.sub(r"\1***\3", out)
     out = _URL_USERINFO_RE.sub(r"\1://\2:***@", out)
-    out = _ENV_ASSIGN_RE.sub(lambda m: f"{m.group(1)}={m.group(2)}***{m.group(2)}", out)
+    if "=" in out and any(marker in out for marker in _SECRET_ENV_MARKERS):
+        out = _ENV_ASSIGN_RE.sub(lambda m: f"{m.group(1)}={m.group(2)}***{m.group(2)}", out)
     out = _JSON_FIELD_RE.sub(lambda m: f'{m.group(1)}: "***"', out)
     out = _AUTH_HEADER_RE.sub(r"\1***", out)
     out = _BEARER_RE.sub(lambda m: f"{m.group(1)}***", out)

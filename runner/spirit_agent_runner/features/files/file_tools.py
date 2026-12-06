@@ -219,7 +219,9 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT) 
                     "section you need with offset and limit to keep context usage efficient."
                 )
             if local and not result.error:
-                FILE_MANAGER.get().state.record_read(target, partial=offset > 1 or result.truncated)
+                FILE_MANAGER.get().state.record_read(
+                    target, partial=offset > 1 or result.truncated or result.line_truncated is True
+                )
             return result_dict
     except Exception as e:
         return {"error": str(e)}

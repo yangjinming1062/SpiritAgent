@@ -18,13 +18,12 @@ dependencies = [
   "pywinpty>=2.0.0,<3; sys_platform == 'win32'",
   "websockets==13.1",
   "Pillow==12.2.0",
-  "mcp==1.27.0",
+  "mcp==1.27.0; sys_platform == 'darwin'",
   "pydantic==2.13.4",
-  "numpy>=1.26.0",
   "pywinauto>=0.6.8; sys_platform == 'win32'",
   "mss>=10.2.0; sys_platform == 'win32'",
   "pyautogui>=0.9.54; sys_platform == 'win32'",
-  "pyperclip>=0.7.0",
+  "pyperclip>=0.7.0; sys_platform == 'win32'",
   "cua-driver==0.21.0; sys_platform == 'darwin'",
   "pyobjc-framework-cocoa>=12.2.2 ; sys_platform == 'darwin'",
   "pyobjc-framework-quartz>=12.2.2 ; sys_platform == 'darwin'",
@@ -35,6 +34,9 @@ dev = ["debugpy==1.8.20", "ruff==0.15.10"]
 
 [tool.setuptools.packages.find]
 include = ["spirit_agent_runner", "spirit_agent_runner.*"]
+
+[tool.setuptools.package-data]
+spirit_agent_runner = ["requirements.lock.txt"]
 
 [tool.ty.environment]
 python-version = "3.13"

@@ -1,97 +1,141 @@
 import asyncio
-import os
 import threading
 from dataclasses import dataclass
 from typing import Any
 
-from spirit_agent_runner.contracts.rpc import RpcError, ToolExecuteRequest
-from spirit_agent_runner.contracts.tooling import ToolError
+from pydantic import ValidationError
 
-from . import journal
+from spirit_agent_runner.contracts.rpc import RpcError, RunnerToolResult, ToolExecuteRequest
+from spirit_agent_runner.contracts.tooling import ToolContext, ToolError, ToolOutcomeUnknown
+
 from .config import ConfigStore
+from .journal import CallJournal, JournalUnavailable, TerminalStatus
 from .tools import ToolExecutor
 
+_MAX_INFLIGHT_CALLS = 64
 
-@dataclass(frozen=True)
+_OUTCOME_UNVERIFIED = "The call was interrupted; its effects are unverified"
+
+
+def _rejected(disposition: str, message: str) -> RpcError:
+    return RpcError(-32011 if disposition == "unknown" else -32000, message, {"disposition": disposition})
+
+
+@dataclass(slots=True)
 class InflightCall:
-    task: asyncio.Task[Any]
     cancel_event: threading.Event
     call_id: str | None
+    owner: asyncio.Task[Any] | None = None
+    execution: asyncio.Task[Any] | None = None
+
+    def cancel(self) -> None:
+        if not self.cancel_event.is_set():
+            self.cancel_event.set()
+            if self.execution is not None:
+                self.execution.cancel()
 
 
 class CallManager:
-    def __init__(self, executor: ToolExecutor, config: ConfigStore) -> None:
+    def __init__(self, executor: ToolExecutor, config: ConfigStore, journal: CallJournal) -> None:
         self.executor = executor
         self.config = config
-        self._inflight: dict[tuple[str, str], InflightCall] = {}
+        self.journal = journal
+        self._inflight: dict[tuple[str, str | int], InflightCall] = {}
         self._closing = False
 
-    def cancel(self, connection_id: str, req_id: str | int) -> dict[str, Any]:
-        call = self._inflight.get((connection_id, str(req_id)))
-        return self._cancel_calls([call] if call else [])
+    def cancel(self, connection_id: str, req_id: str | int) -> dict[str, bool]:
+        call = self._inflight.get((connection_id, req_id))
+        if call is not None:
+            call.cancel()
+        return {"ok": call is not None}
 
-    def cancel_call(self, call_id: str) -> dict[str, Any]:
-        return self._cancel_calls([call for call in self._inflight.values() if call.call_id == call_id])
+    def cancel_call(self, call_id: str) -> dict[str, bool]:
+        found = False
+        for call in self._inflight.values():
+            if call.call_id == call_id:
+                call.cancel()
+                found = True
+        return {"ok": found}
 
-    @staticmethod
-    def _cancel_calls(calls: list[InflightCall]) -> dict[str, Any]:
-        for call in calls:
-            call.cancel_event.set()
-            call.task.cancel()
-        return {"ok": bool(calls)}
-
-    async def execute(self, connection_id: str, req_id: object, request: ToolExecuteRequest) -> Any:
-        if self._closing:
-            raise RpcError(-32000, "Runner is stopping", {"disposition": "failed"})
-        name, args, call_id = request.name, request.args, request.call_id
-        try:
-            context = self.config.context()
-            self.executor.catalog.definition(name, context)
-        except (ValueError, ToolError) as error:
-            raise RpcError(-32000, str(error), {"disposition": "failed"}) from error
-        key = connection_id, str(req_id)
+    async def execute(self, connection_id: str, req_id: str | int, request: ToolExecuteRequest) -> Any:
+        if self._closing or len(self._inflight) >= _MAX_INFLIGHT_CALLS:
+            raise _rejected("claimed_elsewhere", "Runner is stopping or at its concurrent call limit")
+        key = connection_id, req_id
         if key in self._inflight:
-            raise RpcError(-32000, "RPC request is already in flight", {"disposition": "failed"})
-        task = asyncio.current_task()
-        assert task is not None
-        self._inflight[key] = InflightCall(task, context.cancel_event, call_id)
-        claim_task: asyncio.Task[journal.ClaimOutcome] | None = None
-        claim_token = None
+            raise _rejected("claimed_elsewhere", "RPC request is already in flight")
+        context = self.config.context()
+        call = InflightCall(context.cancel_event, request.call_id)
+        owner = call.owner = asyncio.create_task(self._execute(call, request, context))
+        self._inflight[key] = call
         try:
-            if call_id:
-                claim_task = asyncio.create_task(asyncio.to_thread(journal.claim, call_id, name, args, os.getpid()))
-                outcome = await asyncio.shield(claim_task)
-                claim_token = outcome.claim_token
-                if not outcome.should_execute:
-                    if outcome.disposition == "completed":
-                        return outcome.result
-                    raise RpcError(
-                        -32011 if outcome.disposition == "unknown" else -32000,
-                        outcome.error or f"call_id {call_id!r} rejected: {outcome.disposition}",
-                        {"disposition": outcome.disposition},
-                    )
-            try:
-                result = await self.executor.invoke(context, name, args)
-            except ToolError as error:
-                if call_id and claim_token is not None:
-                    await asyncio.to_thread(journal.mark_failed, call_id, claim_token, str(error))
-                raise RpcError(-32000, str(error), {"disposition": "failed"}) from error
-            if call_id and claim_token is not None:
-                await asyncio.to_thread(journal.mark_completed, call_id, claim_token, result)
-            return result
+            return await asyncio.shield(owner)
         except asyncio.CancelledError:
-            context.cancel_event.set()
-            if call_id and claim_task is not None:
-                await journal.settle_cancelled_claim(call_id, claim_task)
+            call.cancel()
+            while not owner.done():
+                try:
+                    await asyncio.shield(owner)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not owner.cancelled():
+                owner.exception()
             raise
         finally:
             self._inflight.pop(key, None)
+
+    async def _execute(self, call: InflightCall, request: ToolExecuteRequest, context: ToolContext) -> Any:
+        call_id, name, args = request.call_id, request.name, request.args
+        if call_id:
+            try:
+                claim = await self.journal.run(self.journal.claim, call_id, name, args)
+            except JournalUnavailable as error:
+                raise _rejected("journal_unavailable", str(error)) from error
+            except ValueError as error:
+                raise _rejected("failed", str(error)) from error
+            if claim.disposition == "completed":
+                return claim.result
+            if claim.disposition != "claimed":
+                raise _rejected(claim.disposition, claim.error or "The original call failed")
+
+        result = None
+        message = None
+        status: TerminalStatus = "completed"
+        try:
+            if call.cancel_event.is_set():
+                raise ToolError("The call was cancelled before execution")
+            call.execution = asyncio.create_task(self.executor.invoke(context, name, args))
+            result = RunnerToolResult.model_validate(await call.execution).root
+        except ToolOutcomeUnknown as error:
+            status, message = "unknown", str(error)
+        except ToolError as error:
+            status, message = "failed", str(error)
+        except asyncio.CancelledError:
+            status, message = "unknown", _OUTCOME_UNVERIFIED
+        except ValidationError:
+            status, message = "unknown", "Runner could not represent the tool result; its effects are unverified"
+        finally:
+            call.execution = None
+
+        if call_id:
+            try:
+                await self.journal.run(self.journal.finish, call_id, status, result, message)
+            except JournalUnavailable as error:
+                raise _rejected("claimed_elsewhere", "Runner has not persisted the result yet") from error
+            except ValueError:
+                status, message = "unknown", "Runner could not encode the tool result; its effects are unverified"
+                try:
+                    await self.journal.run(self.journal.finish, call_id, status, None, message)
+                except JournalUnavailable as error:
+                    raise _rejected("claimed_elsewhere", "Runner has not persisted the result yet") from error
+        if message is not None:
+            raise _rejected(status, message)
+        return result
 
     async def close(self) -> None:
         self._closing = True
         calls = list(self._inflight.values())
         for call in calls:
-            call.cancel_event.set()
-            call.task.cancel()
+            call.cancel()
         if calls:
-            await asyncio.gather(*(call.task for call in calls), return_exceptions=True)
+            await asyncio.gather(*(call.owner for call in calls if call.owner is not None), return_exceptions=True)

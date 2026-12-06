@@ -23,6 +23,7 @@ from runtime.desktop.buffer import BufferedFrame, ReplayBuffer
 logger = get_logger(__name__)
 
 OUTBOX_QUEUE_MAX = 1024
+_TOOL_CANCEL_QUEUE_RESERVE = 32
 _EVENT_SERIALIZER: Callable[[str, Any], dict[str, JsonValue]] | None = None
 
 
@@ -60,7 +61,9 @@ class JsonRpcDispatcher:
         self._send_lock = asyncio.Lock()
         self._hold_events: bool = False
         self._hold_timeout_task: asyncio.Task | None = None
-        self._outbox: asyncio.Queue[tuple[int, dict[str, Any]]] = asyncio.Queue(maxsize=OUTBOX_QUEUE_MAX)
+        self._outbox: asyncio.Queue[tuple[int, dict[str, Any]]] = asyncio.Queue(
+            maxsize=OUTBOX_QUEUE_MAX + _TOOL_CANCEL_QUEUE_RESERVE
+        )
         self._writer_task: asyncio.Task | None = None
         self._delivered_ids: list[int] = []
         self._outbox_event_ids: dict[int, int] = {}
@@ -252,7 +255,9 @@ class JsonRpcDispatcher:
             session_id = payload["session_id"]
         writer_running = self._writer_task is not None and not self._writer_task.done()
         # 判定到入队之间没有 await，拒绝的 tool.call 不分配序号、不进入重放缓冲。
-        if not self._hold_events and writer_running and self._outbox.full():
+        # 保留取消已接收调用的容量，仍按同一事件序列投递。
+        queue_limit = self._outbox.maxsize if event_type == "tool.cancel" else OUTBOX_QUEUE_MAX
+        if not self._hold_events and writer_running and self._outbox.qsize() >= queue_limit:
             logger.warning(
                 "outbox writer queue full, rejecting event",
                 extra={"event_type": event_type, "queue_size": self._outbox.qsize()},
@@ -309,11 +314,12 @@ class JsonRpcDispatcher:
             self._record_delivered(f.seq)
         return True
 
-    async def _flush_locked(self, after_seq: int) -> bool:
+    async def _flush_locked(self, after_seq: int, *, replay_cancels: bool = False) -> bool:
         # 外层循环覆盖发送挂起期间新入缓冲的帧。
-        while unsent := self.replay_buffer.get_unsent(after_seq):
+        while unsent := self.replay_buffer.get_unsent(after_seq, replay_cancels=replay_cancels):
             if not await self._send_frames(unsent):
                 return False
+            replay_cancels = False
         return True
 
     async def replay(self, last_seq: int) -> int | None:
@@ -332,7 +338,7 @@ class JsonRpcDispatcher:
         """在 send lock 内按序补发所有未发缓冲帧，然后释放 hold。"""
         self._cancel_hold_timeout()
         async with self._send_lock:
-            await self._flush_locked(0)
+            await self._flush_locked(0, replay_cancels=True)
             self._hold_events = False
 
     async def _reply_result(self, msg_id: Any, result: Any) -> None:

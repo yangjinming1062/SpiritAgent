@@ -2,42 +2,22 @@ import codecs
 import contextlib
 import logging
 import os
-import select
 import shlex
 import subprocess
 import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import IO, Protocol
 
 from spirit_agent_runner.contracts.config import cfg_get, cfg_int, load_config
-from spirit_agent_runner.contracts.interrupt import is_interrupted
-from spirit_agent_runner.features.execution.environments._cmd_rewrite import (
-    _rewrite_compound_background,
-    _transform_sudo_command,
-)
+from spirit_agent_runner.features.execution.environments._cmd_rewrite import _transform_sudo_command
+from spirit_agent_runner.features.execution.streams import OutputTail, pipe_chunks, wait_for_exit
 from spirit_agent_runner.infrastructure.constants import CREATE_NO_WINDOW
 
 logger = logging.getLogger(__name__)
 
-if os.name == "nt":
-    import ctypes
-    import msvcrt
-    from ctypes import wintypes
-
-    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _kernel32.PeekNamedPipe.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        ctypes.c_void_p,
-        ctypes.POINTER(wintypes.DWORD),
-        ctypes.c_void_p,
-    ]
-    _kernel32.PeekNamedPipe.restype = wintypes.BOOL
+_CWD_METADATA_RESERVE = 32_768
 
 
 def _pipe_stdin(proc: subprocess.Popen, data: str) -> None:
@@ -64,20 +44,6 @@ def _popen_bash(cmd: list[str], stdin_data: str | None, env: dict[str, str]) -> 
     if stdin_data is not None:
         _pipe_stdin(proc, stdin_data)
     return proc
-
-
-class ProcessHandle(Protocol):
-    def poll(self) -> int | None: ...
-
-    def kill(self) -> None: ...
-
-    def wait(self, timeout: float | None = None) -> int: ...
-
-    @property
-    def stdout(self) -> IO[str] | None: ...
-
-    @property
-    def returncode(self) -> int | None: ...
 
 
 def _cwd_marker(session_id: str) -> str:
@@ -118,7 +84,6 @@ class BaseEnvironment(ABC):
         self._session_id = uuid.uuid4().hex[:12]
         temp_dir = self.get_temp_dir().rstrip("/") or "/"
         self._snapshot_path = f"{temp_dir}/spiritagent-snap-{self._session_id}.sh"
-        self._cwd_file = f"{temp_dir}/spiritagent-cwd-{self._session_id}.txt"
         self._cwd_marker = _cwd_marker(self._session_id)
         self._snapshot_ready = False
         self._snapshot_created_at: float = 0.0
@@ -130,32 +95,26 @@ class BaseEnvironment(ABC):
     def get_temp_dir(self) -> str: ...
 
     @abstractmethod
-    def _run_bash(self, cmd_string: str, *, login: bool = False, stdin_data: str | None = None) -> ProcessHandle: ...
+    def _run_bash(self, cmd_string: str, *, login: bool = False, stdin_data: str | None = None) -> subprocess.Popen: ...
 
     @abstractmethod
-    def cleanup(self) -> None: ...
+    def cleanup(self, *, final: bool = False) -> None: ...
 
     def init_session(self) -> None:
-        snap = shlex.quote(self._snapshot_path)
-        # 只留单下划线函数定义，避免 source 快照执行函数体。
         bootstrap = (
-            f"export -p > {snap}\n"
-            "for __spiritagent_fn in $(compgen -A function); do "
-            f'[[ $__spiritagent_fn == _[!_]* ]] || declare -f "$__spiritagent_fn"; done >> {snap}\n'
-            f"alias -p >> {snap}\n"
-            f"echo 'shopt -s expand_aliases' >> {snap}\n"
-            f"echo 'set +e' >> {snap}\n"
-            f"echo 'set +u' >> {snap}\n"
-            f"builtin cd {shlex.quote(self.cwd)} 2>/dev/null || true\n"
-            f"pwd -P > {shlex.quote(self._cwd_file)} 2>/dev/null || true\n"
+            f"{self._save_shell_state()} || exit 1\n"
+            f"builtin cd -- {self._quote_cwd_for_cd(self.cwd)} || exit 126\n"
             f"printf '\\n{self._cwd_marker}%s{self._cwd_marker}\\n' \"$(pwd -P)\"\n"
         )
         try:
             proc = self._run_bash(bootstrap, login=True)
-            result = self._wait_for_process(proc, timeout=self._snapshot_timeout)
+            result = self._wait_for_process(proc, timeout=self._snapshot_timeout, read_cwd=True)
+            if result["returncode"] != 0:
+                raise RuntimeError(f"Session bootstrap exited with {result['returncode']}")
             self._snapshot_ready = True
             self._snapshot_created_at = time.time()
-            self._extract_cwd_from_output(result)
+            if cwd := self._validate_reported_cwd(result.get("cwd", "")):
+                self.cwd = cwd
             logger.info("Session snapshot created (session=%s, cwd=%s)", self._session_id, self.cwd)
         except Exception as exc:
             logger.warning(
@@ -179,7 +138,6 @@ class BaseEnvironment(ABC):
     def _wrap_command(self, command: str, cwd: str) -> str:
         escaped = command.replace("'", "'\\''")
         _quoted_snap = shlex.quote(self._snapshot_path)
-        _quoted_cwd_file = shlex.quote(self._cwd_file)
         parts = []
         if self._snapshot_ready:
             parts.append(f"source {_quoted_snap} >/dev/null 2>&1 || true")
@@ -187,126 +145,117 @@ class BaseEnvironment(ABC):
         parts.append(f"eval '{escaped}'")
         parts.append("__spiritagent_ec=$?")
         if self._snapshot_ready:
-            parts.append(f"export -p > {_quoted_snap} 2>/dev/null || true")
-        parts.append(f"pwd -P > {_quoted_cwd_file} 2>/dev/null || true")
+            parts.append(f"{self._save_shell_state()} || printf '\\n[Session state could not be saved]\\n'")
         parts.append(f"printf '\\n{self._cwd_marker}%s{self._cwd_marker}\\n' \"$(pwd -P)\"")
         parts.append("exit $__spiritagent_ec")
         return "\n".join(parts)
 
-    def _wait_for_process(self, proc: ProcessHandle, timeout: int = 120) -> dict:
-        output_chunks: list[str] = []
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    def _save_shell_state(self) -> str:
+        snapshot = shlex.quote(self._snapshot_path)
+        pending = shlex.quote(f"{self._snapshot_path}.{uuid.uuid4().hex}")
+        return (
+            "(umask 077; __spiritagent_state=$(export -p; "
+            "for __spiritagent_fn in $(compgen -A function); do "
+            '[[ $__spiritagent_fn == _[!_]* ]] || declare -f "$__spiritagent_fn"; done; '
+            "alias -p; printf '%s\\n' 'shopt -s expand_aliases' 'set +e' 'set +u'); "
+            f'[[ -r {snapshot} && $(<{snapshot}) == "$__spiritagent_state" ]] || '
+            f"{{ printf '%s\\n' \"$__spiritagent_state\" > {pending} && mv -f {pending} {snapshot}; }})"
+        )
 
-        def _drain_iterable(stream: Iterable[str | bytes]) -> None:
-            try:
-                for piece in stream:
-                    if piece is not None:
-                        output_chunks.append(decoder.decode(piece) if isinstance(piece, bytes) else str(piece))
-            except Exception as e:
-                logger.debug("process output drain stopped early: %s", e)
+    def _wait_for_process(
+        self, proc: subprocess.Popen, timeout: int = 120, max_output_chars: int | None = None, *, read_cwd: bool = False
+    ) -> dict:
+        head: list[str] = []
+        head_limit = int(max_output_chars * 0.4) if max_output_chars is not None else 0
+        tail_limit = max_output_chars - head_limit if max_output_chars is not None else 0
+        tail: OutputTail[str] = OutputTail(tail_limit + (_CWD_METADATA_RESERVE if read_cwd else 0))
+        stop = threading.Event()
+        capture_errors: list[str] = []
 
-        def _drain() -> None:
-            if (stream := proc.stdout) is None:
+        def drain() -> None:
+            if proc.stdout is None:
                 return
-            try:
-                fileno = getattr(stream, "fileno", None)
-                fd = fileno() if callable(fileno) else None
-                if not isinstance(fd, int) or fd < 0:
-                    _drain_iterable(stream)
-                elif os.name == "nt":
-                    # 孤儿持写端时 read 不返回；PeekNamedPipe 轮询退出。
-                    handle = msvcrt.get_osfhandle(fd)
-                    avail = wintypes.DWORD(0)
-                    idle_after_exit = 0
-                    while not stop_drain.is_set():
-                        peeked = _kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None)
-                        if peeked and avail.value > 0:
-                            if not (chunk := os.read(fd, min(4096, avail.value))):
-                                break
-                            output_chunks.append(decoder.decode(chunk))
-                            idle_after_exit = 0
-                        elif not peeked:
-                            # broken pipe 先排空再退出。
-                            if not (chunk := os.read(fd, 4096)):
-                                break
-                            output_chunks.append(decoder.decode(chunk))
-                        elif proc.poll() is not None:
-                            if (idle_after_exit := idle_after_exit + 1) >= 3:
-                                break
-                        else:
-                            time.sleep(0.05)
-                else:
-                    idle_after_exit = 0
-                    while not stop_drain.is_set():
-                        ready, _, _ = select.select([fd], [], [], 0.1)
-                        if ready:
-                            if not (chunk := os.read(fd, 4096)):
-                                break
-                            output_chunks.append(decoder.decode(chunk))
-                            idle_after_exit = 0
-                        elif proc.poll() is not None:
-                            if (idle_after_exit := idle_after_exit + 1) >= 3:
-                                break
-            except (ValueError, OSError):
-                pass
-            finally:
-                try:
-                    if tail := decoder.decode(b"", final=True):
-                        output_chunks.append(tail)
-                except Exception:
-                    pass
-                # 管道仅本线程关，防 fd 复用误读。
-                with contextlib.suppress(OSError):
-                    stream.close()
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            head_size = 0
 
-        stop_drain = threading.Event()
-        drain_thread = threading.Thread(target=_drain, daemon=True, name="proc-output-drain")
-        drain_thread.start()
-        deadline = time.monotonic() + timeout
-        note, note_returncode = "", 0
+            def append(text: str) -> None:
+                nonlocal head_size
+                if max_output_chars is None:
+                    head.append(text)
+                    return
+                if (remaining := head_limit - head_size) > 0:
+                    head.append(text[:remaining])
+                    head_size += min(len(text), remaining)
+                    text = text[remaining:]
+                tail.append(text)
+
+            try:
+                for chunk in pipe_chunks(proc.stdout, stop):
+                    append(decoder.decode(chunk))
+                append(decoder.decode(b"", final=True))
+            except (OSError, ValueError) as error:
+                capture_errors.append(str(error))
+                logger.warning("Command stdout read failed", exc_info=True)
+
+        reader = threading.Thread(target=drain, daemon=True, name="proc-output-drain")
+        reader.start()
         try:
-            poll_sleep = 0.005
-            while proc.poll() is None:
-                if is_interrupted():
-                    self._kill_process(proc)
-                    note, note_returncode = "[Command interrupted]", 130
-                    break
-                if time.monotonic() > deadline:
-                    self._kill_process(proc)
-                    note, note_returncode = f"[Command timed out after {timeout}s]", 124
-                    break
-                time.sleep(poll_sleep)
-                poll_sleep = min(poll_sleep * 1.5, 0.2)
+            termination = wait_for_exit(proc, timeout)
+            if termination:
+                self._kill_process(proc)
         except BaseException:
             with contextlib.suppress(Exception):
                 self._kill_process(proc)
             raise
         finally:
-            # 孤儿持续输出时限时关管道。
-            drain_thread.join(timeout=2)
-            stop_drain.set()
-        output = "".join(output_chunks)
-        if note:
-            return {"output": f"{output}\n{note}" if output else note, "returncode": note_returncode}
-        return {"output": output, "returncode": proc.returncode}
+            stop.set()
+            reader.join()
 
-    def _kill_process(self, proc: ProcessHandle) -> None:
+        output = "".join(head)
+        original_length = len(output) + tail.total
+        if max_output_chars is not None:
+            output += "".join(tail.suffix())
+        cwd = ""
+        if read_cwd:
+            retained_length = len(output)
+            output, cwd = self._split_cwd_marker(output)
+            original_length -= retained_length - len(output)
+        if max_output_chars is not None:
+            omitted = original_length - max_output_chars
+            if omitted > 0:
+                notice = (
+                    f"\n\n... [OUTPUT TRUNCATED - {omitted:,} chars omitted out of {original_length:,} total] ...\n\n"
+                )
+                output = output[:head_limit] + notice + (output[-tail_limit:] if tail_limit else "")
+        if capture_errors:
+            output += "\n[Command output could not be read completely]"
+        if termination:
+            note = "[Command interrupted]" if termination == "interrupted" else f"[Command timed out after {timeout}s]"
+            return {
+                "output": f"{output}\n{note}" if output else note,
+                "returncode": 130 if termination == "interrupted" else 124,
+                "termination": termination,
+            }
+        return {"output": output, "returncode": proc.returncode, "cwd": cwd}
+
+    def _kill_process(self, proc: subprocess.Popen) -> None:
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             proc.kill()
 
-    def _extract_cwd_from_output(self, result: dict) -> None:
-        output = result.get("output", "")
+    def _split_cwd_marker(self, output: str) -> tuple[str, str]:
         marker = self._cwd_marker
         if (
             (last := output.rfind(marker)) != -1
-            and (first := output.rfind(marker, max(0, last - 4096), last)) != -1
+            and (first := output.rfind(marker, max(0, last - _CWD_METADATA_RESERVE), last)) != -1
             and first != last
         ):
-            if cwd_path := output[first + len(marker) : last].strip():
-                self.cwd = cwd_path
             line_start = first if (ls := output.rfind("\n", 0, first)) == -1 else ls
             line_end = len(output) if (le := output.find("\n", last + len(marker))) == -1 else le + 1
-            result["output"] = output[:line_start] + output[line_end:]
+            return output[:line_start] + output[line_end:], output[first + len(marker) : last]
+        return output, ""
+
+    def _validate_reported_cwd(self, cwd: str) -> str:
+        return cwd
 
     def _before_execute(self) -> None:
         if self._snapshot_ready:
@@ -323,25 +272,48 @@ class BaseEnvironment(ABC):
         *,
         timeout: int | None = None,
         stdin_data: str | None = None,
-        rewrite_compound_background: bool = True,
+        max_output_chars: int | None = None,
     ) -> dict:
         self._before_execute()
         exec_command, sudo_stdin = _transform_sudo_command(command)
-        if rewrite_compound_background:
-            exec_command = _rewrite_compound_background(exec_command)
         if sudo_stdin is not None:
             stdin_data = sudo_stdin + (stdin_data or "")
         wrapped = self._wrap_command(exec_command, cwd or self.cwd)
+        result = self._execute_process(
+            wrapped,
+            timeout or self.timeout,
+            stdin_data,
+            login=not self._snapshot_ready,
+            max_output_chars=max_output_chars,
+            read_cwd=True,
+        )
+        reported_cwd = result.pop("cwd", "")
+        if not cwd and (resolved_cwd := self._validate_reported_cwd(reported_cwd)):
+            self.cwd = resolved_cwd
+        return result
+
+    def execute_control(self, command: str, *, timeout: int, stdin_data: str | None = None) -> dict:
+        """Run an internal command without sourcing or mutating the interactive shell session."""
+        return self._execute_process(command, timeout, stdin_data)
+
+    def _execute_process(
+        self,
+        command: str,
+        timeout: int,
+        stdin_data: str | None,
+        *,
+        login: bool = False,
+        max_output_chars: int | None = None,
+        read_cwd: bool = False,
+    ) -> dict:
         with self._executing_lock:
             self._executing_count += 1
         try:
-            proc = self._run_bash(wrapped, login=not self._snapshot_ready, stdin_data=stdin_data)
-            result = self._wait_for_process(proc, timeout=timeout or self.timeout)
+            proc = self._run_bash(command, login=login, stdin_data=stdin_data)
+            return self._wait_for_process(proc, timeout=timeout, max_output_chars=max_output_chars, read_cwd=read_cwd)
         finally:
             with self._executing_lock:
                 self._executing_count -= 1
-        self._extract_cwd_from_output(result)
-        return result
 
     @property
     def executing(self) -> bool:

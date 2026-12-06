@@ -3,6 +3,7 @@ import logging
 import os
 import subprocess
 import tempfile
+from pathlib import Path
 
 from spirit_agent_runner.contracts.config import cfg_get, is_truthy_value, load_config
 from spirit_agent_runner.features.execution.environments._env_base import BaseEnvironment, _pipe_stdin
@@ -113,28 +114,13 @@ class LocalEnvironment(BaseEnvironment):
             with contextlib.suppress(OSError):
                 proc.kill()
 
-    def _extract_cwd_from_output(self, result: dict) -> None:
-        """本地额外信任 cwd 文件，并校验 marker 结果是存在目录。"""
-        try:
-            with open(self._cwd_file, encoding="utf-8") as f:
-                cwd_path = f.read().strip()
-        except OSError:
-            cwd_path = ""
-        if IS_WINDOWS:
-            cwd_path = msys_to_windows_path(cwd_path)
-        if cwd_path and os.path.isdir(cwd_path):
-            self.cwd = cwd_path
-        prev_cwd = self.cwd
-        super()._extract_cwd_from_output(result)
-        if self.cwd != prev_cwd:
-            normalized = msys_to_windows_path(self.cwd) if IS_WINDOWS else self.cwd
-            if normalized and os.path.isdir(normalized):
-                self.cwd = normalized
-            else:
-                self.cwd = prev_cwd
+    def _validate_reported_cwd(self, cwd: str) -> str:
+        normalized = msys_to_windows_path(cwd) if IS_WINDOWS else cwd
+        return normalized if os.path.isdir(normalized) else ""
 
-    def cleanup(self) -> None:
-        for f in (self._snapshot_path, self._cwd_file):
+    def cleanup(self, *, final: bool = False) -> None:
+        snapshot = Path(self._snapshot_path)
+        for f in (snapshot, *snapshot.parent.glob(f"{snapshot.name}.*")):
             try:
                 os.unlink(f)
             except FileNotFoundError:

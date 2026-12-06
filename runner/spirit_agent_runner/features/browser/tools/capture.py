@@ -1,13 +1,10 @@
 import hashlib
+import logging
 import secrets
-import shutil
-import tempfile
 import threading
-import time
-from pathlib import Path
 from typing import Any
 
-from spirit_agent_runner.contracts.tooling import ToolDefinition
+from spirit_agent_runner.contracts.tooling import ToolDefinition, ToolOutcomeUnknown
 from spirit_agent_runner.features.browser.camofox import is_camofox_mode
 from spirit_agent_runner.features.browser.check import check_browser_cdp_requirements
 from spirit_agent_runner.features.browser.helpers import (
@@ -27,6 +24,8 @@ from spirit_agent_runner.features.browser.tools._common import (
     no_supervisor,
 )
 from spirit_agent_runner.infrastructure.constants import get_spiritagent_dir
+
+logger = logging.getLogger(__name__)
 
 
 def browser_screenshot_element(ref: str, save_as: str | None = None) -> dict[str, Any]:
@@ -77,7 +76,8 @@ def browser_pdf(
         if not res.get("ok"):
             return {"success": False, "error": res.get("error", "Failed to generate PDF")}
 
-        sha = hashlib.sha256(out_path.read_bytes()).hexdigest()
+        with out_path.open("rb") as source:
+            sha = hashlib.file_digest(source, "sha256").hexdigest()
         return {"success": True, "path": str(out_path), "sha256": sha}
 
 
@@ -95,48 +95,85 @@ def browser_download(
         if supervisor is None:
             return no_supervisor()
 
-        started_after = time.monotonic()
-        nav_error: str | None = None
+        sessions = supervisor.pages.current_session()
+        sid = sessions.active or sessions.page
+        if sid is None or not sessions.root_frame:
+            return {"success": False, "error": "No active tab for the download"}
+        direct_url = None
         if ref_or_url.startswith(("http://", "https://")):
-            safe_url, url_err = guard_browser_url(ref_or_url)
-            if url_err is not None:
-                return url_err
-            try:
-                supervisor.navigate(safe_url, timeout=5.0)
-            except Exception as exc:
-                # 附件下载以下载事件判成败。
-                nav_error = str(exc)
+            direct_url, url_error = guard_browser_url(ref_or_url)
+            if url_error is not None:
+                return url_error
+            expected_url = direct_url
         else:
-            click_res = supervisor.click_ref(ref_or_url)
-            if not click_res.get("ok"):
+            try:
+                expected_url = supervisor.download_link(ref_or_url, sid)
+            except (RuntimeError, ValueError) as exc:
+                return {"success": False, "error": str(exc)}
+
+        destination = _get_downloads_dir()
+        # 浏览器在调用结束后仍可能写入。保留按 GUID 命名的暂存文件供核对。
+        folder = destination.parent / ".browser-downloads"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        network = expected_url is not None and supervisor.send_cdp("Network.enable", session_id=sid).get("ok")
+        try:
+            configured = supervisor.send_cdp(
+                "Browser.setDownloadBehavior",
+                {"behavior": "allowAndName", "eventsEnabled": True, "downloadPath": str(folder)},
+                browser_scope=True,
+            )
+            if not configured.get("ok"):
+                error = configured.get("error", "Browser would not initialize the download")
+                if configured.get("outcome_unknown"):
+                    raise ToolOutcomeUnknown(error)
+                return {"success": False, "error": error}
+
+            if cancel_token is not None and cancel_token.is_set():
+                return {"success": False, "error": "Caller cancelled before download", "cancelled": True}
+
+            with supervisor.downloads.track(
+                lambda frame_id: supervisor.pages.is_frame_in_selected_tab(frame_id, sid), expected_url
+            ):
+                if direct_url is not None:
+                    trigger = supervisor.send_cdp("Page.navigate", {"url": direct_url}, session_id=sid, timeout=5)
+                else:
+                    trigger = supervisor.click_ref(ref_or_url, wait_stable=False)
+                    if not trigger.get("ok") and not trigger.get("outcome_unknown"):
+                        return {"success": False, "error": trigger.get("error", "Could not click the download link")}
+                result = supervisor.downloads.wait(timeout_s, cancel_token)
+            if not result.get("ok"):
+                error = result["error"]
+                navigation = trigger.get("result", {})
+                trigger_error = trigger.get("error") or navigation.get("errorText")
+                if trigger_error and not (navigation.get("isDownload") and trigger_error == "net::ERR_ABORTED"):
+                    error = f"{error}; browser reported: {trigger_error}"
+                if result.get("outcome_unknown"):
+                    staging = ", ".join(str(folder / guid) for guid in result["guids"]) or str(folder)
+                    raise ToolOutcomeUnknown(f"{error}. Check browser downloads and staging at {staging}")
+                return {"success": False, "error": error}
+            target_name = _safe_save_name(save_as, result["filename"])
+            path = destination / target_name
+            staged_path = folder / result["guid"]
+            try:
+                staged_path.replace(path)
+            except OSError as exc:
                 return {
                     "success": False,
-                    "error": f"Failed to click download target {ref_or_url}: {click_res.get('error')}",
+                    "error": f"Browser completed download but could not move {staged_path}: {exc}",
                 }
-
-        dl_res = supervisor.downloads.wait(timeout=timeout_s, cancel_token=cancel_token, started_after=started_after)
-        if not dl_res.get("ok"):
-            error = dl_res.get("error", "Download timed out")
-            if nav_error is not None:
-                error = f"{error}; navigation error: {nav_error}"
-            return {"success": False, "error": error}
-
-        orig_filename = dl_res.get("filename", "downloaded_file")
-        target_name = _safe_save_name(save_as, orig_filename)
-        dest_dir = _get_downloads_dir()
-        dest_path = dest_dir / target_name
-
-        # 下载到临时目录，完成后搬到交付位。
-        src_path = Path(dl_res["path"]) if dl_res.get("path") else Path(tempfile.gettempdir()) / orig_filename
-        if src_path.is_file():
-            try:
-                shutil.move(str(src_path), str(dest_path))
-            except OSError as exc:
-                return {"success": False, "error": f"Downloaded but failed to move into downloads dir: {exc}"}
-        else:
-            return {"success": False, "error": f"Download reported complete but file is missing: {src_path}"}
-
-        return {"success": True, "filename": target_name, "path": str(dest_path), "guid": dl_res.get("guid")}
+            return {
+                "success": True,
+                "filename": target_name,
+                "path": str(path),
+                "guid": result["guid"],
+                "source_url_verified": expected_url is not None,
+            }
+        finally:
+            reset = supervisor.send_cdp("Browser.setDownloadBehavior", {"behavior": "default"}, browser_scope=True)
+            if not reset.get("ok"):
+                logger.warning("Could not restore browser download behavior: %s", reset.get("error"))
+            if network:
+                supervisor.send_cdp("Network.disable", session_id=sid)
 
 
 def get_tool_definitions() -> list[ToolDefinition]:

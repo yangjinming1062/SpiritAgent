@@ -41,7 +41,7 @@ def browser_click(ref: str) -> dict[str, Any]:
         res = supervisor.click_ref(ref)
         if res.get("ok"):
             return action_success({"success": True, "clicked": ref}, res)
-        return action_error(supervisor, res.get("error", f"Failed to click {ref}"))
+        return action_error(supervisor, res.get("error", f"Failed to click {ref}"), res)
 
 
 def browser_type(ref: str, text: str) -> dict[str, Any]:
@@ -55,7 +55,7 @@ def browser_type(ref: str, text: str) -> dict[str, Any]:
         res = supervisor.type_ref(ref, text)
         if res.get("ok"):
             return action_success({"success": True, "typed": text, "element": ref}, res)
-        return action_error(supervisor, res.get("error", f"Failed to type into {ref}"))
+        return action_error(supervisor, res.get("error", f"Failed to type into {ref}"), res)
 
 
 def browser_scroll(direction: str = "down") -> dict[str, Any]:
@@ -68,7 +68,7 @@ def browser_scroll(direction: str = "down") -> dict[str, Any]:
         res = supervisor.scroll_page(direction=direction)
         if res.get("ok"):
             return {"success": True, "scrolled": direction}
-        return action_error(supervisor, res.get("error", "scroll failed"))
+        return action_error(supervisor, res.get("error", "scroll failed"), res)
 
 
 def browser_press(key: str) -> dict[str, Any]:
@@ -81,7 +81,7 @@ def browser_press(key: str) -> dict[str, Any]:
         res = supervisor.press_key(key)
         if res.get("ok"):
             return action_success({"success": True, "pressed": key}, res)
-        return action_error(supervisor, res.get("error", f"Failed to press key {key}"))
+        return action_error(supervisor, res.get("error", f"Failed to press key {key}"), res)
 
 
 def browser_hover(ref: str) -> dict[str, Any]:
@@ -94,7 +94,7 @@ def browser_hover(ref: str) -> dict[str, Any]:
         res = supervisor.hover_ref(ref)
         if res.get("ok"):
             return {"success": True, "hovered": ref}
-        return action_error(supervisor, res.get("error", f"Failed to hover {ref}"))
+        return action_error(supervisor, res.get("error", f"Failed to hover {ref}"), res)
 
 
 def browser_drag(from_ref: str, to_ref: str, hold_key: str | None = None) -> dict[str, Any]:
@@ -107,7 +107,7 @@ def browser_drag(from_ref: str, to_ref: str, hold_key: str | None = None) -> dic
         res = supervisor.drag_refs(from_ref, to_ref, hold_key=hold_key)
         if res.get("ok"):
             return {"success": True, "dragged": f"{from_ref} -> {to_ref}"}
-        return action_error(supervisor, res.get("error", f"Failed to drag from {from_ref} to {to_ref}"))
+        return action_error(supervisor, res.get("error", f"Failed to drag from {from_ref} to {to_ref}"), res)
 
 
 def browser_select(

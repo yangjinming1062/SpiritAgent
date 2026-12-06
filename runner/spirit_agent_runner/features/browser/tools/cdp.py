@@ -2,7 +2,7 @@ import logging
 from typing import Any
 
 from spirit_agent_runner.contracts.config import cfg_get, load_config
-from spirit_agent_runner.contracts.tooling import ToolDefinition, tool_error
+from spirit_agent_runner.contracts.tooling import ToolDefinition, ToolOutcomeUnknown, tool_error
 from spirit_agent_runner.features.browser.camofox import is_camofox_mode
 from spirit_agent_runner.features.browser.check import check_browser_cdp_requirements
 from spirit_agent_runner.features.browser.schemas import BROWSER_CDP_SCHEMA
@@ -88,6 +88,8 @@ def browser_cdp(
 
             res = supervisor.send_cdp(method, call_params, timeout=safe_timeout, session_id=session_id)
             if not res.get("ok"):
+                if res.get("outcome_unknown"):
+                    raise ToolOutcomeUnknown(res.get("error", "The browser stopped responding"))
                 return tool_error(res.get("error", "CDP call failed"), method=method, target_id=target_id)
             return {
                 "success": True,
@@ -96,6 +98,8 @@ def browser_cdp(
                 "result": res.get("result", {}),
                 "timeout_clamped": clamped,
             }
+    except ToolOutcomeUnknown:
+        raise
     except Exception as exc:
         return tool_error(f"CDP request failed: {type(exc).__name__}: {exc}")
 

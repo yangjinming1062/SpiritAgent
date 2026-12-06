@@ -13,6 +13,7 @@ class ReadResult:
     total_lines: int = 0
     file_size: int = 0
     truncated: bool = False
+    line_truncated: bool | None = None
     hint: str | None = None
     is_binary: bool = False
     error: str | None = None
@@ -138,10 +139,3 @@ class PatchOperation:
     file_path: str
     new_path: str | None = None
     hunks: list[Hunk] = field(default_factory=list)
-
-
-@dataclass(slots=True)
-class _OpOutcome:
-    error: str | None = None
-    diff: str = ""
-    lint: dict[str, Any] | None = None

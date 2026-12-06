@@ -8,6 +8,15 @@ import tempfile
 import tomllib
 from pathlib import Path
 
+LOCK_MEMBER = "spirit_agent_runner/requirements.lock.txt"
+
+
+def locked_requirements(runner: Path) -> bytes:
+    return subprocess.check_output(
+        ["uv", "export", "--locked", "--no-dev", "--no-emit-project", "--no-header", "--no-annotate"],
+        cwd=runner,
+    )
+
 
 def runner_wheel(root: Path) -> Path:
     runner = root / "runner"
@@ -28,6 +37,7 @@ def build_runner(root: Path) -> Path:
         shutil.copytree(
             runner / "spirit_agent_runner", source / "spirit_agent_runner", ignore=shutil.ignore_patterns("__pycache__")
         )
+        (source / LOCK_MEMBER).write_bytes(locked_requirements(runner))
         subprocess.run(
             ["uv", "build", "--wheel", "--out-dir", str(runner / "dist")],
             cwd=source,

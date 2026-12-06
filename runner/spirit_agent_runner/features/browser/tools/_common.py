@@ -4,7 +4,7 @@ from typing import Any
 from urllib.parse import unquote
 
 from spirit_agent_runner.contracts.config import load_config
-from spirit_agent_runner.contracts.tooling import tool_error
+from spirit_agent_runner.contracts.tooling import ToolOutcomeUnknown, tool_error
 from spirit_agent_runner.features.browser.helpers import _truncate_snapshot
 from spirit_agent_runner.features.browser.ownership import BROWSER_MANAGER
 from spirit_agent_runner.features.browser.session import allow_private_urls
@@ -83,7 +83,9 @@ def action_success(payload: dict[str, Any], res: dict[str, Any]) -> dict[str, An
     return payload
 
 
-def action_error(supervisor: CDPSupervisor, error: str) -> dict[str, Any]:
+def action_error(supervisor: CDPSupervisor, error: str, result: dict[str, Any] | None = None) -> dict[str, Any]:
+    if result and result.get("outcome_unknown"):
+        raise ToolOutcomeUnknown(error)
     return {"success": False, "error": error, **pending_dialog_fields(supervisor)}
 
 

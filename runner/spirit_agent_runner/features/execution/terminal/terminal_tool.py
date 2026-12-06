@@ -1,4 +1,5 @@
 import logging
+import os
 import re
 import sys
 from copy import deepcopy
@@ -15,6 +16,7 @@ from spirit_agent_runner.features.execution.api import (
     use_environment,
 )
 from spirit_agent_runner.infrastructure.clean import clean_output
+from spirit_agent_runner.infrastructure.path_helpers import msys_to_windows_path
 
 logger = logging.getLogger(__name__)
 
@@ -273,7 +275,8 @@ def _start_background(env: BaseEnvironment, command: str, cwd: str, pty: bool) -
         )
     try:
         if env.env_type == "local":
-            session = process_registry.spawn_local(command=command, cwd=cwd, use_pty=use_pty)
+            cwd = msys_to_windows_path(os.path.expanduser(cwd))
+            session = process_registry.spawn_local(command=command, cwd=os.path.join(env.cwd, cwd), use_pty=use_pty)
         else:
             session = process_registry.spawn_via_env(env=env, command=command, cwd=cwd)
     except Exception as e:
@@ -292,17 +295,9 @@ def _start_background(env: BaseEnvironment, command: str, cwd: str, pty: bool) -
 def _run_foreground(env: BaseEnvironment, command: str, cwd: str, timeout: int) -> dict[str, Any]:
     if is_interrupted():
         return _error_result("Command interrupted", status="cancelled", exit_code=130)
-    result = env.execute(command, cwd=cwd, timeout=timeout)
+    result = env.execute(command, cwd=cwd, timeout=timeout, max_output_chars=DEFAULT_MAX_RESULT_SIZE_CHARS)
     output = result["output"]
     returncode = result["returncode"]
-    # 按字符预算，混用字节会撑破 CJK 载荷。
-    max_output_chars = DEFAULT_MAX_RESULT_SIZE_CHARS
-    if len(output) > max_output_chars:
-        head_chars = int(max_output_chars * 0.4)
-        tail_chars = max_output_chars - head_chars
-        omitted = len(output) - head_chars - tail_chars
-        truncated_notice = f"\n\n... [OUTPUT TRUNCATED - {omitted} chars omitted out of {len(output)} total] ...\n\n"
-        output = output[:head_chars] + truncated_notice + output[-tail_chars:]
     # clean_output 同时去 ANSI 与脱敏。
     output = clean_output(output.strip(), config=load_config()) if output else ""
     result_dict: dict[str, Any] = {
@@ -310,6 +305,15 @@ def _run_foreground(env: BaseEnvironment, command: str, cwd: str, timeout: int) 
         "exit_code": returncode,
         "error": f"Process exited with non-zero code {returncode}" if returncode != 0 else None,
     }
+    if termination := result.get("termination"):
+        result_dict["status"] = "cancelled" if termination == "interrupted" else "timeout"
+        result_dict["error"] = (
+            "Command interrupted" if termination == "interrupted" else f"Command timed out after {timeout}s"
+        )
+        if env.env_type == "ssh":
+            result_dict["error"] += ". Remote command state is unknown."
+    elif env.env_type == "ssh" and returncode == 255:
+        result_dict["error"] = "SSH connection was lost or the command exited with code 255. Recheck its final state."
     if exit_note := _interpret_exit_code(command, returncode):
         result_dict["exit_code_meaning"] = exit_note
     return result_dict
@@ -341,10 +345,9 @@ def terminal_tool(
             if guidance := _foreground_background_guidance(command):
                 return _error_result(guidance)
         with use_environment() as env:
-            cwd = workdir or env.cwd
             if background:
-                return _start_background(env, command, cwd, pty)
-            return _run_foreground(env, command, cwd, timeout or config["timeout"])
+                return _start_background(env, command, workdir or env.cwd, pty)
+            return _run_foreground(env, command, workdir or "", timeout or config["timeout"])
     except EnvironmentBusyError as e:
         return _error_result(str(e))
     except Exception as e:
@@ -422,19 +425,19 @@ def _handle_terminal(args: dict[str, Any]) -> dict[str, Any]:
     command = args.get("command")
     if not isinstance(command, str):
         return _error_result(f"Invalid command: expected string, got {type(command).__name__}")
+    background = args.get("background", False)
+    if not isinstance(background, bool):
+        return _error_result("background must be a boolean")
+    pty = args.get("pty", False)
+    if not isinstance(pty, bool):
+        return _error_result("pty must be a boolean")
     timeout = args.get("timeout")
-    if timeout is not None:
-        try:
-            timeout = int(timeout)
-        except (TypeError, ValueError):
-            return _error_result(f"timeout must be an integer, got {timeout!r}")
-    return terminal_tool(
-        command=command,
-        background=bool(args.get("background", False)),
-        timeout=timeout,
-        workdir=args.get("workdir"),
-        pty=bool(args.get("pty", False)),
-    )
+    if "timeout" in args and type(timeout) is not int:
+        return _error_result("timeout must be an integer")
+    workdir = args.get("workdir")
+    if "workdir" in args and not isinstance(workdir, str):
+        return _error_result("workdir must be a string")
+    return terminal_tool(command=command, background=background, timeout=timeout, workdir=workdir, pty=pty)
 
 
 def _current_terminal_schema() -> dict[str, Any]:

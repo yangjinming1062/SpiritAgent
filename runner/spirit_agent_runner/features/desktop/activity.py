@@ -48,6 +48,7 @@ if IS_WINDOWS:
         ("GetForegroundWindow", [], wintypes.HWND),
         ("GetWindow", [wintypes.HWND, wintypes.UINT], wintypes.HWND),
         ("GetAncestor", [wintypes.HWND, wintypes.UINT], wintypes.HWND),
+        ("WindowFromPoint", [wintypes.POINT], wintypes.HWND),
         ("GetClassNameW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
         ("IsWindowVisible", [wintypes.HWND], wintypes.BOOL),
         ("IsIconic", [wintypes.HWND], wintypes.BOOL),
@@ -125,13 +126,13 @@ def get_idle_seconds() -> float:
     return -1.0
 
 
-def is_screen_locked() -> bool:
-    """会话已锁屏时为 True；无法判断时返回 False（误报"已锁"比漏报更糟）。"""
+def is_screen_locked() -> bool | None:
+    """会话已锁屏时为 True；无法判断时返回 None。"""
     if IS_WINDOWS:
         return _locked_windows()
     if IS_MACOS:
         return _locked_macos()
-    return False
+    return None
 
 
 def get_focused_app() -> dict[str, Any]:
@@ -143,13 +144,13 @@ def get_focused_app() -> dict[str, Any]:
     return {}
 
 
-def is_fullscreen() -> bool:
-    """前台窗口覆盖其整个显示器时为 True；未知时返回 False。"""
+def is_fullscreen() -> bool | None:
+    """前台窗口覆盖其整个显示器时为 True；未知时返回 None。"""
     if IS_WINDOWS:
         return _fullscreen_windows()
     if IS_MACOS:
         return _fullscreen_macos()
-    return False
+    return None
 
 
 def get_power_state() -> dict[str, bool]:
@@ -257,14 +258,46 @@ def window_pid(hwnd: int) -> int:
     return pid.value
 
 
-def enum_windows(callback: Callable[[int], None]) -> None:
+def enum_windows(callback: Callable[[int], bool | None]) -> None:
     """枚举全部顶层窗口（含不可见），按 Z 序从前到后回调。仅 Windows 可调用。"""
 
     def _cb(hwnd: int, _lparam: int) -> bool:
-        callback(hwnd)
-        return True
+        return callback(hwnd) is not False
 
     _user32.EnumWindows(_WNDENUMPROC(_cb), 0)
+
+
+def window_at_point(x: int, y: int) -> int | None:
+    hwnd = _user32.WindowFromPoint(wintypes.POINT(x, y))
+    return (_user32.GetAncestor(hwnd, _GA_ROOT) or hwnd) if hwnd else None
+
+
+def window_region_unobstructed(hwnd: int, rect: tuple[int, int, int, int]) -> bool:
+    left, top, width, height = rect
+    found = False
+
+    def visit(other: int) -> bool:
+        nonlocal found
+        if other == hwnd:
+            found = True
+            return False
+        if not _user32.IsWindowVisible(other) or _user32.IsIconic(other):
+            return True
+        cloaked = wintypes.DWORD()
+        if (
+            _dwmapi.DwmGetWindowAttribute(other, _DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0
+            and cloaked.value
+        ):
+            return True
+        bounds = wintypes.RECT()
+        if not _user32.GetWindowRect(other, ctypes.byref(bounds)):
+            return False
+        return not (
+            bounds.right > left and bounds.left < left + width and bounds.bottom > top and bounds.top < top + height
+        )
+
+    enum_windows(visit)
+    return found
 
 
 def _dwm_bounds(hwnd: int) -> tuple[int, int, int, int] | None:
@@ -371,7 +404,7 @@ def _idle_macos() -> float:
     return max(0.0, float(secs))
 
 
-def _locked_windows() -> bool:
+def _locked_windows() -> bool | None:
     """锁屏时输入桌面切到 Winlogon，本会话取不到前台窗口；前台为锁屏窗口类时同样视为锁屏。"""
     try:
         if not (hwnd := _user32.GetForegroundWindow()):
@@ -379,18 +412,18 @@ def _locked_windows() -> bool:
         return class_name(hwnd) in {"LockScreenBackstop", "LogonUI"}
     except Exception as e:
         logger.debug("win lock probe failed: %s", e)
-        return False
+        return None
 
 
-def _locked_macos() -> bool:
+def _locked_macos() -> bool | None:
     """锁屏时会话字典带 ``CGSSessionScreenIsLocked``；快速切换用户离开控制台时 ``kCGSSessionOnConsoleKey`` 为假。"""
     try:
         session = Quartz.CGSessionCopyCurrentDictionary()
     except Exception as e:
         logger.debug("macos lock probe failed: %s", e)
-        return False
+        return None
     if not session:
-        return False
+        return None
     return bool(session.get("CGSSessionScreenIsLocked", False)) or not bool(
         session.get("kCGSSessionOnConsoleKey", True)
     )
@@ -456,54 +489,56 @@ def _focus_macos() -> dict[str, Any]:
         return {}
 
 
-def _fullscreen_windows() -> bool:
+def _fullscreen_windows() -> bool | None:
     """前台窗口覆盖整个显示器（含任务栏区域）才算全屏；最大化窗口不覆盖任务栏，桌面外壳窗口不算。"""
     try:
-        if not (hwnd := _user32.GetForegroundWindow()) or class_name(hwnd) in _SHELL_WINDOW_CLASSES:
+        if not (hwnd := _user32.GetForegroundWindow()):
+            return None
+        if class_name(hwnd) in _SHELL_WINDOW_CLASSES:
             return False
         win = wintypes.RECT()
         if not _user32.GetWindowRect(hwnd, ctypes.byref(win)):
-            return False
+            return None
         info = _MONITORINFO(cbSize=ctypes.sizeof(_MONITORINFO))
         monitor = _user32.MonitorFromWindow(hwnd, _MONITOR_DEFAULTTONEAREST)
         if not monitor or not _user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
-            return False
+            return None
         mon = info.rcMonitor
         return win.left <= mon.left and win.top <= mon.top and win.right >= mon.right and win.bottom >= mon.bottom
     except Exception as e:
         logger.debug("win fullscreen probe failed: %s", e)
-        return False
+        return None
 
 
-def _fullscreen_macos() -> bool:
+def _fullscreen_macos() -> bool | None:
     """前台应用最前面的普通窗口覆盖其所在显示器全部区域（原生全屏会隐藏菜单栏）时为 True。"""
     try:
         if not (app := NSWorkspace.sharedWorkspace().frontmostApplication()):
-            return False
+            return None
         pid = app.processIdentifier()
-        bounds = next(
-            (
-                win["kCGWindowBounds"]
-                for win in Quartz.CGWindowListCopyWindowInfo(
-                    Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID
-                )
-                if win.get("kCGWindowOwnerPID", -1) == pid and win.get("kCGWindowLayer", 0) == 0
-            ),
+        windows = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID)
+        if windows is None:
+            return None
+        window = next(
+            (win for win in windows if win.get("kCGWindowOwnerPID", -1) == pid and win.get("kCGWindowLayer", 0) == 0),
             None,
         )
-        if not bounds:
+        if window is None:
             return False
+        bounds = window["kCGWindowBounds"]
         x, y, w, h = bounds["X"], bounds["Y"], bounds["Width"], bounds["Height"]
-        _, displays, _ = Quartz.CGGetActiveDisplayList(16, None, None)
+        error, displays, _ = Quartz.CGGetActiveDisplayList(16, None, None)
+        if error != Quartz.kCGErrorSuccess:
+            return None
         for display in displays or ():
             d = Quartz.CGDisplayBounds(display)
             dx, dy, dw, dh = d.origin.x, d.origin.y, d.size.width, d.size.height
             if dx <= x + w / 2 < dx + dw and dy <= y + h / 2 < dy + dh:
                 return x <= dx and y <= dy and x + w >= dx + dw and y + h >= dy + dh
-        return False
+        return None
     except Exception as e:
         logger.debug("macos fullscreen probe failed: %s", e)
-        return False
+        return None
 
 
 def _windows_windows() -> WindowScene:

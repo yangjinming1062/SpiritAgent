@@ -25,19 +25,22 @@ class RunnerTransport:
 
     async def process_request(self, ws: Any, connection_id: str, req: dict[str, Any]) -> None:
         req_id = req.get("id")
-        if req_id is None:
+        if not isinstance(req_id, (str, int)) or isinstance(req_id, bool):
             return
         response: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id}
         try:
             params = req.get("params", {})
             method = req.get("method", "")
+            if not isinstance(method, str):
+                raise RpcError(-32600, "Invalid RPC method")
             result = await self.runtime.handle(connection_id, req_id, method, params)
-            try:
-                result = RUNNER_CONTRACTS[method].response.model_validate(result).model_dump(mode="json")
-            except ValidationError as error:
-                raise RpcError(
-                    -32603, "Invalid Runner result; outcome is unknown", {"disposition": "unknown"}
-                ) from error
+            if method != "tools.execute":  # 工具结果在日志提交前完成校验。
+                try:
+                    result = RUNNER_CONTRACTS[method].response.model_validate(result).model_dump(mode="json")
+                except ValidationError as error:
+                    raise RpcError(
+                        -32603, "Invalid Runner result; outcome is unknown", {"disposition": "unknown"}
+                    ) from error
             response["result"] = result
         except RpcError as error:
             response["error"] = error.payload()
