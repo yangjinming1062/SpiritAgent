@@ -1,3 +1,5 @@
+import { setTimeout as delay } from 'node:timers/promises'
+
 import { net } from 'electron'
 
 import type { DesktopGatewaySnapshot, DesktopGatewayState, RunnerCallOutcome, RunnerCallRequest } from '@ipc/contracts'
@@ -10,11 +12,14 @@ import {
   isJsonValue,
   type JsonValue,
   type RpcRequest,
-  type SessionSnapshot
+  type SnapshotLoader,
+  SpiritAgentRpcError
 } from '../../../shared/gateway'
 import type { RunnerResponse, RunnerTools } from '../../../shared/runner'
 import { CLIENT_LIMITS } from '../../shared/constants'
 import type { BackendConnection } from '../shared/backend-port'
+
+const TOOL_SYNC_ATTEMPTS = 3
 
 interface GatewayOptions {
   ensureBackend: () => Promise<BackendConnection>
@@ -62,7 +67,7 @@ export function createDesktopGateway(options: GatewayOptions) {
   let connection: GatewayConnection | null = null
   let snapshot = emptySnapshot()
   let toolsSignature: string | null = null
-  let toolsGeneration = 0
+  let toolsSync = new AbortController()
   let toolsTail = Promise.resolve()
   const active = new Map<string, { cancelled: boolean; headless: boolean }>()
   const receipts = new Map<string, JsonValue>()
@@ -229,26 +234,67 @@ export function createDesktopGateway(options: GatewayOptions) {
     }
   }
 
+  function renewToolsSync(): AbortSignal {
+    toolsSync.abort()
+    toolsSync = new AbortController()
+
+    return toolsSync.signal
+  }
+
   async function syncTools(tools = options.getTools()): Promise<void> {
     const client = connection?.client
     const epoch = revision
-    const generation = ++toolsGeneration
+    const signal = renewToolsSync()
     const signature = JSON.stringify(tools)
 
     const task = toolsTail.then(async () => {
-      if (
-        !isCurrent(epoch) ||
-        generation !== toolsGeneration ||
-        signature === toolsSignature ||
-        client?.connectionState !== 'open'
-      ) {
+      if (!client || signature === toolsSignature) {
         return
       }
 
-      await client.request('tools.sync', { tools })
+      for (let attempt = 1; attempt <= TOOL_SYNC_ATTEMPTS; attempt++) {
+        if (!isCurrent(epoch) || signal.aborted || client.connectionState !== 'open') {
+          return
+        }
 
-      if (isCurrent(epoch)) {
-        toolsSignature = signature
+        // 发送后若缺回执，云端可能已替换清单，下一次应用不能依赖旧签名。
+        toolsSignature = null
+
+        try {
+          await client.request('tools.sync', { tools }, CLIENT_LIMITS.backendRequestTimeoutMs)
+
+          if (isCurrent(epoch) && !signal.aborted) {
+            toolsSignature = signature
+          }
+
+          return
+        } catch (error) {
+          if (!isCurrent(epoch) || signal.aborted || client.connectionState !== 'open') {
+            return
+          }
+
+          options.log(`[gateway] tools.sync failed (${attempt}/${TOOL_SYNC_ATTEMPTS}): ${errorMessage(error)}`)
+
+          if (error instanceof SpiritAgentRpcError) {
+            return
+          }
+
+          if (attempt === TOOL_SYNC_ATTEMPTS) {
+            client.resetTransport('tools_sync_timeout')
+
+            return
+          }
+
+          try {
+            await delay(CLIENT_LIMITS.gatewayRetryDelayMs, undefined, { signal })
+          } catch (error) {
+            if (!signal.aborted) {
+              throw error
+            }
+
+            return
+          }
+        }
       }
     })
 
@@ -403,7 +449,7 @@ export function createDesktopGateway(options: GatewayOptions) {
     authSessionId = next?.sessionId ?? null
     snapshot = emptySnapshot()
     toolsSignature = null
-    toolsGeneration++
+    renewToolsSync()
 
     if (!next) {
       return
@@ -474,7 +520,7 @@ export function createDesktopGateway(options: GatewayOptions) {
         reconcile()
       } else if (state === 'closed' || state === 'error') {
         toolsSignature = null
-        toolsGeneration++
+        renewToolsSync()
       }
     })
   }
@@ -496,7 +542,10 @@ export function createDesktopGateway(options: GatewayOptions) {
 
   return {
     authChanged: restart,
-    reconnect: restart,
+    reconnect: () => {
+      restart()
+      void syncTools()
+    },
     runnerStatus: (tools: RunnerTools) => {
       void syncTools(tools)
       reconcile()
@@ -531,11 +580,12 @@ export function createDesktopGateway(options: GatewayOptions) {
 
       return `${backend.baseUrl.replace(/^http/, 'ws')}/api/realtime_voice/${encodeURIComponent(sessionId)}?ticket=${encodeURIComponent(ticket)}`
     },
-    synchronize: (sessionId: string, conversationId: string, load: (streamId?: string) => Promise<SessionSnapshot>) =>
+    synchronize: (sessionId: string, conversationId: string, load: SnapshotLoader) =>
       authorize(sessionId).client.synchronize(conversationId, load),
     close: (): void => {
       revision++
       authSessionId = null
+      renewToolsSync()
       connection?.close()
       connection = null
       clearAllTimers()

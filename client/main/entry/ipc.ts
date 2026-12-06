@@ -132,6 +132,7 @@ export function registerEntryIpc(services: EntryServices): ReturnType<typeof reg
     clearAccountCaches: async accountId => {
       presentation?.clearUiState(accountId)
       await Promise.all([
+        configSync.forgetAccount(accountId),
         assetDiskCache.clear(accountId),
         mediaIpc.clearAccountCache(accountId),
         sessionHistoryDiskCache.clear(accountId),

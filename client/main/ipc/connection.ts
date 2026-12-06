@@ -198,11 +198,17 @@ export function registerConnectionIpc({
           throw new Error('A conversation is required')
         }
 
-        const load = (streamId?: string) =>
-          invokeApi(connection.baseUrl, connection.token || undefined, 'sessions.snapshot', {
-            path: { session_id: sessionId },
-            query: streamId ? { stream_id: streamId } : {}
-          })
+        const load = (streamId?: string, signal?: AbortSignal) =>
+          invokeApi(
+            connection.baseUrl,
+            connection.token || undefined,
+            'sessions.snapshot',
+            {
+              path: { session_id: sessionId },
+              query: streamId ? { stream_id: streamId } : {}
+            },
+            { signal }
+          )
 
         return getGateway()?.synchronize(auth.sessionId, sessionId, load) ?? load()
       }

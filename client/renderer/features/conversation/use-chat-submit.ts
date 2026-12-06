@@ -6,6 +6,8 @@ import { parseSlashInput } from '@/shared/lib/slash-commands'
 import { currentClearEpoch } from '@/shared/lib/storage'
 import { presentationPorts } from '@/shared/presentation-ports'
 import { notify, notifyError } from '@/shared/store/notifications'
+import { $presentation } from '@/shared/store/presentation'
+import { $surfaceRole } from '@/shared/store/surfaces'
 import { getStrings } from '@/shared/strings'
 import { confirmAction } from '@/ui'
 import { errorMessage } from '@runtime'
@@ -145,12 +147,17 @@ export function useChatSubmit({
       const editStale = (sourceIndex: number): boolean =>
         edit.sessionId !== $chatSessionId.get() ||
         $chatTurnInFlight.get() ||
+        controller.hasUnconfirmedSubmission() ||
         $pendingPromptBatch.get().length > 0 ||
         sourceIndex < 0
 
       const sourceIndex = editSourceIndex()
 
       if (editStale(sourceIndex)) {
+        if (controller.hasUnconfirmedSubmission()) {
+          void controller.recoverUnconfirmedSubmission()
+        }
+
         onPreCheckFail(getStrings().chat.edit.stale)
 
         return
@@ -175,8 +182,15 @@ export function useChatSubmit({
         }
       }
 
-      // 确认期间所属会话或网关已变则静默放弃；历史被改写时提示重新选择。
-      if (!requestCurrent() || !controller.isCurrent()) {
+      // 等待确认时，来源窗口可能已冻结，不能在快照捕获后开始新的提交。
+      const presentation = $presentation.get()
+
+      const inputEnabled =
+        $surfaceRole.get() === 'desktop'
+          ? presentation.effectiveMode === 'desktop' && presentation.status === 'active'
+          : presentation.windowInputEnabled
+
+      if (!requestCurrent() || !controller.isCurrent() || !inputEnabled) {
         return
       }
 
@@ -204,8 +218,6 @@ export function useChatSubmit({
           $chatEditDraft.set(null)
         }
       } catch (err) {
-        controller.submissionFailed(submission, err)
-
         // 已收到修订事件时，服务端已接受；迟到的请求失败不能中止新回合。
         if (
           requestCurrent() &&
@@ -218,6 +230,8 @@ export function useChatSubmit({
           $chatTurnInFlight.set(false)
           notifyError(err, getStrings().chat.edit.failed)
         }
+
+        controller.submissionFailed(submission, err)
       } finally {
         setSending(false)
       }
@@ -262,7 +276,10 @@ export function useChatSubmit({
     const initialSessionId = $chatSessionId.get()
     const epoch = currentClearEpoch()
     let target: ConversationRuntime = view.runtime
-    const finishPreparation = currentPending?.type === 'image' ? beginConversationInputActivity('uploading') : undefined
+
+    const finishPreparation = beginConversationInputActivity(
+      currentPending?.type === 'image' ? 'uploading' : 'submitting'
+    )
 
     try {
       const submit = getStrings().chat.submit
@@ -322,7 +339,7 @@ export function useChatSubmit({
         presentationPorts().setSpriteState('idle')
       }
     } finally {
-      finishPreparation?.()
+      finishPreparation()
       setSending(false)
     }
   }, [

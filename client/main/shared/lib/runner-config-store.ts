@@ -1,34 +1,69 @@
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 
 import log from 'electron-log/main'
 
 import { errorMessage } from '@runtime'
 
-import { isJsonValue } from '../../../../shared/gateway'
+import { isJsonValue, type JsonValue } from '../../../../shared/errors'
 import { isRecord } from '../../../../shared/is-record'
-import { createSerialQueue, RunnerNotConnectedError, safeReadJson } from '../utils'
+import { createSerialQueue, isAccountId, RunnerNotConnectedError, safeReadJson } from '../utils'
 
 import { writePrivateConfig } from './private-config-file'
+import {
+  clearSyncedFields,
+  isSafeConfigKey,
+  pickSyncedFields,
+  readPendingFields,
+  type SyncedFields
+} from './synced-config'
 
 const FILENAME = 'desktop-settings.json'
 
+type PendingEdits = Record<string, { value: JsonValue }>
+
 let storePath: null | string = null
 let config: Record<string, unknown> = {}
+let pendingByAccount = new Map<string, PendingEdits>()
+let mirrorNeedsWrite = false
 
 // 串行化各写入入口的内存修改、落盘与推送。
 const enqueue = createSerialQueue()
 
 // 同步协调：由 Runner host 设置的 pushTarget，以及 config-sync.ts 的 cloudSync 委托。
 let pushTarget: null | ((config: Record<string, unknown>) => Promise<unknown> | void) = null
-let cloudSync: null | { onLocalChange: (config: Record<string, unknown>) => void } = null
+interface CloudSyncDelegate {
+  currentAccount: () => string | null
+  onLocalChange: () => void
+}
+
+let cloudSync: CloudSyncDelegate | null = null
 
 export function init({ spiritagentHome }: { spiritagentHome: null | string }): void {
   storePath = spiritagentHome ? path.join(spiritagentHome, FILENAME) : null
   const parsed = storePath ? safeReadJson<unknown>(storePath) : null
   config = isRecord(parsed) ? parsed : {}
+  const stamp = config.sync
+  const pending = isRecord(stamp) ? stamp.pending : undefined
+  pendingByAccount = new Map()
+  mirrorNeedsWrite = false
+
+  if (isRecord(pending)) {
+    for (const [accountId, value] of Object.entries(pending)) {
+      const fields = readPendingFields(value)
+
+      if (isAccountId(accountId) && Object.keys(fields).length) {
+        pendingByAccount.set(accountId, createPendingEdits(fields))
+      }
+    }
+  }
+
+  if (isRecord(stamp)) {
+    delete stamp.pending
+  }
 }
 
-/** 跨调用共享同一引用；变更必须经由本模块的串行写入口进行。*/
+/** 变更必须经由本模块的串行写入口进行。 */
 export function read(): Record<string, unknown> {
   return config
 }
@@ -37,21 +72,62 @@ export function setPushTarget(fn: null | ((config: Record<string, unknown>) => P
   pushTarget = typeof fn === 'function' ? fn : null
 }
 
-export function setCloudSync(delegate: null | { onLocalChange: (config: Record<string, unknown>) => void }): void {
+export function setCloudSync(delegate: CloudSyncDelegate | null): void {
   cloudSync = delegate
 }
 
-// notifyCloud: false 用于云端水合与账户隔离写入，不通知云同步，防止回环。
-async function persistAndPush({
-  notifyCloud = true,
-  pushRunner = true
-}: { notifyCloud?: boolean; pushRunner?: boolean } = {}): Promise<void> {
-  if (storePath) {
-    await writePrivateConfig(storePath, JSON.stringify(config, null, 2))
+export function mirrorAccountId(value = config): string | null {
+  const stamp = value.sync
+
+  return isRecord(stamp) && typeof stamp.account_id === 'string' ? stamp.account_id : null
+}
+
+function createPendingEdits(fields: SyncedFields): PendingEdits {
+  return Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, { value }]))
+}
+
+function pendingValues(edits: PendingEdits): SyncedFields {
+  return Object.fromEntries(Object.entries(edits).map(([key, edit]) => [key, edit.value]))
+}
+
+export function hasPendingSyncedField(accountId: string, key: string): boolean {
+  return Object.hasOwn(pendingByAccount.get(accountId) ?? {}, key)
+}
+
+function withPending(accountId: string, fields: PendingEdits): Map<string, PendingEdits> {
+  const next = new Map(pendingByAccount)
+
+  if (Object.keys(fields).length) {
+    next.set(accountId, fields)
+  } else {
+    next.delete(accountId)
   }
 
+  return next
+}
+
+async function persist(value = config, pending = pendingByAccount): Promise<void> {
+  if (storePath) {
+    // 账户待上传修改与镜像一起提交，且只留在私有文件，不经 IPC 或 Runner 传给其他进程。
+    const disk = pending.size
+      ? {
+          ...value,
+          sync: {
+            account_id: mirrorAccountId(value),
+            pending: Object.fromEntries([...pending].map(([accountId, edits]) => [accountId, pendingValues(edits)]))
+          }
+        }
+      : value
+
+    await writePrivateConfig(storePath, JSON.stringify(disk, null, 2))
+  }
+
+  mirrorNeedsWrite = false
+}
+
+async function pushRunnerConfig(): Promise<void> {
   // Runner 未连接时跳过：连接后的 runner_ready 握手会推送完整配置；其他推送失败记录原因。
-  if (pushRunner && pushTarget) {
+  if (pushTarget) {
     try {
       await pushTarget(config)
     } catch (error) {
@@ -60,74 +136,152 @@ async function persistAndPush({
       }
     }
   }
-
-  if (notifyCloud) {
-    cloudSync?.onLocalChange(config)
-  }
 }
 
-/** 串行修改并落盘；change 抛错或落盘失败时恢复原镜像并重新抛出：调用方已收到失败，未保存的修改不能随后续写入悄悄生效。 */
+/** 本地编辑落盘后才发布镜像和待上传修改。 */
 function changeLocked<T>(change: (config: Record<string, unknown>) => T, pushRunner = true): Promise<T> {
   return enqueue(async () => {
-    const previous = structuredClone(config)
+    const next = structuredClone(config)
+    const result = change(next)
+    const accountId = cloudSync?.currentAccount()
+    let pending = pendingByAccount
 
-    try {
-      const result = change(config)
-      await persistAndPush({ pushRunner })
+    if (accountId && mirrorAccountId() === accountId) {
+      const previousFields = pickSyncedFields(config)
 
-      return result
-    } catch (error) {
-      config = previous
+      const changed = Object.entries(pickSyncedFields(next)).filter(
+        ([key, value]) => !isDeepStrictEqual(previousFields[key], value)
+      )
 
-      throw error
+      if (changed.length) {
+        pending = withPending(accountId, {
+          ...pendingByAccount.get(accountId),
+          ...createPendingEdits(Object.fromEntries(changed))
+        })
+      }
     }
+
+    const shouldNotify = pending !== pendingByAccount
+
+    await persist(next, pending)
+    config = next
+    pendingByAccount = pending
+
+    if (shouldNotify) {
+      cloudSync?.onLocalChange()
+    }
+
+    if (pushRunner && (!accountId || cloudSync?.currentAccount() === accountId)) {
+      await pushRunnerConfig()
+    }
+
+    return result
   })
 }
 
-/** 云端水合入口：sections 是按同步节白名单与本地合并后的整节（保留本机专属键）及归属戳，整节替换进镜像（其余节与本机机密原样保留），落盘并推 runner，不触发云同步委托。落盘失败时保留已写入内存的云端值并抛出：云端是真源，恢复本地旧值会让之后的上传用旧值覆盖云端较新的设置。 */
-export async function applyCloudMirror(
-  sections: Record<string, unknown>,
-  isCurrent: () => boolean = () => true
-): Promise<void> {
-  if (!sections || typeof sections !== 'object') {
-    return
+function applyFields(target: Record<string, unknown>, fields: SyncedFields): void {
+  for (const [key, value] of Object.entries(fields)) {
+    setIn(target, key.split('.'), value)
   }
-
-  await enqueue(async () => {
-    if (!isCurrent()) {
-      return
-    }
-
-    Object.assign(config, sections)
-    await persistAndPush({ notifyCloud: false })
-  })
 }
 
-/** 已在云端保存的单键更新：在串行队列内合并，避免覆盖并发偏好编辑；落盘失败仍保留云端值。 */
-export async function applyCloudValue(
-  keyPath: readonly string[],
-  value: unknown,
+/** 云端基线与待上传修改在同一次串行任务内合并。云端缺失的已保存项随待上传修改补齐。 */
+export async function applyCloudMirror(
+  accountId: string,
+  cloud: SyncedFields,
   isCurrent: () => boolean
 ): Promise<void> {
   await enqueue(async () => {
-    if (!isCurrent()) {
+    if (!isCurrent() || mirrorAccountId() !== accountId) {
       return
     }
 
-    let previous: unknown = config
+    const pending = pendingByAccount.get(accountId) ?? {}
 
-    for (const key of keyPath) {
-      previous =
-        previous && typeof previous === 'object' ? ownChild(previous as Record<string, unknown>, key) : undefined
+    const missing = Object.entries(pickSyncedFields(config)).filter(
+      ([key]) => !Object.hasOwn(cloud, key) && !Object.hasOwn(pending, key)
+    )
+
+    const queued = { ...pending, ...createPendingEdits(Object.fromEntries(missing)) }
+    const next = structuredClone(config)
+    applyFields(next, cloud)
+    applyFields(next, pendingValues(queued))
+
+    const changed = !isDeepStrictEqual(config, next)
+
+    if (changed || missing.length || mirrorNeedsWrite) {
+      config = next
+      pendingByAccount = withPending(accountId, queued)
+      mirrorNeedsWrite = true
+
+      try {
+        await persist()
+      } finally {
+        if (changed && isCurrent()) {
+          await pushRunnerConfig()
+        }
+      }
     }
-
-    if (previous === value) {
-      return
-    }
-
-    setIn(config, keyPath, value)
-    await persistAndPush({ notifyCloud: false })
   })
+}
+
+/** 云端已接受的音色替换旧的本地意图，正在上传的旧值返回后仍需补交新值。 */
+export async function applyServerVoice(accountId: string, voiceId: string, isCurrent: () => boolean): Promise<void> {
+  await enqueue(async () => {
+    if (!isCurrent() || mirrorAccountId() !== accountId) {
+      return
+    }
+
+    const field = 'companion.voice_id'
+    const pending = pendingByAccount.get(accountId) ?? {}
+    const pendingEdit = pending[field]
+    const previous = pickSyncedFields(config)[field]
+
+    if (previous === voiceId && (!pendingEdit || pendingEdit.value === voiceId)) {
+      return
+    }
+
+    const next = structuredClone(config)
+    applyFields(next, { [field]: voiceId })
+    config = next
+    mirrorNeedsWrite = true
+
+    if (pendingEdit && pendingEdit.value !== voiceId) {
+      pendingByAccount = withPending(accountId, { ...pending, [field]: { value: voiceId } })
+    }
+
+    try {
+      await persist()
+    } finally {
+      if (isCurrent()) {
+        await pushRunnerConfig()
+      }
+    }
+  })
+}
+
+/** 回执结算原账户中本次发送的编辑，保留之后的编辑（即使值相同）。 */
+export function pendingSyncedUpload(accountId: string): { fields: SyncedFields; confirm: () => Promise<void> } | null {
+  const sent = pendingByAccount.get(accountId)
+
+  if (!sent) {
+    return null
+  }
+
+  return {
+    fields: pendingValues(sent),
+    confirm: () =>
+      enqueue(async () => {
+        const edits = Object.entries(pendingByAccount.get(accountId) ?? {})
+        const remaining = edits.filter(([key, edit]) => sent[key] !== edit)
+
+        if (remaining.length !== edits.length) {
+          const updated = withPending(accountId, Object.fromEntries(remaining))
+          await persist(config, updated)
+          pendingByAccount = updated
+        }
+      })
+  }
 }
 
 export async function patch(
@@ -138,7 +292,7 @@ export async function patch(
     return { error: 'path must be a non-empty array', ok: false }
   }
 
-  if (!keyPath.every(isSafeKey)) {
+  if (keyPath[0] === 'sync' || !keyPath.every(isSafeKey)) {
     return { error: 'path contains an invalid key', ok: false }
   }
 
@@ -167,23 +321,45 @@ export async function mutate<T>(
   }
 }
 
-/** 账户隔离：删除 keys 对应的同步节与原始值键，并把归属戳写入 `sync` 节；不推 Runner，也不触发云同步委托。先改内存再落盘，落盘失败时保留清理结果并抛出：镜像不能因写盘失败继续持有上个账户的设置或归属，磁盘上残留的旧归属在下次启动或换号时按不匹配再次清理。 */
-export async function clearSyncedMirror(
-  keys: readonly string[],
-  stamp: Record<string, unknown>,
-  isCurrent: () => boolean = () => true
-): Promise<void> {
+/** 换号时同步镜像与账号一起切换，保留当前账号的离线编辑和本机设置。 */
+export async function selectSyncedAccount(accountId: string, isCurrent: () => boolean): Promise<void> {
   await enqueue(async () => {
-    if (!isCurrent()) {
+    if (!isCurrent() || mirrorAccountId() === accountId) {
       return
     }
 
-    for (const key of keys) {
-      delete config[key]
+    const next = structuredClone(config)
+    clearSyncedFields(next)
+    applyFields(next, pendingValues(pendingByAccount.get(accountId) ?? {}))
+    next.sync = { account_id: accountId }
+    config = next
+    mirrorNeedsWrite = true
+    await persist()
+  })
+}
+
+export async function forgetSyncedAccount(accountId: string): Promise<void> {
+  await enqueue(async () => {
+    const ownsMirror = mirrorAccountId() === accountId
+
+    if (!ownsMirror && !pendingByAccount.has(accountId)) {
+      if (mirrorNeedsWrite) {
+        await persist()
+      }
+
+      return
     }
 
-    config.sync = stamp
-    await persistAndPush({ notifyCloud: false, pushRunner: false })
+    if (ownsMirror) {
+      const next = structuredClone(config)
+      clearSyncedFields(next)
+      delete next.sync
+      config = next
+    }
+
+    pendingByAccount = withPending(accountId, {})
+    mirrorNeedsWrite = true
+    await persist()
   })
 }
 
@@ -201,14 +377,12 @@ export function getDisabledToolsets(): Set<string> {
 }
 
 // 路径段来自渲染层：只接受字符串键与数组下标，并拒绝能触及原型链的键，避免污染主进程对象原型。
-const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype'])
-
 function isSafeKey(key: unknown): key is number | string {
   if (typeof key === 'number') {
     return Number.isInteger(key) && key >= 0
   }
 
-  return typeof key === 'string' && !FORBIDDEN_KEYS.has(key)
+  return typeof key === 'string' && isSafeConfigKey(key)
 }
 
 // 只沿自有属性下行，继承成员不当作已有的嵌套对象。

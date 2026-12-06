@@ -4,7 +4,7 @@ import type { App } from 'electron'
 
 import { errorMessage } from '@runtime'
 
-const RUNNER_STOP_TIMEOUT_MS = 3000
+const QUIT_CLEANUP_TIMEOUT_MS = 3000
 
 interface AppQuitDeps {
   app: Pick<App, 'exit' | 'on' | 'quit'>
@@ -24,7 +24,7 @@ export interface AppQuit {
   isQuitting: () => boolean
 }
 
-/** 退出链：before-quit 置退出标志、释放托盘与快捷键、尽力上云并落盘日志；will-quit 有界等待 Runner 收尾后 app.exit(0)，避免孤儿子进程，超时仍可能残留。 */
+/** 先恢复原生桌面，再限时等待 Runner、播放状态和待上传配置收尾。 */
 export function installAppQuit(deps: AppQuitDeps): AppQuit {
   let quitting = false
   let willQuitCleanupDone = false
@@ -57,9 +57,6 @@ export function installAppQuit(deps: AppQuitDeps): AppQuit {
     deps.cleanupShortcuts()
     deps.stopAudioOutput()
 
-    // 尽力上云，进程可能先退出：未上传的编辑只在云端缺少该键时由下次水合补传，云端已有的键以云端值为准。
-    void deps.flushConfig()
-
     deps.flushLog()
   })
 
@@ -78,9 +75,12 @@ export function installAppQuit(deps: AppQuitDeps): AppQuit {
         }),
         deps.flushPlayback().catch(error => {
           deps.log(`[voice-playback] quit flush failed: ${errorMessage(error)}`)
+        }),
+        deps.flushConfig().catch(error => {
+          deps.log(`[config-sync] quit flush failed: ${errorMessage(error)}`)
         })
       ]),
-      delay(RUNNER_STOP_TIMEOUT_MS, undefined, { ref: false })
+      delay(QUIT_CLEANUP_TIMEOUT_MS, undefined, { ref: false })
     ]).then(() => {
       deps.flushLog()
       deps.app.exit(0)

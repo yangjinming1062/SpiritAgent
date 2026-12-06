@@ -69,7 +69,6 @@ export function startGatewayView(
 
       if (replayed && runtime.$historyHydrated.get()) {
         void runtime.recoverUnconfirmedSubmission()
-        runtime.submitPendingBatch()
 
         continue
       }
@@ -86,7 +85,6 @@ export function startGatewayView(
 
           runtime.applyRemoteSnapshot(result, snapshot)
           void runtime.recoverUnconfirmedSubmission()
-          runtime.submitPendingBatch()
         })
         .catch(error => {
           if (isCurrent() && generation === syncGeneration) {
@@ -113,6 +111,10 @@ export function startGatewayView(
     observedSnapshot = snapshot
     const firstState = observedState === undefined
     const stateChanged = snapshot.state !== observedState
+
+    const streamChanged =
+      previous?.state === 'open' && snapshot.state === 'open' && previous.streamId !== snapshot.streamId
+
     observedState = snapshot.state
     reportPrimaryGatewayState(snapshot.state, snapshot.activeToolCount)
     onState?.(snapshot)
@@ -134,8 +136,14 @@ export function startGatewayView(
       silenceInboxPreviews()
     }
 
-    if (!stateChanged) {
+    if (!stateChanged && !streamChanged) {
       return
+    }
+
+    if (streamChanged || snapshot.state === 'closed' || snapshot.state === 'error') {
+      for (const runtime of conversationRuntimes()) {
+        runtime.pauseSubmissionRecovery()
+      }
     }
 
     if (snapshot.state === 'open' || firstState) {

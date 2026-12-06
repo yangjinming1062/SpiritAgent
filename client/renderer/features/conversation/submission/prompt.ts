@@ -18,6 +18,7 @@ export function createPromptSubmission(base: SubmissionBase, peers: SubmissionPe
     $chatMessageList,
     $chatMessageBodies,
     $chatTurnInFlight,
+    $unconfirmedSubmission,
     $stoppingRequestId,
     $lastAssistantStreaming,
     $replacingReplyMessageId
@@ -99,16 +100,14 @@ export function createPromptSubmission(base: SubmissionBase, peers: SubmissionPe
   ): ConversationSubmission {
     const fingerprint = JSON.stringify(params)
 
-    const requestId =
-      base.state.submission.unconfirmedSubmission?.fingerprint === fingerprint
-        ? base.state.submission.unconfirmedSubmission.requestId
-        : crypto.randomUUID()
+    const unconfirmed = $unconfirmedSubmission.get()
+    const requestId = unconfirmed?.fingerprint === fingerprint ? unconfirmed.requestId : crypto.randomUUID()
 
     base.state.submission.submittedRequestId = requestId
     base.state.submission.activeRequestId = requestId
     base.state.submission.submittedBubbleIds = new Set(bubbleIds)
     const prepared = { ...params, request_id: requestId }
-    base.state.submission.unconfirmedSubmission = { params: prepared, fingerprint, requestId }
+    $unconfirmedSubmission.set({ params: prepared, fingerprint, requestId })
 
     return prepared
   }
@@ -123,11 +122,11 @@ export function createPromptSubmission(base: SubmissionBase, peers: SubmissionPe
 
     if (requestId) {
       if (trackActive && !base.settledRequests.has(requestId) && requestId !== base.state.submission.settledRequestId) {
-        base.state.submission.activeRequestId = requestId
+        base.state.submission.activeRequestId ??= requestId
       }
 
-      if (base.state.submission.unconfirmedSubmission?.requestId === requestId) {
-        base.state.submission.unconfirmedSubmission = null
+      if (peers.isPromptUnconfirmed(requestId)) {
+        $unconfirmedSubmission.set(null)
       }
     }
 
@@ -196,6 +195,11 @@ export function createPromptSubmission(base: SubmissionBase, peers: SubmissionPe
 
     if (event.running) {
       base.state.submission.activeRequestId = event.request_id ?? base.state.submission.activeRequestId
+
+      if (peers.isPromptUnconfirmed(event.request_id)) {
+        $unconfirmedSubmission.set(null)
+      }
+
       $chatTurnInFlight.set(true)
 
       return
@@ -221,17 +225,17 @@ export function createPromptSubmission(base: SubmissionBase, peers: SubmissionPe
         ? peers.cancellation.settled({ sessionId: $chatSessionId.get()!, requestId: event.request_id })
         : false
 
-    $chatTurnInFlight.set(false)
-    $replacingReplyMessageId.set(null)
-
     if (event.request_id === base.state.submission.activeRequestId) {
       base.state.submission.settledRequestId = event.request_id
       base.state.submission.activeRequestId = null
     }
 
-    if (event.request_id === base.state.submission.unconfirmedSubmission?.requestId) {
-      base.state.submission.unconfirmedSubmission = null
+    if (peers.isPromptUnconfirmed(event.request_id)) {
+      $unconfirmedSubmission.set(null)
     }
+
+    $chatTurnInFlight.set(false)
+    $replacingReplyMessageId.set(null)
 
     if (stopped) {
       presentationPorts().setSpriteState('idle', { force: true })
@@ -261,6 +265,8 @@ export function createPromptSubmission(base: SubmissionBase, peers: SubmissionPe
 
     if (result.status !== 'accepted' && result.status !== 'running') {
       applySessionState({ ...result, running: false })
+    } else if (peers.isPromptUnconfirmed(result.request_id)) {
+      $unconfirmedSubmission.set(null)
     }
   }
 

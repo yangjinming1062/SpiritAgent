@@ -2,9 +2,8 @@
 
 const path = require('node:path')
 const fs = require('node:fs')
-const { spawn, execSync } = require('node:child_process')
-const { createConcurrently } = require('concurrently')
-const waitOn = require('wait-on')
+const { spawn, execFile, execSync } = require('node:child_process')
+const { setTimeout: delay } = require('node:timers/promises')
 let electronPath = require('electron')
 const { buildDesktopHost, targets } = require('./build-desktop-host.cjs')
 const { buildDesktopMacos, readMacosExecutableArch } = require('./build-desktop-macos.cjs')
@@ -52,8 +51,8 @@ let debounceTimer = null
 let restartTimer = null
 let restartReady = false
 let restartSent = false
-let watcher = null
-let tools = null
+const tools = []
+const startup = new AbortController()
 let stoppingTools = false
 let shutdownCode = 0
 
@@ -61,16 +60,14 @@ async function finishShutdown() {
   if (stoppingTools) return
   stoppingTools = true
   clearTimeout(restartTimer)
-  if (tools) {
-    tools.commands.forEach(command => command.kill())
-    const forceTimer = setTimeout(() => {
-      tools.commands.forEach(command => command.kill('SIGKILL'))
-    }, 5000)
+  if (tools.length) {
+    stopBuildTools('SIGTERM')
+    const forceTimer = setTimeout(() => stopBuildTools('SIGKILL'), 5000)
     let stopTimer
     try {
       await Promise.race([
         // 工具主动停止的退出码不覆盖引发关闭的原因。
-        tools.result.catch(() => {}),
+        Promise.all(tools.map(tool => tool.closed)),
         new Promise(resolve => {
           stopTimer = setTimeout(() => {
             console.error('[launch-dev-electron] build tools did not stop within 10s; processes may remain.')
@@ -85,6 +82,68 @@ async function finishShutdown() {
     }
   }
   process.exit(shutdownCode)
+}
+
+function stopBuildTools(signal) {
+  for (const { child, name } of tools) {
+    if (!child.pid || child.exitCode !== null || child.signalCode !== null) continue
+
+    if (process.platform === 'win32') {
+      execFile('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true }, error => {
+        if (error && child.exitCode === null && child.signalCode === null) {
+          console.warn(`[launch-dev-electron] could not stop ${name} process tree:`, error.message)
+          child.kill(signal)
+        }
+      })
+    } else {
+      try {
+        process.kill(-child.pid, signal)
+      } catch (error) {
+        if (error.code !== 'ESRCH') {
+          console.warn(`[launch-dev-electron] could not stop ${name} process group:`, error.message)
+          child.kill(signal)
+        }
+      }
+    }
+  }
+}
+
+function startBuildTool(name, entry, args, onMessage) {
+  const executable = path.join(path.dirname(require.resolve(`${name}/package.json`)), entry)
+  const child = spawn(process.execPath, [executable, ...args], {
+    cwd: clientRoot,
+    stdio: onMessage ? ['ignore', 'inherit', 'inherit', 'ipc'] : ['ignore', 'inherit', 'inherit'],
+    detached: process.platform !== 'win32',
+    windowsHide: true
+  })
+  const closed = new Promise(resolve => child.once('close', resolve))
+  tools.push({ name, child, closed })
+  if (onMessage) child.on('message', onMessage)
+  child.once('error', error => {
+    console.error(`[launch-dev-electron] ${name} failed:`, error)
+    requestShutdown(`${name} failure`, 1)
+  })
+  child.once('close', (code, signal) => {
+    if (exitIntent !== 'shutdown') requestShutdown(`${name} exited (${code ?? signal})`, code || 1)
+  })
+}
+
+async function waitForDevelopment(isBundled) {
+  const signal = AbortSignal.any([startup.signal, AbortSignal.timeout(60_000)])
+  const url = new URL('sprite.html', DEV_SERVER_URL)
+  while (true) {
+    signal.throwIfAborted()
+    if (isBundled()) {
+      try {
+        const response = await fetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) })
+        await response.body?.cancel()
+        if (response.ok) return
+      } catch {
+        // Vite 尚未监听或未响应，按同一启动时限继续探测。
+      }
+    }
+    await delay(250, undefined, { signal })
+  }
 }
 
 function sendRestartRequest() {
@@ -136,8 +195,8 @@ function requestShutdown(reason, code = 0) {
     return
   }
   exitIntent = 'shutdown'
+  startup.abort()
   clearTimeout(debounceTimer)
-  watcher?.close()
   console.log(`[launch-dev-electron] ${reason}: waiting for desktop restoration and normal exit...`)
   if (child) requestExit()
   else void finishShutdown()
@@ -219,44 +278,23 @@ async function startDevelopment() {
   }
 
   if (exitIntent === 'shutdown') return
-  const distElectronDir = path.join(clientRoot, 'dist-electron')
-  fs.mkdirSync(distElectronDir, { recursive: true })
-  watcher = fs.watch(distElectronDir, (_eventType, filename) => {
-    if (exitIntent === 'shutdown') return
-    if (['entry.js', 'preload.cjs', 'preload-avatar-orbit.cjs', 'preload-background.cjs'].includes(filename)) {
-      clearTimeout(debounceTimer)
-      debounceTimer = setTimeout(requestRestart, 300)
+  // Electron 完成桌面恢复后再停止开发工具及其子进程。
+  const bundles = new Set()
+  startBuildTool('vite', 'bin/vite.js', ['--host', '127.0.0.1', '--port', '5174', '--strictPort'])
+  startBuildTool(
+    'tsup',
+    'dist/cli-default.js',
+    ['--watch', 'main', '--watch', 'shared', '--watch', '../shared'],
+    message => {
+      if (message?.event !== 'spiritagent:dev-bundle-built' || !['main', 'preload'].includes(message.bundle)) return
+      bundles.add(message.bundle)
+      if (child && !exitIntent) {
+        clearTimeout(debounceTimer)
+        debounceTimer = setTimeout(requestRestart, 300)
+      }
     }
-  })
-  watcher.on('error', error => {
-    console.error('[launch-dev-electron] watcher failed:', error.message)
-    requestShutdown('watcher failure', 1)
-  })
-
-  // 不安装 concurrently 的 KillOnSignal：Electron 恢复完成后才停止构建工具。
-  tools = createConcurrently(
-    [
-      { name: 'vite', command: 'vite --host 127.0.0.1 --port 5174 --strictPort' },
-      { name: 'tsup', command: 'tsup --watch main --watch shared' }
-    ],
-    { raw: true, controllers: [], cwd: clientRoot }
   )
-  void tools.result.catch(() => {})
-  for (const command of tools.commands) {
-    command.error.subscribe(error => {
-      console.error(`[launch-dev-electron] ${command.name} failed:`, error)
-      requestShutdown(`${command.name} failure`, 1)
-    })
-    command.close.subscribe(({ exitCode }) => {
-      if (exitIntent !== 'shutdown') requestShutdown(`${command.name} exited (${exitCode})`, 1)
-    })
-  }
-
-  await waitOn({
-    resources: [path.join(distElectronDir, 'entry.js'), `${DEV_SERVER_URL.replace('http:', 'http-get:')}/sprite.html`],
-    timeout: 60_000,
-    httpTimeout: 5000
-  })
+  await waitForDevelopment(() => bundles.size === 2)
   if (exitIntent !== 'shutdown') spawnElectron()
 }
 

@@ -1,6 +1,6 @@
 import { useStore } from '@nanostores/react'
 import type React from 'react'
-import { memo, useCallback, useEffect, useId, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 
 import { usePanelActivity } from '@/shared/context/panel-activity'
 import { useClipboard } from '@/shared/hooks/use-clipboard'
@@ -70,10 +70,14 @@ function MessageBubbleInner({
   const { $chatMessageBodies, $chatTurnInFlight } = useConversationView().controller
 
   // 仅订阅本 id 的 body，避免流式增量触发全局重渲染。
-  const bodies = useStore($chatMessageBodies, { keys: [message.id], deps: [message.id] })
+  const subscribe = useCallback(
+    (listener: () => void) => $chatMessageBodies.listenKey(message.id, listener),
+    [$chatMessageBodies, message.id]
+  )
+
+  const body = useSyncExternalStore(subscribe, () => $chatMessageBodies.read(message.id))
   // 撤回在 in-flight 时会被服务端拒绝，必须订这个 atom，否则 memo 挡掉菜单项状态。
   const turnInFlight = useStore($chatTurnInFlight)
-  const body: ChatMessageBody | undefined = bodies[message.id]
 
   if (!body || !isMessageVisible(message, body, variant)) {
     return <></>

@@ -87,7 +87,7 @@ export function ChatQuoteStrip({ quote, onRemove }: { quote: MessageQuote; onRem
       return
     }
 
-    const revision = controller.captureHistorySync().historyRevision
+    const revision = controller.historyRevision()
 
     try {
       const page = await requestResource('sessions.get_session_history', {
@@ -99,7 +99,7 @@ export function ChatQuoteStrip({ quote, onRemove }: { quote: MessageQuote; onRem
         !root.isConnected ||
         !controller.isCurrent() ||
         controller.$chatSessionId.get() !== sessionId ||
-        controller.captureHistorySync().historyRevision !== revision
+        controller.historyRevision() !== revision
       ) {
         return
       }

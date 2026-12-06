@@ -4,7 +4,6 @@ import { useStore } from '@nanostores/react'
 import type React from 'react'
 import { StrictMode, useEffect } from 'react'
 import { createRoot } from 'react-dom/client'
-import { HashRouter } from 'react-router-dom'
 
 import { ProxyGatewayPump } from '@/app/runtime/proxy-runtime'
 import { useAccountLifecycle } from '@/app/workflows/account-lifecycle'
@@ -114,13 +113,11 @@ export function bootstrapSurface(role: 'main' | 'desktop', RootComponent: React.
       <CaptureWindowIdContext value={1}>
         <ErrorBoundary label={label}>
           <HapticsProvider>
-            <HashRouter>
-              <SurfaceLifecycle role={role} />
-              <ProxyGatewayPump />
-              <AccountScopedRoot RootComponent={RootComponent} />
-              <NotificationStack />
-              <ConfirmHost />
-            </HashRouter>
+            <SurfaceLifecycle role={role} />
+            <ProxyGatewayPump />
+            <AccountScopedRoot RootComponent={RootComponent} />
+            <NotificationStack />
+            <ConfirmHost />
           </HapticsProvider>
         </ErrorBoundary>
       </CaptureWindowIdContext>

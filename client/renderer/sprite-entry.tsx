@@ -2,7 +2,6 @@ import './styles.css'
 
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { HashRouter } from 'react-router-dom'
 
 import { AccountScopedRoot } from '@/app/bootstrap/account-scoped'
 import { initRenderer } from '@/app/bootstrap/init-renderer'
@@ -26,9 +25,7 @@ createRoot(container).render(
     <ErrorBoundary label="sprite-root">
       <HapticsProvider>
         <SpriteBootstrap />
-        <HashRouter>
-          <AccountScopedRoot RootComponent={SpriteWindow} />
-        </HashRouter>
+        <AccountScopedRoot RootComponent={SpriteWindow} />
       </HapticsProvider>
     </ErrorBoundary>
   </StrictMode>

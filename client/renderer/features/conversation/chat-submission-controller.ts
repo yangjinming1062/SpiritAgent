@@ -1,7 +1,10 @@
+import { computed } from 'nanostores'
+
 import type { SessionMessage } from '@protocol'
 
 import type { ChatMessageController } from './chat-message-controller'
 import type { ConversationState } from './chat-runtime-state'
+import { beginConversationInputActivity } from './conversation-input-busy'
 import { createTurnControl } from './submission/cancel'
 import type {
   PendingQueueProjection,
@@ -46,6 +49,7 @@ export function createChatSubmissionController(
     },
     rememberSettled,
     submitPendingBatch: () => queue.submitPendingBatch(),
+    recoverUnconfirmedSubmission: () => recovery.recoverUnconfirmedSubmission(),
     cancelPendingFlush: () => queue.cancelPendingFlush(),
     preparePromptSubmission: (params, bubbleIds) => prompts.preparePromptSubmission(params, bubbleIds),
     mergePersistedUserMessages: (list, requestId, ids, trackActive) =>
@@ -53,7 +57,7 @@ export function createChatSubmissionController(
     applySessionState: event => prompts.applySessionState(event),
     acceptPromptSubmission: result => prompts.acceptPromptSubmission(result),
     cancellationRequested: requestId => control.cancellationRequested(requestId),
-    submissionFailed: (params, error) => control.submissionFailed(params, error),
+    observeRejectedSubmission: (params, error) => control.observeRejectedSubmission(params, error),
     isPromptUnconfirmed: requestId => recovery.isPromptUnconfirmed(requestId)
   }
 
@@ -62,14 +66,35 @@ export function createChatSubmissionController(
   control = createTurnControl(base, peers)
   recovery = createTurnRecovery(base, peers)
 
+  const { $pendingPromptBatch, $unconfirmedSubmission } = state.stores
+
+  const $unsafeToHandoff = computed(
+    [$pendingPromptBatch, $unconfirmedSubmission],
+    (pending, unconfirmed) => pending.length > 0 || unconfirmed !== null
+  )
+
+  let finishSubmissionActivity: (() => void) | undefined
+
+  const stopSubmissionActivity = $unsafeToHandoff.listen(unsafe => {
+    if (unsafe) {
+      finishSubmissionActivity ??= beginConversationInputActivity('submitting')
+    } else {
+      finishSubmissionActivity?.()
+      finishSubmissionActivity = undefined
+    }
+  })
+
   return {
     activeRequestId: (): string | null => state.submission.activeRequestId,
+    hasUnconfirmedSubmission: (): boolean => $unconfirmedSubmission.get() !== null,
     stopActiveTurn: control.stopActiveTurn,
     cancellationRequested: control.cancellationRequested,
     submissionFailed: control.submissionFailed,
     disposeSubmission: () => {
       queue.cancelPendingFlush()
       control.cancellation.close()
+      stopSubmissionActivity()
+      finishSubmissionActivity?.()
       state.stores.$stoppingRequestId.set(null)
     },
     retryAssistantReply: control.retryAssistantReply,
@@ -80,6 +105,7 @@ export function createChatSubmissionController(
     applySessionState: prompts.applySessionState,
     acceptPromptSubmission: prompts.acceptPromptSubmission,
     recoverUnconfirmedSubmission: recovery.recoverUnconfirmedSubmission,
+    confirmTurnSettlement: recovery.confirmTurnSettlement,
     acceptsTurnEvent: recovery.acceptsTurnEvent,
     isPromptUnconfirmed: recovery.isPromptUnconfirmed,
     pushPendingPrompt: queue.pushPendingPrompt,
@@ -87,7 +113,7 @@ export function createChatSubmissionController(
     schedulePendingFlush: queue.schedulePendingFlush,
     cancelPendingFlush: queue.cancelPendingFlush,
     submitPendingBatch: queue.submitPendingBatch,
-    abandonDisconnectedTurn: recovery.abandonDisconnectedTurn
+    pauseSubmissionRecovery: recovery.pauseSubmissionRecovery
   }
 }
 

@@ -77,6 +77,7 @@ function pruneConversationRuntimes(): void {
       sessionId === $companionSessionId.get() ||
       runtimeReferences.has(runtime) ||
       runtime.$chatTurnInFlight.get() ||
+      runtime.hasUnconfirmedSubmission() ||
       runtime.$pendingPromptBatch.get().length > 0
     ) {
       continue

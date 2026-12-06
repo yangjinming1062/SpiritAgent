@@ -13,6 +13,11 @@ import {
   type VoicePlaybackSnapshot
 } from '@ipc/contracts'
 
+interface PendingPlaybackWrite {
+  record: VoicePlaybackRecord
+  saving: boolean
+}
+
 function createPlaybackStore() {
   const $voicePlaybackRecords = map<Record<string, VoicePlaybackRecord>>({})
   const $voicePlaybackLoaded = atom(false)
@@ -20,7 +25,7 @@ function createPlaybackStore() {
   let confirmed: VoicePlaybackSnapshot = { records: {}, revision: -1 }
   let loading: Promise<void> = Promise.resolve()
   let reportedFailure = false
-  const pending = new Map<string, VoicePlaybackRecord>()
+  const pending = new Map<string, PendingPlaybackWrite>()
 
   function applySnapshot(snapshot: VoicePlaybackSnapshot): void {
     if (snapshot.revision < confirmed.revision) {
@@ -30,7 +35,7 @@ function createPlaybackStore() {
     confirmed = snapshot
     const records = { ...snapshot.records }
 
-    for (const [key, record] of pending) {
+    for (const [key, { record }] of pending) {
       records[key] = {
         ...record,
         listened: record.listened || records[key]?.listened === true,
@@ -115,28 +120,33 @@ function createPlaybackStore() {
     owner: VoicePlaybackScope,
     messageId: string,
     bubbleIndex: number,
-    record: VoicePlaybackRecord
+    write: PendingPlaybackWrite
   ): void {
     const key = voicePlaybackKey(messageId, bubbleIndex)
+    write.saving = true
 
     void mediaApi()
-      .voicePlayback.update({ ...owner, messageId, bubbleIndex, ...record })
+      .voicePlayback.update({ ...owner, messageId, bubbleIndex, ...write.record })
       .then(snapshot => {
         if (owner !== scope) {
           return
         }
 
-        if (pending.get(key) === record) {
-          pending.delete(key)
-        }
+        write.saving = false
 
         if (snapshot) {
+          if (pending.get(key) === write) {
+            pending.delete(key)
+          }
+
           reportedFailure = false
           applySnapshot(snapshot.revision >= confirmed.revision ? snapshot : confirmed)
         }
       })
       .catch(error => {
-        if (owner === scope) {
+        write.saving = false
+
+        if (owner === scope && pending.get(key) === write) {
           reportFailure(error)
         }
       })
@@ -160,7 +170,8 @@ function createPlaybackStore() {
         read: previous?.read === true
       }
 
-      pending.set(key, record)
+      const write = { record, saving: false }
+      pending.set(key, write)
       $voicePlaybackRecords.setKey(key, record)
 
       if (!flush && Date.now() - lastSaved < 1000) {
@@ -168,7 +179,7 @@ function createPlaybackStore() {
       }
 
       lastSaved = Date.now()
-      persist(owner, messageId, bubbleIndex, record)
+      persist(owner, messageId, bubbleIndex, write)
     }
   }
 
@@ -189,7 +200,9 @@ function createPlaybackStore() {
 
       const previous = $voicePlaybackRecords.get()[key]
 
-      if (previous?.read === true) {
+      const write = pending.get(key)
+
+      if (confirmed.records[key]?.read === true || (write?.record.read && write.saving)) {
         return
       }
 
@@ -199,9 +212,10 @@ function createPlaybackStore() {
         read: true
       }
 
-      pending.set(key, record)
+      const next = { record, saving: false }
+      pending.set(key, next)
       $voicePlaybackRecords.setKey(key, record)
-      persist(owner, messageId, bubbleIndex, record)
+      persist(owner, messageId, bubbleIndex, next)
     }
 
     if ($voicePlaybackLoaded.get()) {

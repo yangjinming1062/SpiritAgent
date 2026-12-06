@@ -377,6 +377,7 @@ export interface IpcEventContract {
   'spiritagent:surface:changed': [payload: DesktopSurfaceChangedEvent]
   'spiritagent:surface:navigate': [payload: AppNavigationTarget]
   'spiritagent:ui-state:request': [payload: UiStateRequest]
+  'spiritagent:ui-state:owner-changed': [payload: { authSessionId: string; owned: boolean }]
   'spiritagent:sprite:default-scale-changed': [payload: DesktopSpriteScalePayload]
   'spiritagent:chat:pending-feed': [payload: string[]]
   'spiritagent:tray:activate': []
@@ -528,6 +529,7 @@ export const IPC = {
     surfaceChanged: 'spiritagent:surface:changed',
     surfaceNavigate: 'spiritagent:surface:navigate',
     uiStateRequest: 'spiritagent:ui-state:request',
+    uiStateOwnerChanged: 'spiritagent:ui-state:owner-changed',
     spriteDefaultScaleChanged: 'spiritagent:sprite:default-scale-changed',
     chatPendingFeed: 'spiritagent:chat:pending-feed',
     trayActivate: 'spiritagent:tray:activate',

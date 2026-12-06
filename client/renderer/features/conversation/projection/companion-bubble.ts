@@ -72,11 +72,13 @@ export function createCompanionBubbleProjection(
     }
 
     const list = $chatMessageList.get()
-    const last = list.at(-1)
+    const tail = rows.pendingTailStart(list) - 1
+    const last = list[tail]
     const streaming = last?.role === 'assistant' && $chatMessageBodies.get()[last.id]?.streaming
-    const next = streaming ? list.slice(0, -1) : [...list]
+    const next = [...list]
 
     if (streaming && last) {
+      next.splice(tail, 1)
       $chatMessageBodies.setKey(last.id, undefined)
     }
 
@@ -105,11 +107,12 @@ export function createCompanionBubbleProjection(
     const newVoiceIds: string[] = []
 
     if (list.some(item => item.backendMessageId === messageId)) {
-      const placeholder = list.at(-1)
+      const tail = rows.pendingTailStart(list) - 1
+      const placeholder = list[tail]
 
       if (!proactive && placeholder?.role === 'assistant' && $chatMessageBodies.get()[placeholder.id]?.streaming) {
         $chatMessageBodies.setKey(placeholder.id, undefined)
-        $chatMessageList.set(list.slice(0, -1))
+        $chatMessageList.set([...list.slice(0, tail), ...list.slice(tail + 1)])
         $lastAssistantStreaming.set(false)
       }
 
@@ -146,12 +149,13 @@ export function createCompanionBubbleProjection(
       return newVoiceIds
     }
 
-    const last = list.at(-1)
-    const streaming = last?.role === 'assistant' && $chatMessageBodies.get()[last.id]?.streaming
-    const placeholder = !proactive && streaming
-    const next = streaming ? list.slice(0, -1) : [...list]
+    const tail = rows.pendingTailStart(list) - 1
+    const last = list[tail]
+    const placeholder = !proactive && last?.role === 'assistant' && $chatMessageBodies.get()[last.id]?.streaming
+    const next = [...list]
 
     if (placeholder && last) {
+      next.splice(tail, 1)
       $chatMessageBodies.setKey(last.id, undefined)
     }
 
@@ -166,10 +170,6 @@ export function createCompanionBubbleProjection(
         newVoiceIds.push(id)
       }
     })
-
-    if (proactive && streaming && last) {
-      next.push(last)
-    }
 
     $chatMessageList.set(next)
 

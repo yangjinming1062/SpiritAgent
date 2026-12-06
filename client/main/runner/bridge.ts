@@ -102,7 +102,6 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
   let wsServer: null | RunnerWsServer = null
   let cachedTools: RunnerTools | null = null
   let toolsGeneration = 0
-  let toolsRefreshPending = false
   let handshakePending = false
   let hasBeenReady = false
   const enqueueConfig = createSerialQueue()
@@ -465,50 +464,67 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
     await enqueueConfig(() => completeHandshake(server, generation))
   }
 
-  async function completeHandshake(server: RunnerWsServer, generation: number): Promise<void> {
-    for (let attempt = 0; attempt < HANDSHAKE_ATTEMPTS; attempt++) {
+  async function readReadyTools(
+    server: RunnerWsServer,
+    generation: number,
+    applyConfig: boolean
+  ): Promise<RunnerTools | null> {
+    for (let attempt = 1; attempt <= HANDSHAKE_ATTEMPTS; attempt++) {
       if (isStale(server, generation)) {
-        return
+        return null
       }
 
       try {
-        await pushConfig(server, true)
+        if (applyConfig) {
+          await pushConfig(server, true)
 
-        if (isStale(server, generation)) {
-          return
+          if (isStale(server, generation)) {
+            return null
+          }
         }
 
-        const tools = await requestTools(server)
+        const result = await server.call('tools.list', {}, { timeoutMs: 10_000 })
 
-        if (isStale(server, generation)) {
-          return
-        }
-
-        cachedTools = tools
-        toolsRefreshPending = false
-        handshakePending = false
-        setState({ lastError: null, phase: 'running' })
-        publishReady(hasBeenReady ? 'runner_ready' : 'running')
-        hasBeenReady = true
-
-        return
+        return isStale(server, generation) ? null : (result?.tools ?? [])
       } catch (error) {
         if (isStale(server, generation)) {
-          return
+          return null
         }
 
-        log(`[runner-bridge] handshake attempt ${attempt + 1} failed: ${errorMessage(error)}`)
+        const stage = applyConfig ? 'handshake' : 'tools.list'
+        log(`[runner-bridge] ${stage} attempt ${attempt} failed: ${errorMessage(error)}`)
 
-        if (attempt + 1 === HANDSHAKE_ATTEMPTS) {
-          throw fail('stopped', error)
+        if (attempt === HANDSHAKE_ATTEMPTS) {
+          throw error
         }
 
-        await sleep(250 * (attempt + 1))
+        await sleep(250 * attempt)
+      }
+    }
+
+    return null
+  }
+
+  async function completeHandshake(server: RunnerWsServer, generation: number): Promise<void> {
+    try {
+      const tools = await readReadyTools(server, generation, true)
+
+      if (tools === null || isStale(server, generation)) {
+        return
+      }
+
+      cachedTools = tools
+      handshakePending = false
+      setState({ lastError: null, phase: 'running' })
+      publishReady(hasBeenReady ? 'runner_ready' : 'running')
+      hasBeenReady = true
+    } catch (error) {
+      if (!isStale(server, generation)) {
+        throw fail('stopped', error)
       }
     }
   }
 
-  // 握手与运行中推送、清单读取共用队列；配置已成功但清单失败时，下次保存仍重试清单。
   function syncConfig(): Promise<void> {
     const server = wsServer
     const generation = toolsGeneration
@@ -528,73 +544,36 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
         return
       }
 
-      let pushed: boolean
-
       try {
-        pushed = await pushConfig(server)
+        const pushed = await pushConfig(server)
+
+        if (!pushed || isStale(server, generation) || state.phase !== 'running') {
+          return
+        }
+
+        // 新配置已生效，读取清单期间暂停新调用，旧调用仍可查询或取消。
+        const hadTools = Boolean(cachedTools?.length)
+        cachedTools = null
+
+        if (hadTools) {
+          publishReady('runner_ready')
+        }
+
+        const tools = await readReadyTools(server, generation, false)
+
+        if (tools === null || isStale(server, generation)) {
+          return
+        }
+
+        cachedTools = tools
+        publishReady('runner_ready')
       } catch (error) {
         if (!isStale(server, generation)) {
           handshakePending = true
-          fail('stopped', error)
+          throw fail('stopped', error)
         }
-
-        throw error
       }
-
-      if (isStale(server, generation) || state.phase !== 'running') {
-        return
-      }
-
-      if (pushed) {
-        toolsRefreshPending = true
-      }
-
-      if (!toolsRefreshPending) {
-        return
-      }
-
-      const tools = await fetchTools(server)
-
-      if (tools === null || isStale(server, generation) || state.phase !== 'running') {
-        return
-      }
-
-      toolsRefreshPending = false
-
-      if (JSON.stringify(tools) === JSON.stringify(cachedTools)) {
-        return
-      }
-
-      cachedTools = tools
-      log(`[runner-bridge] tool list changed after config update (${tools.length} tools)`)
-      publishReady('runner_ready')
     })
-  }
-
-  async function requestTools(server: RunnerWsServer): Promise<RunnerTools> {
-    const result = await server.call('tools.list', {}, { timeoutMs: 10_000 })
-
-    return result?.tools ?? []
-  }
-
-  async function fetchTools(server: RunnerWsServer): Promise<RunnerTools | null> {
-    try {
-      const tools = await requestTools(server)
-      log(`[runner-bridge] got ${tools.length} tools from runner`)
-
-      if (tools.length > 0) {
-        const names = tools.map(t => t?.name).filter(Boolean)
-
-        log(`[runner-bridge] tool names: ${names.join(', ') || '(unparseable schemas)'}`)
-      }
-
-      return tools
-    } catch (error: unknown) {
-      const msg = errorMessage(error)
-      log(`[runner-bridge] tools.list failed: ${msg}`)
-
-      return null
-    }
   }
 
   async function stop({ reason }: { reason?: string } = {}): Promise<{

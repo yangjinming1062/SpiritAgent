@@ -7,7 +7,12 @@ import { errorMessage } from '@runtime'
 
 import { ApiError } from '../../../../../shared/errors'
 import { createTurnCancellation, type TurnReference } from '../../../../../shared/turn-cancellation'
-import { type ConversationSubmission, readConversationTurn, submitConversationTurn } from '../chat-requests'
+import {
+  type ConversationSubmission,
+  isRejectedConversationRequest,
+  readConversationTurn,
+  submitConversationTurn
+} from '../chat-requests'
 import { conversationVoiceSink } from '../voice-link'
 
 import type { SubmissionBase, SubmissionPeers, TurnControlProjection } from './context'
@@ -21,7 +26,8 @@ export function createTurnControl(base: SubmissionBase, peers: SubmissionPeers):
     $replaceableAssistantMessage,
     $replacingReplyMessageId,
     $retryableAssistantMessage,
-    $chatMessageBodies
+    $chatMessageBodies,
+    $unconfirmedSubmission
   } = base.state.stores
 
   // 取消器只依赖本模块函数与协作面能力；回调在建立后才可能触发，声明顺序不构成依赖。
@@ -54,8 +60,8 @@ export function createTurnControl(base: SubmissionBase, peers: SubmissionPeers):
         return
       }
 
-      if (base.state.submission.unconfirmedSubmission?.requestId === turn.requestId) {
-        base.state.submission.unconfirmedSubmission = null
+      if (peers.isPromptUnconfirmed(turn.requestId)) {
+        $unconfirmedSubmission.set(null)
       }
 
       base.state.submission.activeRequestId = null
@@ -98,22 +104,41 @@ export function createTurnControl(base: SubmissionBase, peers: SubmissionPeers):
     return Boolean(sessionId && cancellation.requested({ sessionId, requestId }))
   }
 
-  function submissionFailed(params: ConversationSubmission, error: unknown): void {
+  function observeRejectedSubmission(params: ConversationSubmission, error: unknown): void {
     if (error instanceof ApiError && error.status !== null && error.status >= 400 && error.status < 500) {
       cancellation.rejected({ sessionId: params.session_id, requestId: params.request_id }, error)
     }
   }
 
+  function submissionFailed(params: ConversationSubmission, error: unknown): void {
+    observeRejectedSubmission(params, error)
+
+    if (
+      !base.isCurrent() ||
+      !peers.isPromptUnconfirmed(params.request_id) ||
+      cancellationRequested(params.request_id)
+    ) {
+      return
+    }
+
+    if (isRejectedConversationRequest(error) || (error instanceof ApiError && error.code === 'turn_busy')) {
+      peers.applySessionState({ request_id: params.request_id, running: false })
+      peers.submitPendingBatch()
+    } else {
+      void peers.recoverUnconfirmedSubmission()
+    }
+  }
+
   async function stopActiveTurn(): Promise<void> {
-    peers.cancelPendingFlush()
     const sessionId = $chatSessionId.get()
 
-    const requestId = base.state.submission.activeRequestId ?? base.state.submission.unconfirmedSubmission?.requestId
+    const requestId = base.state.submission.activeRequestId ?? $unconfirmedSubmission.get()?.requestId
 
     if (!sessionId || !requestId || !base.isCurrent()) {
       return
     }
 
+    peers.cancelPendingFlush()
     $chatTurnInFlight.set(true)
     $stoppingRequestId.set(requestId)
     await cancellation.request({ sessionId, requestId })
@@ -124,6 +149,12 @@ export function createTurnControl(base: SubmissionBase, peers: SubmissionPeers):
     const message = $replaceableAssistantMessage.get()
 
     if (!sessionId || message?.id !== messageId || !message.backendMessageId) {
+      return
+    }
+
+    if ($unconfirmedSubmission.get()) {
+      void peers.recoverUnconfirmedSubmission()
+
       return
     }
 
@@ -141,19 +172,19 @@ export function createTurnControl(base: SubmissionBase, peers: SubmissionPeers):
     try {
       peers.acceptPromptSubmission(await submitConversationTurn(params))
     } catch (error) {
-      submissionFailed(params, error)
-
       if (
         base.isCurrent() &&
         epoch === currentClearEpoch() &&
         $chatSessionId.get() === sessionId &&
-        base.state.submission.unconfirmedSubmission?.requestId === params.request_id &&
+        peers.isPromptUnconfirmed(params.request_id) &&
         !cancellationRequested(params.request_id)
       ) {
         $chatTurnInFlight.set(false)
         $replacingReplyMessageId.set(null)
         notifyError(error, getStrings().chat.sendFailed)
       }
+
+      submissionFailed(params, error)
     }
   }
 
@@ -162,6 +193,12 @@ export function createTurnControl(base: SubmissionBase, peers: SubmissionPeers):
     const body = $chatMessageBodies.get()[messageId]
 
     if (!sessionId || $retryableAssistantMessage.get()?.id !== messageId || !body?.retryMessageId) {
+      return
+    }
+
+    if ($unconfirmedSubmission.get()) {
+      void peers.recoverUnconfirmedSubmission()
+
       return
     }
 
@@ -178,20 +215,20 @@ export function createTurnControl(base: SubmissionBase, peers: SubmissionPeers):
     try {
       peers.acceptPromptSubmission(await submitConversationTurn(params))
     } catch (error) {
-      submissionFailed(params, error)
-
       // 已收到开始/完成事件时请求已被接受，迟到的请求失败不能覆盖新回复。
       if (
         base.isCurrent() &&
         epoch === currentClearEpoch() &&
         $chatSessionId.get() === sessionId &&
         $chatMessageBodies.get()[messageId] === body &&
-        base.state.submission.unconfirmedSubmission !== null &&
+        peers.isPromptUnconfirmed(params.request_id) &&
         !cancellationRequested(params.request_id)
       ) {
         $chatTurnInFlight.set(false)
         notifyError(error, getStrings().chat.sendFailed)
       }
+
+      submissionFailed(params, error)
     }
   }
 
@@ -200,6 +237,7 @@ export function createTurnControl(base: SubmissionBase, peers: SubmissionPeers):
     ownsTurn,
     refreshAfterCancellation,
     cancellationRequested,
+    observeRejectedSubmission,
     submissionFailed,
     stopActiveTurn,
     replaceAssistantReply,

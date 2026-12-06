@@ -24,7 +24,7 @@ export function createConversationRuntime(sessionId: string | null) {
 
   const revisionListeners = [
     $chatMessageList.listen(revise),
-    $chatMessageBodies.listen(revise),
+    $chatMessageBodies.$revision.listen(revise),
     $chatTurnInFlight.listen(revise)
   ]
 

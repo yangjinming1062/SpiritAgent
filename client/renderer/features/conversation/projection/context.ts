@@ -10,6 +10,7 @@ export interface InflightReply {
 
 export interface AssistantSnapshot {
   list: ChatMessageListItem[]
+  index: number
   item: ChatMessageListItem
   body: ChatMessageBody
 }
@@ -27,7 +28,7 @@ export interface RowWriter {
   mediaUpdateKey: (messageId: string, mediaId: string) => string
   companionBubbleBody: (bubble: CompanionBubble, messageId?: string) => Partial<ChatMessageBody>
   appendMessage: (item: Omit<ChatMessageListItem, 'id' | 'timestamp'>, body: ChatMessageBody) => string
-  activeReplyInsertIndex: (list: ChatMessageListItem[]) => number | null
+  pendingTailStart: (list: ChatMessageListItem[]) => number
   companionBubbleInsertAt: (list: ChatMessageListItem[], messageId: string, index: number) => number
 }
 
@@ -75,12 +76,7 @@ export interface CompanionBubbleProjection {
 }
 
 export interface TerminalProjection {
-  markAssistantTerminal: (options?: {
-    error?: string
-    cancelled?: boolean
-    retryMessageId?: string
-    beforePending?: boolean
-  }) => void
+  markAssistantTerminal: (options?: { error?: string; cancelled?: boolean; retryMessageId?: string }) => void
   clearReplyState: () => void
   clearInflightReply: () => void
 }

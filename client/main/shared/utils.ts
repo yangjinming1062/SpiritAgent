@@ -49,7 +49,7 @@ export function sendToSender<C extends IpcEventChannel>(
 // 先写 .tmp 再重命名，崩溃时旧文件保持完整；失败或 shouldCommit 返回 false 时清理残留 tmp，返回是否已落盘。
 export async function atomicWriteFile(
   targetPath: string,
-  content: Buffer | string | Uint8Array,
+  content: Iterable<Uint8Array> | string | Uint8Array,
   shouldCommit: () => boolean = () => true
 ): Promise<boolean> {
   await fs.promises.mkdir(path.dirname(targetPath), { recursive: true })

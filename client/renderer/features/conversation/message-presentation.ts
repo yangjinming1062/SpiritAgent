@@ -2,6 +2,7 @@ import { computed, type ReadableAtom } from 'nanostores'
 
 import { companionMediaSummary } from '../../../../shared/chat-quotes'
 
+import type { ChatMessageBodies } from './chat-message-bodies'
 import type { ChatMessageBody, ChatMessageListItem } from './chat-runtime-types'
 
 export type ConversationVariant = 'companion' | 'assistant'
@@ -59,7 +60,7 @@ export function isMessageVisible(
 
 export function visibleMessageRows(
   list: ChatMessageListItem[],
-  bodies: Record<string, ChatMessageBody>,
+  bodies: Readonly<Record<string, ChatMessageBody>>,
   variant: ConversationVariant
 ): ChatMessageListItem[] {
   const groups = new Map<string, ChatMessageListItem[]>()
@@ -111,13 +112,13 @@ export function visibleMessageRows(
 // 仅可见行的身份或顺序变化才通知列表；token 和播放进度仍只刷新对应气泡。
 export function createVisibleMessageList(
   $list: ReadableAtom<ChatMessageListItem[]>,
-  $bodies: ReadableAtom<Record<string, ChatMessageBody>>,
+  bodies: ChatMessageBodies,
   variant: ConversationVariant
 ) {
   let previous: ChatMessageListItem[] = []
 
-  return computed([$list, $bodies], (list, bodies) => {
-    const next = visibleMessageRows(list, bodies, variant)
+  return computed([$list, bodies.$structureRevision], list => {
+    const next = visibleMessageRows(list, bodies.get(), variant)
 
     if (next.length !== previous.length || next.some((item, index) => item !== previous[index])) {
       previous = next

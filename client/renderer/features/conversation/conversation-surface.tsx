@@ -2,7 +2,6 @@ import { useStore } from '@nanostores/react'
 import type React from 'react'
 import { type RefObject, useEffect, useMemo, useRef, useState } from 'react'
 
-import { useAtomListen } from '@/shared/hooks/use-atom-listen'
 import { requestResource } from '@/shared/lib/resource-request'
 import { cn } from '@/shared/lib/utils'
 import { presentationPorts } from '@/shared/presentation-ports'
@@ -34,6 +33,25 @@ interface ConversationSurfaceProps {
 
 function scrollToBottom(el: HTMLElement | null): void {
   el?.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+}
+
+function firstMessageBelow(container: HTMLDivElement, top: number): HTMLElement | undefined {
+  const rows = container.querySelectorAll<HTMLElement>('[data-message-key]')
+  let start = 0
+  let end = rows.length
+
+  // 消息行按文档顺序垂直排列，底边单调递增。
+  while (start < end) {
+    const middle = Math.floor((start + end) / 2)
+
+    if (rows[middle].getBoundingClientRect().bottom > top) {
+      end = middle
+    } else {
+      start = middle + 1
+    }
+  }
+
+  return rows[start]
 }
 
 export function ConversationSurface({
@@ -69,7 +87,7 @@ export function ConversationSurface({
     }
 
     setLoadingOlder(true)
-    const revision = view.runtime.captureHistorySync().historyRevision
+    const revision = view.runtime.historyRevision()
 
     try {
       const page = await requestResource('sessions.get_session_history', {
@@ -81,7 +99,7 @@ export function ConversationSurface({
         !root.isConnected ||
         !view.runtime.isCurrent() ||
         view.runtime.$chatSessionId.get() !== sessionId ||
-        view.runtime.captureHistorySync().historyRevision !== revision ||
+        view.runtime.historyRevision() !== revision ||
         view.runtime.$olderCursor.get() !== olderCursor
       ) {
         return
@@ -218,12 +236,36 @@ export function ConversationSurface({
     }
   }, [view.eligible])
 
-  // 流式 tick 仅驱动跟滚，不进入渲染路径—— listen 回调直接动 DOM，避免每个 token 把整个消息流（list.map + 多个 MessageBubble）重新走一遍。
-  useAtomListen($chatStreamingTick, () => {
-    if (view.eligible && followBottom.current) {
-      scrollToBottom(scrollRef.current)
+  // 一帧内的流式增量共享一次布局读取和跟滚。
+  useEffect(() => {
+    if (!view.eligible) {
+      return
     }
-  })
+
+    let frame: number | undefined
+
+    const stop = $chatStreamingTick.listen(() => {
+      if (!followBottom.current || frame !== undefined) {
+        return
+      }
+
+      frame = requestAnimationFrame(() => {
+        frame = undefined
+
+        if (followBottom.current) {
+          scrollToBottom(scrollRef.current)
+        }
+      })
+    })
+
+    return () => {
+      stop()
+
+      if (frame !== undefined) {
+        cancelAnimationFrame(frame)
+      }
+    }
+  }, [$chatStreamingTick, scrollRef, view.eligible])
 
   // 挂载与列表长度变化同样需要跟滚。
   useEffect(() => {
@@ -245,10 +287,8 @@ export function ConversationSurface({
 
       if (anchor && !anchor.followBottom) {
         const target = anchor.messageKey
-          ? [...element.querySelectorAll<HTMLElement>('[data-message-key]')].find(
-              row => row.dataset.messageKey === anchor.messageKey
-            )
-          : undefined
+          ? element.querySelector<HTMLElement>(`[data-message-key="${CSS.escape(anchor.messageKey)}"]`)
+          : null
 
         element.scrollTo({
           top: target
@@ -262,7 +302,7 @@ export function ConversationSurface({
     }
 
     if (reveal && revealed.current !== reveal.request) {
-      const target = element.querySelector<HTMLElement>(`[data-message-key="${reveal.key}"]`)
+      const target = element.querySelector<HTMLElement>(`[data-message-key="${CSS.escape(reveal.key)}"]`)
 
       if (target) {
         element.scrollTo({
@@ -301,11 +341,15 @@ export function ConversationSurface({
 
         followBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 64
 
+        if (followBottom.current) {
+          $scrollAnchor.set({ followBottom: true, offset: 0, top: element.scrollTop })
+
+          return
+        }
+
         const surfaceTop = element.getBoundingClientRect().top
 
-        const anchor = [...element.querySelectorAll<HTMLElement>('[data-message-key]')].find(
-          row => row.getBoundingClientRect().bottom > surfaceTop
-        )
+        const anchor = firstMessageBelow(element, surfaceTop)
 
         $scrollAnchor.set({
           messageKey: anchor?.dataset.messageKey,

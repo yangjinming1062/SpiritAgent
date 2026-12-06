@@ -48,12 +48,14 @@ import { ChatQuoteStrip } from './quoted-message'
 import { SlashCommandPopover } from './slash-command-popover'
 
 export interface ChatSubmitState {
+  canStop: boolean
   editAttachments?: ChatAttachment[]
   editMessageId?: string
   isGenerating: boolean
   isReadOnlySession: boolean
   pending: PendingAttachment | null
   recording: boolean
+  uploadingVoice: boolean
   sending: boolean
   stopping?: boolean
   text: string
@@ -113,12 +115,14 @@ export function ConversationInput(props: ConversationInputProps): React.JSX.Elem
   } = props
 
   const {
+    canStop,
     editAttachments,
     editMessageId,
     isGenerating,
     isReadOnlySession,
     pending,
     recording,
+    uploadingVoice,
     sending,
     stopping,
     text
@@ -205,8 +209,7 @@ export function ConversationInput(props: ConversationInputProps): React.JSX.Elem
     setSlashDismissed(true)
   }
 
-  const showStop =
-    (isEditing && sending) || (!isEditing && isGenerating && !text.trim() && !pending && externalPaths.length === 0)
+  const showStop = canStop && (isEditing ? sending : !text.trim() && !pending && externalPaths.length === 0)
 
   const sendDisabled =
     waitingForSession ||
@@ -497,16 +500,23 @@ export function ConversationInput(props: ConversationInputProps): React.JSX.Elem
             </button>
           )}
           <button
+            aria-busy={uploadingVoice || undefined}
             className={cn(
               'inline-flex size-7 items-center justify-center rounded-full border border-line-hairline bg-fill-faint text-muted transition hover:border-line-standard hover:bg-fill-hover hover:text-strong disabled:pointer-events-none disabled:opacity-40',
               isEditing && 'hidden',
               recording && 'border-rose-400/70 bg-rose-500/25 text-rose-300 animate-pulse'
             )}
-            disabled={isReadOnlySession || (!recording && Boolean(pendingQuote))}
+            disabled={isReadOnlySession || uploadingVoice || (!recording && Boolean(pendingQuote))}
             onPointerCancel={onRecordingPointerCancel}
             onPointerDown={onRecordingPointerDown}
             onPointerUp={onRecordingPointerUp}
-            title={recording ? dict.chat.input.releaseToSendVoice : dict.chat.input.pressToRecordVoice}
+            title={
+              uploadingVoice
+                ? dict.chat.attachment.uploading
+                : recording
+                  ? dict.chat.input.releaseToSendVoice
+                  : dict.chat.input.pressToRecordVoice
+            }
             type="button"
           >
             <Mic className="size-3.5" />

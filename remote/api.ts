@@ -149,11 +149,15 @@ export class RemoteGateway {
   }
 
   snapshot(sessionId: string): Promise<SessionSnapshot> {
-    return this.connection.client.synchronize(sessionId, streamId =>
-      this.api.invoke('sessions.snapshot', {
-        path: { session_id: sessionId },
-        ...(streamId ? { query: { stream_id: streamId } } : {})
-      })
+    return this.connection.client.synchronize(sessionId, (streamId, signal) =>
+      this.api.invoke(
+        'sessions.snapshot',
+        {
+          path: { session_id: sessionId },
+          ...(streamId ? { query: { stream_id: streamId } } : {})
+        },
+        { signal, timeoutMs: 15_000 }
+      )
     )
   }
 

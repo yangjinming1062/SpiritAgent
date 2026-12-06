@@ -13,13 +13,11 @@ export function createTerminalProjection(
   function markAssistantTerminal({
     error,
     cancelled,
-    retryMessageId,
-    beforePending = false
+    retryMessageId
   }: {
     error?: string
     cancelled?: boolean
     retryMessageId?: string
-    beforePending?: boolean
   } = {}): void {
     shared.inflight.value = null
     conversationVoiceSink().cancel($chatSessionId.get())
@@ -39,8 +37,15 @@ export function createTerminalProjection(
       ...(retryMessageId !== undefined && { retryMessageId })
     }
 
-    if (existing && !$chatMessageBodies.get()[existing.id]?.streaming) {
-      $chatMessageBodies.setKey(existing.id, { ...$chatMessageBodies.get()[existing.id], ...terminal })
+    const existingBody = existing && $chatMessageBodies.read(existing.id)
+
+    if (existing && existingBody && !existingBody.streaming) {
+      // 先到的错误帧包含实际原因和重试身份，随后的终态通知可能只有通用说明。
+      $chatMessageBodies.setKey(existing.id, {
+        ...existingBody,
+        ...terminal,
+        ...(existingBody.error && retryMessageId === undefined && { error: existingBody.error })
+      })
 
       return
     }
@@ -58,8 +63,7 @@ export function createTerminalProjection(
       const { body, item } = last
       $chatMessageBodies.setKey(item.id, {
         ...body,
-        text: (body.streamingText ?? body.text).trim(),
-        streamingText: undefined,
+        text: body.text.trim(),
         streaming: false,
         ...terminal
       })
@@ -68,17 +72,7 @@ export function createTerminalProjection(
       return
     }
 
-    const id = rows.appendMessage({ role: 'assistant' }, { text: '', ...terminal, streaming: false, toolName: null })
-    const updated = $chatMessageList.get()
-    const pendingIndex = updated.findIndex(item => item.role === 'user' && item.backendMessageId === undefined)
-
-    if (beforePending && pendingIndex >= 0) {
-      const terminalRow = updated.find(item => item.id === id)
-
-      if (terminalRow) {
-        $chatMessageList.set([...updated.slice(0, pendingIndex), terminalRow, ...updated.slice(pendingIndex, -1)])
-      }
-    }
+    rows.appendMessage({ role: 'assistant' }, { text: '', ...terminal, streaming: false, toolName: null })
 
     $lastAssistantStreaming.set(false)
   }

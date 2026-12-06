@@ -5,6 +5,7 @@ import path from 'node:path'
 import { sleep } from '@runtime'
 
 import { apiErrorFromResponse } from '../../../shared/api'
+import { isRecord } from '../../../shared/is-record'
 import { mimeTypeForPath } from '../shared/mime'
 import { atomicWriteFile, isAccountId } from '../shared/utils'
 
@@ -14,6 +15,8 @@ interface AssetMeta {
   mime: string
   size: number
 }
+
+const HEADER_PREFIX_BYTES = 4
 
 export interface CachedAsset {
   buffer: Buffer
@@ -61,6 +64,24 @@ function isAuthFailureStatus(status: number): boolean {
   return status === 401 || status === 403
 }
 
+function parseMeta(raw: string, key: string, size: number): AssetMeta | null {
+  const meta: unknown = JSON.parse(raw)
+
+  if (
+    !isRecord(meta) ||
+    meta.key !== key ||
+    !size ||
+    meta.size !== size ||
+    typeof meta.mime !== 'string' ||
+    !meta.mime ||
+    (meta.etag !== undefined && typeof meta.etag !== 'string')
+  ) {
+    return null
+  }
+
+  return { key, size, mime: meta.mime, etag: meta.etag }
+}
+
 // 只取 pathname+search 拼回受信 baseUrl，丢弃绝对 URL 的 host，避免 Authorization 外泄。
 export function resolveBackendAssetUrl(rawUrl: string, baseUrl?: null | string): string {
   if (!baseUrl) {
@@ -76,7 +97,7 @@ export function createAssetDiskCache({ spiritagentHome }: AssetDiskCacheOptions)
   const root = path.resolve(spiritagentHome, 'cache', 'assets')
   const accounts = new Map<string, ReturnType<typeof createAccountAssetCache>>()
 
-  async function forAccount(accountId: string) {
+  function forAccount(accountId: string) {
     if (!isAccountId(accountId)) {
       throw new Error('Invalid asset cache account')
     }
@@ -92,9 +113,9 @@ export function createAssetDiskCache({ spiritagentHome }: AssetDiskCacheOptions)
   }
 
   return {
-    clear: async accountId => (await forAccount(accountId)).clear(),
-    ensureCached: async opts => (await forAccount(opts.accountId)).ensureCached(opts),
-    get: async (accountId, rawUrl) => (await forAccount(accountId)).get(rawUrl)
+    clear: async accountId => forAccount(accountId).clear(),
+    ensureCached: async opts => forAccount(opts.accountId).ensureCached(opts),
+    get: async (accountId, rawUrl) => forAccount(accountId).get(rawUrl)
   }
 }
 
@@ -111,42 +132,28 @@ function createAccountAssetCache(cacheDir: string) {
     await fsp.mkdir(cacheDir, { recursive: true })
   }
 
-  function getBinPath(key: string): string {
-    return path.join(cacheDir, `${key}.bin`)
+  function recordPath(key: string): string {
+    return path.join(cacheDir, `${key}.asset`)
   }
 
-  function getMetaPath(key: string): string {
-    return path.join(cacheDir, `${key}.meta.json`)
-  }
-
-  async function readMeta(key: string): Promise<AssetMeta | null> {
+  async function readCachedEntry(key: string): Promise<{ asset: CachedAsset; etag?: string } | null> {
     try {
-      const raw = await fsp.readFile(getMetaPath(key), 'utf8')
-      const parsed = JSON.parse(raw) as AssetMeta
+      const record = await fsp.readFile(recordPath(key))
 
-      if (typeof parsed?.size === 'number' && typeof parsed?.mime === 'string') {
-        return parsed
-      }
-
-      return null
-    } catch {
-      return null
-    }
-  }
-
-  // meta 与字节同批读出，调用方复用同一份 etag。
-  async function readCachedEntry(rawUrl: string): Promise<{ asset: CachedAsset; meta: AssetMeta } | null> {
-    const key = normalizeAssetKey(rawUrl)
-    const binPath = getBinPath(key)
-
-    try {
-      const [buffer, meta] = await Promise.all([fsp.readFile(binPath), readMeta(key)])
-
-      if (!buffer.byteLength || !meta || buffer.byteLength !== meta.size) {
+      if (record.byteLength <= HEADER_PREFIX_BYTES) {
         return null
       }
 
-      return { asset: { buffer, mime: meta.mime || mimeTypeForPath(rawUrl) }, meta }
+      const offset = HEADER_PREFIX_BYTES + record.readUInt32BE(0)
+
+      if (offset >= record.byteLength) {
+        return null
+      }
+
+      const buffer = record.subarray(offset)
+      const meta = parseMeta(record.toString('utf8', HEADER_PREFIX_BYTES, offset), key, buffer.byteLength)
+
+      return meta ? { asset: { buffer, mime: meta.mime }, etag: meta.etag } : null
     } catch {
       return null
     }
@@ -155,7 +162,7 @@ function createAccountAssetCache(cacheDir: string) {
   async function get(rawUrl: string): Promise<CachedAsset | null> {
     const readEpoch = epoch
     await clearing
-    const entry = await readCachedEntry(rawUrl)
+    const entry = await readCachedEntry(normalizeAssetKey(rawUrl))
 
     return readEpoch === epoch ? (entry?.asset ?? null) : null
   }
@@ -185,18 +192,14 @@ function createAccountAssetCache(cacheDir: string) {
     return clearing
   }
 
-  async function download(opts: EnsureAssetOptions, cancellation: AbortSignal): Promise<CachedAsset> {
-    await ensureDir()
-
+  async function download(key: string, opts: EnsureAssetOptions, cancellation: AbortSignal): Promise<CachedAsset> {
     const { baseUrl, fetchFn, rawUrl, timeoutMs, token } = opts
 
     if (!rawUrl) {
       throw new Error('asset url is required')
     }
 
-    const key = normalizeAssetKey(rawUrl)
-    const binPath = getBinPath(key)
-    const cachedEntry = opts.reload ? null : await readCachedEntry(rawUrl)
+    const cachedEntry = opts.reload ? null : await readCachedEntry(key)
     const localCached = cachedEntry?.asset ?? null
     cancellation.throwIfAborted()
 
@@ -221,7 +224,7 @@ function createAccountAssetCache(cacheDir: string) {
         headers.Authorization = `Bearer ${token}`
       }
 
-      const cachedEtag = cachedEntry?.meta.etag
+      const cachedEtag = cachedEntry?.etag
 
       if (cachedEtag) {
         headers['If-None-Match'] = cachedEtag
@@ -254,7 +257,7 @@ function createAccountAssetCache(cacheDir: string) {
       }
     }
 
-    // 网络/正文/落盘失败统一降级本地旧缓存；未命中或已取消则抛给调用方。
+    // 网络、正文或落盘失败时使用最近一次成功写入的本地记录；未命中或已取消则抛给调用方。
     const serveStaleOrThrow = (err: unknown, label: string): CachedAsset => {
       cancellation.throwIfAborted()
 
@@ -305,9 +308,8 @@ function createAccountAssetCache(cacheDir: string) {
     }
 
     const mime = res.headers.get('content-type') || mimeTypeForPath(rawUrl)
-    const rawEtag = res.headers.get('etag')
-    const rawSha = res.headers.get('x-content-sha256')
-    const etag = rawSha || (rawEtag ? rawEtag.replace(/"/g, '') : undefined)
+    const hash = res.headers.get('x-content-sha256')
+    const etag = res.headers.get('etag') || (hash ? `"${hash}"` : undefined)
 
     if (!body) {
       throw new Error(`empty asset body: ${assetPath}`)
@@ -316,12 +318,12 @@ function createAccountAssetCache(cacheDir: string) {
     cancellation.throwIfAborted()
 
     try {
-      await atomicWriteFile(binPath, body)
-
-      await atomicWriteFile(
-        getMetaPath(key),
-        JSON.stringify({ etag, key, mime, size: body.byteLength } satisfies AssetMeta)
-      )
+      const meta: AssetMeta = { etag, key, mime, size: body.byteLength }
+      const header = Buffer.from(JSON.stringify(meta))
+      const prefix = Buffer.allocUnsafe(HEADER_PREFIX_BYTES)
+      prefix.writeUInt32BE(header.byteLength)
+      // 一次重命名发布头与正文，分块写入避免复制整段媒体。
+      await atomicWriteFile(recordPath(key), [prefix, header, body], () => !cancellation.aborted)
     } catch (writeErr) {
       return serveStaleOrThrow(writeErr, 'Write error')
     }
@@ -364,7 +366,7 @@ function createAccountAssetCache(cacheDir: string) {
 
     const controller = new AbortController()
 
-    const promise = download(opts, controller.signal).finally(() => {
+    const promise = download(key, opts, controller.signal).finally(() => {
       if (inFlightDownloads.get(key)?.promise === promise) {
         inFlightDownloads.delete(key)
       }

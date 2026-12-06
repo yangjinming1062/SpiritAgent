@@ -42,6 +42,8 @@
 
 [conversation](features/conversation/)持各会话的历史、流式状态与待发队列，[speech](features/speech/)持合成与播放队列，[会话语音工作流](app/workflows/conversation-speech.ts)连接两者。异步结果绑定原会话，已读和收听独立结算。
 
+流式正文只更新对应气泡，列表顺序和可见性随结构变化更新。回合终态和提交回执沿原请求核对。待发及尚未确认提交的输入完成对账后，当前窗口才可交接。
+
 [实时通话](features/speech/realtime-call-service.ts)有独立音频生命周期，退出、锁屏或换号释放采集。[媒体查看器](features/media/)按发起视图路由预览，避免其他窗口收到同一打开事件。
 
 ## 验证入口

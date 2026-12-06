@@ -32,7 +32,6 @@ export async function resumeHostHistory(isCurrent: () => boolean, replayed = fal
 
       if (replayed && runtime.$historyHydrated.get()) {
         void runtime.recoverUnconfirmedSubmission()
-        runtime.submitPendingBatch()
 
         return
       }
@@ -51,7 +50,6 @@ export async function resumeHostHistory(isCurrent: () => boolean, replayed = fal
       runtime.applyRemoteSnapshot(synced, snapshot)
 
       void runtime.recoverUnconfirmedSubmission()
-      runtime.submitPendingBatch()
     } catch (error) {
       if (!isCurrent() || $chatSessionId.get() !== sid) {
         return

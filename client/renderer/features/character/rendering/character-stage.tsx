@@ -13,7 +13,7 @@ import { $spriteContentRect, $spriteFootAnchor, $spriteHeadRect } from '../spati
 import { isCharacterMediaVisible, observeCharacterStageVisibility } from '../stage-visibility'
 import { $windowActorMedia, $windowActorPlayback, type WindowActorMedia } from '../window-media'
 
-import { $mediaHitTest } from './media-hit-test'
+import { $mediaHitTest, createVideoHitTest } from './media-hit-test'
 import { OutfitStage } from './outfit-stage'
 
 /** 窗口精灵与生活区复用同一主体层播放器；静态造型在首帧准备期间继续显示。 */
@@ -180,32 +180,17 @@ export function CharacterStage({
       )
     }
 
-    const canvas = document.createElement('canvas')
-    canvas.width = Math.max(1, Math.round(width * Math.min(1, 256 / Math.max(width, height))))
-    canvas.height = Math.max(1, Math.round(height * Math.min(1, 256 / Math.max(width, height))))
-    const context = canvas.getContext('2d', { willReadFrequently: true })
-    let sampledTime = -1
-    let pixels: Uint8ClampedArray | null = null
+    const hitTest = createVideoHitTest(video)
+    let reportedHitTestFailure = false
     $mediaHitTest.set((x, y) => {
-      const box = video.getBoundingClientRect()
-      const nx = (x - box.left) / box.width
-      const ny = (y - box.top) / box.height
-
-      if (nx < 0 || nx >= 1 || ny < 0 || ny >= 1 || !context) {
-        return false
-      }
-
       try {
-        if (sampledTime !== video.currentTime || !pixels) {
-          context.drawImage(video, 0, 0, canvas.width, canvas.height)
-          pixels = context.getImageData(0, 0, canvas.width, canvas.height).data
-          sampledTime = video.currentTime
+        return hitTest(x, y)
+      } catch (error) {
+        if (!reportedHitTestFailure) {
+          reportedHitTestFailure = true
+          log.warn('character-stage', 'Actor hit test failed', error)
         }
 
-        return (
-          (pixels[(Math.floor(ny * canvas.height) * canvas.width + Math.floor(nx * canvas.width)) * 4 + 3] ?? 0) >= 16
-        )
-      } catch {
         return false
       }
     })

@@ -1,11 +1,11 @@
-import { atom, computed, map } from 'nanostores'
+import { atom, computed } from 'nanostores'
 
 import type { CacheUsageSummary, SessionRuntimeInfo } from '@protocol'
 
+import { createChatMessageBodies } from './chat-message-bodies'
 import { normalizeChatSessionKind, toSessionSettings } from './chat-message-rules'
 import type { ConversationSubmission } from './chat-requests'
 import type {
-  ChatMessageBody,
   ChatMessageListItem,
   ChatSessionKind,
   PendingPromptItem,
@@ -20,8 +20,7 @@ interface PromptSubmissionState {
   submittedRequestId: string | null
   activeRequestId: string | null
   settledRequestId: string | null
-  submissionRecovery: Promise<void> | null
-  unconfirmedSubmission: { params: ConversationSubmission; fingerprint: string; requestId: string } | null
+  submissionRecovery: { generation: number; task: Promise<void> } | null
 }
 
 // 每个会话只有这一份状态；控制器持有同一对象，不复制消息或在途提交。
@@ -33,7 +32,7 @@ export function createConversationState(sessionId: string | null) {
 
   const $chatMessageList = atom<ChatMessageListItem[]>([])
 
-  const $chatMessageBodies = map<Record<string, ChatMessageBody>>({})
+  const $chatMessageBodies = createChatMessageBodies()
 
   const $lastAssistantStreaming = atom<boolean>(false)
 
@@ -49,6 +48,12 @@ export function createConversationState(sessionId: string | null) {
 
   const $pendingPromptBatch = atom<PendingPromptItem[]>([])
 
+  const $unconfirmedSubmission = atom<{
+    params: ConversationSubmission
+    fingerprint: string
+    requestId: string
+  } | null>(null)
+
   const $chatTurnInFlight = atom<boolean>(false)
   const $stoppingRequestId = atom<string | null>(null)
   const $replacingReplyMessageId = atom<string | null>(null)
@@ -56,17 +61,19 @@ export function createConversationState(sessionId: string | null) {
   const $replaceableAssistantMessage = computed(
     [
       $chatMessageList,
-      $chatMessageBodies,
+      $chatMessageBodies.$structureRevision,
       $chatTurnInFlight,
       $pendingPromptBatch,
       $chatSessionReadOnly,
       $stoppingRequestId,
       $chatSessionPresetId
     ],
-    (list, bodies, inFlight, pending, readOnly, stopping, preset): ChatMessageListItem | null => {
+    (list, _revision, inFlight, pending, readOnly, stopping, preset): ChatMessageListItem | null => {
       if (readOnly || inFlight || stopping !== null || pending.length > 0) {
         return null
       }
+
+      const bodies = $chatMessageBodies.get()
 
       const last = list.findLast(
         item =>
@@ -87,19 +94,19 @@ export function createConversationState(sessionId: string | null) {
   const $retryableAssistantMessage = computed(
     [
       $chatMessageList,
-      $chatMessageBodies,
+      $chatMessageBodies.$structureRevision,
       $chatTurnInFlight,
       $pendingPromptBatch,
       $chatSessionReadOnly,
       $stoppingRequestId
     ],
-    (list, bodies, inFlight, pending, readOnly, stopping): ChatMessageListItem | null => {
+    (list, _revision, inFlight, pending, readOnly, stopping): ChatMessageListItem | null => {
       if (readOnly || inFlight || stopping !== null || pending.length > 0) {
         return null
       }
 
       const last = list.at(-1)
-      const body = last ? bodies[last.id] : undefined
+      const body = last ? $chatMessageBodies.read(last.id) : undefined
       const user = list.findLast(item => item.role === 'user')
 
       return last?.role === 'assistant' &&
@@ -205,8 +212,7 @@ export function createConversationState(sessionId: string | null) {
     submittedRequestId: null,
     activeRequestId: null,
     settledRequestId: null,
-    submissionRecovery: null,
-    unconfirmedSubmission: null
+    submissionRecovery: null
   }
 
   return {
@@ -223,6 +229,7 @@ export function createConversationState(sessionId: string | null) {
       $chatSessionPresetId,
       $chatSessionReadOnly,
       $pendingPromptBatch,
+      $unconfirmedSubmission,
       $chatTurnInFlight,
       $stoppingRequestId,
       $replacingReplyMessageId,

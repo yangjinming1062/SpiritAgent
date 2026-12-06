@@ -66,6 +66,14 @@ function stopTracks(stream: MediaStream | null): void {
 
 let recordingOwner: symbol | null = null
 
+interface Recording {
+  recorder: MediaRecorder
+  quote: MessageQuote | null
+  stopRequested: boolean
+  completed: Promise<Blob | null>
+  finish: (interrupted: boolean) => void
+}
+
 type Options = {
   runtime: ConversationViewController
   eligible?: boolean
@@ -89,6 +97,7 @@ export function useVoiceRecorder({
   setRecordingState
 }: Options): {
   recording: boolean
+  uploadingVoice: boolean
   start: () => void
   stop: () => Promise<void>
 } {
@@ -96,6 +105,7 @@ export function useVoiceRecorder({
   const authSessionId = auth.kind === 'authenticated' ? auth.snapshot.sessionId : null
   const { markAssistantTerminal, enqueueDraftMessage, $quote, $pendingQuote } = runtime
   const [recording, setRecording] = useState(false)
+  const [uploadingVoice, setUploadingVoice] = useState(false)
   const ownerToken = useRef(Symbol('recording-view'))
   const scopeRef = useRef({ runtime, eligible })
   scopeRef.current = { runtime, eligible }
@@ -106,7 +116,7 @@ export function useVoiceRecorder({
     [runtime]
   )
 
-  const recordingRef = useRef<{ recorder: MediaRecorder; chunks: Blob[]; quote: MessageQuote | null } | null>(null)
+  const recordingRef = useRef<Recording | null>(null)
   const autoStopRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const configRef = useRef<{ voice?: { max_recording_seconds?: number } }>({})
   const startPendingRef = useRef<Promise<void> | null>(null)
@@ -165,22 +175,16 @@ export function useVoiceRecorder({
   // 中止录音并释放录制器与麦克风；operation 递增作废在途转写与等待中的 start。
   const abortRecording = useCallback(() => {
     operationRef.current++
-    const recorder = recordingRef.current?.recorder
+    startPendingRef.current = null
+    const capture = recordingRef.current
     recordingRef.current = null
-
-    if (recorder) {
-      recorder.ondataavailable = null
-      stopTracks(recorder.stream)
-
-      if (recorder.state !== 'inactive') {
-        recorder.stop()
-      }
-    }
+    capture?.finish(true)
 
     cancelAutoStop()
     endRecording()
     finishUploadActivity.current?.()
     finishUploadActivity.current = null
+    setUploadingVoice(false)
   }, [cancelAutoStop, endRecording])
 
   const stop = useCallback(async () => {
@@ -194,12 +198,10 @@ export function useVoiceRecorder({
     const operation = operationRef.current
     const recordingCurrent = (): boolean => authCurrent() && isCurrent() && operation === operationRef.current
 
-    if (startPendingRef.current) {
-      try {
-        await startPendingRef.current
-      } catch {
-        /* 由 start 抛出 */
-      }
+    if (startPendingRef.current && !recordingRef.current) {
+      abortRecording()
+
+      return
     }
 
     if (!recordingCurrent()) {
@@ -210,41 +212,33 @@ export function useVoiceRecorder({
 
     const capture = recordingRef.current
 
-    if (!capture || capture.recorder.state === 'inactive') {
+    if (!capture || capture.stopRequested) {
       return
     }
 
-    const { recorder, chunks, quote } = capture
-    const mimeType = recorder.mimeType || getSupportedOpusMimeType() || 'audio/webm'
+    const { recorder, quote } = capture
+    capture.stopRequested = true
 
-    const blob = await new Promise<Blob | null>(resolve => {
-      recorder.onstop = () => {
-        if (chunks.length === 0) {
-          resolve(null)
-
-          return
-        }
-
-        resolve(new Blob(chunks, { type: mimeType }))
-      }
-
-      try {
+    try {
+      // inactive 的录制器仍可能有最后一次 dataavailable / stop 排队。
+      if (recorder.state !== 'inactive') {
         recorder.stop()
-      } catch {
-        resolve(null)
       }
-    })
+    } catch (error) {
+      log.warn('voice-recorder', 'Recording failed to stop:', error)
+      capture.finish(true)
+    }
 
-    stopTracks(recorder.stream)
+    const blob = await capture.completed
 
-    if (!recordingCurrent()) {
+    if (!recordingCurrent() || recordingRef.current !== capture) {
       return
     }
 
     recordingRef.current = null
-    endRecording()
 
     if (!blob || blob.size === 0) {
+      endRecording()
       presentationPorts().setSpriteState('idle')
 
       return
@@ -253,6 +247,8 @@ export function useVoiceRecorder({
     presentationPorts().setSpriteState('thinking')
     const finishUpload = beginInputActivity('uploading')
     finishUploadActivity.current = finishUpload
+    setUploadingVoice(true)
+    endRecording()
 
     try {
       if (isReadOnlySession) {
@@ -300,9 +296,11 @@ export function useVoiceRecorder({
 
       if (finishUploadActivity.current === finishUpload) {
         finishUploadActivity.current = null
+        setUploadingVoice(false)
       }
     }
   }, [
+    abortRecording,
     beginInputActivity,
     ensureSession,
     isReadOnlySession,
@@ -322,7 +320,8 @@ export function useVoiceRecorder({
       $pendingQuote.get() ||
       recordingOwner !== null ||
       startPendingRef.current ||
-      recordingRef.current !== null
+      recordingRef.current !== null ||
+      finishUploadActivity.current !== null
     ) {
       return
     }
@@ -342,7 +341,10 @@ export function useVoiceRecorder({
         // 等待麦克风期间失去资格，即使重新活动也不能恢复旧录音。
         if (!isCurrent() || operation !== operationRef.current) {
           stopTracks(stream)
-          endRecording()
+
+          if (operation === operationRef.current) {
+            endRecording()
+          }
 
           return
         }
@@ -351,12 +353,60 @@ export function useVoiceRecorder({
         const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream)
 
         const chunks: Blob[] = []
-        recordingRef.current = { recorder, chunks, quote }
+        let resolve!: (blob: Blob | null) => void
+
+        const completed = new Promise<Blob | null>(complete => {
+          resolve = complete
+        })
+
+        const capture: Recording = {
+          recorder,
+          quote,
+          stopRequested: false,
+          completed,
+          finish: interrupted => {
+            recorder.ondataavailable = null
+            recorder.onstop = null
+            recorder.onerror = null
+            stopTracks(recorder.stream)
+
+            if (recorder.state !== 'inactive') {
+              try {
+                recorder.stop()
+              } catch (error) {
+                log.warn('voice-recorder', 'Interrupted recording could not be stopped:', error)
+              }
+            }
+
+            const type = recorder.mimeType || mimeType || 'audio/webm'
+            resolve(!interrupted && chunks.length ? new Blob(chunks, { type }) : null)
+
+            if (interrupted && recordingRef.current === capture) {
+              recordingRef.current = null
+              cancelAutoStop()
+              endRecording()
+
+              if (isCurrent() && operation === operationRef.current) {
+                markAssistantTerminal({ error: getStrings().chat.voiceInput.micUnavailable })
+                presentationPorts().setSpriteState('idle')
+              }
+            }
+          }
+        }
+
+        recordingRef.current = capture
 
         recorder.ondataavailable = e => {
           if (e.data.size > 0) {
             chunks.push(e.data)
           }
+        }
+
+        recorder.onstop = () => capture.finish(!capture.stopRequested)
+
+        recorder.onerror = error => {
+          log.warn('voice-recorder', 'Recording interrupted:', error.type)
+          capture.finish(true)
         }
 
         setRecording(true)
@@ -367,7 +417,7 @@ export function useVoiceRecorder({
 
         if (cap > 0) {
           autoStopRef.current = setTimeout(() => {
-            if (recordingRef.current?.recorder.state === 'recording') {
+            if (recordingRef.current === capture) {
               void stopRef.current()
             }
           }, cap * 1000)
@@ -378,7 +428,9 @@ export function useVoiceRecorder({
         stopTracks(stream)
 
         if (isCurrent() && operation === operationRef.current && recordingOwner === ownerToken.current) {
+          const capture = recordingRef.current
           recordingRef.current = null
+          capture?.finish(true)
           endRecording()
           markAssistantTerminal({ error: getStrings().chat.voiceInput.micUnavailable })
           presentationPorts().setSpriteState('idle')
@@ -392,6 +444,7 @@ export function useVoiceRecorder({
     startPendingRef.current = pending
   }, [
     beginInputActivity,
+    cancelAutoStop,
     endRecording,
     isCurrent,
     isReadOnlySession,
@@ -409,14 +462,12 @@ export function useVoiceRecorder({
     abortRecording()
   }, [eligible, abortRecording])
 
-  // `recording` 切换驱动一个全局 mouseup 监听器，用户可在屏幕任意位置松开按钮即可停止录音。
+  // 即使还在等麦克风权限，松开按钮也结束本次录音请求。
   useEffect(() => {
-    if (!recording) {
-      return
-    }
-
     const handleGlobalMouseUp = () => {
-      void stopRef.current()
+      if (startPendingRef.current || recordingRef.current) {
+        void stopRef.current()
+      }
     }
 
     window.addEventListener('mouseup', handleGlobalMouseUp)
@@ -424,7 +475,7 @@ export function useVoiceRecorder({
     return () => {
       window.removeEventListener('mouseup', handleGlobalMouseUp)
     }
-  }, [recording])
+  }, [])
 
   // 卸载清理：关闭音轨，避免 OS 级别麦克风指示灯保持亮起。
   useEffect(() => {
@@ -436,5 +487,5 @@ export function useVoiceRecorder({
     }
   }, [runtime, abortRecording])
 
-  return { recording, start, stop }
+  return { recording, uploadingVoice, start, stop }
 }

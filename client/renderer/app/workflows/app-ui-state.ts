@@ -198,8 +198,14 @@ export function installAppUiStateSync(): () => void {
         }
 
         assertLive(identity, token)
-        initialTarget = null
-        await bridge.ready(identity, snapshot?.revision ?? 0)
+        const ready = await bridge.ready(identity, snapshot?.revision ?? 0)
+        assertLive(identity, token)
+
+        if (!ready) {
+          throw new Error('当前界面尚未取得状态交接资格，请重试。')
+        }
+
+        return
       }
 
       assertLive(identity, token)
@@ -272,18 +278,21 @@ export function installAppUiStateSync(): () => void {
         kind: 'capture',
         requestId: request.requestId,
         authSessionId: identity,
-        ...($uiStateReady.get() ? { data: data() } : { error: $uiStateError.get() ?? '界面状态尚未恢复。' })
+        ...($uiStateReady.get()
+          ? { data: data(), inputBusy: $conversationInputBusy.get() }
+          : { error: $uiStateError.get() ?? '界面状态尚未恢复。' })
       })
     } else {
       try {
         clearTimeout(timer)
         $uiStateReady.set(false)
         $uiStateError.set(null)
-        await apply(request.snapshot, identity, token)
-        $uiStateReady.set(true)
+
+        if (request.snapshot) {
+          await apply(request.snapshot, identity, token)
+        }
 
         await bridge.reply({ kind: 'restore', requestId: request.requestId, authSessionId: identity })
-        schedulePublish()
       } catch (error) {
         fail(error, identity, token)
         await bridge.reply({
@@ -307,7 +316,20 @@ export function installAppUiStateSync(): () => void {
     $appNavigationRevision.listen(schedulePublish),
     $chatSessionId.listen(schedulePublish),
     ...UI_STATE_HANDOFFS.map(handoff => handoff.revision.listen(schedulePublish)),
-    bridge.onRequest(enqueue)
+    bridge.onRequest(enqueue),
+    bridge.onOwnerChanged(({ authSessionId: identity, owned }) => {
+      if (!mainView || !isLive(identity)) {
+        return
+      }
+
+      if (owned) {
+        initialTarget = null
+        $uiStateError.set(null)
+      }
+
+      $uiStateReady.set(owned)
+      schedulePublish()
+    })
   ]
 
   authChanged()

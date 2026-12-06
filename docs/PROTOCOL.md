@@ -14,7 +14,7 @@
 ### 序号与恢复
 
 - HTTP 可独立受理操作。已受理回合随原 `request_id` 收尾。断线或响应未知先查回执，显式停止只作用于原请求。进程中断后按已有状态恢复查询，外部副作用须先核对。[提交与回执](../backend/workflows/chat/submissions.py) · [快照](../backend/features/conversation/snapshots.py)
-- 重放按当前身份及 `stream_id` / `seq`，各连接独立消费和 ACK。流不可恢复或缺少视图基线时，取 HTTP 快照，再应用快照水位以后的事件。ACK 只确认消费。快照水位只说明该快照覆盖的范围。[服务端缓冲](../backend/runtime/desktop/buffer.py) · [共享连接](../shared/gateway.ts)
+- 重放按当前身份及 `stream_id` / `seq`，各连接独立消费和 ACK。流不可恢复或缺少视图基线时，取 HTTP 快照，再应用快照水位以后的事件。读取期间切流须重取当前基线，ACK 水位止于首条尚未消费的帧之前。快照所含消息按 ID 升序，快照水位只说明该会话覆盖的范围。[服务端缓冲](../backend/runtime/desktop/buffer.py) · [共享连接](../shared/gateway.ts)
 - 聊天流由 emitter 交付，业务通知随状态写入 outbox。同账户的资源通知按实际业务作用域处理。聊天、工具调用和播放按各自身份去重。[实时交付](../backend/workflows/chat/emitter.py) · [持久通知](../backend/runtime/events/) · [桌面消费](../client/renderer/app/runtime/gateway-event-router.ts)
 
 ## 会话与消息

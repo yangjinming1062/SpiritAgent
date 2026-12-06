@@ -49,7 +49,6 @@ export function handleConversationEvent(
     mergePersistedUserMessages,
     applySessionState,
     recoverUnconfirmedSubmission,
-    clearPendingPrompts,
     finalizeAssistantMessage,
     finalizeCompanionReply,
     forgetDeletedVoiceMessages,
@@ -60,7 +59,6 @@ export function handleConversationEvent(
     setSessionCacheUsage,
     setSessionContextUsage,
     setTurnHadBubbleBreak,
-    submitPendingBatch,
     updateMediaBubble,
     updateVoiceBubble
   } = runtime
@@ -81,8 +79,8 @@ export function handleConversationEvent(
 
   switch (event.type) {
     case 'message.start': {
-      $chatTurnInFlight.set(true)
       const payload = event.payload
+      applySessionState({ running: true, request_id: payload.request_id })
       runtime.$replacingReplyMessageId.set(payload.replace_reply_message_id ?? null)
 
       if (!payload.replace_reply_message_id) {
@@ -234,7 +232,6 @@ export function handleConversationEvent(
       applySessionState(payload)
 
       void recoverUnconfirmedSubmission()
-      submitPendingBatch()
 
       effects.syncActivity = true
 
@@ -323,10 +320,13 @@ export function handleConversationEvent(
 
       effects.footGlow = payload.decision ? null : 'completed'
 
-      // in-flight 回合结束——清标记并冲刷回合期间排队的消息（合并为单次批量提交）。
-      $chatTurnInFlight.set(false)
-      void recoverUnconfirmedSubmission()
-      submitPendingBatch()
+      // 已登记回合等待 session.state 结算，避免前一回合仍占用提交资格时提前发出下一批。
+      if (payload.request_id) {
+        runtime.confirmTurnSettlement(payload.request_id)
+      } else if (!runtime.activeRequestId()) {
+        $chatTurnInFlight.set(false)
+        void recoverUnconfirmedSubmission()
+      }
 
       effects.syncActivity = true
 
@@ -334,9 +334,13 @@ export function handleConversationEvent(
     }
 
     case 'error': {
-      $chatTurnInFlight.set(false)
-
       const payload = event.payload
+
+      if (payload.request_id) {
+        runtime.confirmTurnSettlement(payload.request_id)
+      } else if (!runtime.activeRequestId()) {
+        $chatTurnInFlight.set(false)
+      }
 
       if (runtime.$replacingReplyMessageId.get() || payload.replace_reply_message_id) {
         runtime.$replacingReplyMessageId.set(null)
@@ -346,7 +350,6 @@ export function handleConversationEvent(
         break
       }
 
-      clearPendingPrompts()
       markAssistantTerminal({
         error: payload.message,
         retryMessageId: isResourceId(payload.retry_message_id) ? (payload.retry_message_id ?? undefined) : undefined

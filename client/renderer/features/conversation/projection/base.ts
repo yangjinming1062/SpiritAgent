@@ -45,11 +45,27 @@ export function createRowWriter(shared: ProjectionShared): RowWriter {
       : {}
   }
 
-  function activeReplyInsertIndex(list: ChatMessageListItem[]): number | null {
-    const last = list.at(-1)
+  function pendingTailStart(list: ChatMessageListItem[]): number {
+    let index = list.length
+
+    while (index > 0) {
+      const row = list[index - 1]
+
+      if (row.role !== 'user' || row.backendMessageId || shared.state.submission.submittedBubbleIds.has(row.id)) {
+        break
+      }
+
+      index--
+    }
+
+    return index
+  }
+
+  function activeReplyInsertIndex(list: ChatMessageListItem[], tail = pendingTailStart(list)): number {
+    const last = list[tail - 1]
 
     if (last?.role === 'assistant' && $chatMessageBodies.get()[last.id]?.streaming) {
-      return list.length - 1
+      return tail - 1
     }
 
     const inflight = shared.inflight.value
@@ -57,10 +73,10 @@ export function createRowWriter(shared: ProjectionShared): RowWriter {
     if (inflight) {
       const idx = list.findIndex(item => item.id === inflight.firstId)
 
-      return idx >= 0 ? idx : null
+      return idx >= 0 ? idx : tail
     }
 
-    return null
+    return tail
   }
 
   function appendMessage(item: Omit<ChatMessageListItem, 'id' | 'timestamp'>, body: ChatMessageBody): string {
@@ -74,10 +90,11 @@ export function createRowWriter(shared: ProjectionShared): RowWriter {
     const list = $chatMessageList.get()
     const next = { id, ...item, timestamp: Date.now() }
 
-    // 后台交付插在活动回复（流式等待气泡或在途逐泡回复组）之前，保持回复组连续。
-    const insertAt = item.subtype ? activeReplyInsertIndex(list) : null
+    // 尚未提交的用户行留在活动回复之后。后台交付不得拆开已有的回复组。
+    const tail = item.role === 'assistant' ? pendingTailStart(list) : list.length
+    const insertAt = item.subtype ? activeReplyInsertIndex(list, tail) : tail
     $chatMessageList.set(
-      insertAt === null ? [...list, next] : [...list.slice(0, insertAt), next, ...list.slice(insertAt)]
+      insertAt === list.length ? [...list, next] : [...list.slice(0, insertAt), next, ...list.slice(insertAt)]
     )
 
     return id
@@ -113,14 +130,14 @@ export function createRowWriter(shared: ProjectionShared): RowWriter {
       item => item.backendMessageId && compareResourceIds(item.backendMessageId, messageId) > 0
     )
 
-    return later >= 0 ? later : (activeReplyInsertIndex(list) ?? list.length)
+    return later >= 0 ? later : activeReplyInsertIndex(list)
   }
 
   return {
     mediaUpdateKey,
     companionBubbleBody,
     appendMessage,
-    activeReplyInsertIndex,
+    pendingTailStart,
     companionBubbleInsertAt
   }
 }

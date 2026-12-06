@@ -59,7 +59,8 @@ export function createDesktopBridge(
       ready: request(IPC.invoke.uiStateReady),
       inputBusy: request(IPC.invoke.uiStateInputBusy),
       reply: request(IPC.invoke.uiStateReply),
-      onRequest: subscribe(IPC.event.uiStateRequest)
+      onRequest: subscribe(IPC.event.uiStateRequest),
+      onOwnerChanged: subscribe(IPC.event.uiStateOwnerChanged)
     },
     presentation: {
       setIgnoreMouseEvents: request(IPC.invoke.presentationSetIgnoreMouseEvents),

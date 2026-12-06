@@ -38,7 +38,16 @@ export function useChatInput({ isReadOnlySession }: UseChatInputOptions): UseCha
   const ownerRef = useRef(controller)
   ownerRef.current = controller
   const isCurrent = useCallback(() => ownerRef.current === controller && controller.isCurrent(), [controller])
-  const { $chatSessionId, $chatTurnInFlight, $lastAssistantStreaming, $pendingPromptBatch, $externalPaths } = controller
+
+  const {
+    $chatSessionId,
+    $chatTurnInFlight,
+    $lastAssistantStreaming,
+    $pendingPromptBatch,
+    $unconfirmedSubmission,
+    $externalPaths
+  } = controller
+
   const externalPaths = useStore($externalPaths)
 
   const stageExternalPaths = useCallback(
@@ -56,6 +65,7 @@ export function useChatInput({ isReadOnlySession }: UseChatInputOptions): UseCha
   const turnInFlight = useStore($chatTurnInFlight)
   const lastStreaming = useStore($lastAssistantStreaming)
   const pendingBatchLen = useStore($pendingPromptBatch).length
+  const unconfirmed = useStore($unconfirmedSubmission)
 
   const submit = useChatSubmit({
     externalPaths,
@@ -72,6 +82,7 @@ export function useChatInput({ isReadOnlySession }: UseChatInputOptions): UseCha
 
   const {
     recording,
+    uploadingVoice,
     start: startRecording,
     stop: stopRecording
   } = useVoiceRecorder({
@@ -216,12 +227,14 @@ export function useChatInput({ isReadOnlySession }: UseChatInputOptions): UseCha
   }
 
   const submitState: ChatSubmitState = {
+    canStop: submit.stopping || unconfirmed !== null || (turnInFlight && controller.activeRequestId() !== null),
     editAttachments: submit.editing?.attachments,
     editMessageId: submit.editing?.sourceMessageId,
     isGenerating: submit.sending || submit.stopping || pendingBatchLen > 0 || turnInFlight || lastStreaming,
     isReadOnlySession,
     pending: submit.editing ? null : submit.pending,
     recording,
+    uploadingVoice,
     sending: submit.sending,
     stopping: submit.stopping,
     text: submit.text

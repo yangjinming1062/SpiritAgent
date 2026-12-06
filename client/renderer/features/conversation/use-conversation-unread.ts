@@ -19,15 +19,17 @@ export function useConversationUnread(sessionId: string | null) {
       computed(
         [
           runtime.$chatMessageList,
-          runtime.$chatMessageBodies,
+          runtime.$chatMessageBodies.$structureRevision,
           playback.$voicePlaybackRecords,
           playback.$voicePlaybackLoaded,
           $chatReadThrough
         ],
-        (list, bodies, records, loaded, readThrough) => {
+        (list, _revision, records, loaded, readThrough) => {
           if (!sessionId || !loaded) {
             return null
           }
+
+          const bodies = runtime.$chatMessageBodies.get()
 
           for (const item of list) {
             const body = bodies[item.id]

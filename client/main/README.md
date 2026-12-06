@@ -15,7 +15,7 @@
 
 ## 账户网关与窗口订阅
 
-[gateway.ts](backend/gateway.ts)持有账户连接及在途工具，[窗口 IPC](ipc/gateway.ts)交付受限订阅。关窗后连接和已受理调用继续。换号清理旧连接和迟到结果。重连通过调用日志查询并补交未决结果，调用保持原身份。
+[gateway.ts](backend/gateway.ts)持有账户连接及在途工具，[窗口 IPC](ipc/gateway.ts)交付受限订阅。关窗后连接和已受理调用继续。换号清理旧连接和迟到结果。唤醒时探测现有连接，探测失败才重新建连。工具清单同步缺回执时按最新清单有界重试。重连通过调用日志查询并补交未决结果，调用保持原身份。
 
 ## 窗口与几何
 
@@ -25,7 +25,7 @@
 
 [desktop-presentation.ts](lifecycle/desktop-presentation.ts)负责串行交接，[desktop/](lifecycle/desktop/)管理窗口、资格和恢复标记，[desktop-host.ts](lifecycle/desktop-host.ts)装配 [Windows helper](lifecycle/explorer-desktop-host.ts) 或 [macOS 模块](lifecycle/desktop-macos-host.ts)。
 
-- [视图快照](ipc/ui-state.ts)按账户保存页面、草稿与阅读位置。录音和上传可阻止交接。目标确认恢复前保留来源，切换失败须有可用界面。
+- [视图快照](ipc/ui-state.ts)按账户保存页面、草稿与阅读位置。录音和上传可阻止交接。目标先确认恢复，主进程再授予写入资格。切换失败保留来源或恢复到可用界面。
 - [背景运行时](lifecycle/desktop-background-runtime.ts)关联媒体、账户和呈现代次。逻辑坐标用于布局，原生附着使用实测坐标。焦点只响应真实输入或显式导航。
 - 停止宿主并恢复系统后再销毁窗口。退出期继续处理恢复上报。换号、撤权、交互屏失效或渲染崩溃可退回窗口模式。诊断和恢复记录保留至确认恢复，首选屏独立于临时回退屏。
 
@@ -35,11 +35,11 @@
 
 ## 配置镜像
 
-[runner-config.ts](ipc/runner-config.ts)限制完整配置与路径操作的窗口权限，[runner-config-store.ts](shared/lib/runner-config-store.ts)串行写盘，[config-sync.ts](shared/lib/config-sync.ts)隔离换号和并发编辑。本机配置可含 SSH 密码，保存时使用私有文件写入入口。云水合与账户清理须使内存切到当前账户，即使写盘失败。
+[runner-config.ts](ipc/runner-config.ts)限制完整配置与路径操作的窗口权限。[runner-config-store.ts](shared/lib/runner-config-store.ts)在私有文件中同时提交配置镜像与账户待上传项，[config-sync.ts](shared/lib/config-sync.ts)按键确认上传。迟到的云端基线与待上传项合并，未确认的修改在重启或重新登录原账户后继续上传。切换账户先隔离内存镜像，移除账户时清除其待上传项。
 
 ## Runner 生命周期
 
-[runner.ts](ipc/runner.ts)管理运行实例和端点，[bridge.ts](runner/bridge.ts)串行推配置、取清单。首次连接或重连在完整配置与工具清单就绪后开放执行。断连使旧清单失效，调用及取消沿原业务身份恢复。开发使用可编辑安装，已安装环境由 Installer 修复。
+[runner.ts](ipc/runner.ts)管理运行实例和端点，[bridge.ts](runner/bridge.ts)串行推配置、取清单。首次连接、重连和配置变更在配置与工具清单一致后开放新调用。断连使旧清单失效，已受理调用仍可查询或取消。开发使用可编辑安装，已安装环境由 Installer 修复。
 
 ## 构建与验证
 

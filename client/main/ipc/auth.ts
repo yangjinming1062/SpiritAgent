@@ -52,7 +52,7 @@ export function createAuthBroadcaster(deps: AuthBroadcasterDeps): AuthBroadcaste
       snapshot: authSnapshot
     }
 
-    // 身份变化时配置同步丢弃上个身份未上云的待写；登录或换号后水合新身份。
+    // 身份变化后只同步当前账户；未上云的修改仍归原账户。
     const nextAccountId = live?.accountId ?? null
 
     await deps.configSync.handleAuthUserChanged(nextAccountId)

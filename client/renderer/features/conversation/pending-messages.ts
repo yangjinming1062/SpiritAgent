@@ -84,8 +84,7 @@ export async function syncMediaDelivery({
     return false
   }
 
-  const revision = () =>
-    current() ? (findConversationRuntime(session_id)?.captureHistorySync().historyRevision ?? 0) : undefined
+  const revision = () => (current() ? (findConversationRuntime(session_id)?.historyRevision() ?? 0) : undefined)
 
   try {
     const message = await readMediaDelivery(

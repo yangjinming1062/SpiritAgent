@@ -32,7 +32,8 @@ export function createRunRailStores(runtime: ConversationRuntime) {
   let lastRound: RunRound | null = null
 
   // 本轮：会话尾部最近一条已有正文的 assistant 消息；只看这一条，不同回合的输出不在右栏展示。
-  const $runRound = computed([$chatMessageList, $chatMessageBodies], (list, bodies) => {
+  const $runRound = computed([$chatMessageList, $chatMessageBodies.$structureRevision], list => {
+    const bodies = $chatMessageBodies.get()
     const round = list.findLast(item => item.role === 'assistant' && bodies[item.id])
     const active = round && bodies[round.id]
 
@@ -61,7 +62,8 @@ export function createRunRailStores(runtime: ConversationRuntime) {
   })
 
   // 本会话工件：所有 assistant 消息携带的媒体，按时间倒序去重；不区分当前轮次——右栏「本会话工件」按会话维度累积。
-  const $artifacts = computed([$chatMessageList, $chatMessageBodies], (list, bodies) => {
+  const $artifacts = computed([$chatMessageList, $chatMessageBodies.$structureRevision], list => {
+    const bodies = $chatMessageBodies.get()
     const artifacts: RailArtifact[] = []
     const seen = new Set<string>()
 

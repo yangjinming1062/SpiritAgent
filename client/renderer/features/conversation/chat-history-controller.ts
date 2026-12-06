@@ -32,6 +32,7 @@ export function createChatHistoryController(
     $replacingReplyMessageId,
     $turnHadBubbleBreak,
     $pendingPromptBatch,
+    $unconfirmedSubmission,
     $chatSessionPresetId,
     $historyHydrated,
     $runtimeRevision,
@@ -316,16 +317,15 @@ export function createChatHistoryController(
       if (latestUser?.backendMessageId && last.message_ids.includes(latestUser.backendMessageId)) {
         bindTrailingUserMessageIds(last.message_ids, last.request_id)
 
-        if (state.submission.unconfirmedSubmission?.requestId === last.request_id) {
-          state.submission.unconfirmedSubmission = null
+        if (submission.isPromptUnconfirmed(last.request_id)) {
+          $unconfirmedSubmission.set(null)
         }
 
         state.submission.activeRequestId = last.request_id
         markAssistantTerminal(
           last.status === 'cancelled'
-            ? { cancelled: true, beforePending: true }
+            ? { cancelled: true }
             : {
-                beforePending: true,
                 error: last.error || getStrings().chat.connectionInterrupted,
                 retryMessageId: last.retry_message_id ?? undefined
               }
@@ -377,6 +377,11 @@ export function createChatHistoryController(
 
     const bodies = $chatMessageBodies.get()
     const previousRequestId = state.submission.activeRequestId
+    const restoredRequestId = snapshot?.request_id ?? $unconfirmedSubmission.get()?.requestId ?? null
+
+    if (restoredRequestId !== previousRequestId && $unconfirmedSubmission.get()) {
+      submission.pauseSubmissionRecovery()
+    }
 
     const keep = $chatMessageList.get().filter(item => {
       const body = bodies[item.id]
@@ -394,7 +399,7 @@ export function createChatHistoryController(
     $chatMessageBodies.set(Object.fromEntries(keep.map(item => [item.id, bodies[item.id]])))
     $lastAssistantStreaming.set(false)
     clearInflightReply()
-    state.submission.activeRequestId = snapshot?.request_id ?? null
+    state.submission.activeRequestId = restoredRequestId
     $chatTurnInFlight.set(snapshot?.running ?? running)
     $replacingReplyMessageId.set(snapshot?.replace_reply_message_id ?? null)
 
@@ -465,11 +470,13 @@ export function createChatHistoryController(
     $turnHadBubbleBreak.set(false)
   }
 
+  const historyRevision = (): number => state.historyReplacementRevision
+
   const captureHistorySync = (): ConversationHistorySync => ({
     revision: $runtimeRevision.get(),
-    historyRevision: state.historyReplacementRevision,
+    historyRevision: historyRevision(),
     messages: $chatMessageList.get(),
-    bodies: $chatMessageBodies.get()
+    bodies: $chatMessageBodies.snapshot()
   })
 
   const hydrateSyncedChatMessages = (
@@ -542,6 +549,7 @@ export function createChatHistoryController(
     applyRemoteSnapshot,
     acceptsCoveredVoice,
     resetChatMessages,
+    historyRevision,
     captureHistorySync,
     hydrateSyncedChatMessages
   }

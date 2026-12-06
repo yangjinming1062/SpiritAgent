@@ -11,8 +11,15 @@ export function submitConversationTurn(params: ConversationSubmission): Promise<
   return requestResource('sessions.submit_turn', { path: { session_id }, body })
 }
 
-export async function recoverConversationTurn(params: ConversationSubmission): Promise<PromptSubmissionResult> {
-  return (await readConversationTurn(params.session_id, params.request_id)) ?? submitConversationTurn(params)
+export function isRejectedConversationRequest(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status !== null &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 429 &&
+    error.code !== 'turn_busy'
+  )
 }
 
 export async function readConversationTurn(

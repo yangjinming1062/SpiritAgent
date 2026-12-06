@@ -21,6 +21,7 @@ export interface SubmissionPeers {
   cancellation: ReturnType<typeof createTurnCancellation>
   rememberSettled: (requestId: string) => void
   submitPendingBatch: () => void
+  recoverUnconfirmedSubmission: () => Promise<void>
   cancelPendingFlush: () => void
   preparePromptSubmission: (
     params: Omit<ConversationSubmission, 'request_id'>,
@@ -35,7 +36,7 @@ export interface SubmissionPeers {
   applySessionState: (event: Partial<GatewayEventPayloads['session.state']>) => void
   acceptPromptSubmission: (result: PromptSubmissionResult) => void
   cancellationRequested: (requestId: string) => boolean
-  submissionFailed: (params: ConversationSubmission, error: unknown) => void
+  observeRejectedSubmission: (params: ConversationSubmission, error: unknown) => void
   isPromptUnconfirmed: (requestId: unknown) => boolean
 }
 
@@ -63,6 +64,7 @@ export interface TurnControlProjection {
   ownsTurn: (turn: TurnReference) => boolean
   refreshAfterCancellation: (turn: TurnReference) => Promise<void>
   cancellationRequested: (requestId: string) => boolean
+  observeRejectedSubmission: SubmissionPeers['observeRejectedSubmission']
   submissionFailed: (params: ConversationSubmission, error: unknown) => void
   stopActiveTurn: () => Promise<void>
   replaceAssistantReply: (messageId: string) => Promise<void>
@@ -72,7 +74,8 @@ export interface TurnControlProjection {
 /** 未确认提交的恢复与回合事件接纳。 */
 export interface TurnRecoveryProjection {
   recoverUnconfirmedSubmission: () => Promise<void>
+  confirmTurnSettlement: (requestId: string) => void
   acceptsTurnEvent: (requestId?: string) => boolean
   isPromptUnconfirmed: (requestId: unknown) => boolean
-  abandonDisconnectedTurn: () => void
+  pauseSubmissionRecovery: () => void
 }

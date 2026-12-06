@@ -168,6 +168,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       effectiveMode === 'window'
         ? windowInputEnabled() && isSenderWindow(sender, options.getMainWindow())
         : status === 'active' && isDesktopSender(sender),
+    log: options.log,
     onBusyChanged: () => {
       const blocked = uiState.blockedReason()
 
@@ -1427,22 +1428,41 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       }
 
       const interactive = windows.getInteractive()
+      const movingDesktop = effectiveMode === 'desktop' && activeDisplay?.id !== id
+      const previousStatus = status
 
-      if (interactive && !interactive.isDestroyed()) {
-        await uiState.capture(interactive)
+      if (movingDesktop) {
+        status = 'recovering'
+        publish()
       }
 
-      await preferences.set({ displayId: id })
-
-      if (effectiveMode === 'desktop' && activeDisplay?.id !== id && currentGeneration === startupGeneration) {
-        await leave(undefined, true)
-
-        if (currentGeneration === startupGeneration) {
-          await enter()
+      try {
+        if (interactive && !interactive.isDestroyed()) {
+          await uiState.capture(interactive)
         }
-      }
 
-      publish()
+        const blockedAfterCapture = uiState.blockedReason()
+
+        if (blockedAfterCapture) {
+          throw new ModeSwitchBlockedError(blockedAfterCapture)
+        }
+
+        await preferences.set({ displayId: id })
+
+        if (movingDesktop && currentGeneration === startupGeneration) {
+          await leave(undefined, true)
+
+          if (currentGeneration === startupGeneration) {
+            await enter()
+          }
+        }
+      } finally {
+        if (movingDesktop && effectiveMode === 'desktop' && status === 'recovering') {
+          status = previousStatus
+        }
+
+        publish()
+      }
 
       return snapshot()
     })

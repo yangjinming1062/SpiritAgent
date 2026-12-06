@@ -22,10 +22,11 @@ export function createAssistantProjection(
 
   function lastAssistantMessage(): AssistantSnapshot | null {
     const list = $chatMessageList.get()
-    const item = list.at(-1)
+    const index = rows.pendingTailStart(list) - 1
+    const item = list[index]
     const body = item?.role === 'assistant' ? $chatMessageBodies.get()[item.id] : undefined
 
-    return item && body ? { list, item, body } : null
+    return item && body ? { list, index, item, body } : null
   }
 
   function patchLastAssistant(patch: (body: ChatMessageBody) => ChatMessageBody): void {
@@ -35,7 +36,15 @@ export function createAssistantProjection(
       return
     }
 
-    $chatMessageBodies.setKey(last.item.id, patch(last.body))
+    const body = patch(last.body)
+
+    if (last.item.backendMessageId === undefined) {
+      // 无后端 ID 的流式行始终可见，也不会影响同一后端消息的媒体摘要。
+      $chatMessageBodies.setStreamedBody(last.item.id, body)
+    } else {
+      $chatMessageBodies.setKey(last.item.id, body)
+    }
+
     $chatStreamingTick.set($chatStreamingTick.get() + 1)
   }
 
@@ -46,11 +55,17 @@ export function createAssistantProjection(
     }
 
     const list = $chatMessageList.get()
-    const lastUserIndex = list.findLastIndex(item => item.role === 'user')
+    const end = rows.pendingTailStart(list)
+    let lastUserIndex = end - 1
+
+    while (lastUserIndex >= 0 && list[lastUserIndex].role !== 'user') {
+      lastUserIndex--
+    }
+
     const next = list.slice()
     const boundIds = new Set<string>()
 
-    for (let i = lastUserIndex + 1; i < next.length; i++) {
+    for (let i = lastUserIndex + 1; i < end; i++) {
       const item = next[i]
 
       // 压缩卡片等 subtype 行不是终端助手气泡，不能挂上同一条 message_id。
@@ -127,22 +142,14 @@ export function createAssistantProjection(
   }
 
   function appendAssistantDelta(text: string): void {
-    // 仅更新流式 body 不动 list 引用；首个 delta 过滤前导空行，避免撑大气泡上方。
-    patchLastAssistant(body => {
-      const streamingText = (body.streamingText ?? body.text) + text
-
-      return {
-        ...body,
-        streamingText,
-        text: streamingText.trimStart()
-      }
-    })
+    // 前导空行在首段非空内容前处理，后续增量只追加本段。
+    patchLastAssistant(body => ({ ...body, text: body.text ? body.text + text : text.trimStart() }))
   }
 
   function appendAssistantReasoningDelta(text: string): void {
     patchLastAssistant(body => ({
       ...body,
-      reasoning: !body.reasoning ? text.trimStart() : body.reasoning + text
+      reasoning: body.reasoning ? body.reasoning + text : text.trimStart()
     }))
   }
 
@@ -166,9 +173,9 @@ export function createAssistantProjection(
       return
     }
 
-    const { list, item, body } = last
+    const { list, index, item, body } = last
 
-    const rawStr = typeof text === 'string' ? text : (body.streamingText ?? body.text)
+    const rawStr = typeof text === 'string' ? text : body.text
     const finalStr = rawStr.trim()
     const finalMedia = media ?? body.media
 
@@ -185,7 +192,7 @@ export function createAssistantProjection(
       !finalMedia?.length
 
     if (isEmpty) {
-      $chatMessageList.set(list.slice(0, -1))
+      $chatMessageList.set([...list.slice(0, index), ...list.slice(index + 1)])
       $chatMessageBodies.setKey(item.id, undefined)
       $lastAssistantStreaming.set(false)
 
@@ -195,7 +202,6 @@ export function createAssistantProjection(
     $chatMessageBodies.setKey(item.id, {
       ...body,
       text: finalStr,
-      streamingText: undefined,
       reasoning: finalReasoning,
       media: finalMedia,
       streaming: false,

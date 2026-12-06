@@ -150,6 +150,7 @@ export function createEntryServices(): EntryServices {
   const configSync = createConfigSync({
     createBackendClient: ({ baseUrl }) => createBackendClient({ baseUrl, fetch: electronFetch }),
     ensureBackend: () => ensureBackend(),
+    getCurrentAccountId: () => ensureBackendSession().getSession()?.accountId ?? null,
     isRetryableError: isRetryableBackendError,
     log: rememberLog,
     onHydrated: payload => {

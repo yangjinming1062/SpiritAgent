@@ -39,13 +39,20 @@ export interface MainUiStateUpdate extends MainUiStateData {
 export interface UiInputBusyState {
   recording: boolean
   uploading: boolean
+  submitting: boolean
 }
 
 export type UiStateRequest =
   | { kind: 'capture'; requestId: string; authSessionId: string }
-  | { kind: 'restore'; requestId: string; authSessionId: string; snapshot: MainUiStateSnapshot }
+  | { kind: 'restore'; requestId: string; authSessionId: string; snapshot: MainUiStateSnapshot | null }
 
 export type UiStateReply =
-  | { kind: 'capture'; requestId: string; authSessionId: string; data: MainUiStateData }
+  | {
+      kind: 'capture'
+      requestId: string
+      authSessionId: string
+      data: MainUiStateData
+      inputBusy: UiInputBusyState
+    }
   | { kind: 'capture'; requestId: string; authSessionId: string; error: string }
   | { kind: 'restore'; requestId: string; authSessionId: string; error?: string }

@@ -54,6 +54,7 @@ function createViewController(runtime: ConversationRuntime, draft: ConversationV
       !sessionId ||
       runtime.$chatSessionReadOnly.get() ||
       runtime.$chatTurnInFlight.get() ||
+      runtime.hasUnconfirmedSubmission() ||
       runtime.$pendingPromptBatch.get().length > 0 ||
       !message?.backendMessageId ||
       !body

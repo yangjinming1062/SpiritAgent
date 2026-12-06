@@ -13,9 +13,9 @@
     "pnpm": "11.5.2"
   },
   "scripts": {
-    "dev": "node scripts/assert-root-install.cjs && tsup && node scripts/launch-dev-electron.cjs",
+    "dev": "node scripts/assert-root-install.cjs && node scripts/launch-dev-electron.cjs",
     "build": "node scripts/assert-root-install.cjs && node scripts/write-build-stamp.cjs && tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.main.json && tsup && vite build && node scripts/assert-dist-built.cjs",
-    "builder": "cross-env NODE_OPTIONS=--max-old-space-size=16384 electron-builder",
+    "builder": "node scripts/run-electron-builder.cjs",
     "pack": "pnpm run build && pnpm run builder -- --dir",
     "dist": "pnpm run build && pnpm run builder",
     "dist:mac:dmg": "pnpm run build && pnpm run builder -- --mac dmg",
@@ -43,9 +43,6 @@
     "@typescript-eslint/eslint-plugin": "^8.59.1",
     "@typescript-eslint/parser": "^8.59.1",
     "@vitejs/plugin-react": "^6.0.1",
-    "clsx": "^2.1.1",
-    "concurrently": "^10.0.3",
-    "cross-env": "^10.1.0",
     "electron": "~42.7.0",
     "electron-builder": "^26.8.1",
     "eslint": "^9.39.4",
@@ -59,7 +56,6 @@
     "prettier": "^3.8.3",
     "react": "^19.2.5",
     "react-dom": "^19.2.5",
-    "react-router-dom": "^7.17.0",
     "resedit": "1.7.0",
     "tailwind-merge": "^3.5.0",
     "tailwindcss": "^4.2.4",
@@ -67,7 +63,6 @@
     "tsx": "^4.23.12",
     "typescript": "^6.0.3",
     "vite": "^8.0.10",
-    "wait-on": "^9.0.5",
     "web-haptics": "^0.0.6"
   },
   "build": {
