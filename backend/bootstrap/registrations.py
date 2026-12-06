@@ -48,9 +48,9 @@ from features.media.image_jobs import image_job_view
 from features.media.manual_reviews import configure_manual_handler
 from features.media.reference_reader import MediaReferenceReaders, set_media_reference_readers
 from features.media.review_operations import configure_review_handler
+from features.media.video_jobs import VIDEO_WORK_KIND, video_review_view
 from features.media.video_jobs import inspect_video_queue_owner as inspect_media_video_owner
-from features.media.video_jobs import video_review_view
-from features.media.video_queue.ports import configure_video_queue_ports
+from features.media.video_queue.ports import VideoQueuePort, configure_video_queue_ports
 from features.scenes.queries import existing_scene_ids
 from features.scenes.reviews import manually_review_scene, run_manual_scene_job, scene_review_view
 from features.scenes.service import schedule_initial_scene
@@ -58,6 +58,7 @@ from features.visuals.import_reviews import import_review_view, manually_review_
 from features.visuals.ports import configure_visual_hooks
 from features.visuals.reviews import visual_review_view
 from features.visuals.video_queue import inspect_visual_video_owner
+from features.visuals.work import VISUAL_WORK_KIND
 from infrastructure.ai.configuration_reader import set_configuration_reader
 from infrastructure.ai.providers.base import ServiceType
 from infrastructure.ai.providers.custom.chat import CustomChatProvider
@@ -211,7 +212,12 @@ def register_all() -> None:
     configure_continuation_handler(VIDEO_CONTINUATION_KIND, continue_episode_video)
     register_asset_contributions()
     set_configuration_reader(user_ai_config)
-    configure_video_queue_ports({"media": inspect_media_video_owner, "visuals": inspect_visual_video_owner})
+    configure_video_queue_ports(
+        {
+            "media": VideoQueuePort(inspect_media_video_owner, VIDEO_WORK_KIND),
+            "visuals": VideoQueuePort(inspect_visual_video_owner, VISUAL_WORK_KIND),
+        }
+    )
     register_channel_lifecycle(
         ChannelLifecycle(close_desktop=terminate_user_gateway, close_remote=terminate_remote_sessions)
     )

@@ -160,12 +160,19 @@ async def hold_work(db: AsyncSession, *, kind: str, user_id: int, subject_id: in
     return paused is not None
 
 
-async def wake_work(db: AsyncSession, *, kind: str, user_id: int, subject_id: int, key: str) -> bool:
+async def wake_work(
+    db: AsyncSession, *, kind: str, user_id: int, subject_id: int, key: str, resume_held: bool = False
+) -> bool:
+    """唤醒待执行的工作，只有显式恢复才解除暂停。"""
     item = DurableWorkItem
+    states = ("held", *_READY_STATES) if resume_held else _READY_STATES
     woken = await db.scalar(
         _named_work(kind, user_id, subject_id, key)
-        .where(item.state.in_(("held", *_READY_STATES)))
-        .values(state=case((item.state == "held", "pending"), else_=item.state), not_before=func.now())
+        .where(item.state.in_(states))
+        .values(
+            state=case((item.state == "held", "pending"), else_=item.state),
+            not_before=func.least(item.not_before, func.now()),
+        )
         .returning(item.id)
     )
     return woken is not None

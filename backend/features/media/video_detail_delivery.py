@@ -8,7 +8,7 @@ from io import BytesIO
 from typing import Literal
 
 from infrastructure.ai.error_classifier import LLMRuntimeError
-from infrastructure.ai.providers.base import ProviderConfig, VideoGenRequest
+from infrastructure.ai.providers.base import ProviderConfig, VideoGenRequest, VideoJobStatus
 from infrastructure.ai.providers.local.video import LocalVideoGenProvider, local_video_frame_count
 from infrastructure.assets import asset_store
 from infrastructure.assets.image_references import owned_image_path
@@ -40,7 +40,7 @@ from .video_queue.service import (
     acknowledge_video_attempt,
     enqueue_video_attempt,
     find_video_attempt,
-    wait_video_attempt,
+    require_video_attempt_result,
 )
 from .video_results import download_and_store_video
 
@@ -140,6 +140,16 @@ async def store_performance_video(
     if not chain.face_refinement_by_attempt[index]:
         return await store_video(source_url, generation_id=generation_id)
 
+    async def read_outcome(token: str) -> VideoJobStatus | LLMRuntimeError | VideoQueueStoppedError:
+        try:
+            return await require_video_attempt_result(token, on_queue=partial(on_queue, token) if on_queue else None)
+        except (LLMRuntimeError, VideoQueueStoppedError) as exc:
+            return exc
+
+    # 已登记的局部尝试仍在等待时，先让出执行位置，避免反复解码和追踪原片。
+    saved_token = chain.face_request_id
+    saved_outcome = await read_outcome(saved_token) if saved_token else None
+
     def stage_id(stage: str) -> str:
         return hashlib.sha256(f"{generation_id}:{index}:{stage}".encode()).hexdigest()[:32]
 
@@ -198,27 +208,27 @@ async def store_performance_video(
                 face_repair_observation=_face_anchor_repair_observation(chain, index) if stage == "anchors" else None,
             )
             token = await enqueue_video_attempt(owner, frozen, slot, request)
-        chain.face_request_id = token
-        await save(chain)
-        try:
-            status = await wait_video_attempt(token, on_queue=partial(on_queue, token) if on_queue else None)
-        except (LLMRuntimeError, VideoQueueStoppedError) as exc:
-            reason, fallback = media_failure_reason(exc)
+        if chain.face_request_id != token:
+            chain.face_request_id = token
+            await save(chain)
+        outcome = saved_outcome if token == saved_token and saved_outcome is not None else await read_outcome(token)
+        if isinstance(outcome, (LLMRuntimeError, VideoQueueStoppedError)):
+            reason, fallback = media_failure_reason(outcome)
             if reason == "result_unknown":
                 # 该句柄仍由持久队列跟踪；重新接收时只能查询原尝试。
-                raise FacePerformanceRejected(str(exc), reason, can_fallback=False) from exc
+                raise FacePerformanceRejected(str(outcome), reason, can_fallback=False) from outcome
             if reason == VIDEO_SUBMISSION_UNCONFIRMED:
                 chain.stop_reason = reason
-            failure = FacePerformanceRejected(str(exc), reason, can_fallback=fallback)
+            failure = FacePerformanceRejected(str(outcome), reason, can_fallback=fallback)
             use_draft = fallback
         else:
-            if status.status == "succeeded" and status.download_url:
-                return token, status.download_url
-            reason = video_provider_failure_reason(status.error)
+            if outcome.status == "succeeded" and outcome.download_url:
+                return token, outcome.download_url
+            reason = video_provider_failure_reason(outcome.error)
             failure = FacePerformanceRejected(
-                status.error or "局部面部制作未完成", reason, can_fallback=reason != "content_policy_blocked"
+                outcome.error or "局部面部制作未完成", reason, can_fallback=reason != "content_policy_blocked"
             )
-            use_draft = status.status == "failed" and reason == "provider_failed"
+            use_draft = outcome.status == "failed" and reason == "provider_failed"
         await finish(token)
         if use_draft:
             logger.warning(

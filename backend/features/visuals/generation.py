@@ -126,7 +126,13 @@ from features.media.video_detail_delivery import (
     freeze_face_refinement,
     store_performance_video,
 )
-from features.media.video_queue.contracts import VideoQueueInfo, VideoQueueOwner, VideoQueueStoppedError
+from features.media.video_queue.contracts import (
+    VIDEO_QUEUE_RECHECK_SECONDS,
+    VideoAttemptPending,
+    VideoQueueInfo,
+    VideoQueueOwner,
+    VideoQueueStoppedError,
+)
 from features.media.video_queue.service import (
     cancel_video_attempt,
     enqueue_video_attempt,
@@ -2448,7 +2454,7 @@ async def _download_video_result(
             before_submit=partial(require_visual_generation_submission, user_id, job_id, generation_id),
             on_queue=partial(_notify_video_queue, user_id, job_id, generation_id),
         )
-    except (LlmCallBlockedError, SQLAlchemyError, VideoToolUnavailableError):
+    except (LlmCallBlockedError, SQLAlchemyError, VideoToolUnavailableError, VideoAttemptPending):
         raise
     except FacePerformanceRejected as exc:
         quality = exc.reason == "quality_failed"
@@ -2585,7 +2591,7 @@ async def _advance_video_chain(
     directory: str,
     allow_model_steps: bool,
 ) -> MediaChainState:
-    """提交下一次生成并等待远端结果；成功时把下载地址写入链，失败可回退。"""
+    """登记下一次生成或接收原尝试结果，远端未结算时交还执行位置。"""
     index = chain.active_index if chain.active_index is not None else chain.next_index
     if index >= chain.attempt_count:
         raise VisualStateError(video_failure_message("provider_failed"))
@@ -3353,7 +3359,7 @@ async def _run_visual_job(user_id: int, job_id: int) -> None:
         raise
     except VisualNotFoundError:
         return
-    except (SQLAlchemyError, ConnectionError):
+    except (SQLAlchemyError, ConnectionError, VideoAttemptPending):
         raise
     except Exception as exc:
         logger.warning("Visual job failed", extra={"job_id": job_id}, exc_info=True)
@@ -3380,7 +3386,10 @@ async def _run_visual_job(user_id: int, job_id: int) -> None:
 
 async def run_visual_work(work: Work) -> WorkResult:
     with library_work((work.payload or {}).get("library_work_id")):
-        await _run_visual_job(work.user_id, work.subject_id)
+        try:
+            await _run_visual_job(work.user_id, work.subject_id)
+        except VideoAttemptPending:
+            return WorkResult("retry", retry_after=VIDEO_QUEUE_RECHECK_SECONDS)
         try:
             async with SESSION_LOCAL() as db:
                 job = await visual_job_row(db, work.user_id, work.subject_id)

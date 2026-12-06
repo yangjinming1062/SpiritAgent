@@ -23,4 +23,6 @@ async def enqueue_visual_job(db: AsyncSession, job: VisualJob, *, wake: bool = F
         not_before=job.not_before,
     )
     if wake:
-        await wake_work(db, kind=VISUAL_WORK_KIND, user_id=job.user_id, subject_id=job.id, key=str(job.id))
+        await wake_work(
+            db, kind=VISUAL_WORK_KIND, user_id=job.user_id, subject_id=job.id, key=str(job.id), resume_held=True
+        )

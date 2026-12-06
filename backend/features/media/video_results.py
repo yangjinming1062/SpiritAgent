@@ -14,7 +14,7 @@ from infrastructure.config import SETTINGS
 
 from .chain import MediaChainState, media_failure_reason, video_provider_failure_reason
 from .video_queue.contracts import VideoQueueInfo, VideoQueueStoppedError
-from .video_queue.service import acknowledge_video_attempt, wait_video_attempt
+from .video_queue.service import acknowledge_video_attempt, require_video_attempt_result
 
 DownloadGuard = Callable[[], Awaitable[None]]
 VideoProgressWriter = Callable[[MediaChainState], Awaitable[None]]
@@ -33,7 +33,7 @@ async def receive_video_attempt(
     reason = None
     can_fallback = False
     try:
-        status = await wait_video_attempt(request_id, on_queue=on_queue)
+        status = await require_video_attempt_result(request_id, on_queue=on_queue)
     except (LLMRuntimeError, VideoQueueStoppedError) as exc:
         reason, can_fallback = media_failure_reason(exc)
         if reason == "result_unknown":

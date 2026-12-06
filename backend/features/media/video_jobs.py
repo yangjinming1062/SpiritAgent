@@ -94,7 +94,13 @@ from features.media.video_detail_delivery import (
     freeze_face_refinement,
     store_performance_video,
 )
-from features.media.video_queue.contracts import VideoQueueInfo, VideoQueueOwner, VideoQueueStoppedError
+from features.media.video_queue.contracts import (
+    VIDEO_QUEUE_RECHECK_SECONDS,
+    VideoAttemptPending,
+    VideoQueueInfo,
+    VideoQueueOwner,
+    VideoQueueStoppedError,
+)
 from features.media.video_queue.service import (
     acknowledge_video_attempt,
     cancel_owner_video_attempts,
@@ -1105,7 +1111,10 @@ async def run_video_work(work: Work) -> WorkResult:
                     return WorkResult("retry", retry_after=30)
                 return WorkResult("uncertain", error=row.error_reason)
         if row.state not in {"succeeded", "failed", "cancelled"}:
-            await _poll_and_finalize(work.subject_id)
+            try:
+                await _poll_and_finalize(work.subject_id)
+            except VideoAttemptPending:
+                return WorkResult("retry", retry_after=VIDEO_QUEUE_RECHECK_SECONDS)
         async with SESSION_LOCAL() as db:
             row = await _get_job(db, work.subject_id, work.user_id)
             if row is None or _abandoned(row) or row.state == "cancelled":
@@ -1187,7 +1196,7 @@ async def _poll_and_finalize(job_id: int) -> None:
                     params=params,
                     allow_new=allow_new,
                 )
-            except (LlmCallBlockedError, SQLAlchemyError):
+            except (LlmCallBlockedError, SQLAlchemyError, VideoAttemptPending):
                 raise
             except VideoQueueStoppedError as exc:
                 await _record_failure(job_id, reason=exc.reason)
@@ -1257,7 +1266,7 @@ async def _poll_and_finalize(job_id: int) -> None:
 
     except (_JobSettledError, GenerationWorkPaused):
         return
-    except (SQLAlchemyError, ConnectionError):
+    except (SQLAlchemyError, ConnectionError, VideoAttemptPending):
         raise
     except Exception:
         logger.exception("unhandled exception in video poll worker", extra={"job_id": job_id})

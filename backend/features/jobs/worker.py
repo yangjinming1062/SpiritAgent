@@ -30,7 +30,7 @@ _STORAGE_RETRY_SECONDS = 2
 _PER_KIND_CONCURRENCY = 12
 
 _POLLER = BackgroundTask("jobs.durable_work.dispatcher")
-_TASKS = TaskScope[tuple[str, int, int]]("jobs.durable_work")
+_TASKS = TaskScope[tuple[str, int, int, str]]("jobs.durable_work")
 _CLAIM_LOCK = asyncio.Lock()
 _HANDLERS: dict[str, WorkHandler] = {}
 _SETTLE_ON_MAINTENANCE: frozenset[str] = frozenset()
@@ -121,16 +121,28 @@ async def _run_claimed(work: Work, handler: WorkHandler) -> None:
         await cancel_and_wait((heartbeat,))
 
 
+def _running_subject(subject: tuple[str, int, int]) -> asyncio.Task[None] | None:
+    for identity in _TASKS:
+        if identity[:3] == subject and (task := _TASKS.running(identity)) is not None:
+            return task
+    return None
+
+
 async def _launch(work: Work, handler: WorkHandler) -> asyncio.Task[None] | None:
-    key = work.kind, work.user_id, work.subject_id
-    if _accepting and _TASKS.spawn(
-        key,
-        lambda: _run_claimed(work, handler),
-        name=f"jobs.durable_work:{work.kind}:{work.id}",
-        user_id=work.user_id,
-        cancel_on_maintenance=work.kind not in _SETTLE_ON_MAINTENANCE,
+    subject = work.kind, work.user_id, work.subject_id
+    identity = (*subject, work.key)
+    if (
+        _accepting
+        and _running_subject(subject) is None
+        and _TASKS.spawn(
+            identity,
+            lambda: _run_claimed(work, handler),
+            name=f"jobs.durable_work:{work.kind}:{work.id}",
+            user_id=work.user_id,
+            cancel_on_maintenance=work.kind not in _SETTLE_ON_MAINTENANCE,
+        )
     ):
-        return _TASKS.running(key)
+        return _TASKS.running(identity)
     # 暂停后立即恢复等交错可能在上个协程退出前重新认领。
     async with asyncio.timeout(_STORAGE_RETRY_SECONDS), SESSION_LOCAL() as db:
         await settle_work(db, work, WorkResult("retry", retry_after=1))
@@ -139,13 +151,16 @@ async def _launch(work: Work, handler: WorkHandler) -> asyncio.Task[None] | None
 
 
 async def run_work(kind: str, user_id: int, subject_id: int, key: str, handler: WorkHandler) -> bool:
-    """需要立即读取领域结果的调用方沿相同租约执行此工作。"""
+    """需要立即读取领域结果时，等待同一工作收尾或认领它。"""
+    identity = kind, user_id, subject_id, key
     async with _CLAIM_LOCK:
-        if not _accepting or sum(item[0] == kind for item in _TASKS) >= _PER_KIND_CONCURRENCY:
-            return False
-        async with asyncio.timeout(5):
-            work = await claim_work(kind, target=(user_id, subject_id, key))
-        task = await _launch(work[0], handler) if work else None
+        task = _TASKS.running(identity)
+        if task is None:
+            if not _accepting or sum(item[0] == kind for item in _TASKS) >= _PER_KIND_CONCURRENCY:
+                return False
+            async with asyncio.timeout(5):
+                work = await claim_work(kind, target=(user_id, subject_id, key))
+            task = await _launch(work[0], handler) if work else None
     if task is None:
         return False
     await asyncio.shield(task)
@@ -155,7 +170,7 @@ async def run_work(kind: str, user_id: int, subject_id: int, key: str, handler: 
 async def cancel_running_work(
     kind: str, user_id: int, subject_id: int, *, message: str = "durable_work_interrupted"
 ) -> None:
-    await cancel_and_wait((_TASKS.running((kind, user_id, subject_id)),), message=message)
+    await cancel_and_wait((_running_subject((kind, user_id, subject_id)),), message=message)
 
 
 async def _recover(*, restart: bool = False) -> None:
@@ -172,7 +187,7 @@ async def _dispatch() -> None:
         try:
             async with _CLAIM_LOCK:
                 capacity = dict.fromkeys(_HANDLERS, _PER_KIND_CONCURRENCY)
-                for kind, _, _ in _TASKS:
+                for kind, _, _, _ in _TASKS:
                     capacity[kind] -= 1
                 async with asyncio.timeout(5):
                     await _recover()

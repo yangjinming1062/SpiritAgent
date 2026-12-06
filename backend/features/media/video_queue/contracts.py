@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict
 type VideoQueueKind = Literal["media", "visuals"]
 type VideoQueueReadiness = Literal["ready", "pending", "paused", "gone"]
 
+VIDEO_QUEUE_RECHECK_SECONDS = 5
+
 
 class VideoQueueOwner(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -24,6 +26,10 @@ class VideoQueueInfo(BaseModel):
 
     state: Literal["waiting", "rate_limited", "blocked"]
     next_retry_at: datetime | None = None
+
+
+class VideoAttemptPending(Exception):
+    """原尝试尚未交付，由业务让出执行位置并等待队列。"""
 
 
 class VideoQueueStoppedError(RuntimeError):
