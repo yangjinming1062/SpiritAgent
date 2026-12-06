@@ -503,7 +503,6 @@ tbody tr:hover { background: var(--surface-2); }
 }
 @keyframes skeleton-shimmer { from { background-position: 100% 0; } to { background-position: 0 0; } }
 .skeleton-row td { padding: 14px var(--sp-4); }
-.skeleton-card .card-pad { display: grid; gap: var(--sp-3); }
 
 .menu { display: inline-block; }
 .menu-pop {
@@ -666,11 +665,6 @@ summary { cursor: pointer; }
 .settings-empty { padding: var(--sp-8); text-align: center; color: var(--text-3); }
 .secret-clear { font-size: var(--fs-meta); color: var(--text-3); }
 .social-login-error { margin: var(--sp-3) 0 0; color: var(--red); font-size: var(--fs-meta); }
-
-/* 视频队列 */
-.callout { padding: var(--sp-3) var(--sp-4); background: var(--primary-softer); border: 1px solid var(--border); border-left: 2px solid var(--primary-line); border-radius: var(--radius-sm); color: var(--text-2); font-size: var(--fs-meta); }
-.video-queue-meta { padding: 0 var(--sp-5) 14px; overflow-wrap: anywhere; }
-.video-queue-card td .hint { max-width: 340px; white-space: normal; overflow-wrap: anywhere; }
 
 .ai-model-list { display: flex; flex-direction: column; gap: var(--sp-2); margin: var(--sp-4) 0; }
 .ai-model-option { display: flex; align-items: flex-start; gap: 10px; padding: var(--sp-3); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); }

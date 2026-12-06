@@ -46,6 +46,7 @@ from features.assets.lifecycle import cleanup_user_assets, enqueue_asset_cleanup
 from features.configuration.settings.timezone import resolve_user_timezone
 from features.jobs.service import bind_job_assets
 from features.media.chain import (
+    VIDEO_SUBMISSION_UNCONFIRMED,
     FrozenMediaProvider,
     MediaCandidate,
     MediaChainState,
@@ -944,7 +945,7 @@ async def video_review_view(user_id: int, job_id: int) -> MediaJobView:
                     media_id=row.media_id or str(row.id),
                     status="ready" if ready else row.state,
                     url=asset_store.client_asset_url(row.video_url) if ready else None,
-                    error=video_delivery_error(row.state),
+                    error=video_delivery_error(row.state, reason=row.error_reason),
                 )
             ],
         )
@@ -1158,6 +1159,9 @@ async def _poll_and_finalize_locked(job_id: int, *, reattach: int = 0) -> None:
                 return await _poll_and_finalize_locked(job_id)
             return
         state = MediaChainState.model_validate(job.checkpoint or {})
+        if state.stop_reason == VIDEO_SUBMISSION_UNCONFIRMED:
+            await _record_failure(job_id, reason=state.stop_reason)
+            return
         if (
             (job.state == "running" and job.stage == "evaluating")
             and state.phase == "ready"
@@ -1206,8 +1210,8 @@ async def _poll_and_finalize_locked(job_id: int, *, reattach: int = 0) -> None:
                 )
             except (LlmCallBlockedError, SQLAlchemyError):
                 raise
-            except VideoQueueStoppedError:
-                await _record_failure(job_id, reason="queue_stopped")
+            except VideoQueueStoppedError as exc:
+                await _record_failure(job_id, reason=exc.reason)
                 return
             except FacePerformanceRejected as exc:
                 if exc.can_fallback and state.needs_next():

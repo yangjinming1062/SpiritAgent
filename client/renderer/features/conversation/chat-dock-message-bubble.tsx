@@ -162,6 +162,10 @@ function MessageBubbleWithBody({
   const [menuSelection, setMenuSelection] = useState('')
   const [menuTarget, setMenuTarget] = useState<QuoteTarget | null>(null)
   const quoteStrings = quoteCopy[useStore($locale)]
+
+  const videoSubmissionStatus =
+    body.replyMedia?.error_code === 'submission_unconfirmed' ? quoteStrings.submissionUnconfirmed : undefined
+
   const bubbleRef = useRef<HTMLDivElement>(null)
   const keyboardMenuTrigger = useRef<HTMLElement>(null)
   const menuId = useId()
@@ -315,7 +319,9 @@ function MessageBubbleWithBody({
     return renderQuoteOnlyRow(
       null,
       <div className="sa-quote-status">
-        <span role="status">{quoteStrings[state === 'result_unknown' ? 'unknown' : state]}</span>
+        <span role="status">
+          {videoSubmissionStatus ?? quoteStrings[state === 'result_unknown' ? 'unknown' : state]}
+        </span>
         {replaceAction}
       </div>
     )
@@ -598,7 +604,8 @@ function MessageBubbleWithBody({
                 ? body.replyMedia.video_queue
                   ? dict.common.videoQueue[body.replyMedia.video_queue.state]
                   : dict.chat.media.generating
-                : body.replyMedia.error ||
+                : videoSubmissionStatus ||
+                  body.replyMedia.error ||
                   (body.replyMedia.status === 'result_unknown'
                     ? dict.chat.media.resultUnknown
                     : dict.chat.media.generationFailed)}

@@ -7,7 +7,6 @@ from fastapi.security import HTTPAuthorizationCredentials
 from features.accounts.deps import (
     account_request_scope,
     authenticate_remote_session,
-    get_current_admin_token,
     get_current_remote_session,
     get_current_session,
     get_current_user,
@@ -24,7 +23,6 @@ from runtime.client_context import ChatRequestClientContext
 from runtime.desktop.connection import MANAGER
 from sqlalchemy.ext.asyncio import AsyncSession
 
-CurrentAdmin = Annotated[str, Depends(get_current_admin_token)]
 CurrentSession = Annotated[tuple[AccountIdentity, LoginIdentity], Depends(get_current_session)]
 CurrentUser = Annotated[AccountIdentity, Depends(get_current_user)]
 CurrentRemoteSession = Annotated[tuple[AccountIdentity, RemoteDeviceIdentity], Depends(get_current_remote_session)]

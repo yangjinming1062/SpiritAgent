@@ -4,20 +4,21 @@ import asyncio
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import replace
 from datetime import timedelta
+from functools import partial
 from uuid import uuid4
 
 from infrastructure.ai.error_classifier import ClassifiedError, FailoverReason, LLMRuntimeError, classify_api_error
-from infrastructure.ai.llm_client import build_provider, resolve_model_config
+from infrastructure.ai.llm_client import build_provider, resolve_video_poll_config
 from infrastructure.ai.llm_fallback import execute_with_fallback
 from infrastructure.ai.providers.base import (
     ProviderConfig,
-    ServiceType,
     VideoGenProvider,
     VideoGenRequest,
     VideoJobStatus,
 )
 from infrastructure.ai.providers.http import ProviderResultUnknownError
 from infrastructure.assets.image_references import materialize_image_references, owned_image_path
+from infrastructure.async_io import settle_task
 from infrastructure.database import ENGINE, SESSION_LOCAL
 from infrastructure.hashing import sha256_hex
 from infrastructure.logger import get_logger
@@ -33,7 +34,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from features.jobs.service import bind_job_assets, settled_job_ids
-from features.media.chain import FrozenMediaProvider, resolve_frozen_media_provider, video_provider_failure_reason
+from features.media.chain import (
+    VIDEO_SUBMISSION_UNCONFIRMED,
+    FrozenMediaProvider,
+    resolve_frozen_media_provider,
+    video_failure_message,
+    video_provider_failure_reason,
+)
 from features.media.video_polling import poll_video_task
 
 from .contracts import VideoQueueInfo, VideoQueueKind, VideoQueueOwner, VideoQueueStoppedError
@@ -44,6 +51,7 @@ logger = get_logger(__name__)
 _ACTIVE = ("claimed", "submitting", "processing", "blocked")
 _PENDING = ("queued", "rate_limited", "paused")
 _TERMINAL = ("succeeded", "failed", "cancelled", "stopped")
+_RECEIPT_WRITE_SECONDS = 15
 _REQUEST = TypeAdapter(VideoGenRequest)
 _STATUS = TypeAdapter(VideoJobStatus)
 _DISPATCHER = BackgroundTask("media.video_queue.dispatcher")
@@ -71,7 +79,7 @@ async def _lane_id(config: ProviderConfig) -> int:
     async with SESSION_LOCAL() as db:
         await db.execute(
             insert(ProviderLane)
-            .values(token=uuid4().hex, provider=config.provider_name, credential_fingerprint=sha256_hex(config.api_key))
+            .values(provider=config.provider_name, credential_fingerprint=sha256_hex(config.api_key))
             .on_conflict_do_nothing(constraint="uq_video_queue_credential")
         )
         lane_id = await db.scalar(
@@ -110,7 +118,6 @@ async def _change(request_id: str, *, expected: tuple[str, ...] | None = None, *
             return False
         for key, value in values.items():
             setattr(row, key, value)
-        row.revision += 1
         row.updated_at = utc_now()
         await db.commit()
     return True
@@ -120,24 +127,17 @@ async def enqueue_video_attempt(
     owner: VideoQueueOwner,
     frozen: FrozenMediaProvider,
     attempt_index: int,
-    request: VideoGenRequest | None,
-    *,
-    provider_task_id: str | None = None,
+    request: VideoGenRequest,
 ) -> str:
-    """同一尝试只登记一次；已有句柄直接进入查询，不重新提交制作。"""
-    if provider_task_id is None:
-        existing = await find_video_attempt(owner, attempt_index, frozen)
-        if existing is not None:
-            return existing
-    if request is None and not provider_task_id:
-        raise ValueError("视频尝试须有制作输入或已知供应商句柄")
+    """同一尝试只登记一次，已登记的请求返回原尝试标识。"""
+    existing = await find_video_attempt(owner, attempt_index, frozen)
+    if existing is not None:
+        return existing
     config = await resolve_frozen_media_provider(owner.user_id, "video_gen", frozen)
     if config is None:
         raise VideoQueueStoppedError("视频服务配置已变更，请重新发起制作")
-    paths: dict[str, str] = {}
-    if request is not None:
-        paths = {key: owned_image_path(value, owner.user_id) for key, value in _image_references(request).items()}
-        request = _with_image_references(request, paths)
+    paths = {key: owned_image_path(value, owner.user_id) for key, value in _image_references(request).items()}
+    request = _with_image_references(request, paths)
     lane_id = await _lane_id(config)
     async with SESSION_LOCAL() as db:
         await bind_job_assets(db, owner.user_id, owner.job_id, set(paths.values()), "input")
@@ -152,11 +152,9 @@ async def enqueue_video_attempt(
                 generation_id=owner.generation_id,
                 attempt_index=attempt_index,
                 frozen_json=frozen.model_dump(mode="json"),
-                request_json=_REQUEST.dump_python(request, mode="json") if request is not None else None,
+                request_json=_REQUEST.dump_python(request, mode="json"),
                 model=frozen.model,
-                state="processing" if provider_task_id else "queued",
-                provider_task_id=provider_task_id,
-                revision=0,
+                state="queued",
                 enqueued_at=utc_now(),
                 cancel_requested=False,
                 pause_requested=False,
@@ -171,21 +169,8 @@ async def enqueue_video_attempt(
         )
         if row is None or _owner(row) != owner or row.frozen_json != frozen.model_dump(mode="json"):
             raise VideoQueueStoppedError("视频制作任务的归属或冻结配置不一致")
-        if provider_task_id:
-            if row.provider_task_id and row.provider_task_id != provider_task_id:
-                raise VideoQueueStoppedError("原视频任务句柄不一致，请先核对制作结果")
-            if not row.provider_task_id:
-                if row.state in _TERMINAL:
-                    raise VideoQueueStoppedError("原视频尝试已结束，请先核对制作结果")
-                row.provider_task_id, row.request_json = provider_task_id, None
-                row.state, row.pause_requested = "processing", False
-                row.revision += 1
-            elif row.state == "paused":
-                row.state, row.pause_requested = "processing", False
-                row.revision += 1
-        elif row.state == "paused":
+        if row.state == "paused":
             row.state, row.pause_requested, row.enqueued_at = "queued", False, utc_now()
-            row.revision += 1
         await db.commit()
         return row.token
 
@@ -280,6 +265,10 @@ async def get_video_attempt_status(request_id: str) -> VideoJobStatus | None:
 
 
 def _status(row: ProviderAttempt) -> VideoJobStatus | None:
+    if row.state == "stopped" and row.error_reason == VIDEO_SUBMISSION_UNCONFIRMED:
+        raise VideoQueueStoppedError(
+            video_failure_message(VIDEO_SUBMISSION_UNCONFIRMED), reason=VIDEO_SUBMISSION_UNCONFIRMED
+        )
     if row.state in ("stopped", "cancelled") or (row.cancel_requested and row.state in _TERMINAL):
         raise VideoQueueStoppedError("本次视频制作已结束，请按需重新发起")
     if row.result_json:
@@ -307,7 +296,7 @@ async def wait_video_attempt(
             await asyncio.sleep(1)
             continue
         if row.state in ("stopped", "cancelled"):
-            raise VideoQueueStoppedError("本次视频制作已结束，请按需重新发起")
+            _status(row)
         if row.state not in _TERMINAL and row.user_id is not None and is_user_in_maintenance(row.user_id):
             raise GenerationWorkPaused
         info = _queue_info(row, lane)
@@ -337,25 +326,20 @@ async def acknowledge_video_attempt(request_id: str) -> None:
         if row is None or row.state not in _TERMINAL or row.consumed_at is not None:
             return
         row.consumed_at, row.request_json = utc_now(), None
-        row.revision += 1
         await db.commit()
 
 
-async def cancel_video_attempt(request_id: str) -> bool:
-    """幂等请求取消，返回任务是否存在；远端占用保留到确定终态。"""
+async def cancel_video_attempt(request_id: str) -> None:
+    """幂等请求取消。已登记的远端任务继续收尾。"""
     async with SESSION_LOCAL() as db:
         row = await db.scalar(select(ProviderAttempt).where(ProviderAttempt.token == request_id).with_for_update())
-        if row is None:
-            return False
-        if row.state in _TERMINAL or row.cancel_requested:
-            return True
+        if row is None or row.state in _TERMINAL or row.cancel_requested:
+            return
         row.cancel_requested, row.request_json = True, None
         if row.state in _PENDING or row.state == "claimed":
             row.state = "cancelled"
-        row.revision += 1
         row.updated_at = utc_now()
         await db.commit()
-    return True
 
 
 async def pause_video_attempt(request_id: str) -> None:
@@ -366,7 +350,6 @@ async def pause_video_attempt(request_id: str) -> None:
             return
         row.pause_requested = True
         row.state = "paused"
-        row.revision += 1
         row.updated_at = utc_now()
         await db.commit()
 
@@ -378,7 +361,6 @@ async def resume_video_attempt(request_id: str) -> None:
         if row is None or row.state != "paused" or row.cancel_requested:
             return
         row.state, row.pause_requested, row.enqueued_at = "queued", False, utc_now()
-        row.revision += 1
         row.updated_at = utc_now()
         await db.commit()
 
@@ -398,7 +380,7 @@ async def cancel_owner_video_attempts(kind: VideoQueueKind, job_id: int, generat
 
 
 async def anonymize_user_video_queue(user_id: int) -> None:
-    """清除用户内容，远端未决占用留到确认结束，不能随账户级联删除。"""
+    """清除用户内容，保留已登记远端任务的收尾记录。"""
     async with SESSION_LOCAL() as db:
         tokens = list(await db.scalars(select(ProviderAttempt.token).where(ProviderAttempt.user_id == user_id)))
     for token in tokens:
@@ -408,10 +390,9 @@ async def anonymize_user_video_queue(user_id: int) -> None:
             if row is None:
                 continue
             row.user_id, row.job_id = None, None
-            row.request_json, row.result_json, row.resolution_note = None, None, None
+            row.request_json = row.result_json = None
             row.error_reason, row.error_status_code, row.error_message = None, None, None
             row.consumed_at = utc_now() if row.state in _TERMINAL else None
-            row.revision += 1
             row.updated_at = utc_now()
             await db.commit()
 
@@ -429,25 +410,23 @@ async def _config(row: ProviderAttempt, lane: ProviderLane) -> ProviderConfig | 
     remembered = _CONFIGS.get(row.token) if row.state in _ACTIVE else None
     if remembered is not None:
         return remembered
-    if row.user_id is None:
-        return None
     frozen = FrozenMediaProvider.model_validate(row.frozen_json)
-    if row.cancel_requested and row.job_id is None:
-        async with SESSION_LOCAL() as db:
-            current = await resolve_model_config(
-                db, row.user_id, ServiceType.video_gen, frozen.model_card_id, frozen.provider_id
-            )
-        if current is not None and (current.provider_name != frozen.provider or current.base_url != frozen.base_url):
+    if not row.provider_task_id:
+        if row.user_id is None:
             return None
-        if current is not None:
-            current = replace(current, model=frozen.model)
-    else:
-        current = await resolve_frozen_media_provider(row.user_id, "video_gen", frozen)
-    if current is None:
-        return None
-    if row.state in _ACTIVE and sha256_hex(current.api_key) != lane.credential_fingerprint:
-        return None
-    return current
+        return await resolve_frozen_media_provider(row.user_id, "video_gen", frozen)
+
+    # 续查已受理任务只需原供应商、端点和密钥。
+    async with SESSION_LOCAL() as db:
+        return await resolve_video_poll_config(
+            db,
+            row.user_id,
+            provider_name=frozen.provider,
+            base_url=frozen.base_url,
+            credential_fingerprint=lane.credential_fingerprint,
+            model_card_id=frozen.model_card_id,
+            model=frozen.model,
+        )
 
 
 async def _finish(request_id: str, status: VideoJobStatus) -> None:
@@ -461,33 +440,55 @@ async def _finish(request_id: str, status: VideoJobStatus) -> None:
             row.error_reason, row.error_status_code, row.error_message = None, None, None
             if row.user_id is None or row.job_id is None:
                 row.consumed_at = utc_now()
+        elif status.status == "unavailable":
+            row.state, row.result_json = "stopped", None
+            row.error_reason, row.error_status_code = "queue_stopped", None
+            row.error_message = _diagnostic(row.token, status.error)
         else:
             status = replace(status, error=_diagnostic(row.token, status.error))
             row.state = "succeeded" if status.status == "succeeded" else "failed"
             row.result_json = _STATUS.dump_python(status, mode="json")
             row.error_reason = video_provider_failure_reason(status.error) if status.status == "failed" else None
             row.error_message = redact_sensitive_text(status.error)
-        row.revision += 1
         row.updated_at = utc_now()
         await db.commit()
     _CONFIGS.pop(request_id, None)
 
 
-async def _block(request_id: str, message: str) -> None:
-    await _change(
-        request_id,
-        expected=_ACTIVE,
-        state="blocked",
-        error_reason="result_unknown",
-        error_message=_diagnostic(request_id, message),
+async def _stop_unconfirmed_submission(message: str, *, request_id: str | None = None) -> None:
+    """缺少可续查的句柄时释放占用，保留尝试身份以阻止重发。"""
+    statement = update(ProviderAttempt).where(
+        ProviderAttempt.capability == "video",
+        ProviderAttempt.state == "submitting",
+        ProviderAttempt.provider_task_id.is_(None),
     )
-    row, _lane = await _read(request_id)
-    if row.provider_task_id:
-        async with SESSION_LOCAL() as db:
-            lane = await db.get(ProviderLane, row.lane_id, with_for_update=True)
-            if lane is not None:
-                lane.not_before = max(lane.not_before or utc_now(), utc_now() + timedelta(seconds=60))
-                await db.commit()
+    if request_id is not None:
+        statement = statement.where(ProviderAttempt.token == request_id)
+    async with SESSION_LOCAL() as db:
+        await db.execute(
+            statement.values(
+                state="stopped",
+                request_json=None,
+                error_reason=VIDEO_SUBMISSION_UNCONFIRMED,
+                error_status_code=None,
+                error_message=_diagnostic(request_id, message) if request_id is not None else message,
+            )
+        )
+        await db.commit()
+
+
+async def _defer_remote_check(row: ProviderAttempt, message: str) -> None:
+    async with SESSION_LOCAL() as db:
+        lane = await db.get(ProviderLane, row.lane_id, with_for_update=True)
+        current = await db.get(ProviderAttempt, row.id, with_for_update=True)
+        if lane is None or current is None or current.state not in _ACTIVE or not current.provider_task_id:
+            return
+        current.state = "blocked"
+        current.error_reason = "result_unknown"
+        current.error_message = _diagnostic(row.token, message)
+        retry_at = utc_now() + timedelta(seconds=60)
+        lane.not_before = max(lane.not_before or retry_at, retry_at)
+        await db.commit()
 
 
 async def _select_lane_request(lane_id: int) -> tuple[ProviderAttempt, ProviderLane] | None:
@@ -540,7 +541,6 @@ async def _claim(row: ProviderAttempt) -> bool:
         ):
             return False
         current.state, current.error_message = "claimed", None
-        current.revision += 1
         await db.commit()
         return True
 
@@ -560,13 +560,38 @@ async def _cooldown(row: ProviderAttempt, exc: Exception) -> None:
         current.rate_limit_count += 1
         current.error_reason, current.error_status_code = "rate_limit", 429
         current.error_message = _diagnostic(row.token, classify_api_error(exc).message)
-        current.revision += 1
         await db.commit()
     logger.warning("video queue rate limited", extra={"request_id": row.token, "next_retry_at": retry_at.isoformat()})
 
 
 class _RemoteCancelled(Exception):
     pass
+
+
+async def _persist_remote_receipt[T](request_id: str, write: Callable[[], Awaitable[T]]) -> T:
+    """已收到的供应商回执仅重试落库，停机时给写入留出收尾时间。"""
+
+    async def persist() -> T:
+        while True:
+            try:
+                async with asyncio.timeout(_RECEIPT_WRITE_SECONDS):
+                    return await write()
+            except (SQLAlchemyError, TimeoutError):
+                logger.warning("video queue receipt awaits storage", extra={"request_id": request_id})
+                await asyncio.sleep(1)
+
+    writer = asyncio.create_task(persist())
+    try:
+        return await asyncio.shield(writer)
+    except asyncio.CancelledError:
+        deadline = asyncio.get_running_loop().call_later(_RECEIPT_WRITE_SECONDS, writer.cancel)
+        try:
+            (outcome,) = await settle_task(asyncio.gather(writer, return_exceptions=True))
+        finally:
+            deadline.cancel()
+        if isinstance(outcome, BaseException):
+            logger.warning("video queue receipt could not be stored before shutdown", extra={"request_id": request_id})
+        raise
 
 
 async def _confirm_cancelled(request_id: str, task_id: str) -> None:
@@ -578,7 +603,6 @@ async def _confirm_cancelled(request_id: str, task_id: str) -> None:
         row.error_reason, row.error_status_code, row.error_message = None, None, None
         if row.user_id is None or row.job_id is None:
             row.consumed_at = utc_now()
-        row.revision += 1
         row.updated_at = utc_now()
         await db.commit()
 
@@ -590,11 +614,10 @@ async def _record_accepted_handle(request_id: str, task_id: str) -> bool:
             return False
         if row.provider_task_id is not None:
             return row.provider_task_id == task_id and row.state == "processing"
-        if row.state != "submitting" and not (row.state == "blocked" and row.error_reason == "result_unknown"):
+        if row.state != "submitting":
             return False
         row.state, row.provider_task_id, row.request_json = "processing", task_id, None
         row.error_message = row.error_reason = row.error_status_code = None
-        row.revision += 1
         row.updated_at = utc_now()
         await db.commit()
         return True
@@ -606,7 +629,7 @@ async def _poll(row: ProviderAttempt, config: ProviderConfig) -> None:
         return
     provider = build_provider(config, VideoGenProvider)
 
-    async def before_poll() -> None:
+    async def before_poll() -> bool:
         current, _lane = await _read(row.token)
         if current.state not in _ACTIVE or current.provider_task_id != row.provider_task_id:
             raise _RemoteCancelled
@@ -616,20 +639,21 @@ async def _poll(row: ProviderAttempt, config: ProviderConfig) -> None:
         if current.cancel_requested:
             try:
                 async with asyncio.timeout(15):
-                    outcome = await provider.cancel(current.provider_task_id or "")
+                    outcome = await provider.cancel(task_id)
             except Exception:
                 logger.warning("video queue cancellation awaits retry", extra={"request_id": row.token})
             else:
                 if outcome == "cancelled":
-                    await _confirm_cancelled(row.token, current.provider_task_id or "")
+                    await _persist_remote_receipt(row.token, partial(_confirm_cancelled, row.token, task_id))
                     raise _RemoteCancelled
+        return not current.cancel_requested
 
     try:
         status = await poll_video_task(provider, task_id, before_poll=before_poll)
     except _RemoteCancelled:
         return
     except Exception as exc:
-        await _block(row.token, classify_api_error(exc).message)
+        await _defer_remote_check(row, classify_api_error(exc).message)
         return
     await _finish(row.token, status)
 
@@ -639,16 +663,18 @@ async def _run_lane(lane_id: int) -> None:
     if selected is None:
         return
     row, lane = selected
+    task_id = row.provider_task_id
     try:
         if row.state in _ACTIVE:
             if not row.provider_task_id:
                 if row.state == "submitting":
-                    await _block(row.token, "视频提交结果尚未确认，等待核对原任务")
+                    await _stop_unconfirmed_submission("视频提交中断，未取得远端任务 ID", request_id=row.token)
+                elif row.state == "claimed":
+                    await _change(row.token, expected=("claimed",), state="queued")
                 return
             config = await _config(row, lane)
             if config is None:
-                if row.state != "blocked":
-                    await _block(row.token, "原视频凭据不可用，等待恢复原凭据或核对任务")
+                await _defer_remote_check(row, "等待原视频服务配置恢复")
                 return
             _CONFIGS[row.token] = config
             if row.state == "blocked":
@@ -728,16 +754,14 @@ async def _run_lane(lane_id: int) -> None:
                 return
             if claimed.cancel_requested or claimed.pause_requested:
                 claimed.state = "cancelled" if claimed.cancel_requested else "paused"
-                claimed.revision += 1
                 await db.commit()
                 return
             claimed.state = "submitting"
-            claimed.revision += 1
             await db.commit()
 
         async def submit(provider: VideoGenProvider) -> VideoJobStatus:
             status = await provider.submit(request)
-            if not status.task_id:
+            if not status.task_id.strip():
                 raise ProviderResultUnknownError("POST", config.base_url)
             return status
 
@@ -746,7 +770,7 @@ async def _run_lane(lane_id: int) -> None:
         except Exception as exc:
             classified = classify_api_error(exc)
             if classified.reason == FailoverReason.result_unknown or getattr(exc, "result_unknown", False):
-                await _block(row.token, classified.message)
+                await _stop_unconfirmed_submission(classified.message, request_id=row.token)
             elif classified.reason == FailoverReason.rate_limit:
                 await _cooldown(row, exc)
             else:
@@ -771,16 +795,11 @@ async def _run_lane(lane_id: int) -> None:
                 },
             )
             return
-        while True:
-            try:
-                if not await _record_accepted_handle(row.token, status.task_id):
-                    return
-                break
-            except SQLAlchemyError:
-                logger.warning("video queue accepted handle awaits storage", extra={"queue_request_id": row.token})
-                await asyncio.sleep(1)
+        task_id = status.task_id
+        if not await _persist_remote_receipt(row.token, partial(_record_accepted_handle, row.token, task_id)):
+            return
         current, _lane = await _read(row.token)
-        if current.state == "processing" and current.provider_task_id == status.task_id:
+        if current.state == "processing" and current.provider_task_id == task_id:
             await _poll(current, config)
     except GenerationWorkPaused:
         await _change(row.token, expected=_PENDING + ("claimed",), state="paused")
@@ -791,32 +810,37 @@ async def _run_lane(lane_id: int) -> None:
             await _change(row.token, expected=("claimed",), state="queued")
         logger.warning("video queue database operation awaits retry", extra={"queue_request_id": row.token})
     except asyncio.CancelledError:
-        current, _lane = await _read(row.token)
-        if current.state == "claimed":
-            await _change(row.token, expected=("claimed",), state="queued")
-        elif current.state == "submitting":
-            await _block(row.token, "视频提交被中断，等待核对原任务")
+        if not task_id:
+            current, _lane = await _read(row.token)
+            if current.state == "claimed":
+                await _change(row.token, expected=("claimed",), state="queued")
+            elif current.state == "submitting" and not current.provider_task_id:
+                await _stop_unconfirmed_submission("视频提交被中断，未取得远端任务 ID", request_id=row.token)
         raise
     except Exception as exc:
         current, _lane = await _read(row.token)
-        if current.state in ("submitting", "processing", "blocked"):
-            await _block(row.token, classify_api_error(exc).message)
+        message = classify_api_error(exc).message
+        if current.state == "submitting" and not current.provider_task_id:
+            await _stop_unconfirmed_submission(message, request_id=row.token)
+        elif current.state in ("submitting", "processing", "blocked"):
+            await _defer_remote_check(current, message)
         else:
             await _change(
                 row.token,
                 expected=_PENDING + ("claimed",),
                 state="stopped",
                 request_json=None,
-                error_message=_diagnostic(row.token, classify_api_error(exc).message),
+                error_message=_diagnostic(row.token, message),
             )
         logger.warning(
             "video queue worker interrupted",
-            extra={"queue_request_id": row.token, "error": _diagnostic(row.token, classify_api_error(exc).message)},
+            extra={"queue_request_id": row.token, "error": _diagnostic(row.token, message)},
         )
     finally:
-        current, _lane = await _read(row.token)
-        if current.state not in _ACTIVE:
-            _CONFIGS.pop(row.token, None)
+        if not _STOPPING:
+            current, _lane = await _read(row.token)
+            if current.state not in _ACTIVE:
+                _CONFIGS.pop(row.token, None)
 
 
 async def _resume_paused() -> None:
@@ -882,22 +906,9 @@ async def prepare_video_queue() -> None:
         raise
     try:
         async with SESSION_LOCAL() as db:
-            await db.execute(
-                update(ProviderAttempt)
-                .where(ProviderAttempt.state == "claimed")
-                .values(state="queued", revision=ProviderAttempt.revision + 1)
-            )
-            await db.execute(
-                update(ProviderAttempt)
-                .where(ProviderAttempt.state == "submitting")
-                .values(
-                    state="blocked",
-                    error_reason="result_unknown",
-                    error_message="视频提交中断，等待核对原任务",
-                    revision=ProviderAttempt.revision + 1,
-                )
-            )
+            await db.execute(update(ProviderAttempt).where(ProviderAttempt.state == "claimed").values(state="queued"))
             await db.commit()
+        await _stop_unconfirmed_submission("服务重启前未取得远端任务 ID")
         await cleanup_video_queue()
     except BaseException:
         await _close_leader(connection)
@@ -940,15 +951,22 @@ async def drain_video_queue() -> None:
 
 
 async def cleanup_video_queue() -> None:
-    """按批清理已确认且业务已结算的尝试，活动及未知占用持续保留。"""
+    """清理业务已结算的尝试，保留仍可续查的占用。"""
     async with SESSION_LOCAL() as db:
         settled = ProviderAttempt.job_id.in_(settled_job_ids())
+        cutoff = utc_now() - timedelta(days=7)
+        # 取消或进程中断可能让已结算的未知提交失去结果接收方。
         await db.execute(
             delete(ProviderAttempt).where(
                 ProviderAttempt.job_id.is_(None) | settled,
                 ProviderAttempt.capability == "video",
                 ProviderAttempt.state.in_(_TERMINAL),
-                ProviderAttempt.consumed_at < utc_now() - timedelta(days=7),
+                (ProviderAttempt.consumed_at < cutoff)
+                | (
+                    ProviderAttempt.consumed_at.is_(None)
+                    & (ProviderAttempt.error_reason == VIDEO_SUBMISSION_UNCONFIRMED)
+                    & (ProviderAttempt.updated_at < cutoff)
+                ),
             )
         )
         await db.execute(

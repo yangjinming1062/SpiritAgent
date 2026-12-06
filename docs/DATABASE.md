@@ -20,6 +20,7 @@
 
 - 将结构和存量数据变更写入 [Alembic 修订](../backend/alembic/versions/)。在隔离 PostgreSQL 分别验证空库升级、已有数据升级和受影响的读写路径。
 - 影像迁移单向执行。迁移先登记已分享附件和续作素材的引用，再清除被替换的成品并登记文件回收。完成后应用直接读写当前结构。[影像迁移](../backend/alembic/versions/002_current_visuals.py)
+- 视频队列迁移清除人工核对专用字段，将缺少远端任务 ID 的未确认提交结算为终态。[队列迁移](../backend/alembic/versions/003_remove_video_queue_admin.py)
 - 生产升级前停止写入，备份数据库和匹配的数据目录。Backend 启动执行 `alembic upgrade head`，启动后检查 `/health`，在 `backend/` 核对以下命令输出的修订一致。
 
 ```bash
@@ -34,6 +35,6 @@ docker compose exec backend uv run alembic heads
 | 操作 | 注意事项与入口 |
 |---|---|
 | 还原备份 | 停止 Backend 写入，成对还原同一时点的数据库和数据目录。在隔离环境核对文件引用和修订，防止恢复中的任务访问生产供应商。 |
-| 删除账户 | 走[账户维护入口](../backend/workflows/maintenance/admin_operations.py)，由应用收敛任务和文件后删除。仍未知的远端尝试由队列继续核对。 |
+| 删除账户 | 走[账户维护入口](../backend/workflows/maintenance/admin_operations.py)，由应用收敛任务和文件后删除。已登记远端任务 ID 的尝试在原凭据可用时由队列收尾。 |
 | 回收文件与任务 | 活引用保护正式文件。保留和回收条件见[资产](../backend/features/assets/README.md)、[任务清理](../backend/features/jobs/service.py)、[影像引用](../backend/features/visuals/asset_references.py)。 |
 | 删除或遗忘记忆 | 从[记忆记录](../backend/features/memory/records.py)定位证据、修订和防止重学的遗忘指纹。 |

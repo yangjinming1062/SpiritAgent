@@ -292,7 +292,7 @@ class VideoReferenceMetadata:
     fps: float
 
 
-VideoJobState = Literal["queued", "processing", "succeeded", "failed"]
+VideoJobState = Literal["queued", "processing", "succeeded", "failed", "unavailable"]
 
 
 @dataclass(frozen=True)
@@ -401,7 +401,7 @@ class VideoGenProvider(BaseProvider):
     async def poll(self, task_id: str) -> VideoJobStatus: ...
 
     async def cancel(self, task_id: str) -> Literal["cancelled", "finished", "not_cancellable", "unsupported"]:
-        """只撤销指定的已提交任务；不支持时明确返回，传输失败向上传播供持久待办重试。"""
+        """确认撤销、删除或任务已不存在时返回 cancelled。其他状态由调用方继续查询。"""
         return "unsupported"
 
 

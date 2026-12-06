@@ -69,6 +69,7 @@ from features.life.episode_media import EpisodeOriginalAsset
 from features.life.schemas import LifeEventInput
 from features.life.use_cases import lock_life_result_delivery
 from features.media.chain import (
+    VIDEO_SUBMISSION_UNCONFIRMED,
     FrozenMediaProvider,
     MediaCandidate,
     MediaChainState,
@@ -2626,7 +2627,7 @@ async def _advance_video_chain(
 
     async def save_result(state: MediaChainState) -> None:
         progress.video_chain_json = state.model_dump_json()
-        if state.stop_reason == "queue_stopped":
+        if state.stop_reason in _TERMINAL_FAILURES:
             progress.failure_reason = state.stop_reason
         await _save_progress(user_id, job.id, progress, stage="download" if state.result_url else "video")
 
@@ -2858,6 +2859,7 @@ _TERMINAL_FAILURES: dict[str, str | None] = {
     "stale_target": None,
     "evidence_invalid": None,
     "queue_stopped": "本次视频制作已停止",
+    VIDEO_SUBMISSION_UNCONFIRMED: video_failure_message(VIDEO_SUBMISSION_UNCONFIRMED),
     "review_blocked": "审核服务限制了本次检查，制作已结束",
     "goal_review_blocked": "审核服务限制了本次检查，制作已结束",
     "content_policy_blocked": "生成服务拦截了本次制作请求",
@@ -3005,7 +3007,7 @@ async def _record_visual_failure(db: AsyncSession, job: VisualJob, progress: Vis
     elif isinstance(exc, VideoProcessError):
         reason = "material_rejected"
     elif isinstance(exc, VideoQueueStoppedError):
-        reason = "queue_stopped"
+        reason = exc.reason
     else:
         reason = _interrupted_failure_reason(progress)
         if reason in {"temporary", "failed"}:
@@ -3015,7 +3017,7 @@ async def _record_visual_failure(db: AsyncSession, job: VisualJob, progress: Vis
                 reason = "vision_unavailable"
             else:
                 reason = "temporary"
-    progress.submission_unknown = (
+    progress.submission_unknown = reason != VIDEO_SUBMISSION_UNCONFIRMED and (
         visual_progress_has_unknown_submission(progress)
         or isinstance(exc, ImageGenerationError)
         and exc.result_unknown
@@ -3224,9 +3226,7 @@ async def _checked_recovery_progress(db: AsyncSession, job: VisualJob) -> Visual
         for raw in (progress.image_chain_json, progress.reference_alignment_chain_json):
             if raw:
                 ImageChainState.model_validate_json(raw)
-        if progress.video_chain_json:
-            MediaChainState.model_validate_json(progress.video_chain_json)
-        return progress
+        video = MediaChainState.model_validate_json(progress.video_chain_json) if progress.video_chain_json else None
     except (ValidationError, VisualStateError) as exc:
         logger.warning(
             "Visual job cannot be recovered from its checkpoint",
@@ -3240,6 +3240,13 @@ async def _checked_recovery_progress(db: AsyncSession, job: VisualJob) -> Visual
         await notify_visuals_updated(db, job.user_id)
         await db.commit()
         return None
+
+    if video is not None and video.stop_reason in _TERMINAL_FAILURES and not progress.paused_by_user:
+        reason = video.stop_reason
+        await _record_visual_failure(db, job, progress, VisualCreationError(video_failure_message(reason), reason))
+        await _write_recovery(db, job, progress)
+        return None
+    return progress
 
 
 async def _run_visual_job(user_id: int, job_id: int, *, allow_model_steps: bool = True) -> None:

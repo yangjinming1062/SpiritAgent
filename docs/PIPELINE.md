@@ -58,7 +58,7 @@ flowchart TD
 
 ### 全局视频队列
 
-所有视频制作在准备好输入后进入持久队列，再提交供应商。队列持有原尝试，业务续作取回其结果。[队列服务](../backend/features/media/video_queue/service.py)、[管理核对](../backend/features/media/video_queue/admin.py)
+视频制作按供应商与凭据进入持久队列。限流后按冷却时间自动续行。模型卡删除或供应商卡重建后，只要原供应商类型、端点和密钥仍在账户的可用配置中，就沿原任务 ID 续查。提交结果无法确认且缺少 ID 时结束本次制作并放行后续请求，保留尝试身份以防重复提交。[队列服务](../backend/features/media/video_queue/service.py)
 
 ### 一致性检查与发布复核
 

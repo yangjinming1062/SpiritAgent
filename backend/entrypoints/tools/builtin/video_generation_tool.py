@@ -8,6 +8,7 @@ from features.appearance.visual_identity import (
     load_self_visual_context,
 )
 from features.conversation.reply_media import apply_video_status, require_video_source
+from features.media.chain import VIDEO_SUBMISSION_UNCONFIRMED
 from features.media.contracts import VideoJobSnapshot, video_delivery_error
 from features.media.identity_contracts import CharacterReferenceRole
 from features.media.prompts import VIDEO_REFERENCE_GUIDANCE
@@ -117,15 +118,16 @@ async def _submit_video(
 
 def _video_result(job: VideoJobSnapshot, structured_reply: bool) -> dict[str, object]:
     task_id = str(job.id)
-    if job.status == "result_unknown":
+    error = video_delivery_error(job.status, reason=job.error_reason)
+    if job.status == "result_unknown" or job.error_reason == VIDEO_SUBMISSION_UNCONFIRMED:
         return {
             "success": False,
             "task_id": task_id,
             "status": job.status,
             "retry_safe": False,
-            "error": video_delivery_error(job.status),
+            "error": error,
         }
-    if error := video_delivery_error(job.status):
+    if error:
         return {"success": False, "task_id": task_id, "error": error}
     if job.status == "succeeded":
         return {
@@ -292,10 +294,10 @@ async def video_generate_status_tool(
         payload["url"] = row.video_url
         if row.error_message:
             payload["warning"] = row.error_message
-    elif row.status == "failed":
-        payload["error"] = video_delivery_error(row.status)
-    elif row.status == "result_unknown":
-        payload.update({"error": video_delivery_error(row.status), "retry_safe": False})
+    elif row.status in {"failed", "result_unknown"}:
+        payload["error"] = video_delivery_error(row.status, reason=row.error_reason)
+        if row.status == "result_unknown" or row.error_reason == VIDEO_SUBMISSION_UNCONFIRMED:
+            payload["retry_safe"] = False
     if row.media_id:
         artifact = media_turn.artifacts.get(row.media_id) or MediaArtifact(
             row.media_id, "video", row.media_id, "pending", job_id=row.id

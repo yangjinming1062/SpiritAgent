@@ -40,6 +40,19 @@ class MissingVideoModelError(MissingLlmConfigError):
     """会话含视频附件，但能力链中没有支持视频理解的模型；与链为空区分，以便给出针对性提示。"""
 
 
+def _provider_connection(service_type: ServiceType, provider: ProviderCard) -> tuple[str, str] | None:
+    """读取供应商实例的有效端点与凭据。"""
+    provider_type = provider.provider_type
+    base_url = configured_base_url(provider_type, provider.base_url, service_type)
+    adapter = try_resolve(service_type, provider_type)
+    if not base_url or adapter is None or (adapter.requires_api_key and not provider.api_key):
+        return None
+    api_key = provider.api_key
+    if provider_type == "local" and service_type in {ServiceType.image_gen, ServiceType.video_gen}:
+        api_key = ""
+    return base_url, api_key
+
+
 def _chain_entry(
     service_type: ServiceType,
     provider: ProviderCard,
@@ -48,20 +61,16 @@ def _chain_entry(
     task: AiTaskKey | None,
     config_source: str,
 ) -> ProviderConfig | None:
-    """凭据仅从供应商实例取得；未配置必需凭据或端点的模型不可调用。"""
-    provider_type = provider.provider_type
-    base_url = configured_base_url(provider_type, provider.base_url, service_type)
-    adapter = try_resolve(service_type, provider_type)
-    if not base_url or adapter is None or (adapter.requires_api_key and not provider.api_key):
+    connection = _provider_connection(service_type, provider)
+    if connection is None:
         return None
+    base_url, api_key = connection
     return ProviderConfig(
         base_url=base_url,
-        api_key=provider.api_key
-        if not (provider_type == "local" and service_type in {ServiceType.image_gen, ServiceType.video_gen})
-        else "",
+        api_key=api_key,
         model=card.model_name,
         service_type=service_type,
-        provider_name=provider_type,
+        provider_name=provider.provider_type,
         provider_id=provider.id,
         model_card_id=card.id,
         context_window=card.context_window,
@@ -269,17 +278,35 @@ async def generate_embeddings(
     return await _embed(texts, provider, user_id=user_id, purpose="db")
 
 
-async def resolve_model_config(
-    db: AsyncSession, user_id: int, service: ServiceType, model_card_id: UUID, provider_id: UUID
+async def resolve_video_poll_config(
+    db: AsyncSession,
+    user_id: int | None,
+    *,
+    provider_name: str,
+    base_url: str,
+    credential_fingerprint: str,
+    model_card_id: UUID,
+    model: str,
 ) -> ProviderConfig | None:
-    """按原模型身份读取现存凭据，供已失去业务所有者的远端任务收尾。"""
+    """在账户可用的配置中匹配远端任务的原连接。"""
     user_ai = await read_user_ai_config(db, user_id)
-    system_ai = SETTINGS.ai_config
-    found = user_ai.find_model(model_card_id, system_ai)
-    if found is None:
-        return None
-    actual_service, card, owner = found
-    provider = owner.find_provider(card.provider_id, system_ai if owner is user_ai else None)
-    if actual_service != service.value or provider is None or provider.id != provider_id:
-        return None
-    return _chain_entry(service, provider, card, task=None, config_source="frozen_model")
+    for provider in (*user_ai.providers, *SETTINGS.ai_config.providers):
+        if provider.provider_type != provider_name:
+            continue
+        connection = _provider_connection(ServiceType.video_gen, provider)
+        if connection is None:
+            continue
+        endpoint, api_key = connection
+        if endpoint == base_url and sha256_hex(api_key) == credential_fingerprint:
+            return ProviderConfig(
+                base_url=endpoint,
+                api_key=api_key,
+                model=model,
+                service_type=ServiceType.video_gen,
+                provider_name=provider_name,
+                provider_id=provider.id,
+                model_card_id=model_card_id,
+                output_modalities=frozenset({ModelModality.video}),
+                config_source="frozen_provider",
+            )
+    return None

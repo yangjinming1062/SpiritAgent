@@ -48,7 +48,7 @@ export interface ApiSchemas {
   "ChatRequestClientContext": { "environment_hints"?: (string | null); "platform_hints"?: (string | null) }
   "ChatVideoUploadResponse": { "url": string }
   "CinematicSource": { "original_filename": (string | null); "original_path": (string | null); "original_content_hash": (string | null); "original_width": (number | null); "original_height": (number | null); "original_duration_ms": (number | null); "analysis_job_id": (string | null); "analysis_revision": (number | null); "analysis_pending": boolean; "presentation_approved": boolean; "identity_reason": string; "image_upgrade"?: (ApiSchemas["VisualUpgradeImageRef"] | null); "kind": "cinematic"; "identity": ApiSchemas["VisualIdentitySnapshot"]; "identity_path": string; "identity_hash": string; "portrait_path": string; "portrait_hash": string; "identity_reference_role": "portrait" | "fullbody"; "outfit": ApiSchemas["ComboMaterialRef"]; "scene": ApiSchemas["SceneMediaRef"]; "action": ApiSchemas["ActionMaterialRef"]; "opening_frame"?: (ApiSchemas["ActorOpeningFrame"] | null); "delivery_first_frame"?: (ApiSchemas["VisualFrameRef"] | null); "media_semantics": (ApiSchemas["MediaSemantics"] | null); "plan": (ApiSchemas["VisualCreationPlan"] | null); "requirements": string; "feedback": string; "video_feedback": string; "persona": { [key: string]: string } }
-  "ClientMediaBubble": { "type": "image" | "video"; "media_id": string; "status": "pending" | "ready" | "failed" | "result_unknown"; "job_id": (string | null); "media_revision": number; "url": (string | null); "error": (string | null); "followup": boolean; "video_queue": (ApiSchemas["VideoQueueInfo"] | null) }
+  "ClientMediaBubble": { "type": "image" | "video"; "media_id": string; "status": "pending" | "ready" | "failed" | "result_unknown"; "job_id": (string | null); "media_revision": number; "url": (string | null); "error": (string | null); "error_code": (ApiSchemas["MediaDeliveryErrorCode"] | null); "followup": boolean; "video_queue": (ApiSchemas["VideoQueueInfo"] | null) }
   "ClientMediaEntry": { "type": "image" | "video" | "audio"; "url": string; "audio_url": (string | null); "duration": (number | null); "transcript": (string | null) }
   "ComboMaterialRef": { "material_id": (string | null); "name": string; "path": string; "content_hash": string; "description": string; "revision": (string | null) }
   "CommandDispatchRequest": { "command": string; "args"?: Array<string>; "confirmed"?: boolean }
@@ -118,6 +118,7 @@ export interface ApiSchemas {
   "LocalVisualReceipt": { "visual_id"?: (string | null); "visual_version"?: (number | null); "scene_hash"?: (string | null); "presentation_epoch": number; "state_revision": number; "target_surface": "desktop" | "life"; "receipt_kind": "image" | "video" | "empty" }
   "MediaCandidateView": { "id": string; "preview_url": string; "media_type": "image" | "video"; "review": (ApiSchemas["MediaReviewView"] | null); "can_approve": boolean }
   "MediaContinueRequest": { "action": "save_outfit"; "expected_revision": number }
+  "MediaDeliveryErrorCode": "submission_unconfirmed"
   "MediaJobView": { "id": string; "kind": string; "state": string; "stage": string; "revision": number; "slots": Array<ApiSchemas["MediaSlotView"]>; "required_slots": number; "ready_slots": number; "complete": boolean; "continuation_actions": Array<"save_outfit">; "image_request": (ApiSchemas["ImageJobParams"] | null); "user_id": (string | null); "session_id": (string | null); "source_message_id": (string | null); "bindings": { [key: string]: string } }
   "MediaManualRequest": { "request_id": string; "slot"?: number; "expected_revision": number; "action": "approve" | "regenerate"; "candidate_id"?: (string | null) }
   "MediaReviewView": { "verdict": "pass" | "review" | "fail"; "required": Array<"identity" | "goal" | "quality" | "opening" | "motion" | "face">; "identity": (ApiSchemas["ReviewDecision"] | null); "goal": (ApiSchemas["ReviewDecision"] | null); "quality": (ApiSchemas["ReviewDecision"] | null); "opening": (ApiSchemas["ReviewDecision"] | null); "motion": (ApiSchemas["ReviewDecision"] | null); "face": (ApiSchemas["ReviewDecision"] | null); "human_approval": (ApiSchemas["HumanReviewApproval"] | null) }
@@ -184,7 +185,7 @@ export interface ApiSchemas {
   "RpcAppearancePreparationEvent": { "avatar_id": string }
   "RpcCacheUsage": { "request_count": number; "reported_request_count": number; "input_tokens": (number | null); "cached_input_tokens": (number | null); "cache_hit_rate": (number | null) }
   "RpcCallRecordedEvent": { "session_id": string; "record_id": string }
-  "RpcClientMediaBubble": { "type": "image" | "video"; "media_id": string; "status": "pending" | "ready" | "failed" | "result_unknown"; "job_id": (string | null); "media_revision": number; "url": (string | null); "error": (string | null); "followup": boolean; "video_queue": (ApiSchemas["RpcVideoQueueInfo"] | null) }
+  "RpcClientMediaBubble": { "type": "image" | "video"; "media_id": string; "status": "pending" | "ready" | "failed" | "result_unknown"; "job_id": (string | null); "media_revision": number; "url": (string | null); "error": (string | null); "error_code": (ApiSchemas["RpcMediaDeliveryErrorCode"] | null); "followup": boolean; "video_queue": (ApiSchemas["RpcVideoQueueInfo"] | null) }
   "RpcClientMediaEntry": { "type": "image" | "video" | "audio"; "url": string; "audio_url": (string | null); "duration": (number | null); "transcript": (string | null) }
   "RpcComboMaterialRef": { "material_id": (string | null); "name": string; "path": string; "content_hash": string; "description": string; "revision": (string | null) }
   "RpcCommandDispatchResult": { "command": string; "result": ApiSchemas["RpcCommandResult"] }
@@ -211,6 +212,7 @@ export interface ApiSchemas {
   "RpcJsonValue": unknown
   "RpcLifeUpdatedEvent": { "revision": (number | null); "pursuit_id": (string | null); "step_id": (string | null); "event_key": (string | null) }
   "RpcLinkBubble": { "type": "link"; "topic_id": string; "title": string; "platform": "x" | "xiaohongshu" | "bilibili"; "url": string; "published_at": string }
+  "RpcMediaDeliveryErrorCode": "submission_unconfirmed"
   "RpcMediaDeliveryEvent": { "session_id": string; "message_id": string; "inbox_position": string }
   "RpcMediaReviewUpdatedEvent": { "job_id": string }
   "RpcMemoryChangedEvent": { "system_preset_id": string; "memory_id": (string | null) }
@@ -345,13 +347,7 @@ export interface ApiSchemas {
   "UserModelConfigRequest": { "ai_config": ApiSchemas["AIConfigUpdate"] }
   "UserResponse": { "id": string; "username": string; "is_active": boolean; "created_at": string; "activation_code": string }
   "UserUpdate": { "is_active"?: (boolean | null); "base_url"?: (string | null) }
-  "VideoQueueAttachTask": { "expected_revision": number; "note": string; "action": "attach_task"; "task_id": string }
-  "VideoQueueConfirmFinished": { "expected_revision": number; "note": string; "action": "confirm_finished"; "task_id"?: null }
   "VideoQueueInfo": { "state": "waiting" | "rate_limited" | "blocked"; "next_retry_at": (string | null) }
-  "VideoQueueKind": "media" | "visuals"
-  "VideoQueueLaneView": { "id": string; "provider": string; "provider_names": Array<string>; "next_retry_at": (string | null); "requests": Array<ApiSchemas["VideoQueueRequestView"]> }
-  "VideoQueueList": { "queues": Array<ApiSchemas["VideoQueueLaneView"]> }
-  "VideoQueueRequestView": { "id": string; "revision": number; "kind": ApiSchemas["VideoQueueKind"]; "job_id": (string | null); "user_id": (string | null); "model": string; "state": string; "cancel_requested": boolean; "provider_task_id": (string | null); "created_at": string; "updated_at": string; "error_message": (string | null) }
   "VisualAutoPlayBlock": { "code": "analysis_pending" | "materials_incomplete" | "identity" | "presentation_review" | "semantics_unclear" | "timing_mismatch" | "unsupported_media" | "media_unavailable" | "actor_composition"; "reason": string; "next_step": "continue_analysis" | "confirm_materials" | "review_candidate" | "reanalyze" | "identity_setup" | "redo" | "replace_media" | "none" }
   "VisualClaimRequest": { "client_id": string; "target_surface": "desktop" | "life" | "sprite" }
   "VisualClaimResponse": { "claimed": boolean }
@@ -400,10 +396,6 @@ export interface ApiSchemas {
 
 export interface ApiOperations {
   "system.health": { path: Record<string, never>; query: Record<string, never>; body: undefined; input: { path?: never; query?: never; body?: never }; response: { [key: string]: string } }
-  "admin.video_queue": { path: Record<string, never>; query: Record<string, never>; body: undefined; input: { path?: never; query?: never; body?: never }; response: ApiSchemas["VideoQueueList"] }
-  "admin.reconcile_video_queue": { path: { "request_id": string }; query: Record<string, never>; body: (ApiSchemas["VideoQueueAttachTask"] | ApiSchemas["VideoQueueConfirmFinished"]); input: { path: { "request_id": string }; query?: never; body: (ApiSchemas["VideoQueueAttachTask"] | ApiSchemas["VideoQueueConfirmFinished"]) }; response: ApiSchemas["VideoQueueRequestView"] }
-  "admin.cancel_video_queue_request": { path: { "request_id": string }; query: Record<string, never>; body: undefined; input: { path: { "request_id": string }; query?: never; body?: never }; response: ApiSchemas["MessageResponse"] }
-  "admin.retry_video_queue_lane": { path: { "lane_id": string }; query: Record<string, never>; body: undefined; input: { path: { "lane_id": string }; query?: never; body?: never }; response: ApiSchemas["MessageResponse"] }
   "admin.discover_ai_models": { path: Record<string, never>; query: Record<string, never>; body: ApiSchemas["ModelDiscoveryRequest"]; input: { path?: never; query?: never; body: ApiSchemas["ModelDiscoveryRequest"] }; response: ApiSchemas["ModelDiscoveryResponse"] }
   "admin.list_users": { path: Record<string, never>; query: Record<string, never>; body: undefined; input: { path?: never; query?: never; body?: never }; response: ApiSchemas["UserListResponse"] }
   "admin.create_user": { path: Record<string, never>; query: Record<string, never>; body: ApiSchemas["UserCreate"]; input: { path?: never; query?: never; body: ApiSchemas["UserCreate"] }; response: ApiSchemas["UserResponse"] }
@@ -649,50 +641,6 @@ export const API_OPERATIONS = {
     "response": "json",
     "identities": [
       "public"
-    ],
-    "wait_for_model": false,
-    "ipc": false
-  },
-  "admin.video_queue": {
-    "path": "/api/admin/video-queue",
-    "method": "GET",
-    "encoding": "json",
-    "response": "json",
-    "identities": [
-      "admin"
-    ],
-    "wait_for_model": false,
-    "ipc": false
-  },
-  "admin.reconcile_video_queue": {
-    "path": "/api/admin/video-queue/{request_id}/resolve",
-    "method": "POST",
-    "encoding": "json",
-    "response": "json",
-    "identities": [
-      "admin"
-    ],
-    "wait_for_model": false,
-    "ipc": false
-  },
-  "admin.cancel_video_queue_request": {
-    "path": "/api/admin/video-queue/{request_id}/cancel",
-    "method": "POST",
-    "encoding": "json",
-    "response": "json",
-    "identities": [
-      "admin"
-    ],
-    "wait_for_model": false,
-    "ipc": false
-  },
-  "admin.retry_video_queue_lane": {
-    "path": "/api/admin/video-queue/lanes/{lane_id}/retry",
-    "method": "POST",
-    "encoding": "json",
-    "response": "json",
-    "identities": [
-      "admin"
     ],
     "wait_for_model": false,
     "ipc": false

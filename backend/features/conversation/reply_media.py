@@ -18,8 +18,9 @@ from features.conversation.models import Conversation, Message
 from features.conversation.replies import CompanionReply, MediaBubble, MediaBubbleStatus, TextBubble
 from features.conversation.reply_audio import client_reply_bubbles
 from features.conversation.snapshots import ConversationSnapshot
+from features.media.chain import VIDEO_SUBMISSION_UNCONFIRMED
 from features.media.continuations import MediaWait
-from features.media.contracts import VideoJobSnapshot, video_delivery_error
+from features.media.contracts import MediaDeliveryErrorCode, VideoJobSnapshot, video_delivery_error
 from features.media.image_jobs import (
     bind_image_reply,
     checked_image_result,
@@ -33,11 +34,18 @@ from features.media.video_jobs import accept_checked_video
 
 
 def _sync_bubble(
-    bubble: MediaBubble, status: MediaBubbleStatus, url: str | None, error: str | None, revision: int
+    bubble: MediaBubble,
+    status: MediaBubbleStatus,
+    url: str | None,
+    error: str | None,
+    revision: int,
+    *,
+    error_code: MediaDeliveryErrorCode | None = None,
 ) -> None:
     """媒体状态只经此回填，避免气泡字段与任务快照分叉。"""
 
     bubble.status, bubble.url, bubble.error, bubble.media_revision = status, url, error, revision
+    bubble.error_code = error_code
 
 
 def _read_tool_artifact(data: dict) -> MediaArtifact | None:
@@ -50,6 +58,7 @@ def _read_tool_artifact(data: dict) -> MediaArtifact | None:
                 "status": data.get("status"),
                 "url": data.get("url"),
                 "error": data.get("error"),
+                "error_code": data.get("error_code"),
                 "job_id": data.get("task_id"),
             }
         )
@@ -230,7 +239,20 @@ def apply_video_status(artifact: MediaArtifact, job: VideoJobSnapshot) -> None:
     artifact.bound_message_id = job.reply_message_id
     artifact.media_revision = job.revision
     artifact.url = job.video_url if artifact.status == "ready" else None
-    artifact.error = None  # 用户界面按语言显示制作状态，供应商诊断留在任务内。
+    artifact.error = None
+    artifact.error_code = (
+        VIDEO_SUBMISSION_UNCONFIRMED
+        if job.status == "failed" and job.error_reason == VIDEO_SUBMISSION_UNCONFIRMED
+        else None
+    )
+
+
+def _sync_video_bubble(bubble: MediaBubble, job: VideoJobSnapshot) -> None:
+    artifact = MediaArtifact(bubble.media_id, "video", bubble.goal_id, bubble.status)
+    apply_video_status(artifact, job)
+    _sync_bubble(
+        bubble, artifact.status, artifact.url, artifact.error, artifact.media_revision, error_code=artifact.error_code
+    )
 
 
 async def refresh_video_media(db: AsyncSession, state: MediaTurnState) -> None:
@@ -247,6 +269,7 @@ async def refresh_video_media(db: AsyncSession, state: MediaTurnState) -> None:
             or job.media_id != artifact.media_id
         ):
             artifact.status, artifact.url, artifact.error = "failed", None, "视频任务已不可用"
+            artifact.error_code = None
         else:
             apply_video_status(artifact, job)
 
@@ -270,6 +293,7 @@ def resolve_reply_media(state: MediaTurnState, media_id: str, media_type: str) -
         status=artifact.status,
         url=artifact.url,
         error=artifact.error,
+        error_code=artifact.error_code,
         job_id=None if artifact.status == "ready" and artifact.bound_message_id is not None else artifact.job_id,
         media_revision=artifact.media_revision,
     )
@@ -299,12 +323,7 @@ async def bind_reply_videos(db: AsyncSession, message: Message, reply: Companion
             )
             slot = next(entry for entry in result.slots if entry.media_id == bubble.media_id)
             await _mark_followup(db, message, bubble, result.source_message_id)
-            bubble.status, bubble.url, bubble.error, bubble.media_revision = (
-                slot.status,
-                asset_store_path(slot.url) or None,
-                slot.error,
-                slot.media_revision,
-            )
+            _sync_bubble(bubble, slot.status, asset_store_path(slot.url) or None, slot.error, slot.media_revision)
             continue
         job = await bind_video_reply(
             db,
@@ -317,9 +336,7 @@ async def bind_reply_videos(db: AsyncSession, message: Message, reply: Companion
         await _mark_followup(db, message, bubble, job.source_message_id)
         if job.status == "succeeded" and not await accept_checked_video(db, user_id, job.id):
             job = job.model_copy(update={"status": "failed", "video_url": None, "error_message": "本次视频未完成"})
-        artifact = MediaArtifact(bubble.media_id, "video", bubble.goal_id, bubble.status, job_id=job.id)
-        apply_video_status(artifact, job)
-        _sync_bubble(bubble, artifact.status, artifact.url, artifact.error, artifact.media_revision)
+        _sync_video_bubble(bubble, job)
     message.reply_json = reply.model_dump(mode="json")
     for bubble in reply.bubbles:
         if isinstance(bubble, MediaBubble):
@@ -365,9 +382,7 @@ async def update_video_reply(db: AsyncSession, job: VideoJobSnapshot) -> None:
         ):
             continue
         await _mark_followup(db, message, bubble, job.source_message_id)
-        artifact = MediaArtifact(bubble.media_id, "video", bubble.goal_id, "pending", job_id=job.id)
-        apply_video_status(artifact, job)
-        _sync_bubble(bubble, artifact.status, artifact.url, artifact.error, artifact.media_revision)
+        _sync_video_bubble(bubble, job)
         message.reply_json = reply.model_dump(mode="json")
         await sync_message_assets(db)
         _request_media_followup(db, message, bubble)
@@ -417,6 +432,7 @@ async def deliver_video_result(db: AsyncSession, job: VideoJobSnapshot) -> None:
     if job.status not in {"succeeded", "failed", "result_unknown", "discarded"}:
         return
     if job.status != "succeeded":
+        error = video_delivery_error(job.status, reason=job.error_reason)
         status_message: Message | None = None
         with contextlib.suppress(TypeError, ValueError):
             conversation = await db.get(Conversation, int(job.session_id))
@@ -426,7 +442,7 @@ async def deliver_video_result(db: AsyncSession, job: VideoJobSnapshot) -> None:
                     conversation_id=conversation.id,
                     role="system",
                     subtype=MEDIA_FAILURE_SUBTYPE,
-                    content=video_delivery_error(job.status),
+                    content=error,
                 )
                 db.add(status_message)
                 await flush_conversation(db)
@@ -436,7 +452,7 @@ async def deliver_video_result(db: AsyncSession, job: VideoJobSnapshot) -> None:
             event_type="video_gen.failed",
             payload={
                 "task_id": str(job.id),
-                "error": video_delivery_error(job.status),
+                "error": error,
                 "session_id": job.session_id,
                 "status_message_id": status_message.id if status_message is not None else None,
                 "status_text": status_message.content if status_message is not None else None,
@@ -597,6 +613,7 @@ async def plain_media_delivery_reply(db: AsyncSession, state: MediaTurnState, te
                 status=artifact.status,
                 url=artifact.url,
                 error=artifact.error,
+                error_code=artifact.error_code,
                 job_id=job.id,
                 media_revision=job.revision,
             )

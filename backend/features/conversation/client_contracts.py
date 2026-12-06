@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, JsonValue
 
 from features.conversation.quote_contracts import MessageQuote
 from features.conversation.replies import LinkBubble, TextBubble, VoiceBubbleView
+from features.media.contracts import MediaDeliveryErrorCode
 from features.media.video_queue.contracts import VideoQueueInfo
 
 
@@ -18,6 +19,7 @@ class ClientMediaBubble(BaseModel):
     media_revision: int = 0
     url: str | None
     error: str | None
+    error_code: MediaDeliveryErrorCode | None = None
     followup: bool = False
     video_queue: VideoQueueInfo | None = None
 

@@ -5,7 +5,7 @@ import features.accounts.admin_operations as account_admin
 import features.configuration.admin_operations as configuration_admin
 import workflows.maintenance.admin_operations as maintenance_admin
 import workflows.nightly.log_queries as nightly_logs
-from fastapi import Depends, Path, Query
+from fastapi import Depends, Query
 from features.accounts.deps import get_current_admin_token
 from features.accounts.schemas import (
     RegenerateActivationRequest,
@@ -18,8 +18,6 @@ from features.accounts.schemas import (
 )
 from features.automation.schemas import NightlyActivityLogListResponse
 from features.configuration.system_settings import get_system_settings_for_admin
-from features.media.video_queue import admin as video_queue_admin
-from features.media.video_queue.contracts import VideoQueueList, VideoQueueRequestView, VideoQueueResolution
 from infrastructure.ai.config import ModelDiscoveryRequest
 from infrastructure.ai.models import ModelDiscoveryResponse
 from infrastructure.api_ids import ResourceId
@@ -29,33 +27,9 @@ from infrastructure.database import DbSession
 from pydantic import JsonValue
 from runtime.responses import MessageResponse
 
-from entrypoints.http.auth import CurrentAdmin
 from entrypoints.http.routing import get_router
 
 router = get_router(dependencies=[Depends(get_current_admin_token)], identity="admin")
-QueueToken = Annotated[str, Path(pattern=r"^[0-9a-f]{32}$")]
-
-
-@router.get("/video-queue", response_model=VideoQueueList)
-async def video_queue(db: DbSession) -> VideoQueueList:
-    return await video_queue_admin.list_video_queue(db)
-
-
-@router.post("/video-queue/{request_id}/resolve", response_model=VideoQueueRequestView)
-async def reconcile_video_queue(
-    request_id: QueueToken, payload: VideoQueueResolution, admin: CurrentAdmin, db: DbSession
-) -> VideoQueueRequestView:
-    return await video_queue_admin.resolve_video_queue(db, request_id, payload, admin)
-
-
-@router.post("/video-queue/{request_id}/cancel", response_model=MessageResponse)
-async def cancel_video_queue_request(request_id: QueueToken, admin: CurrentAdmin) -> MessageResponse:
-    return await video_queue_admin.cancel_video_queue_request(request_id, admin)
-
-
-@router.post("/video-queue/lanes/{lane_id}/retry", response_model=MessageResponse)
-async def retry_video_queue_lane(lane_id: QueueToken, admin: CurrentAdmin, db: DbSession) -> MessageResponse:
-    return await video_queue_admin.retry_video_queue_lane(db, lane_id, admin)
 
 
 @router.post("/ai/models/discover", response_model=ModelDiscoveryResponse)

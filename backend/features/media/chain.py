@@ -30,9 +30,11 @@ from features.media.review_contracts import (
 
 logger = get_logger(__name__)
 
+VIDEO_SUBMISSION_UNCONFIRMED = "submission_unconfirmed"
 
 _VIDEO_FAILURE_COPY: dict[str, str] = {
     "result_unknown": "视频提交结果不确定，供应商可能已接单；为避免重复计费，系统没有自动重试",
+    VIDEO_SUBMISSION_UNCONFIRMED: "视频提交结果无法确认，本次制作已结束",
     "provider_unavailable": "视频生成服务配置已变更，请稍后重试",
     "provider_failed": "视频生成失败，请稍后重试",
     "content_policy_blocked": "内容审核未通过，请调整请求内容或参考形象后重试",

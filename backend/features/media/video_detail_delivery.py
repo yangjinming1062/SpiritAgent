@@ -28,7 +28,13 @@ from runtime.paid_work import GenerationWorkPaused, require_new_generation_call
 
 from features.jobs.service import bind_job_assets
 
-from .chain import MediaChainState, media_failure_reason, resolve_frozen_media_provider, video_provider_failure_reason
+from .chain import (
+    VIDEO_SUBMISSION_UNCONFIRMED,
+    MediaChainState,
+    media_failure_reason,
+    resolve_frozen_media_provider,
+    video_provider_failure_reason,
+)
 from .video_queue.contracts import VideoQueueInfo, VideoQueueOwner, VideoQueueStoppedError
 from .video_queue.service import (
     acknowledge_video_attempt,
@@ -201,6 +207,8 @@ async def store_performance_video(
             if reason == "result_unknown":
                 # 该句柄仍由持久队列跟踪；重新接收时只能查询原尝试。
                 raise FacePerformanceRejected(str(exc), reason, can_fallback=False) from exc
+            if reason == VIDEO_SUBMISSION_UNCONFIRMED:
+                chain.stop_reason = reason
             failure = FacePerformanceRejected(str(exc), reason, can_fallback=fallback)
             use_draft = fallback
         else:
@@ -221,11 +229,12 @@ async def store_performance_video(
         raise failure
 
     async def finish(token: str | None) -> None:
-        if token:
-            await acknowledge_video_attempt(token)
-            if chain.face_request_id == token:
-                chain.face_request_id = None
-                await save(chain)
+        if not token:
+            return
+        if chain.face_request_id == token:
+            chain.face_request_id = None
+            await save(chain)
+        await acknowledge_video_attempt(token)
 
     async def freeze_images(images: tuple[bytes, ...], label: str) -> tuple[str, ...]:
         paths = [

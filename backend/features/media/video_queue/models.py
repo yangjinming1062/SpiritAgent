@@ -1,4 +1,4 @@
-"""远端尝试与密钥队列持久状态；业务删除不能级联释放远端占用。"""
+"""远端尝试与密钥队列持久状态。已登记的远端任务独立于业务归属收尾。"""
 
 from datetime import datetime
 from uuid import uuid4
@@ -13,7 +13,6 @@ class ProviderLane(ModelBase, TimestampMixin):
     __tablename__ = "provider_lanes"
     __table_args__ = (UniqueConstraint("provider", "credential_fingerprint", name="uq_video_queue_credential"),)
 
-    token: Mapped[str] = mapped_column(String(32), unique=True, default=lambda: uuid4().hex)
     provider: Mapped[str] = mapped_column(String(64))
     credential_fingerprint: Mapped[str] = mapped_column(String(64))
     not_before: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -39,7 +38,6 @@ class ProviderAttempt(ModelBase, TimestampMixin):
     request_json: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
     model: Mapped[str] = mapped_column(String(128))
     state: Mapped[str] = mapped_column(String(24), default="queued", index=True)
-    revision: Mapped[int] = mapped_column(Integer, default=0)
     enqueued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     provider_task_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     result_json: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
@@ -50,5 +48,3 @@ class ProviderAttempt(ModelBase, TimestampMixin):
     cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False)
     pause_requested: Mapped[bool] = mapped_column(Boolean, default=False)
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    resolution_note: Mapped[str | None] = mapped_column(Text, nullable=True)
-    resolved_by: Mapped[str | None] = mapped_column(String(128), nullable=True)

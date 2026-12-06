@@ -260,6 +260,7 @@ export function Bubble({
     )
   }
 
+  const mediaError = bubble.error_code === 'submission_unconfirmed' ? quoteCopy.zh.submissionUnconfirmed : bubble.error
   return bubble.status === 'ready' && bubble.url ? (
     <Media refresh={refresh} type={bubble.type} url={bubble.url} />
   ) : (
@@ -272,7 +273,7 @@ export function Bubble({
             ? '正在制作'
             : bubble.status === 'result_unknown'
               ? '正在核对原任务'
-              : bubble.error || '本次制作未完成'}
+              : mediaError || '本次制作未完成'}
       </span>
     </div>
   )

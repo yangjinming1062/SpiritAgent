@@ -1,15 +1,21 @@
 """媒体模块公开快照；调用方不持有制作任务的 ORM。"""
 
 from datetime import datetime
+from typing import Literal
 
 from infrastructure.api_ids import ResourceId
 from pydantic import BaseModel, ConfigDict
 
+from .chain import VIDEO_SUBMISSION_UNCONFIRMED, video_failure_message
 from .review_contracts import MediaSelection, VisualReview
 from .video_queue.contracts import VideoQueueInfo
 
+type MediaDeliveryErrorCode = Literal["submission_unconfirmed"]
 
-def video_delivery_error(status: str) -> str | None:
+
+def video_delivery_error(status: str, *, reason: str | None = None) -> str | None:
+    if status == "failed" and reason == VIDEO_SUBMISSION_UNCONFIRMED:
+        return video_failure_message(reason)
     if status in {"unknown", "result_unknown"}:
         return "视频制作结果尚未收到"
     return "本次视频未完成" if status in {"failed", "discarded", "cancelled"} else None

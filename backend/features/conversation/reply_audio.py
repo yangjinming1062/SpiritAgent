@@ -43,6 +43,7 @@ def client_reply_bubbles(reply: CompanionReply) -> list[dict]:
                     "status": bubble.status,
                     "url": client_asset_url(bubble.url) if bubble.url else None,
                     "error": bubble.error,
+                    "error_code": bubble.error_code,
                     "video_queue": None,
                     "followup": bubble.followup_source_id is not None,
                 }

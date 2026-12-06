@@ -23,7 +23,7 @@ export const common: Pick<Dictionary, 'brand' | 'common' | 'notifications' | 'er
     videoQueue: {
       waiting: 'Video queued',
       rate_limited: 'Service busy, waiting to retry',
-      blocked: 'Waiting for generation results to be verified'
+      blocked: 'Checking with the video provider'
     },
     done: 'Done',
     moreActions: 'More actions',

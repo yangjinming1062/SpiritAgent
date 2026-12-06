@@ -6,7 +6,6 @@ const TABS = {
     ai:       { title: 'AI 配置', desc: '按功能组织能力，拖拽编排模型调用链' },
     settings: { title: '系统参数', desc: '全局业务参数与运行时调优（实时热生效，无需重启容器）' },
     logs: { title: '夜间日志', desc: '夜间活动的执行状态与阶段结果' },
-    videoQueue: { title: '视频队列', desc: '查看生成状态、取消任务、重试限流队列与核对远端结果' },
 };
 
 const $  = (s, r = document) => r.querySelector(s);
@@ -77,10 +76,6 @@ function clearSkeleton(selector) {
     if (target) target.removeAttribute('aria-busy');
 }
 
-function skeletonCards(count = 2) {
-    return Array.from({ length: count }, () => `<section class="card skeleton-card" aria-hidden="true"><div class="card-head"><span class="skeleton-line" style="width:180px"></span></div><div class="card-pad"><span class="skeleton-line" style="width:100%"></span><span class="skeleton-line" style="width:82%"></span><span class="skeleton-line" style="width:64%"></span></div></section>`).join('');
-}
-
 function renderTable(tbodyId, countId, data, { unit, cols, empty, emptyHint, emptyAction = '', row }) {
     const items = getItems(data);
     $('#' + countId).textContent = items.length ? `${items.length} ${unit}` : '';
@@ -144,7 +139,7 @@ function toggleMenu(btn) {
     placeMenuPop(btn, pop);
 }
 
-const TAB_LOADERS = { users: loadUsers, ai: loadAiView, settings: loadSystemSettings, logs: loadLogs, videoQueue: loadVideoQueue };
+const TAB_LOADERS = { users: loadUsers, ai: loadAiView, settings: loadSystemSettings, logs: loadLogs };
 
 function showTab(name) {
     $$('.nav-item').forEach(b => {
@@ -1910,123 +1905,6 @@ async function saveSystemSettingsForm() {
 
 renderSettingsForm();
 
-
-let videoQueueSnapshot = [];
-let videoQueueResolution = null;
-
-const VIDEO_QUEUE_STATES = {
-    queued: '排队中', waiting: '排队中', rate_limited: '等待限流重试', submitting: '正在提交',
-    processing: '远端生成中', running: '远端生成中', blocked: '等待核对', paused: '已暂停',
-    cancelled: '已取消', stopped: '已停止', succeeded: '已完成', failed: '已失败',
-};
-const VIDEO_QUEUE_KINDS = { media: '视频作品', visuals: '影像' };
-
-async function loadVideoQueue() {
-    const button = $('#videoQueueRefresh');
-    if (button.disabled) return;
-    button.disabled = true;
-    const list = $('#videoQueueList');
-    list.inert = true;
-    if (!list.children.length) { list.innerHTML = skeletonCards(2); list.setAttribute('aria-busy', 'true'); }
-    $('#videoQueueStatus').textContent = '正在读取队列…';
-    try {
-        const data = await invoke('admin.video_queue');
-        videoQueueSnapshot = data.queues;
-        $('#videoQueueStatus').textContent = videoQueueSnapshot.length ? `${videoQueueSnapshot.length} 个供应商密钥队列 · 更新于 ${new Date().toLocaleTimeString('zh-CN')}` : '当前没有视频生成任务。';
-        list.innerHTML = videoQueueSnapshot.map(queue => {
-            const requests = queue.requests ?? [];
-            const names = (queue.provider_names ?? []).join('、');
-            const rows = requests.map(request => `<tr>
-                <td data-label="任务与归属"><strong>${esc(VIDEO_QUEUE_KINDS[request.kind] ?? request.kind)}</strong><div class="hint">${esc(request.id)}</div><div class="hint">用户 ${esc(request.user_id ?? '已移除')} · 记录 ${esc(request.job_id ?? '—')}</div></td>
-                <td data-label="模型与远端任务">${esc(request.model)}<div class="hint">${esc(request.provider_task_id ?? '尚无远端任务 ID')}</div></td>
-                <td data-label="状态">${pill(request.cancel_requested ? '取消中' : VIDEO_QUEUE_STATES[request.state] ?? request.state, request.state === 'blocked' ? 'warn' : 'muted')}${request.error_message ? `<div class="hint">${esc(request.error_message)}</div>` : ''}</td>
-                <td data-label="入队时间">${esc(fmtDate(request.created_at))}<div class="hint">更新 ${esc(fmtDate(request.updated_at))}</div></td>
-                <td class="td-actions" data-label="操作">${request.state === 'blocked' ? `<button class="btn btn--ghost btn--sm" data-request-id="${esc(request.id)}" onclick="showVideoQueueResolve(this.dataset.requestId)">核对结果</button> ` : ''}<button class="btn btn--ghost btn--sm" data-queue-action="cancel" data-request-id="${esc(request.id)}" onclick="updateVideoQueue(this)"${request.cancel_requested ? ' disabled' : ''}>${request.cancel_requested ? '取消中' : '取消任务'}</button></td>
-            </tr>`).join('');
-            const retryButton = new Date(queue.next_retry_at).getTime() > Date.now() ? `<button class="btn btn--ghost btn--sm" data-queue-action="retry" data-lane-id="${esc(queue.id)}" onclick="updateVideoQueue(this)" title="清除冷却，按原顺序继续处理">立即重试</button>` : '';
-            return `<section class="card video-queue-card"><div class="card-head"><h3>${esc(names || queue.provider)}</h3><span class="count">${requests.length} 个请求</span>${retryButton}</div><div class="video-queue-meta hint">供应商 ${esc(queue.provider)} · 队列 ${esc(queue.id)}${queue.next_retry_at ? ` · 下次可重试 ${esc(fmtDate(queue.next_retry_at))}` : ''}</div><div class="table-scroll"><table aria-label="视频队列任务"><thead><tr><th>任务与归属</th><th>模型与远端任务</th><th>状态</th><th>入队时间</th><th class="td-actions">操作</th></tr></thead><tbody>${rows || stateRow(5, '当前没有等待任务')}</tbody></table></div></section>`;
-        }).join('');
-    } catch (error) {
-        if (!videoQueueSnapshot.length) list.innerHTML = stateBlock('队列读取失败', error.message, true);
-        $('#videoQueueStatus').textContent = '读取失败：' + error.message;
-    } finally { button.disabled = false; list.inert = false; list.removeAttribute('aria-busy'); }
-}
-
-async function updateVideoQueue(button) {
-    const refresh = $('#videoQueueRefresh');
-    if (button.disabled || refresh.disabled) return;
-    const cancel = button.dataset.queueAction === 'cancel';
-    if (cancel && !confirm('确定取消该视频任务？排队任务将立即取消；已提交的任务会尝试取消，并等待远端结束。结果未知或原凭据不可用时仍需核对。')) return;
-    button.disabled = refresh.disabled = true;
-    const list = $('#videoQueueList');
-    list.inert = true;
-    try {
-        const result = await invoke(cancel ? 'admin.cancel_video_queue_request' : 'admin.retry_video_queue_lane', {
-            path: cancel ? { request_id: button.dataset.requestId } : { lane_id: button.dataset.laneId },
-        });
-        toast(result.message);
-    } catch (error) {
-        $('#videoQueueStatus').textContent = `${cancel ? '取消' : '重试'}失败：${error.message}`;
-        return;
-    } finally {
-        button.disabled = refresh.disabled = false;
-        list.inert = false;
-    }
-    await loadVideoQueue();
-}
-
-function showVideoQueueResolve(requestId) {
-    const queue = videoQueueSnapshot.find(item => item.requests?.some(request => String(request.id) === requestId));
-    const request = queue?.requests.find(item => String(item.id) === requestId);
-    if (!request || request.state !== 'blocked') return;
-    videoQueueResolution = { id: request.id, revision: request.revision };
-    $('#videoQueueResolveForm').reset();
-    $('#videoQueueResolveAction option[value="attach_task"]').disabled = Boolean(request.provider_task_id);
-    $('#videoQueueResolveAction').value = request.provider_task_id ? 'confirm_finished' : 'attach_task';
-    $('#videoQueueTaskId').value = request.provider_task_id ?? '';
-    $('#videoQueueResolveError').hidden = true;
-    $('#videoQueueResolveContext').textContent = `${queue.provider} · 队列 ${queue.id} · 请求 ${request.id} · ${request.model}`;
-    syncVideoQueueResolveAction();
-    openModal('videoQueueResolveModal');
-}
-
-function syncVideoQueueResolveAction() {
-    const attach = $('#videoQueueResolveAction').value === 'attach_task';
-    $('#videoQueueTaskField').hidden = !attach;
-    $('#videoQueueTaskId').required = attach;
-    $('#videoQueueTaskId').disabled = !attach;
-}
-
-async function resolveVideoQueue(event) {
-    event.preventDefault();
-    const form = $('#videoQueueResolveForm');
-    if (!videoQueueResolution || form.inert || !form.reportValidity()) return;
-    const resolution = videoQueueResolution;
-    const action = $('#videoQueueResolveAction').value;
-    const note = $('#videoQueueResolveNote').value.trim();
-    const taskId = $('#videoQueueTaskId').value.trim();
-    const errorElement = $('#videoQueueResolveError');
-    if (!note || (action === 'attach_task' && !taskId)) {
-        errorElement.textContent = '请填写核对说明及所需的远端任务 ID。';
-        errorElement.hidden = false;
-        return;
-    }
-    errorElement.hidden = true;
-    form.inert = true;
-    try {
-        await invoke('admin.reconcile_video_queue', {
-            path: { request_id: resolution.id },
-            body: { expected_revision: resolution.revision, action, ...(action === 'attach_task' ? { task_id: taskId } : {}), note },
-        });
-        closeModal('videoQueueResolveModal');
-        videoQueueResolution = null;
-        toast('核对结果已保存');
-        await loadVideoQueue();
-    } catch (error) {
-        errorElement.textContent = error.message;
-        errorElement.hidden = false;
-    } finally { form.inert = false; }
-}
 
 let logRequest = null;
 

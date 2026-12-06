@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import binascii
 import json
@@ -226,9 +227,24 @@ class MiniMaxVideoGenProvider(VideoGenProvider):
             )
         return payload
 
+    async def _query_task(self, task_id: str) -> dict:
+        path = f"/v2/query/video_generation/{task_id}"
+        try:
+            return raise_for_minimax_response(await self.http_client.get(path))
+        except ProviderError as exc:
+            if exc.status_code not in (400, 404):
+                raise
+        # 任务查询窗口以整秒截止，刚受理的任务可能要到下一秒才可见。
+        await asyncio.sleep(1)
+        return raise_for_minimax_response(await self.http_client.get(path))
+
     async def poll(self, task_id: str) -> VideoJobStatus:
-        resp = await self.http_client.get(f"/v2/query/video_generation/{task_id}")
-        body = raise_for_minimax_response(resp)
+        try:
+            body = await self._query_task(task_id)
+        except ProviderError as exc:
+            if exc.status_code in (400, 404) and await self._task_missing(task_id, exc):
+                return VideoJobStatus(task_id=task_id, status="unavailable", error="原视频任务已无法从供应商查询")
+            raise
         # 文档 GetVideoGenerationV2Resp = {task: VideoTask}（严格包装）；其他形态视为契约破坏，抛错由轮询方在时限内退避重试
         if not isinstance(body, dict) or not isinstance(body.get("task"), dict):
             raise RuntimeError(f"MiniMax poll returned unexpected body shape: {body!r}")
@@ -255,15 +271,29 @@ class MiniMaxVideoGenProvider(VideoGenProvider):
 
     async def cancel(self, task_id: str) -> Literal["cancelled", "finished", "not_cancellable", "unsupported"]:
         resp = await self.http_client.delete(f"/v2/video_generation/{task_id}")
-        if resp.status_code == 404:
-            return "finished"
-        if resp.status_code == 400:
-            # 排队转为运行、已取消等竞争状态不能被记录为已成功撤销。
+        if resp.status_code in (400, 404):
             latest = await self.poll(task_id)
+            if latest.status == "unavailable":
+                return "cancelled"
             return "finished" if latest.status in {"succeeded", "failed"} else "not_cancellable"
         body = raise_for_minimax_response(resp)
-        if body.get("action") == "cancelled" and body.get("status") == "cancelled":
+        action, status = body.get("action"), body.get("status")
+        if body.get("task_id", task_id) == task_id and action == status and status in ("cancelled", "deleted"):
             return "cancelled"
-        if body.get("action") == "deleted" and body.get("status") == "deleted":
-            return "finished"
         raise RuntimeError("MiniMax cancellation response did not confirm the operation")
+
+    async def _task_missing(self, task_id: str, query_error: ProviderError) -> bool:
+        # 网关 404 也可能来自路由。用任务查询的明确错误或供应商的按 ID 列表确认。
+        error = query_error.body.get("error")
+        message = error.get("message") if isinstance(error, dict) else None
+        if isinstance(message, str) and message.strip().lower().rstrip(".") in (
+            "task not found",
+            "video task not found",
+        ):
+            return True
+        response = await self.http_client.get(
+            "/v2/query/video_generation", params={"filter.task_ids": task_id, "page_size": 1}
+        )
+        body = raise_for_minimax_response(response)
+        total = body.get("total")
+        return response.status_code == 200 and body.get("items") == [] and type(total) is int and total == 0

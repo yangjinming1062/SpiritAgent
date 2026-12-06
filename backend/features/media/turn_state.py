@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from typing import Literal
 from uuid import uuid4
 
+from .contracts import MediaDeliveryErrorCode
+
 
 @dataclass(frozen=True)
 class ImagePlan:
@@ -36,6 +38,7 @@ class MediaArtifact:
     parent_media_id: str | None = None
     image_plan: ImagePlan | None = None
     source_user_message_id: int | None = None
+    error_code: MediaDeliveryErrorCode | None = None
 
     def tool_view(self) -> dict:
         return {
@@ -46,6 +49,7 @@ class MediaArtifact:
             "already_delivered": self.bound_message_id is not None,
             **({"url": self.url} if self.url else {}),
             **({"error": self.error} if self.error else {}),
+            **({"error_code": self.error_code} if self.error_code else {}),
             **({"task_id": str(self.job_id)} if self.job_id is not None else {}),
             **({"identity_verdict": self.identity_verdict} if self.identity_verdict is not None else {}),
         }

@@ -8,6 +8,8 @@ from infrastructure.web.social_content import validate_platform_url
 from infrastructure.web.social_platforms import SocialPlatform
 from pydantic import BaseModel, ConfigDict, Field, RootModel, StringConstraints, field_validator, model_validator
 
+from features.media.contracts import MediaDeliveryErrorCode
+
 from .quote_contracts import QuoteTarget
 
 
@@ -92,6 +94,7 @@ class MediaBubble(MediaBubbleInput):
     status: MediaBubbleStatus
     url: str | None = None
     error: str | None = None
+    error_code: MediaDeliveryErrorCode | None = None
     # 服务端绑定，不下发模型也不由客户端决定归属。
     goal_id: str = Field(min_length=1, max_length=128)
     job_id: ResourceId | None = Field(default=None, gt=0)
@@ -104,6 +107,8 @@ class MediaBubble(MediaBubbleInput):
             raise ValueError("Invalid media asset path")
         if (self.status == "ready") != bool(self.url):
             raise ValueError("Ready media requires an asset; unfinished media cannot bind one")
+        if self.error_code is not None and (self.type != "video" or self.status != "failed"):
+            raise ValueError("An unconfirmed submission must be a failed video")
         return self
 
 

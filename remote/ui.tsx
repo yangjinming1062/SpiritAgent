@@ -11,7 +11,7 @@ export function videoQueueText(queue: VideoQueueState): string {
   return {
     waiting: '视频排队中',
     rate_limited: '服务繁忙，等待重试',
-    blocked: '等待核对生成结果'
+    blocked: '正在向供应商核对进度'
   }[queue.state]
 }
 

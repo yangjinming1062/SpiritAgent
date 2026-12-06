@@ -23,6 +23,7 @@ export const quoteCopy = {
     status: '状态',
     pending: '作品正在准备中',
     unknown: '作品的结果待确认',
+    submissionUnconfirmed: '视频提交结果无法确认，本次制作已结束',
     replyInterrupted: '这次回复中断了。',
     failed: '这次没有可查看的作品。'
   },
@@ -44,6 +45,7 @@ export const quoteCopy = {
     status: 'Status',
     pending: 'Preparing the attachment',
     unknown: 'Awaiting the result',
+    submissionUnconfirmed: 'The video request could not be confirmed. This attempt has ended.',
     replyInterrupted: 'The reply was interrupted.',
     failed: 'No attachment was available this time.'
   }
@@ -129,8 +131,8 @@ export function QuoteStrip({
 export function companionMediaSummary(
   bubbles: Array<CompanionBubble | undefined>,
   hasContent = false
-): { index: number; state: 'pending' | 'unknown' | 'failed' } | null {
-  let failed = -1
+): { index: number; state: 'pending' | 'unknown' | 'failed' | 'submissionUnconfirmed' } | null {
+  let failed: { index: number; state: 'failed' | 'submissionUnconfirmed' } | null = null
   let waiting = -1
   let pending = false
   for (const [index, bubble] of bubbles.entries()) {
@@ -148,8 +150,8 @@ export function companionMediaSummary(
       pending ||= bubble.status === 'pending'
     } else if (bubble.status === 'ready' && !bubble.followup) {
       hasContent = true
-    } else if (bubble.status === 'failed' && !bubble.followup && failed < 0) {
-      failed = index
+    } else if (bubble.status === 'failed' && !bubble.followup && !failed) {
+      failed = { index, state: bubble.error_code === 'submission_unconfirmed' ? 'submissionUnconfirmed' : 'failed' }
     } else if (bubble.followup) {
       hasContent = true
     }
@@ -157,5 +159,5 @@ export function companionMediaSummary(
   if (waiting >= 0) {
     return { index: waiting, state: pending ? 'pending' : 'unknown' }
   }
-  return failed >= 0 && !hasContent ? { index: failed, state: 'failed' } : null
+  return hasContent ? null : failed
 }
