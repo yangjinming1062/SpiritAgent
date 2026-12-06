@@ -123,7 +123,7 @@
 |---|---|---|
 | 作息 | 依据账户本地时区与已存计划推导当前状态。交流按实际参与结算，重新上线恢复现况 | [作息工作流](../backend/workflows/companion_rhythm.py) |
 | 主动联系与等待 | 陪伴回合可留言、沉默或继续等待。延后回复回原会话。现场事项依赖新鲜的桌面信号，到期复核授权、档位和情境。用户发言优先，提交前防止迟到覆盖 | [陪伴意图](../backend/features/companion/intent_contracts.py) · [主动回合](../backend/workflows/automation/companion_turns.py) |
-| Cron | `special` 触发陪伴回合，`standard` 使用独立任务会话。云端任务可以离线运行，本机步骤依赖桌面与 Runner | [调度入口](../backend/entrypoints/scheduler/cron.py) · [普通任务](../backend/workflows/automation/standard_turns.py) |
+| Cron | `special` 触发陪伴回合，`standard` 使用独立任务会话。普通任务在推进调度时持久登记该次触发，同一任务串行执行并保留一个后续触发。可能已有外部副作用的中断保留未知结果。云端任务可以离线运行，本机步骤依赖桌面与 Runner | [调度入口](../backend/entrypoints/scheduler/cron.py) · [普通任务](../backend/workflows/automation/standard_turns.py) |
 | 夜间 | 按有效时区和目标日认领。新动作受本地窗口约束，已提交工作沿原句柄收尾。写作、反思和联系读取已确认的成果 | [调度](../backend/workflows/nightly/scheduling.py) · [阶段状态](../backend/workflows/nightly/stage_state.py) |
 
 ## 远程访问

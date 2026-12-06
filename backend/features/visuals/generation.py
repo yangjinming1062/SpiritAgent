@@ -1,4 +1,4 @@
-"""影像制作流水线：图片链、图片检查、运动设计、视频队列与发布，进程内按工作项单飞。"""
+"""影像制作流水线：图片链、图片检查、运动设计、视频队列与发布。"""
 
 import asyncio
 import hashlib
@@ -28,7 +28,7 @@ from infrastructure.assets.asset_store import (
     save_image_chain_input_asset_async,
 )
 from infrastructure.assets.references import asset_paths
-from infrastructure.async_io import cancel_and_wait, cancel_tasks, run_blocking, wait_for_task
+from infrastructure.async_io import run_blocking, wait_for_task
 from infrastructure.config import SETTINGS
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.library_visibility import library_work
@@ -50,21 +50,21 @@ from infrastructure.video_processing.ffmpeg import (
 from infrastructure.video_processing.image import FrameAspectError, prepare_rgb_frame
 from infrastructure.video_processing.matting import require_matting_model
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
-from runtime.background import TaskScope
 from runtime.events.emit import emit_ws_event
 from runtime.paid_work import GenerationWorkPaused, require_new_generation_call
-from runtime.user_maintenance import is_user_in_maintenance
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 
-from features.accounts.queries import active_account_ids, user_is_active
+from features.accounts.queries import user_is_active
 from features.appearance.identity import visual_identity_is_current
 from features.appearance.visual_identity import align_character_reference
 from features.assets.lifecycle import cleanup_asset_directories_after_task
 from features.configuration.settings.values import get_user_setting
+from features.jobs.execution import Work, WorkResult
 from features.jobs.service import bind_job_assets
+from features.jobs.worker import cancel_running_work
 from features.life.episode_media import EpisodeOriginalAsset
 from features.life.schemas import LifeEventInput
 from features.life.use_cases import lock_life_result_delivery
@@ -234,9 +234,9 @@ from .video_planning import (
     freeze_visual_video_plans,
     nearest_visual_video_resolution,
 )
+from .work import VISUAL_WORK_KIND
 
 logger = get_logger(__name__)
-_JOBS = TaskScope[int]("visual-jobs")
 
 
 class VisualMotionScript(BaseModel):
@@ -507,6 +507,8 @@ async def _job_inputs(user_id: int, job_id: int, generation_id: str, *, before_s
             await _write_recovery(db, job, progress)
             raise LlmCallBlockedError(job.error)
         snapshot = visual_snapshot(job)
+        if before_submit and not await user_is_active(db, user_id):
+            raise GenerationWorkPaused("账户已停用，未开始新的制作")
         if before_submit and (stale := await _stale_recovery_reason(db, job, snapshot)):
             progress.failure_reason, job.error = stale
             progress.recovery = None
@@ -3249,58 +3251,52 @@ async def _checked_recovery_progress(db: AsyncSession, job: VisualJob) -> Visual
     return progress
 
 
-async def _run_visual_job(user_id: int, job_id: int, *, allow_model_steps: bool = True) -> None:
+async def _run_visual_job(user_id: int, job_id: int) -> None:
     generation_id = ""
     directory = ""
     progress: VisualJobProgress | None = None
     try:
-        while True:
-            async with SESSION_LOCAL() as db:
-                row = await visual_job_row(db, user_id, job_id, lock=True)
-                if row.cancel_requested or (
-                    row.state not in {"queued", "running"} and (row.state, row.stage) != ("paused", RECOVERY_PENDING)
-                ):
+        async with SESSION_LOCAL() as db:
+            row = await visual_job_row(db, user_id, job_id, lock=True)
+            if row.cancel_requested or (
+                row.state not in {"queued", "running"} and (row.state, row.stage) != ("paused", RECOVERY_PENDING)
+            ):
+                return
+            initial = await _checked_recovery_progress(db, row)
+            if initial is None or initial.paused_by_user:
+                return
+            if row.state == "paused":
+                generation_id = initial.generation_id
+                try:
+                    claimed = await _claim_visual_recovery(db, row, initial)
+                except GenerationWorkPaused:
                     return
-                initial = await _checked_recovery_progress(db, row)
-                if initial is None or initial.paused_by_user:
+                except (VisualStateError, ImageGenerationError):
+                    # 配置暂时无法重新冻结，等相关能力变化再认领。
+                    initial = visual_progress(await visual_job_row(db, user_id, job_id, lock=True))
+                    if initial is None:
+                        return
+                    await _park_for_conditions(db, row, initial)
+                    await _write_recovery(db, row, initial)
                     return
-                if row.state == "paused" and row.stage == RECOVERY_PENDING:
-                    generation_id = initial.generation_id
-                    try:
-                        claimed = await _claim_visual_recovery(db, row, initial)
-                    except GenerationWorkPaused:
-                        return
-                    except (VisualStateError, ImageGenerationError):
-                        # 配置暂时无法重新冻结，等相关能力变化再认领。
-                        initial = visual_progress(await visual_job_row(db, user_id, job_id, lock=True))
-                        if initial is None:
-                            return
-                        await _park_for_conditions(db, row, initial)
-                        await _write_recovery(db, row, initial)
-                        return
-                    if not claimed:
-                        return
-                if row.state not in {"queued", "running"}:
+                if not claimed:
                     return
-                if initial.review_only or row.stage == RECOVERY_WAITING:
-                    allow_model_steps = False
-                if row.stage not in {RESUME_WAITING, RECOVERY_WAITING}:
-                    generation_id = initial.generation_id
-                    break
-                if await restart_visual_steps(db, user_id, row):
-                    row.state, row.stage = "running", "prepare"
-                    await notify_visuals_updated(db, user_id)
-                    await db.commit()
-                    generation_id = initial.generation_id
-                    break
-            await asyncio.sleep(5)
+            account_active = await user_is_active(db, user_id)
+            allow_model_steps = account_active and not initial.review_only and row.stage != RECOVERY_WAITING
+            if row.stage in {RESUME_WAITING, RECOVERY_WAITING}:
+                if not await restart_visual_steps(db, user_id, row):
+                    return
+                row.state, row.stage = "running", "prepare"
+                await notify_visuals_updated(db, user_id)
+                await db.commit()
+            generation_id = initial.generation_id
         job_inputs = await _job_inputs(user_id, job_id, generation_id)
         job, snapshot, progress = job_inputs
         clip_kind = video_generation_kind(snapshot.source)
         progress.aspect_ratio = _delivery_aspect(progress)
         if await reattach_visual_video_attempt(user_id, job_id, progress):
             await _save_progress(user_id, job_id, progress, stage="video")
-        if request_id := _queued_video_request(progress):
+        if account_active and (request_id := _queued_video_request(progress)):
             await resume_video_attempt(request_id)
         if visual_progress_has_unknown_submission(progress):
             progress.submission_unknown = True
@@ -3357,6 +3353,8 @@ async def _run_visual_job(user_id: int, job_id: int, *, allow_model_steps: bool 
         raise
     except VisualNotFoundError:
         return
+    except (SQLAlchemyError, ConnectionError):
+        raise
     except Exception as exc:
         logger.warning("Visual job failed", extra={"job_id": job_id}, exc_info=True)
         async with SESSION_LOCAL() as db:
@@ -3380,36 +3378,52 @@ async def _run_visual_job(user_id: int, job_id: int, *, allow_model_steps: bool 
                 logger.warning("Removed visual asset cleanup deferred", extra={"job_id": job_id}, exc_info=True)
 
 
-def schedule_visual_job(user_id: int, job_id: int, *, allow_model_steps: bool = True) -> None:
-    _JOBS.schedule(
-        job_id,
-        lambda: _run_visual_job(user_id, job_id, allow_model_steps=allow_model_steps),
-        name=f"visual-job-{job_id}",
-        user_id=user_id,
-        cancel_on_maintenance=False,
-        resume_on_cancel=True,
-    )
+async def run_visual_work(work: Work) -> WorkResult:
+    with library_work((work.payload or {}).get("library_work_id")):
+        await _run_visual_job(work.user_id, work.subject_id)
+        try:
+            async with SESSION_LOCAL() as db:
+                job = await visual_job_row(db, work.user_id, work.subject_id)
+                account_active = job.state not in {"queued", "running", "paused"} or await user_is_active(
+                    db, work.user_id
+                )
+        except VisualNotFoundError:
+            return WorkResult("cancelled")
+        if job.cancel_requested or job.state == "cancelled":
+            return WorkResult("cancelled")
+        if job.state == "succeeded":
+            return WorkResult("succeeded")
+        if job.state == "failed":
+            return WorkResult("failed", error=job.error)
+        if job.state == "unknown":
+            return WorkResult("uncertain", error=job.error)
+        if job.state == "paused" and (
+            job.stage != RECOVERY_PENDING or (job.checkpoint or {}).get("paused_by_user") is True
+        ):
+            return WorkResult("hold")
+        if not account_active:
+            return WorkResult("retry", retry_after=60)
+        if job.state == "paused" and job.not_before is not None:
+            return WorkResult("retry", retry_after=max(1, (job.not_before - utc_now()).total_seconds()))
+        return WorkResult("retry", retry_after=5)
 
 
-def cancel_visual_job(job_id: int) -> None:
-    _JOBS.drop(job_id)
-    task = _JOBS.running(job_id)
-    if task is not None:
-        cancel_tasks((task,), message="discarded")
+async def cancel_visual_job(user_id: int, job_id: int) -> None:
+    await cancel_running_work(VISUAL_WORK_KIND, user_id, job_id, message="discarded")
 
 
 async def wait_visual_job(user_id: int, job_id: int) -> VisualJobState:
-    """等待本进程已受理的任务收尾；调用方取消不取消已经受理的制作。"""
+    """等待当前制作阶段收尾，等待方与持久执行各有生命周期。"""
+    while True:
+        async with SESSION_LOCAL() as db:
+            state = (await visual_job_row(db, user_id, job_id)).state
+            if state not in {"queued", "running"} or not await user_is_active(db, user_id):
+                return state
+        await asyncio.sleep(1)
 
-    if task := _JOBS.running(job_id):
-        await asyncio.shield(task)
-    async with SESSION_LOCAL() as db:
-        return (await visual_job_row(db, user_id, job_id)).state
 
-
-async def pause_visual_job(job_id: int, *, progress: VisualJobProgress) -> None:
-    _JOBS.drop(job_id)
-    await cancel_and_wait((_JOBS.running(job_id),), message="paused")
+async def pause_visual_job(user_id: int, job_id: int, *, progress: VisualJobProgress) -> None:
+    await cancel_running_work(VISUAL_WORK_KIND, user_id, job_id, message="paused")
     if request_id := _queued_video_request(progress):
         await pause_video_attempt(request_id)
 
@@ -3423,43 +3437,3 @@ async def cancel_stored_video_attempt(user_id: int, job_id: int, progress: Visua
             await cancel_video_attempt(request_id)
     except Exception:
         logger.warning("Visual video cancellation deferred", extra={"job_id": job_id}, exc_info=True)
-
-
-async def resume_visual_jobs(user_id: int | None = None) -> None:
-    """接回到期制作与没有执行者的在途任务。"""
-    async with SESSION_LOCAL() as db:
-        due = (
-            (VisualJob.state == "paused")
-            & (VisualJob.stage == RECOVERY_PENDING)
-            & (VisualJob.not_before <= utc_now())
-            & VisualJob.checkpoint["paused_by_user"].as_boolean().is_not(True)
-        )
-        available = due | VisualJob.state.in_(("queued", "running"))
-        query = (
-            select(VisualJob.id, VisualJob.user_id, VisualJob.library_work_id, VisualJob.state)
-            .where(
-                available,
-                VisualJob.id.not_in([job_id for job_id in _JOBS if _JOBS.running(job_id) is not None]),
-                VisualJob.user_id.in_(active_account_ids()),
-                VisualJob.cancel_requested.is_(False),
-            )
-            .order_by(VisualJob.not_before.nulls_first(), VisualJob.id)
-            .execution_options(discover_private_works=True)
-        )
-        if user_id is not None:
-            query = query.where(VisualJob.user_id == user_id)
-        rows = (await db.execute(query)).all()
-    scheduled: set[int] = set()
-    for job_id, owner_id, work_id, state in rows:
-        if is_user_in_maintenance(owner_id) or _JOBS.running(job_id) is not None:
-            continue
-        if state == "paused" and owner_id in scheduled:
-            continue
-        with library_work(work_id):
-            schedule_visual_job(owner_id, job_id)
-        if state == "paused":
-            scheduled.add(owner_id)
-
-
-async def drain() -> None:
-    await _JOBS.drain()

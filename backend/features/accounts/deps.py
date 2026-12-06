@@ -91,9 +91,18 @@ async def session_from_payload(payload: dict, db: AsyncSession) -> tuple[Account
 
 
 async def get_current_session(
-    credentials: HTTPAuthorizationCredentials | None = Depends(BEARER_SCHEME), db: AsyncSession = Depends(get_db)
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(BEARER_SCHEME),
+    db: AsyncSession = Depends(get_db),
 ) -> tuple[AccountIdentity, LoginIdentity]:
-    return await session_from_payload(decode_bearer_token(credentials), db)
+    user, login = await session_from_payload(decode_bearer_token(credentials), db)
+    identify_request_account(request, user.id)
+    return user, login
+
+
+def identify_request_account(request: Request, user_id: int) -> None:
+    request.state.user_id = user_id
+    set_request_user_id(user_id)
 
 
 async def get_optional_current_session(
@@ -117,7 +126,7 @@ async def authenticate_request_session(
     request: Request, credentials: HTTPAuthorizationCredentials | None, db: AsyncSession, *, content_only: bool = True
 ) -> tuple[AccountIdentity, LoginIdentity | RemoteDeviceIdentity]:
     return (
-        await get_current_session(credentials, db)
+        await get_current_session(request, credentials, db)
         if credentials is not None
         else await authenticate_remote_session(request, db, content_only=content_only)
     )
@@ -187,9 +196,8 @@ async def authenticate_remote_session(
         if write_request:
             raise HTTPException(status_code=403, detail="页面授权校验失败，请刷新页面。")
         raise HTTPException(status_code=401, detail="页面授权已变化，请刷新页面后重新连接。")
-    request.state.user_id = user.id
+    identify_request_account(request, user.id)
     request.state.remote_device_id = device.id
-    set_request_user_id(user.id)
     _touch_remote_seen(device)
     await db.commit()
     return account_identity(user), remote_identity(device)

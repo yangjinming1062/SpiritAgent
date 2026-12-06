@@ -20,6 +20,7 @@
 
 - ORM 归所属领域。跨域查询返回 DTO 或冻结快照，跨域原子写入由 workflow 调用所属领域的事务内操作。共享任务可继承 [JobRecord](infrastructure/job_models.py)，业务详情仍由所属模块读写。依赖门禁见 [分层检查](../scripts/check_services_architecture.py)。
 - HTTP [路由注册](entrypoints/http/routes/__init__.py) 负责解析、鉴权和错误转换。[请求体限制](entrypoints/http/body_limit.py) 与[认证限流](entrypoints/http/auth_rate_limit.py) 在解析请求体前执行，改认证入口时一并核对。
+- [业务配额](entrypoints/http/rate_limit.py) 在已登录的高成本操作中按账户和 API 操作计数。同一操作的不同资源 ID 共用额度，超额响应带剩余等待秒数。
 - [装配入口](bootstrap/registrations.py) 注册供应商、工具和内部事件。[生命周期](bootstrap/lifecycle.py) 持有独占锁、负责启停，[运行时装配](bootstrap/runtime_lifecycle.py) 负责恢复。后台任务需登记所有者，由[监督器](runtime/task_supervisor.py) 管理退出和错误，恢复使用所属领域的持久状态。
 
 ## 配置与迁移
@@ -32,7 +33,7 @@
 
 - 等待用户锁、模型响应或文件下发前结束只读事务，关系在事务内显式加载。请求鉴权与处理共用[数据库会话](infrastructure/database.py)。
 - [账户删除](workflows/maintenance/admin_operations.py)先由[维护上下文](workflows/maintenance/user.py)拦截新操作并收敛任务。新增用户文件位置须接入删除流程，删除失败时保留用户记录供重试。
-- 业务通知及后台投递见[事件回路](runtime/events/loop.py)和[清理入口](runtime/events/outbox_gc.py)。回合所有权见[账户运行态](runtime/chat_accounts.py)。变更交付路径时复核事务、断线恢复和重放。
+- [事件回路](runtime/events/loop.py)在数据库恢复后补写网关送达确认。持久处理器完成业务后才确认事件，重投须幂等。排障按 `event_id` 查找处理失败和死信记录。清理由[事件回收](runtime/events/outbox_gc.py)负责，回合所有权见[账户运行态](runtime/chat_accounts.py)。
 
 ## 业务调度
 
@@ -96,6 +97,8 @@
 ### LLM 调试日志
 
 `LLM usage` 记录逻辑模型调用的终态、耗时和用量。需要核对实际请求时，临时开启 LLM 调试及 DEBUG 日志。原始请求和响应可能包含对话，留存的验证材料须脱敏。
+
+排查 HTTP 500 时，用响应头 `X-Request-ID` 或错误信封中的 `request_id` 搜索 `http.unhandled_error`。从 `operation` 定位路由，再用 `cause_type` 和 `cause_source` 找失败位置。
 
 ## 提示词定位
 

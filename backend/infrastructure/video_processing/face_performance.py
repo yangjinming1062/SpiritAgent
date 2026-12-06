@@ -2,7 +2,7 @@
 
 import math
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -13,7 +13,8 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from .desktop import scene_change_times
-from .face_detail import _MODEL, _face_box, _native_face_crop, _session, review_model_path
+from .face_detail import _MODEL, _face_box, _session, native_face_crops, review_model_path
+from .face_timeline import FaceBox
 from .ffmpeg import VideoProcessError, probe_video, raw_video_frames, run_ffmpeg, video_frame_times
 
 _LOCAL_PROCESS_TIMEOUT = 600.0
@@ -109,21 +110,19 @@ def track_performance(path: Path, portrait: bytes, *, frame_count: int) -> FaceT
 def performance_anchors(path: Path, track: FaceTrack) -> tuple[bytes, ...]:
     width, height = track.size
     half = min(min(track.size) // 2, max(16, round(np.quantile(track.geometry[:, 3], 0.9) * 1.65)))
-    anchors = []
-    for index in track.frames:
+    boxes: dict[int, FaceBox] = {}
+    for index in set(track.frames):
         cx, cy = track.geometry[index, :2]
         x = min(width - 2 * half, max(0, round(cx) - half))
         y = min(height - 2 * half, max(0, round(cy) - half))
-        with (
-            _native_face_crop(
-                path, index, track.size, (x, y, x + 2 * half, y + 2 * half), None, (), with_alpha=False
-            ) as frame,
-            frame.resize((768, 768), Image.Resampling.LANCZOS) as canvas,
-            BytesIO() as out,
-        ):
-            canvas.save(out, format="PNG")
-            anchors.append(out.getvalue())
-    return tuple(anchors)
+        boxes[index] = (x, y, x + 2 * half, y + 2 * half)
+    anchors: dict[int, bytes] = {}
+    with closing(native_face_crops(path, track.size, boxes)) as frames:
+        for index, frame in frames:
+            with frame, frame.resize((768, 768), Image.Resampling.LANCZOS) as canvas, BytesIO() as out:
+                canvas.save(out, format="PNG")
+                anchors[index] = out.getvalue()
+    return tuple(anchors[index] for index in track.frames)
 
 
 def _smoothstep(value: np.ndarray) -> np.ndarray:

@@ -335,7 +335,7 @@ export interface ApiSchemas {
   "ToolSnapshot": { "name": (string | null); "call_id": (string | null); "status": string }
   "TopicFeedbackRequest": { "value": ("like" | "less" | null) }
   "TopicFeedbackSnapshot": { "topic_id": string; "value": ("like" | "less" | null); "updated_at": (string | null) }
-  "TtsRequest": { "text"?: string; "voice"?: string; "language"?: string }
+  "TtsRequest": { "text": string; "voice"?: string; "language"?: string }
   "TurnCancelResult": { "request_id": string; "cancelled": boolean }
   "UndoAnchor": { "text": string; "attachments": Array<ApiSchemas["UndoAttachment"]>; "reply_to": (ApiSchemas["MessageQuote"] | null) }
   "UndoAttachment": { "type": "image"; "url": string }

@@ -10,10 +10,11 @@ from infrastructure.library_visibility import create_private_work
 from infrastructure.text import ensure_utc, utc_now
 from infrastructure.timezone import parse_timezone
 from runtime.events.emit import emit_ws_event
-from sqlalchemy import Select, case, func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.configuration.settings.values import get_user_setting
+from features.jobs.execution import enqueue_work
 from features.jobs.service import requested_job_id
 
 from .actions import CREATION_CAPABILITIES, LIFE_ACTION, NextAction, ReadingResult
@@ -31,6 +32,7 @@ from .service import (
 from .settlement import settle_business_steps
 
 _RETRY_DELAY = timedelta(minutes=15)
+LIFE_STEP_WORK = "life.step"
 
 
 class UnresolvedPursuitStepError(LifeInputError):
@@ -110,41 +112,23 @@ async def enqueue_action(
                 row.not_before = retry_at
                 row.disposition, row.wait_reason, row.failure_code = "waiting", "上次执行失败，稍后再试", "retry_wait"
         await db.flush()
+        await enqueue_work(
+            db, kind=LIFE_STEP_WORK, user_id=user_id, subject_id=row.id, key=str(row.id), not_before=row.not_before
+        )
         if row.not_before > utc_now():
             await notify_shared_step(db, user_id, row)
     return step_view(row)
 
 
-def _pending_steps(now: datetime) -> Select[tuple[LifeStep]]:
-    return (
-        select(LifeStep)
-        .outerjoin(LifePursuit, LifePursuit.id == LifeStep.pursuit_id)
-        .where(
-            LifeStep.action_json.is_not(None),
-            or_(
-                (LifeStep.state == "running") & (LifeStep.disposition == "executing"),
-                LifeStep.state == "unknown",
-                (LifeStep.state == "planned")
-                & or_(LifeStep.not_before.is_(None), LifeStep.not_before <= now)
-                & or_(LifeStep.pursuit_id.is_(None), LifePursuit.status == "active"),
-            ),
-        )
-    )
-
-
-async def execution_user_ids(db: AsyncSession, now: datetime) -> set[int]:
-    return set(await db.scalars(_pending_steps(now).with_only_columns(LifeStep.user_id).distinct()))
-
-
-async def pending_step(user_id: int, step_id: int | None = None) -> LifeStepView | None:
+async def read_action_step(user_id: int, step_id: int) -> LifeStepView | None:
     async with SESSION_LOCAL() as db:
-        if step_id is not None:
-            query = select(LifeStep).where(LifeStep.id == step_id, LifeStep.action_json.is_not(None))
-        else:
-            query = _pending_steps(utc_now()).order_by(
-                case((LifeStep.state == "running", 0), (LifeStep.state == "planned", 1), else_=2), LifeStep.id
+        row = await db.scalar(
+            select(LifeStep).where(
+                LifeStep.user_id == user_id,
+                LifeStep.id == step_id,
+                LifeStep.action_json.is_not(None),
             )
-        row = await db.scalar(query.where(LifeStep.user_id == user_id).limit(1))
+        )
         return step_view(row) if row else None
 
 

@@ -8,17 +8,25 @@ from features.companion.lifecycle import runtime_participants as companion_parti
 from features.configuration.social_accounts import runtime_participants as social_account_participants
 from features.conversation.call_records import recover_call_records
 from features.conversation.submissions import recover_interrupted_submissions
+from features.jobs.worker import configure_work, drain_work, start_work, stop_work
 from features.journal.diary_search import DIARY_SEARCH_WORKER
+from features.life.episode_media import EPISODE_MEDIA_WORK
+from features.life.execution import LIFE_STEP_WORK
 from features.life.search import LIFE_SEARCH_WORKER
 from features.media.lifecycle import runtime_participants as media_participants
+from features.media.video_jobs import VIDEO_WORK_KIND, run_video_work
 from features.media.video_queue.lifecycle import runtime_participants as video_queue_participants
 from features.memory.lifecycle import runtime_participants as memory_participants
 from features.scenes.lifecycle import runtime_participants as scene_participants
+from features.visuals.generation import run_visual_work
 from features.visuals.lifecycle import runtime_participants as visuals_participants
+from features.visuals.work import VISUAL_WORK_KIND
 from infrastructure.ai.decision import cancel_decision_request
 from runtime.events.loop import drain_event_tasks, stop_event_loop
 from runtime.lifecycle import RUNTIME_LIFECYCLE, RuntimeParticipant
-from workflows.life_media import drain_episode_media, recover_episode_media
+from workflows.automation.standard_turns import STANDARD_CRON_WORK_KIND, execute_standard_turn
+from workflows.life_execution import execute_life_work
+from workflows.life_media import execute_episode_media_work
 from workflows.onboarding.initial_appearance import resume_initial_appearance
 from workflows.scheduling import drain as drain_scheduling
 from workflows.visual_events import drain_visual_events
@@ -32,6 +40,16 @@ from workflows.visual_stage_preparation import queue_stage_preparation, start_st
 
 
 def configure_runtime_lifecycle() -> None:
+    configure_work(
+        {
+            STANDARD_CRON_WORK_KIND: execute_standard_turn,
+            VIDEO_WORK_KIND: run_video_work,
+            VISUAL_WORK_KIND: run_visual_work,
+            LIFE_STEP_WORK: execute_life_work,
+            EPISODE_MEDIA_WORK: execute_episode_media_work,
+        },
+        settle_on_maintenance=frozenset({VIDEO_WORK_KIND, VISUAL_WORK_KIND}),
+    )
     RUNTIME_LIFECYCLE.configure(
         (
             *video_queue_participants(),
@@ -59,18 +77,13 @@ def configure_runtime_lifecycle() -> None:
             *social_account_participants(),
             *memory_participants(),
             LIFE_SEARCH_WORKER.participant(),
-            RuntimeParticipant(
-                "life.episode_media",
-                recover=recover_episode_media,
-                resume_user=recover_episode_media,
-                drain=drain_episode_media,
-            ),
             DIARY_SEARCH_WORKER.participant(),
             RuntimeParticipant("chat.submissions", prepare=recover_interrupted_submissions),
             RuntimeParticipant("chat.calls", prepare=recover_call_records),
             RuntimeParticipant("ai.decision", drain=cancel_decision_request),
             RuntimeParticipant("desktop.connections", settle=drain_user_sessions),
             RuntimeParticipant("scheduler", stop_producer=stop_scheduler, drain=drain_scheduling),
+            RuntimeParticipant("jobs.durable_work", recover=start_work, stop_producer=stop_work, drain=drain_work),
             RuntimeParticipant("events", stop_producer=stop_event_loop, drain=drain_event_tasks),
         )
     )

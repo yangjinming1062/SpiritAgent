@@ -54,7 +54,7 @@ async def _handle_cron_action(
     if schedule and compute_next_run_at(schedule, utc_now()) is None:
         return tool_error(_INVALID_SCHEDULE.format(schedule=schedule))
     if action == "create":
-        if not schedule or not prompt:
+        if not schedule or prompt is None:
             return tool_error("schedule and prompt are required for create")
         job = await create_job(
             scope=scope,

@@ -16,10 +16,11 @@ from features.appearance.visual_identity import (
     build_self_video_inputs,
     load_self_visual_context,
 )
+from features.jobs.execution import Work, WorkResult, wake_work
 from features.life.episode_media import (
     EPISODE_MEDIA_DIRECTORY,
+    EPISODE_MEDIA_WORK,
     EpisodeMediaWork,
-    pending_episode_media_work,
     read_episode_media_work,
     settle_episode_media,
     write_episode_media_progress,
@@ -34,12 +35,7 @@ from features.media.image_generation import ImageGenerationError, ImageResultDow
 from features.media.queries import get_job
 from features.media.reference_reader import visual_identity_is_current
 from features.media.review_evidence import review_media_intact
-from features.media.video_jobs import (
-    accept_checked_video,
-    prepare_video_job,
-    submit_video_job,
-    video_output_options,
-)
+from features.media.video_jobs import accept_checked_video, prepare_video_job, video_output_options
 from features.visuals.queries import actual_presentation_snapshot, current_outfit_reference
 from infrastructure.ai.llm_client import MissingLlmConfigError
 from infrastructure.ai.tasks import AiTaskKey
@@ -53,19 +49,18 @@ from infrastructure.video_processing.desktop import extract_desktop_first_frame
 from infrastructure.video_processing.ffmpeg import VideoProcessError
 from PIL import Image
 from pydantic import BaseModel, ConfigDict
-from runtime.background import TaskScope
 from runtime.paid_work import GenerationWorkPaused, require_new_generation_call
 from runtime.user_maintenance import is_user_in_maintenance
 from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = get_logger(__name__)
 _TASK = AiTaskKey.proactive
-_TASKS = TaskScope[int]("life.episode.media")
 _VIDEO_ASPECT_RATIO = "16:9"
 _VIDEO_RESOLUTIONS = ("768P", "720P", "1080P", "512P", "480P")
 VIDEO_CONTINUATION_KIND = "life.episode.video"
 _TERMINAL_STATES = {"succeeded", "failed", "cancelled"}
 _VIDEO_TERMINAL = {"succeeded", "failed", "discarded", "cancelled"}
+_VIDEO_CHECK_DELAY_SECONDS = 60
 
 
 class EpisodeMediaCapabilities(TypedDict):
@@ -349,13 +344,10 @@ async def _produce_image(work: EpisodeMediaWork, plan: _FrozenEpisodeMedia) -> N
     ):
         await _finish(work, state="unknown" if chain.unknown_submission() else "failed")
         return
-    try:
-        async with SESSION_LOCAL() as db:
-            await _check_image(db, work, plan, share_lock=True)
-            await settle_episode_media(db, work.user_id, work.id, asset_path=candidate.path)
-            await db.commit()
-    except OSError:
-        logger.warning("Episode image attachment deferred", extra={"slot_id": work.id}, exc_info=True)
+    async with SESSION_LOCAL() as db:
+        await _check_image(db, work, plan, share_lock=True)
+        await settle_episode_media(db, work.user_id, work.id, asset_path=candidate.path)
+        await db.commit()
 
 
 async def _start_video(work: EpisodeMediaWork, plan: _FrozenEpisodeMedia) -> None:
@@ -402,12 +394,6 @@ async def _start_video(work: EpisodeMediaWork, plan: _FrozenEpisodeMedia) -> Non
             client_visible=False,
         )
         await db.commit()
-    try:
-        submitted = await submit_video_job(work.user_id, job.id)
-    except OSError:
-        logger.warning("Episode video submission deferred", extra={"slot_id": work.id}, exc_info=True)
-        return
-    await _receive_video(work, submitted)
 
 
 def _poster_bytes(path: Path) -> bytes:
@@ -431,34 +417,44 @@ async def _receive_video(work: EpisodeMediaWork, job: VideoJobSnapshot | None) -
     if path is None or job.selection is None or job.selection.mode != "passed":
         await _finish(work, state="failed")
         return
-    try:
-        data = await run_blocking(_poster_bytes, path[0])
-        poster = await save_companion_asset_async(
-            data, user_id=work.user_id, label="episode_poster", ext="webp", directory=_directory(work)
-        )
-        async with SESSION_LOCAL() as db:
-            if not await user_is_active(db, work.user_id, share_lock=True):
-                return
-            accepted = await accept_checked_video(db, work.user_id, job.id)
-            if accepted:
-                await settle_episode_media(db, work.user_id, work.id, asset_path=job.video_url, poster_path=poster)
-            else:
-                await settle_episode_media(db, work.user_id, work.id, state="failed")
-            await db.commit()
-    except OSError:
-        logger.warning("Episode video delivery deferred", extra={"slot_id": work.id}, exc_info=True)
+    data = await run_blocking(_poster_bytes, path[0])
+    poster = await save_companion_asset_async(
+        data, user_id=work.user_id, label="episode_poster", ext="webp", directory=_directory(work)
+    )
+    async with SESSION_LOCAL() as db:
+        if not await user_is_active(db, work.user_id, share_lock=True):
+            return
+        accepted = await accept_checked_video(db, work.user_id, job.id)
+        if accepted:
+            await settle_episode_media(db, work.user_id, work.id, asset_path=job.video_url, poster_path=poster)
+        else:
+            await settle_episode_media(db, work.user_id, work.id, state="failed")
+        await db.commit()
 
 
-async def _run_episode_media(user_id: int, slot_id: int) -> None:
+def _episode_result(work: EpisodeMediaWork | None) -> WorkResult:
+    if work is None or work.state == "cancelled":
+        return WorkResult("cancelled")
+    if work.state == "succeeded":
+        return WorkResult("succeeded")
+    if work.state == "failed":
+        return WorkResult("failed")
+    if work.state == "unknown" and work.job_id is None:
+        return WorkResult("uncertain")
+    return WorkResult("retry", retry_after=_VIDEO_CHECK_DELAY_SECONDS)
+
+
+async def execute_episode_media_work(task: Work) -> WorkResult:
+    user_id, slot_id = task.user_id, task.subject_id
     if is_user_in_maintenance(user_id):
-        return
+        return WorkResult("retry", retry_after=_VIDEO_CHECK_DELAY_SECONDS)
     async with SESSION_LOCAL() as db:
         if not await user_is_active(db, user_id):
-            return
+            return WorkResult("retry", retry_after=_VIDEO_CHECK_DELAY_SECONDS)
         work = await read_episode_media_work(db, user_id, slot_id)
         job = await get_job(db, work.job_id, user_id) if work and work.job_id is not None else None
     if work is None or work.state in _TERMINAL_STATES:
-        return
+        return _episode_result(work)
     with asset_write_context(inherit=False):
         try:
             if work.job_id is not None:
@@ -470,17 +466,15 @@ async def _run_episode_media(user_id: int, slot_id: int) -> None:
                 else:
                     await _start_video(work, plan)
         except GenerationWorkPaused:
-            return
-        except (MissingLlmConfigError, OSError, VideoProcessError, ValueError) as exc:
+            return WorkResult("retry", retry_after=_VIDEO_CHECK_DELAY_SECONDS)
+        except (MissingLlmConfigError, VideoProcessError, ValueError) as exc:
             logger.warning(
                 "Episode media could not be delivered",
                 extra={"user_id": user_id, "slot_id": slot_id, "reason": type(exc).__name__},
             )
             await _finish(work, state="failed")
-
-
-def _schedule_episode_media(user_id: int, slot_id: int) -> None:
-    _TASKS.schedule(slot_id, partial(_run_episode_media, user_id, slot_id), user_id=user_id)
+    async with SESSION_LOCAL() as db:
+        return _episode_result(await read_episode_media_work(db, user_id, slot_id))
 
 
 async def continue_episode_video(db: AsyncSession, wait: MediaWait) -> dict | None:
@@ -491,21 +485,5 @@ async def continue_episode_video(db: AsyncSession, wait: MediaWait) -> dict | No
         return {"state": "closed"}
     video = await get_job(db, wait.dependency_job_id, wait.user_id)
     if video is None or video.status in _VIDEO_TERMINAL:
-        _schedule_episode_media(wait.user_id, slot_id)
+        await wake_work(db, kind=EPISODE_MEDIA_WORK, user_id=wait.user_id, subject_id=slot_id, key=str(slot_id))
     return None
-
-
-async def recover_episode_media(user_id: int | None = None) -> None:
-    async with SESSION_LOCAL() as db:
-        pending = await pending_episode_media_work(db, user_id)
-    for owner, slot_id in pending:
-        if not is_user_in_maintenance(owner):
-            _schedule_episode_media(owner, slot_id)
-
-
-async def wake_episode_media(user_id: int) -> None:
-    await recover_episode_media(user_id)
-
-
-async def drain_episode_media() -> None:
-    await _TASKS.drain()

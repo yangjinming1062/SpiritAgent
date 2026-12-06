@@ -176,7 +176,7 @@ def register_internal_event_handlers() -> None:
     register_internal_event_handler("outfit.creation.continue", outfit_creation_continue_requested)
     for event_type in COMPANION_TURN_EVENTS:
         register_internal_event_handler(event_type, execute_companion_turn)
-    register_internal_event_handler("companion.visual.initial_requested", initialize_visuals)
+    register_durable_event_handler("companion.visual.initial_requested", initialize_visuals)
     register_internal_event_handler("companion.life.presentation_requested", presentation_context_changed)
     register_internal_event_handler("companion.visual.preparation_requested", preparation_context_changed)
 

@@ -55,7 +55,7 @@ from workflows.chat.operations import chat_operations
 from workflows.chat.session_resources import list_session_resources, patch_session_resource, session_resource
 
 from entrypoints.http.auth import CurrentActor, CurrentUser
-from entrypoints.http.rate_limit import limiter
+from entrypoints.http.rate_limit import limit_account_operation
 from entrypoints.http.routing import get_router
 
 router = get_router(remote=True)
@@ -125,13 +125,13 @@ async def dispatch_session_command(
 
 
 @router.post("/messages/{message_id}/voice/{bubble_index}", openapi_extra=operation_policy(wait_for_model=True))
-@limiter.limit(lambda: f"{SETTINGS.media_tts_rate_limit_per_minute}/minute")
 async def retry_voice_bubble(
     request: Request,
     user: CurrentUser,
     message_id: Annotated[ResourceId, Path(gt=0, le=POSTGRES_INT8_MAX)],
     bubble_index: int,
 ) -> VoiceBubbleView:
+    limit_account_operation(request, user.id, SETTINGS.media_tts_rate_limit_per_minute)
     try:
         reply = await synthesize_reply_audio(user.id, message_id, bubble_index=bubble_index)
     except TimeoutError as exc:

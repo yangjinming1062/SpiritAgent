@@ -293,7 +293,7 @@ async def enforce_session_quota(db: AsyncSession, session_id: str, incoming_byte
     rewritten = _rewrite_rows(parsed, file_ids, session_id)
     if rewritten:
         await commit_conversation(db)
-    await asyncio.to_thread(_unlink_files, victims)
+    await run_blocking(_unlink_files, victims)
     logger.info(
         "session media quota eviction",
         extra={

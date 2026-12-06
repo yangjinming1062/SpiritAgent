@@ -15,6 +15,7 @@ from infrastructure.video_processing.ffmpeg import (
     alpha_input_args,
     ffmpeg_stdout,
     probe_video,
+    raw_video_frames,
     run_ffmpeg,
     video_frame_times,
 )
@@ -109,44 +110,26 @@ def sample_desktop_video_frames(
         display_size = frame.size
         scale = min(1.0, max_edge / max(frame.size))
         width, height = (max(2, round(value * scale / 2) * 2) for value in frame.size)
-    selector = "+".join(f"eq(n\\,{index})" for index in decode_indices)
     decode_alpha = preserve_alpha or background is not None
-    decoder_args = alpha_input_args(probe_video(src)) if decode_alpha else []
-    pixel_format, mode, channels = ("rgba", "RGBA", 4) if decode_alpha else ("rgb24", "RGB", 3)
-    raw = ffmpeg_stdout(
-        [
-            *decoder_args,
-            "-i",
-            str(src),
-            "-map",
-            "0:v:0",
-            "-an",
-            "-vf",
-            f"select={selector},scale={width}:{height},setsar=1,format={pixel_format}",
-            "-fps_mode",
-            "passthrough",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            pixel_format,
-            "-",
-        ],
-        failure_message="桌面视频采样检查失败",
-    )
-    frame_size = width * height * channels
-    if len(raw) != frame_size * len(decode_indices):
-        raise VideoProcessError("桌面视频首尾帧无法完整解码")
+    decoder_args = tuple(alpha_input_args(probe_video(src))) if decode_alpha else ()
+    pixel_format, mode = ("rgba", "RGBA") if decode_alpha else ("rgb24", "RGB")
+    # 快速无损编码用于不透明图。保留透明时沿用原压缩参数，避免改变全透明像素的 RGB。
+    encoding = {"method": 0, "quality": 10} if background is not None or not preserve_alpha else {}
     frames: dict[int, bytes] = {}
-    for offset, index in enumerate(decode_indices):
-        data = raw[offset * frame_size : (offset + 1) * frame_size]
-        with Image.frombytes(mode, (width, height), data) as frame, BytesIO() as output:
-            if background is not None:
-                with Image.new("RGB", frame.size, background) as composite:
-                    composite.paste(frame, mask=frame.getchannel("A"))
-                    composite.save(output, format="WEBP", lossless=True)
-            else:
-                frame.save(output, format="WEBP", lossless=True)
-            frames[index] = output.getvalue()
+    with raw_video_frames(
+        src, (width, height), pixel_format=pixel_format, frame_indices=decode_indices, input_args=decoder_args
+    ) as decoded:
+        for data, index in zip(decoded, decode_indices, strict=False):
+            with Image.frombytes(mode, (width, height), data) as frame, BytesIO() as output:
+                if background is not None:
+                    with Image.new("RGB", frame.size, background) as composite, frame.getchannel("A") as alpha:
+                        composite.paste(frame, mask=alpha)
+                        composite.save(output, format="WEBP", lossless=True, **encoding)
+                else:
+                    frame.save(output, format="WEBP", lossless=True, **encoding)
+                frames[index] = output.getvalue()
+    if len(frames) != len(decode_indices):
+        raise VideoProcessError("桌面视频首尾帧无法完整解码")
     full_frames = tuple(frames[index] for index in indices)
     frame_times = tuple(times[index] - first for index in indices)
     details, transition, transient_times = (
@@ -158,7 +141,7 @@ def sample_desktop_video_frames(
             display_size=display_size,
             preserve_alpha=preserve_alpha,
             background=background,
-            decoder_args=tuple(decoder_args),
+            decoder_args=decoder_args,
             scan_timeline=not at_times,
         )
         if include_face_details

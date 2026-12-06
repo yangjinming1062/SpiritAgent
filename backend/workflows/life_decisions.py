@@ -75,8 +75,7 @@ from runtime.user_maintenance import is_user_in_maintenance, user_request_scope
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from workflows.life_capabilities import life_capability_context, resolve_visual_action, set_visual_media_options
-from workflows.life_execution import run_life_execution
-from workflows.life_media import episode_media_capabilities, prepare_life_share_media, wake_episode_media
+from workflows.life_media import episode_media_capabilities, prepare_life_share_media
 from workflows.life_shared_original import resolve_shared_original
 
 
@@ -699,7 +698,6 @@ async def _consider_life(user_id: int) -> dict[str, object]:
         if not media_plans:
             share = share.model_copy(update={"media": None}) if share.narrative else None
     focus = await _successor_focus(life.state, pursuit, life.active_pursuits) if pursuit is not None else None
-    media_queued = False
     async with SESSION_LOCAL() as db:
         if (
             is_user_in_maintenance(user_id)
@@ -739,7 +737,6 @@ async def _consider_life(user_id: int) -> dict[str, object]:
                     raise LifeInputError("分享需要已保存的经历")
                 async with db.begin_nested() as sharing:
                     saved = await _save_share(db, user_id, share, source, media_plans)
-                    media_queued = bool(saved and media_plans)
                     if saved and share.contact is not None:
                         due, expires_at = share.contact.bounds(utc_now())
                         accepted = await enqueue_companion_intent(
@@ -759,10 +756,6 @@ async def _consider_life(user_id: int) -> dict[str, object]:
         except LifeStateConflictError:
             return {"status": "state_changed"}
         await db.commit()
-    if media_queued:
-        await wake_episode_media(user_id)
-    if pursuit is not None and pursuit.next_action is not None:
-        await run_life_execution(user_id)
     changed = decision.choice != "keep" or any((share, growth, decision.bedtime_change))
     result = {"status": "updated" if changed else "kept", "choice": decision.choice}
     if disclosure_unavailable:

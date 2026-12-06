@@ -40,13 +40,11 @@ from features.configuration.settings.queries import timezone_settings
 from features.configuration.settings.values import get_user_setting
 from features.conversation.context_window import load_recent_companion_exchange
 from features.conversation.evidence import companion_conversation_users
-from features.life.execution import execution_user_ids
 from features.life.queries import due_review_user_ids
 from features.life.use_cases import pending_presentation_users
 from features.memory.memory_learning import list_memory_review_scopes
 from features.memory.memory_review import review_memories
 from features.topics.store import collecting_batches, has_unshared_topics
-from features.visuals.generation import resume_visual_jobs
 from features.visuals.stage_preparation import due_preparation_users
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.ai.user_config import resolve_user_llm_config
@@ -64,10 +62,9 @@ from runtime.memory_scope import MemoryScope
 from runtime.presets import COMPANION_PRESET_ID
 from runtime.user_maintenance import is_user_in_maintenance, user_request_scope
 
-from workflows.automation.standard_turns import execute_standard_turn
+from workflows.automation.standard_turns import enqueue_standard_turn
 from workflows.companion_rhythm import ensure_personal_routine, update_account_rhythm
 from workflows.life_decisions import consider_life
-from workflows.life_execution import run_life_execution
 from workflows.life_presentation import evaluate_life_presentation
 from workflows.nightly.nightly_activity import run_nightly_pipeline
 from workflows.nightly.scheduling import NIGHTLY_UNFINISHED_STATUSES, close_expired_logs, nightly_logs
@@ -219,7 +216,9 @@ async def _bulk_cas_advance(due_jobs: list[DueJob], now: datetime) -> list[DueJo
         active_users = await lock_active_user_ids(db, {job.user_id for job in due_jobs})
         fired = await advance_due_jobs(db, due_jobs, now, active_users)
         for job in sorted(fired, key=lambda row: (row.user_id, row.id)):
-            if job.kind != STANDARD_CRON_KIND:
+            if job.kind == STANDARD_CRON_KIND:
+                await enqueue_standard_turn(db, job)
+            else:
                 await enqueue_companion_intent(
                     db,
                     job.user_id,
@@ -235,7 +234,7 @@ async def _bulk_cas_advance(due_jobs: list[DueJob], now: datetime) -> list[DueJo
 
 
 async def _advance_due_jobs(due_jobs: list[DueJob], now: datetime) -> None:
-    """批量推进调度游标：standard 启动独立任务回合，special 在保存等待意图后按用户认领。"""
+    """调度游标和工作意图一并提交，陪伴意图提交后可立即认领。"""
     expired_ids = {job.id for job in due_jobs if job.expires_at is not None and job.expires_at <= now}
     if expired_ids:
         async with SESSION_LOCAL() as db:
@@ -246,28 +245,8 @@ async def _advance_due_jobs(due_jobs: list[DueJob], now: datetime) -> None:
     if not deliverable:
         return
     fired = await _bulk_cas_advance(deliverable, now)
-    kicks: list[tuple[int, str, Coroutine[Any, Any, object]]] = [
-        (
-            job.user_id,
-            f"kick:{job.id}",
-            execute_standard_turn(
-                job.user_id,
-                job.id,
-                name=job.name,
-                prompt=job.prompt,
-                conversation_id=job.conversation_id,
-                one_shot=job.one_shot,
-            ),
-        )
-        for job in fired
-        if job.kind == STANDARD_CRON_KIND
-    ]
-    kicks.extend(
-        (user_id, f"claim:{user_id}", claim_companion_intent(user_id))
-        for user_id in {job.user_id for job in fired if job.kind != STANDARD_CRON_KIND}
-    )
-    for user_id, name, coro in kicks:
-        _SCANS.spawn(coro, name=name, user_id=user_id)
+    for user_id in {job.user_id for job in fired if job.kind != STANDARD_CRON_KIND}:
+        _SCANS.spawn(claim_companion_intent(user_id), name=f"claim:{user_id}", user_id=user_id)
 
 
 async def _discover_companion_waits() -> list[ScheduledWork]:
@@ -330,16 +309,11 @@ async def _discover_gc() -> list[ScheduledWork]:
     return [ScheduledWork("outbox", run_outbox_gc)]
 
 
-async def _discover_visual_recovery() -> list[ScheduledWork]:
-    return [ScheduledWork("recover", resume_visual_jobs)]
-
-
 async def run_tick() -> None:
     """登记周期扫描并派发到期 job；扫描在后台执行，不阻塞 tick。"""
     _SCANS.every("companion_waits", interval=0, discover=_discover_companion_waits)
     _SCANS.every("contact_reviews", interval=60, discover=_discover_contact_reviews)
     _SCANS.every("life_state", interval=60, discover=_discover_life_work)
-    _SCANS.every("visual_recovery", interval=30, discover=_discover_visual_recovery)
     _SCANS.every(
         "nightly_activity", interval=SETTINGS.nightly_scan_interval_seconds, discover=_discover_nightly_activity
     )
@@ -363,7 +337,6 @@ async def _discover_life_work() -> list[ScheduledWork]:
         completed = set(await db.scalars(complete_user_ids(active_account_ids())))
         onboarded = await onboarded_user_ids(db, completed)
         users = await due_review_user_ids(db, onboarded, now)
-        executors = await execution_user_ids(db, now)
         presentation_users = await pending_presentation_users(db)
         preparation_users = await due_preparation_users(db, onboarded, now)
     work = [
@@ -371,12 +344,6 @@ async def _discover_life_work() -> list[ScheduledWork]:
         for user_id in sorted(users)
         if not is_user_in_maintenance(user_id)
     ]
-    # 已提交步骤仍需核对；未受理步骤由执行入口复核引导状态。
-    work.extend(
-        ScheduledWork("execute", partial(run_life_execution, user_id), user_id)
-        for user_id in sorted(executors & completed)
-        if not is_user_in_maintenance(user_id)
-    )
     work.extend(
         ScheduledWork("present", partial(evaluate_life_presentation, user_id), user_id)
         for user_id in sorted((presentation_users | set(MANAGER.local_user_ids())) & completed)

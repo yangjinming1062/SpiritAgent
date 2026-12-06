@@ -9,6 +9,7 @@ from infrastructure.database import SESSION_LOCAL
 from infrastructure.http_contracts import find_http_operation
 from starlette.datastructures import Headers
 from starlette.formparsers import MultiPartException
+from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from entrypoints.http.errors import error_response
@@ -64,10 +65,15 @@ class BodyLimitMiddleware:
         if lengths and (len(set(lengths)) != 1 or not lengths[0].isascii() or not lengths[0].isdigit()):
             await error_response(400, "无效的 Content-Length。")(scope, receive, send)
             return
-        too_large = error_response(413, "请求内容超过大小上限。")
+
+        def too_large() -> JSONResponse:
+            return error_response(
+                413, f"请求体最多 {max_bytes} 字节，请缩小内容后重试。", details={"max_bytes": max_bytes}
+            )
+
         # 先按长度判断位数，避免不可信的超长整数头触发 int() 的解释器限制。
         if lengths and (len(lengths[0]) > 20 or int(lengths[0]) > max_bytes):
-            await too_large(scope, receive, send)
+            await too_large()(scope, receive, send)
             return
         if requires_upload_auth:
             try:
@@ -97,7 +103,7 @@ class BodyLimitMiddleware:
             if exceeded:
                 if not rejected:
                     rejected = True
-                    await too_large(scope, receive, send)
+                    await too_large()(scope, receive, send)
                 return
             await send(message)
 
@@ -105,4 +111,4 @@ class BodyLimitMiddleware:
             await self.app(scope, limited_receive, limited_send)
         except _RequestBodyTooLarge:
             if not rejected:
-                await too_large(scope, receive, send)
+                await too_large()(scope, receive, send)

@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import random
 import secrets
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Collection, Coroutine
 from datetime import timedelta
 from functools import partial
 from typing import Any
@@ -15,6 +15,7 @@ from infrastructure.correlation import begin_local_scope
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.library_visibility import library_work
 from infrastructure.logger import get_logger
+from infrastructure.redact import redact_sensitive_text
 from infrastructure.text import utc_now
 from sqlalchemy import Row, and_, or_, select, update
 
@@ -42,6 +43,8 @@ _handlers: dict[str, InternalEventHandler] = {}
 _durable_handlers: dict[str, DurableEventHandler] = {}
 
 _EVENT_TASKS = TaskScope[tuple[str, int, int]]("events.handlers")
+_GATEWAY_ACKS: set[int] = set()
+_GATEWAY_ACK_LOCK = asyncio.Lock()
 
 
 def register_internal_event_handler(event_type: str, handler: InternalEventHandler) -> None:
@@ -49,7 +52,7 @@ def register_internal_event_handler(event_type: str, handler: InternalEventHandl
 
 
 def register_durable_event_handler(event_type: str, handler: DurableEventHandler) -> None:
-    """处理器凭事件 ID 核对撤回；业务事务完成后才确认，重投须幂等。"""
+    """业务完成后才确认，处理器按事件 ID 或稳定业务键幂等重投。"""
     _durable_handlers[event_type] = handler
 
 
@@ -150,7 +153,7 @@ async def _mark_events_delivered(event_ids: list[int]) -> None:
     async with SESSION_LOCAL() as db:
         await db.execute(
             update(WSEvent)
-            .where(WSEvent.id.in_(event_ids))
+            .where(WSEvent.id.in_(event_ids), WSEvent.status != "DELIVERED")
             .values(status="DELIVERED", delivered_at=now, locked_by=None, error_message=None)
         )
         await db.commit()
@@ -168,7 +171,7 @@ async def _mark_event_failure(event_id: int, current_retries: int, error: str) -
         next_retry = now + compute_backoff(current_retries)
 
     async with SESSION_LOCAL() as db:
-        await db.execute(
+        result = await db.execute(
             update(WSEvent)
             .where(WSEvent.id == event_id, WSEvent.status == "PROCESSING", WSEvent.locked_by == WORKER_ID)
             .values(
@@ -178,29 +181,68 @@ async def _mark_event_failure(event_id: int, current_retries: int, error: str) -
                 locked_by=None,
                 error_message=error[:500],
             )
+            .returning(WSEvent.event_type, WSEvent.user_id)
         )
         await db.commit()
+    if new_status == "FAILED" and (event := result.one_or_none()) is not None:
+        logger.error(
+            "outbox event reached dead letter state",
+            extra={
+                "event_id": event_id,
+                "event_type": event.event_type,
+                "user_id": event.user_id,
+                "worker_id": WORKER_ID,
+                "retries": new_retry_count,
+                "error": redact_sensitive_text(error[:500]),
+            },
+        )
 
 
-async def _consume_durable(event_type: str, event_id: int, user_id: int, payload: dict, retries: int) -> None:
+async def _publish_internal_event(event_type: str, event_id: int, user_id: int, payload: dict) -> None:
+    try:
+        await MANAGER.publish_event(user_id, event_type, payload, event_id=event_id)
+    except Exception:
+        logger.warning(
+            "internal event client notification deferred to snapshot",
+            extra={"event_id": event_id, "event_type": event_type, "user_id": user_id},
+            exc_info=True,
+        )
+
+
+async def _consume_durable(
+    event_type: str, event_id: int, user_id: int, payload: dict, retries: int, work_id: int | None
+) -> None:
     try:
         await _durable_handlers[event_type](event_id, user_id, payload)
     except Exception as exc:
-        logger.exception("Durable event handler failed", extra={"event_type": event_type, "event_id": event_id})
+        logger.exception(
+            "durable outbox handler failed",
+            extra={"event_type": event_type, "event_id": event_id, "user_id": user_id, "attempt": retries + 1},
+        )
         await _mark_event_failure(event_id, retries, str(exc))
         return
     # 取消或进程中断保留 PROCESSING 供恢复。提交之后、确认之前的崩溃会重放同一事件。
     await _mark_events_delivered([event_id])
+    if work_id is None and event_type in remote_event_types():
+        await _publish_internal_event(event_type, event_id, user_id, payload)
 
 
 async def _flush_gateway_delivered() -> None:
     """将所有已由 writer 成功送达客户端的 Outbox 事件批量标记为 DELIVERED。"""
-    all_delivered: list[int] = []
     for user_id in MANAGER.event_user_ids():
         for dispatcher in MANAGER.event_dispatchers(user_id):
-            all_delivered.extend(dispatcher.drain_delivered_ids())
-    if all_delivered:
-        await _mark_events_delivered(list(set(all_delivered)))
+            _GATEWAY_ACKS.update(dispatcher.drain_delivered_ids())
+    await _persist_gateway_acks()
+
+
+async def _persist_gateway_acks(event_ids: Collection[int] = ()) -> None:
+    # 连接关闭会移除 writer，确认由回路接管并保存到数据库提交成功。
+    _GATEWAY_ACKS.update(event_ids)
+    async with _GATEWAY_ACK_LOCK:
+        if _GATEWAY_ACKS:
+            batch = list(_GATEWAY_ACKS)
+            await _mark_events_delivered(batch)
+            _GATEWAY_ACKS.difference_update(batch)
 
 
 async def _periodic_flusher_loop() -> None:
@@ -209,7 +251,11 @@ async def _periodic_flusher_loop() -> None:
         try:
             await _flush_gateway_delivered()
         except Exception:
-            logger.warning("flush gateway delivered markers failed", exc_info=True)
+            logger.warning(
+                "outbox gateway acknowledgements await storage",
+                extra={"pending_acks": len(_GATEWAY_ACKS), "worker_id": WORKER_ID},
+                exc_info=True,
+            )
 
 
 async def _listen_heartbeat(conn: asyncpg.Connection) -> None:
@@ -286,8 +332,8 @@ async def _process_events(seen: int) -> int:
         # 关键：在从 DB 认领事件前快照当前版本号
         current_version = _WAKEUP_STATE.version
 
-        await _recover_stale_locks()
         await _flush_gateway_delivered()
+        await _recover_stale_locks()
         # 满批且都已交给派发器时可能还有积压，继续认领而不等下一次唤醒；出现投递背压则留给退避重试
         while True:
             claimed_count, backpressure = await _dispatch_claimed_batch()
@@ -320,7 +366,7 @@ async def _dispatch_claimed_batch() -> tuple[int, bool]:
             with library_work(work_id):
                 _EVENT_TASKS.spawn(
                     (event_type, user_id, event_id),
-                    partial(_consume_durable, event_type, event_id, user_id, payload, retry_count),
+                    partial(_consume_durable, event_type, event_id, user_id, payload, retry_count, work_id),
                     user_id=user_id,
                 )
             continue
@@ -336,14 +382,7 @@ async def _dispatch_claimed_batch() -> tuple[int, bool]:
             handled_delivered_ids.append(event_id)
             # 受众为 all 的事件在内部处理之外仍要送达客户端；本行已按内部处理认领，推送失败不回退业务唤醒。
             if work_id is None and event_type in remote_event_types():
-                try:
-                    await MANAGER.publish_event(user_id, event_type, payload, event_id=event_id)
-                except Exception:
-                    logger.warning(
-                        "Internal event client notification deferred to snapshot",
-                        extra={"event_id": event_id},
-                        exc_info=True,
-                    )
+                await _publish_internal_event(event_type, event_id, user_id, payload)
             continue
 
         if work_id is not None:
@@ -370,7 +409,7 @@ async def _dispatch_claimed_batch() -> tuple[int, bool]:
 
 def start_event_loop(dsn: str) -> None:
     """装配传输层事件回路钩子并启动派发循环。"""
-    set_event_loop_hooks(notify=_WAKEUP_STATE.notify, deliver_ack=_mark_events_delivered)
+    set_event_loop_hooks(notify=_WAKEUP_STATE.notify, deliver_ack=_persist_gateway_acks)
     _EVENT_LOOP.start(ws_event_loop(dsn))
 
 

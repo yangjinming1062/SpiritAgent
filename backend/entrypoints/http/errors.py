@@ -10,6 +10,8 @@ from pydantic import JsonValue
 from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
 
+_MAX_REPORTED_FIELDS = 20
+
 
 def error_response(
     status: int,
@@ -44,5 +46,28 @@ async def material_exception_handler(request: Request, exc: SceneError | VisualE
 
 
 async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
-    fields = [{key: error[key] for key in ("loc", "msg", "type")} for error in exc.errors()]
-    return error_response(422, "请求参数无效", details={"fields": fields})
+    errors = exc.errors()
+    if not errors:
+        return error_response(422, "请求参数无效，请核对请求字段与格式。")
+    fields = []
+    for error in errors[:_MAX_REPORTED_FIELDS]:
+        loc = [
+            item.encode("utf-8", "backslashreplace").decode("utf-8") if isinstance(item, str) else item
+            for item in error["loc"]
+        ]
+        field = ".".join(str(item) for item in loc)
+        kind = error["type"]
+        match kind:
+            case "json_invalid":
+                message = "请求体不是有效的 JSON，请检查引号、逗号和括号。"
+            case "missing":
+                message = "请提供此字段。" if field != "body" else "请发送请求体，并设置正确的 Content-Type。"
+            case "extra_forbidden":
+                message = "请检查字段拼写，或移除此字段。"
+            case _:
+                message = str(error["msg"]).encode("utf-8", "backslashreplace").decode("utf-8")
+        fields.append({"loc": loc, "msg": message, "type": kind})
+    first = fields[0]
+    location = ".".join(str(item) for item in first["loc"])
+    summary = first["msg"] if first["type"] == "json_invalid" else f"{location} · {first['msg']}"
+    return error_response(422, summary, details={"fields": fields, "field_error_count": len(errors)})

@@ -8,6 +8,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.assets.lifecycle import enqueue_asset_cleanup
+from features.jobs.execution import cancel_work
 from features.jobs.service import RETAINED_JOB_ASSET_ROLE, replace_job_assets
 
 from .generation import cancel_stored_video_attempt, cancel_visual_job
@@ -32,6 +33,7 @@ from .schemas import (
     VisualJobProgress,
 )
 from .wardrobe import change_outfit
+from .work import VISUAL_WORK_KIND
 
 _REMOVED = "关联造型已删除"
 _ACTIVE = ("queued", "running", "paused", "unknown")
@@ -93,6 +95,7 @@ async def _cancel_jobs(
         job.not_before = None
         await discard_job_draft(db, user_id, job)
         await settle_visual_steps(db, user_id, job)
+        await cancel_work(db, kind=VISUAL_WORK_KIND, user_id=user_id, subject_id=job.id, key=str(job.id))
     return cancelled
 
 
@@ -252,6 +255,6 @@ async def remove_outfit_visual_versions(db: AsyncSession, user_id: int, outfit_i
 
 async def stop_outfit_visual_jobs(user_id: int, removal: OutfitVisualRemoval) -> None:
     for job_id, progress in removal.jobs:
-        cancel_visual_job(job_id)
+        await cancel_visual_job(user_id, job_id)
         if progress is not None:
             await cancel_stored_video_attempt(user_id, job_id, progress)

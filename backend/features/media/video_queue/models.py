@@ -8,6 +8,8 @@ from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Te
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
+MAX_PROVIDER_TASK_ID_LENGTH = 128
+
 
 class ProviderLane(ModelBase, TimestampMixin):
     __tablename__ = "provider_lanes"
@@ -39,7 +41,7 @@ class ProviderAttempt(ModelBase, TimestampMixin):
     model: Mapped[str] = mapped_column(String(128))
     state: Mapped[str] = mapped_column(String(24), default="queued", index=True)
     enqueued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    provider_task_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    provider_task_id: Mapped[str | None] = mapped_column(String(MAX_PROVIDER_TASK_ID_LENGTH), nullable=True)
     result_json: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
     error_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
     error_status_code: Mapped[int | None] = mapped_column(Integer, nullable=True)

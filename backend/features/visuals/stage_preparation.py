@@ -30,6 +30,7 @@ from .schemas import (
     VisualSnapshot,
 )
 from .stage_selection import cinematic_loop_allowed
+from .work import enqueue_visual_job
 
 
 class VisualStagePreparation(ModelBase):
@@ -246,6 +247,7 @@ async def queue_waiting_preparation(db: AsyncSession, user_id: int) -> int | Non
     if await active_preparation_job(db, user_id) or not await user_is_active(db, user_id, share_lock=True):
         return None
     job.state = "queued"
+    await enqueue_visual_job(db, job, wake=True)
     return job.id
 
 

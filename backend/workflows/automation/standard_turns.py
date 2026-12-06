@@ -1,13 +1,21 @@
-import asyncio
-from dataclasses import dataclass, field
-from weakref import WeakValueDictionary
+"""普通 Cron 的持久触发与任务回合。"""
+
+from dataclasses import replace
+from datetime import UTC
+from functools import partial
 
 from features.accounts.queries import user_is_active
-from features.automation.cron_jobs import STANDARD_CRON_KIND, get_user_job, resolve_job_conversation
+from features.automation.cron_jobs import StandardTurnInput, read_standard_turn, resolve_job_conversation
+from features.automation.scheduling import DueJob
 from features.conversation.request_contracts import ChatMessageRequest, ChatRequest
+from features.jobs.execution import Work, WorkResult, begin_effects, enqueue_work
 from infrastructure.database import SESSION_LOCAL
+from infrastructure.domain_locks import lock_domain
 from infrastructure.logger import get_logger
+from infrastructure.text import utc_now
+from pydantic import TypeAdapter, ValidationError
 from runtime.events.emit import emit_ws_event
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from workflows.chat.chat_emitter import HeadlessEmitter
 from workflows.chat.orchestrator import run_chat_turn
@@ -15,105 +23,123 @@ from workflows.chat.outcome import TaskOutcome, assess_task_outcome
 
 logger = get_logger(__name__)
 
-# 同一任务已受理且未结束的触发上限：持锁运行的一个和等待锁的一个。
-_MAX_ADMITTED_TURNS = 2
+STANDARD_CRON_WORK_KIND = "standard_cron"
+_TURN_INPUT = TypeAdapter(StandardTurnInput)
+_FAILURE_TEXT = "任务执行失败，请查看任务会话。"
+_UNCERTAIN_TEXT = "任务结果待核对，请先查看任务会话中的输出和工具回执。"
 _INCOMPLETE_OUTCOME_MESSAGES = {
     TaskOutcome.PARTIAL: "任务部分完成。",
     TaskOutcome.BLOCKED: "任务未完成。",
-    TaskOutcome.UNKNOWN: "任务结果尚未核实。",
+    TaskOutcome.UNKNOWN: _UNCERTAIN_TEXT,
 }
 
 
-@dataclass
-class _TurnSlot:
-    """同一任务的执行槽：admitted 统计已受理且未结束的触发，上限 ``_MAX_ADMITTED_TURNS``。"""
+async def enqueue_standard_turn(db: AsyncSession, job: DueJob) -> bool:
+    """随游标推进或一次性任务删除持久化当前触发。"""
+    payload = None
+    if job.one_shot:
+        payload = _TURN_INPUT.dump_python(
+            StandardTurnInput(job.name, job.prompt, job.conversation_id, job.expires_at), mode="json"
+        )
+    scheduled_for = job.next_run_at.astimezone(UTC).isoformat()
+    enqueued = await enqueue_work(
+        db,
+        kind=STANDARD_CRON_WORK_KIND,
+        user_id=job.user_id,
+        subject_id=job.id,
+        key=scheduled_for,
+        payload=payload,
+    )
+    if not enqueued:
+        logger.info(
+            "standard cron trigger already recorded or coalesced",
+            extra={"user_id": job.user_id, "cron_job_id": job.id, "scheduled_for": scheduled_for},
+        )
+    return enqueued
 
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    admitted: int = 0
+
+async def _run_turn(work: Work, conversation_id: int, prompt: str) -> tuple[WorkResult, str]:
+    emitter = HeadlessEmitter()
+    try:
+        request = ChatRequest(session_id=str(conversation_id), message=ChatMessageRequest(content=prompt))
+        await run_chat_turn(request, work.user_id, emitter, headless=True)
+        if emitter.error is not None:
+            if emitter.tools_may_have_effects:
+                return WorkResult("uncertain", error="turn_error_after_tool_start"), _UNCERTAIN_TEXT
+            return WorkResult("failed", error="turn_error"), _FAILURE_TEXT
+        if not emitter.completed:
+            return WorkResult("uncertain", error="terminal_frame_missing"), _UNCERTAIN_TEXT
+        outcome = await assess_task_outcome(prompt, emitter)
+    except Exception:
+        logger.exception(
+            "standard cron execution outcome uncertain",
+            extra={"work_id": work.id, "user_id": work.user_id, "cron_job_id": work.subject_id},
+        )
+        return WorkResult("uncertain", error="turn_exception"), _UNCERTAIN_TEXT
+    incomplete = _INCOMPLETE_OUTCOME_MESSAGES.get(outcome) if outcome is not None else None
+    preview = f"{incomplete} {emitter.final_text}".strip() if incomplete else emitter.final_text
+    if outcome is TaskOutcome.UNKNOWN:
+        return WorkResult("uncertain", error=outcome.value), preview
+    if outcome in (TaskOutcome.PARTIAL, TaskOutcome.BLOCKED):
+        return WorkResult("failed", error=outcome.value), preview
+    return WorkResult("succeeded"), preview
 
 
-# 槽在仍有触发持有或等待时存活，全部结束后随引用释放移除，任务删除后不会累积。
-_STANDARD_TURN_SLOTS: WeakValueDictionary[int, _TurnSlot] = WeakValueDictionary()
-
-
-async def _emit_notification(user_id: int, *, name: str, text: str, conversation_id: int, error: bool = False) -> None:
-    preview = text.strip()
+def _emit_notification(
+    db: AsyncSession, *, user_id: int, succeeded: bool, name: str, preview: str, conversation_id: int
+) -> None:
+    preview = preview.strip()
     if len(preview) > 240:
         preview = preview[:237].rstrip() + "..."
+    emit_ws_event(
+        db,
+        user_id=user_id,
+        event_type="system.notification",
+        payload={
+            "kind": "success" if succeeded else "error",
+            "title": name,
+            "message": preview or ("任务已完成" if succeeded else _FAILURE_TEXT),
+            "session_id": str(conversation_id),
+        },
+    )
+
+
+async def execute_standard_turn(work: Work) -> WorkResult:
+    """按执行权重新确认资格，先登记不可重放边界，再进入任务会话。"""
+    try:
+        frozen = _TURN_INPUT.validate_python(work.payload) if work.payload is not None else None
+    except ValidationError:
+        return WorkResult("failed", error="invalid_cron_snapshot")
+
     async with SESSION_LOCAL() as db:
-        emit_ws_event(
-            db,
-            user_id=user_id,
-            event_type="system.notification",
-            payload={
-                "kind": "error" if error else "success",
-                "title": name,
-                "message": preview or ("任务执行失败" if error else "任务已完成"),
-                "session_id": str(conversation_id),
-            },
+        await lock_domain(db, work.user_id, "automation")
+        if not await user_is_active(db, work.user_id, share_lock=True):
+            return WorkResult("cancelled", error="account_inactive")
+        inputs = frozen if frozen is not None else await read_standard_turn(db, work.user_id, work.subject_id)
+        if inputs is None:
+            return WorkResult("cancelled", error="cron_unavailable")
+        if inputs.expires_at is not None and inputs.expires_at <= utc_now():
+            return WorkResult("cancelled", error="cron_expired")
+        prompt = inputs.prompt.strip()
+        if not prompt:
+            return WorkResult("failed", error="cron_empty_prompt")
+        name = inputs.name.strip() or "定时任务"
+        conversation_id = await resolve_job_conversation(
+            db, work.user_id, None if frozen is not None else work.subject_id, inputs.conversation_id, name
         )
+        if not await begin_effects(work, db=db):
+            return WorkResult("retry", error="claim_lost")
         await db.commit()
 
-
-async def _execute_standard_turn(
-    user_id: int, job_id: int, name: str, prompt: str, conversation_id: int | None
-) -> None:
-    prompt = prompt.strip()
-    if not prompt:
-        return
-    name = name.strip() or "定时任务"
-
-    try:
-        conversation_id = await resolve_job_conversation(user_id, job_id, conversation_id, name)
-        emitter = HeadlessEmitter()
-        request = ChatRequest(session_id=str(conversation_id), message=ChatMessageRequest(content=prompt))
-        await run_chat_turn(request, user_id, emitter, headless=True)
-        if emitter.error:
-            await _emit_notification(
-                user_id, name=name, text="任务执行失败，请稍后重试", conversation_id=conversation_id, error=True
-            )
-            return
-        outcome = await assess_task_outcome(prompt, emitter)
-        incomplete = _INCOMPLETE_OUTCOME_MESSAGES.get(outcome) if outcome is not None else None
-        preview = f"{incomplete} {emitter.final_text}".strip() if incomplete else emitter.final_text
-        await _emit_notification(
-            user_id, name=name, text=preview, conversation_id=conversation_id, error=incomplete is not None
-        )
-    except Exception:
-        logger.exception("standard cron turn failed", extra={"user_id": user_id, "job_id": job_id})
-        if conversation_id is not None:
-            await _emit_notification(
-                user_id, name=name, text="任务执行失败，请稍后重试", conversation_id=conversation_id, error=True
-            )
-
-
-async def execute_standard_turn(
-    user_id: int, job_id: int, *, name: str, prompt: str, conversation_id: int | None, one_shot: bool
-) -> None:
-    """同一任务串行执行，避免短周期任务把同一历史交错写入；至多一个运行中和一个待执行触发，其余合并丢弃。待执行触发获得执行权后重读任务：已删除、暂停或改为 special 的丢弃，否则按任务当前内容运行；一次性任务触发时已删除，沿用触发时的内容。"""
-    slot = _STANDARD_TURN_SLOTS.setdefault(job_id, _TurnSlot())
-    if slot.admitted >= _MAX_ADMITTED_TURNS:
-        logger.info("standard cron trigger coalesced", extra={"user_id": user_id, "job_id": job_id})
-        return
-    slot.admitted += 1
-    try:
-        async with slot.lock:
-            async with SESSION_LOCAL() as db:
-                active = await user_is_active(db, user_id)
-            if not active:
-                logger.info(
-                    "standard cron trigger dropped: user inactive", extra={"user_id": user_id, "job_id": job_id}
-                )
-                return
-            if not one_shot:
-                current = await get_user_job(user_id, job_id)
-                if current is None or current["is_paused"] or current["kind"] != STANDARD_CRON_KIND:
-                    logger.info(
-                        "standard cron trigger dropped: job removed, paused or no longer standard",
-                        extra={"user_id": user_id, "job_id": job_id},
-                    )
-                    return
-                name, prompt, conversation_id = current["name"], current["prompt"], current["conversation_id"]
-            await _execute_standard_turn(user_id, job_id, name, prompt, conversation_id)
-    finally:
-        slot.admitted -= 1
+    result, preview = await _run_turn(work, conversation_id, prompt)
+    return replace(
+        result,
+        on_settled=partial(
+            _emit_notification,
+            user_id=work.user_id,
+            succeeded=result.state == "succeeded",
+            name=name,
+            preview=preview,
+            conversation_id=conversation_id,
+        ),
+    )

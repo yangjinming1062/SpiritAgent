@@ -1,4 +1,5 @@
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
@@ -25,6 +26,14 @@ JobIntentInvalidator = Callable[[AsyncSession, int, int], Awaitable[None]]
 _invalidate_job_intents: JobIntentInvalidator | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class StandardTurnInput:
+    name: str
+    prompt: str
+    conversation_id: int | None
+    expires_at: datetime | None
+
+
 def set_job_intent_invalidator(fn: JobIntentInvalidator) -> None:
     global _invalidate_job_intents
     _invalidate_job_intents = fn
@@ -45,8 +54,7 @@ def _validate_kind(kind: str, scope: MemoryScope) -> str:
     return normalized
 
 
-def _validate_job_text(name: str | None, schedule: str | None, prompt: str | None = None) -> None:
-    """name / schedule 的入口校验：超出列宽或含 NUL（PostgreSQL 文本不接受）时抛 ValueError，消息可直接回给模型。"""
+def _validate_job_text(name: str | None, schedule: str | None) -> None:
     for field, value, limit in (("name", name, CRON_NAME_MAX_LENGTH), ("schedule", schedule, CRON_SCHEDULE_MAX_LENGTH)):
         if value is None:
             continue
@@ -54,7 +62,12 @@ def _validate_job_text(name: str | None, schedule: str | None, prompt: str | Non
             raise ValueError(f"{field} must be at most {limit} characters")
         if "\x00" in value:
             raise ValueError(f"{field} must not contain NUL characters")
-    if prompt is not None and "\x00" in prompt:
+
+
+def _validate_job_prompt(prompt: object) -> None:
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("prompt 必须包含任务内容，例如“整理今天的待办事项”。")
+    if "\x00" in prompt:
         raise ValueError("任务内容不能包含空字符，请移除后重新保存")
 
 
@@ -120,7 +133,8 @@ async def create_job_in_session(
     normalized_kind = _validate_kind(kind, scope)
     if requires_desktop and normalized_kind != SPECIAL_CRON_KIND:
         raise ValueError("requires_desktop applies only to a special companion schedule")
-    _validate_job_text(name, schedule, prompt)
+    _validate_job_prompt(prompt)
+    _validate_job_text(name, schedule)
     validate_memory_scope(scope)
     user_id = scope.user_id
     if next_run_at is not None and (not one_shot or next_run_at.utcoffset() is None):
@@ -156,11 +170,19 @@ async def get_job(scope: MemoryScope, job_id: int) -> dict[str, Any] | None:
         return job.to_dict() if job else None
 
 
-async def get_user_job(user_id: int, job_id: int) -> dict[str, Any] | None:
-    """按 (id, user_id) 读取任务，不限预设；触发回合据此核对任务是否仍可执行。"""
-    async with SESSION_LOCAL() as db:
-        job = await db.scalar(select(CronJob).where(CronJob.id == job_id, CronJob.user_id == user_id))
-        return job.to_dict() if job else None
+async def read_standard_turn(db: AsyncSession, user_id: int, job_id: int) -> StandardTurnInput | None:
+    """调度锁内读取仍能执行的周期任务及其当前输入。"""
+    row = (
+        await db.execute(
+            select(CronJob.name, CronJob.prompt, CronJob.conversation_id, CronJob.expires_at).where(
+                CronJob.id == job_id,
+                CronJob.user_id == user_id,
+                CronJob.kind == STANDARD_CRON_KIND,
+                CronJob.is_paused.is_(False),
+            )
+        )
+    ).one_or_none()
+    return StandardTurnInput(*row) if row is not None else None
 
 
 async def list_jobs(
@@ -183,7 +205,9 @@ async def list_jobs(
 async def update_job(scope: MemoryScope, job_id: int, updates: dict[str, Any]) -> dict[str, Any] | None:
     if "kind" in updates:
         updates["kind"] = _validate_kind(updates["kind"], scope)
-    _validate_job_text(updates.get("name"), updates.get("schedule"), updates.get("prompt"))
+    if "prompt" in updates:
+        _validate_job_prompt(updates["prompt"])
+    _validate_job_text(updates.get("name"), updates.get("schedule"))
     validate_memory_scope(scope)
     user_id = scope.user_id
     async with SESSION_LOCAL() as db:
@@ -226,16 +250,17 @@ async def remove_job(scope: MemoryScope, job_id: int) -> bool:
         return True
 
 
-async def resolve_job_conversation(user_id: int, job_id: int, conversation_id: int | None, name: str) -> int:
-    """返回 standard 任务的执行会话；会话已被删除时新建并回写仍存在的任务（一次性任务触发时已删除）。"""
-    async with SESSION_LOCAL() as db:
-        if conversation_id is not None:
-            existing = await owned_task_conversation_id(db, user_id, conversation_id)
-            if existing is not None:
-                return existing
-        created_id = await create_task_conversation(db, user_id, name)
+async def resolve_job_conversation(
+    db: AsyncSession, user_id: int, job_id: int | None, conversation_id: int | None, name: str
+) -> int:
+    """在同一事务检查会话归属、补建缺失会话，并回写仍在调度的周期任务。"""
+    if conversation_id is not None:
+        existing = await owned_task_conversation_id(db, user_id, conversation_id)
+        if existing is not None:
+            return existing
+    created_id = await create_task_conversation(db, user_id, name)
+    if job_id is not None:
         await db.execute(
             update(CronJob).where(CronJob.id == job_id, CronJob.user_id == user_id).values(conversation_id=created_id)
         )
-        await db.commit()
-        return created_id
+    return created_id

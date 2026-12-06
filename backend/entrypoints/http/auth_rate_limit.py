@@ -7,15 +7,17 @@ from ipaddress import IPv6Address, IPv6Network, ip_address
 from math import ceil
 from time import monotonic
 
+import jwt
 from fastapi import HTTPException, Request
+from fastapi.security.utils import get_authorization_scheme_param
 from features.accounts.remote.schemas import REMOTE_TOKEN_MAX_LENGTH
 from features.accounts.remote.security import hash_remote_token, remote_session_cookie, valid_remote_csrf
+from features.accounts.security import decode_access_token
 from infrastructure.config import SETTINGS
 from infrastructure.logger import get_logger
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from entrypoints.http.errors import http_exception_handler
-from entrypoints.http.rate_limit import rate_limit_bearer_claims
 
 _TICKET_PATH = "/api/gateway/ticket"
 _SESSION_PATHS = frozenset({"/api/user/refresh", _TICKET_PATH})
@@ -122,8 +124,12 @@ class _AttemptTable:
 
 def _issued_credential_key(request: Request, path: str) -> str | None:
     """识别服务端签发的凭据以分配查验额度，吊销与会话归属仍由端点鉴权。"""
-    claims = rate_limit_bearer_claims(request)
-    if claims is not None:
+    scheme, token = get_authorization_scheme_param(request.headers.get("authorization"))
+    if scheme.lower() == "bearer" and token:
+        try:
+            claims = decode_access_token(token)
+        except jwt.PyJWTError:
+            return None
         subject, jti = claims.get("sub"), claims.get("jti")
         if (
             isinstance(subject, str)

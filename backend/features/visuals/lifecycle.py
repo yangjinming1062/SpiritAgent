@@ -2,15 +2,11 @@
 
 from runtime.lifecycle import RuntimeParticipant
 
-from .generation import drain, resume_visual_jobs
 from .naming import drain_visual_catalog_jobs, resume_visual_catalog_jobs, stop_visual_catalog_jobs
 
 
 def runtime_participants() -> tuple[RuntimeParticipant, ...]:
     return (
-        RuntimeParticipant(
-            "visuals.generation", recover=resume_visual_jobs, resume_user=resume_visual_jobs, drain=drain
-        ),
         RuntimeParticipant(
             "visuals.catalog",
             recover=resume_visual_catalog_jobs,

@@ -104,7 +104,7 @@ class ConnectionManager:
             try:
                 await _deliver_ack_hook(delivered)
             except Exception:
-                # 确认失败由 outbox 过期锁恢复，不阻断连接资源释放。
+                # 事件回路已接管确认重试，不阻断连接资源释放。
                 logger.warning("mark delivered outbox events failed", extra={"user_id": user_id}, exc_info=True)
 
     def get_dispatcher(self, user_id: int) -> JsonRpcDispatcher | None:

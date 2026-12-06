@@ -1,5 +1,7 @@
 """从视频原始抽样中定位单一清晰面部，供身份复核查看局部细节。"""
 
+from collections.abc import Generator
+from contextlib import closing
 from functools import lru_cache
 from io import BytesIO
 from itertools import pairwise
@@ -12,7 +14,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 from infrastructure.config import SETTINGS
 from infrastructure.logger import get_logger
 from infrastructure.video_processing.face_timeline import FaceBox, FaceTransition, face_timeline_evidence
-from infrastructure.video_processing.ffmpeg import VideoProcessError, ffmpeg_stdout
+from infrastructure.video_processing.ffmpeg import VideoProcessError, raw_video_frames
 from infrastructure.video_processing.image import visible_rgb
 
 logger = get_logger(__name__)
@@ -114,45 +116,50 @@ def upper_body_region(x: float, y: float, width: float, height: float, size: tup
     )
 
 
-def _native_face_crop(
+def native_face_crops(
     source: Path,
-    index: int,
     size: tuple[int, int],
-    box: tuple[int, int, int, int],
-    background: tuple[int, int, int] | None,
-    decoder_args: tuple[str, ...],
-    with_alpha: bool,
-) -> Image.Image:
-    left, top, right, bottom = box
-    w, h = right - left, bottom - top
-    pixels = "rgba" if with_alpha else "rgb24"
-    data = ffmpeg_stdout(
-        [
-            *decoder_args,
-            "-i",
-            str(source),
-            "-map",
-            "0:v:0",
-            "-an",
-            "-vf",
-            f"select=eq(n\\,{index}),scale={size[0]}:{size[1]},setsar=1,format={pixels},crop={w}:{h}:{left}:{top}:exact=1",
-            "-frames:v",
-            "1",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            pixels,
-            "-",
-        ],
-        failure_message="视频面部局部解码失败",
-    )
-    patch = Image.frombytes("RGBA" if with_alpha else "RGB", (w, h), data)
-    if background is None:
-        return patch
-    composite = Image.new("RGB", patch.size, background)
-    with patch:
-        composite.paste(patch, mask=patch.getchannel("A"))
-    return composite
+    boxes: dict[int, FaceBox],
+    *,
+    background: tuple[int, int, int] | None = None,
+    decoder_args: tuple[str, ...] = (),
+    preserve_alpha: bool = False,
+) -> Generator[tuple[int, Image.Image]]:
+    if not boxes:
+        return
+    # 一次按帧号解码，管道只传各局部的共同画区。
+    lefts, tops, rights, bottoms = zip(*boxes.values(), strict=True)
+    left, top, right, bottom = min(lefts), min(tops), max(rights), max(bottoms)
+    if not (0 <= left < right <= size[0] and 0 <= top < bottom <= size[1]):
+        raise VideoProcessError("视频面部局部坐标超出画面")
+    with_alpha = preserve_alpha or background is not None
+    mode = "RGBA" if with_alpha else "RGB"
+    indices = tuple(sorted(boxes))
+    with raw_video_frames(
+        source,
+        size,
+        pixel_format="rgba" if with_alpha else "rgb24",
+        frame_indices=indices,
+        display_box=(left, top, right, bottom),
+        input_args=decoder_args,
+    ) as frames:
+        for index, pixels in zip(indices, frames, strict=True):
+            x1, y1, x2, y2 = boxes[index]
+            with Image.frombytes(mode, (right - left, bottom - top), pixels) as region:
+                patch = region.crop((x1 - left, y1 - top, x2 - left, y2 - top))
+            if background is None:
+                yield index, patch
+                continue
+            with patch, patch.getchannel("A") as mask:
+                composite = Image.new("RGB", patch.size, background)
+                composite.paste(patch, mask=mask)
+            yield index, composite
+
+
+def _encode_face(face: Image.Image) -> bytes:
+    with face, BytesIO() as output:
+        face.save(output, format="WEBP", lossless=True)
+        return output.getvalue()
 
 
 def review_face_details(
@@ -209,36 +216,36 @@ def review_face_details(
                 if adjacent:
                     change = max(adjacent, key=lambda pair: np.abs(patches[pair[0]] - patches[pair[1]]).mean())
                     selected.update(change)
-        originals = dict(zip(frame_indices, frames, strict=True))
-        for index in sorted(selected):
-            box = boxes[index]
-            try:
-                face = _native_face_crop(
+        selected_boxes = {index: boxes[index] for index in selected}
+        try:
+            with closing(
+                native_face_crops(
                     source,
-                    index,
                     display_size,
-                    box,
-                    background,
-                    decoder_args,
-                    with_alpha=preserve_alpha or background is not None,
+                    selected_boxes,
+                    background=background,
+                    decoder_args=decoder_args,
+                    preserve_alpha=preserve_alpha,
                 )
-            except (VideoProcessError, OSError, ValueError):
-                logger.warning("Could not extract native face crop", exc_info=True)
-                if index not in originals:
+            ) as faces:
+                for index, face in faces:
+                    crops[index] = _encode_face(face)
+        except (VideoProcessError, OSError, ValueError):
+            logger.warning("Could not extract native face crops", exc_info=True)
+            for index, data in zip(frame_indices, frames, strict=True):
+                if index not in selected_boxes or index in crops:
                     continue
-                with Image.open(BytesIO(originals[index])) as image:
+                with Image.open(BytesIO(data)) as image:
                     face = image.crop(
                         tuple(
                             round(coord * image.size[axis % 2] / display_size[axis % 2])
-                            for axis, coord in enumerate(box)
+                            for axis, coord in enumerate(selected_boxes[index])
                         )
                     )
-            with face, BytesIO() as output:
-                face.save(output, format="WEBP", lossless=True)
-                crops[index] = output.getvalue()
+                crops[index] = _encode_face(face)
     except Exception:
         logger.warning("Video face detail unavailable", exc_info=True)
-    details = tuple((times[index] - times[0], data) for index, data in crops.items())
+    details = tuple((times[index] - times[0], crops[index]) for index in sorted(crops))
     rows = [
         [
             (f"{label}  {times[index] - times[0]:.3f} s", crops[index])

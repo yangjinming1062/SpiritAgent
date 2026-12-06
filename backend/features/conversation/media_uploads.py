@@ -3,7 +3,7 @@
 import asyncio
 from pathlib import Path
 
-from infrastructure.async_io import run_blocking
+from infrastructure.async_io import KeyedLocks, run_blocking
 from infrastructure.config import SETTINGS
 from infrastructure.constants import ATTACHMENT_VIDEO_EXTENSIONS, STT_MAX_AUDIO_BYTES
 from infrastructure.logger import get_logger
@@ -29,6 +29,7 @@ from features.conversation.speech_contracts import ChatAudioUploadResponse, Chat
 from features.media.http_contracts import MediaFile
 
 logger = get_logger(__name__)
+_upload_locks = KeyedLocks[str]()
 
 
 async def serve_session_video(session_id: str, file_id: str) -> MediaFile:
@@ -68,43 +69,44 @@ async def upload_chat_audio(
         raise RequestError(status_code=415, message="Unsupported audio format")
     await db.commit()
 
-    saved: tuple[str, float] | None = None
+    async with _upload_locks[session_id]:
+        saved: tuple[str, float] | None = None
 
-    def save() -> tuple[str, float]:
-        nonlocal saved
-        file_id, _ = save_audio_attachment(session_id, file.file, ext, STT_MAX_AUDIO_BYTES)
-        path = resolve_audio_file(session_id, file_id)
-        if path is None:
-            raise ValueError("Audio file unavailable")
+        def save() -> tuple[str, float]:
+            nonlocal saved
+            file_id, _ = save_audio_attachment(session_id, file.file, ext, STT_MAX_AUDIO_BYTES)
+            path = resolve_audio_file(session_id, file_id)
+            if path is None:
+                raise ValueError("Audio file unavailable")
+            try:
+                duration = probe_audio(path)
+            except BaseException:
+                path.unlink(missing_ok=True)
+                raise
+            saved = (file_id, duration)
+            return saved
+
         try:
-            duration = probe_audio(path)
-        except BaseException:
-            path.unlink(missing_ok=True)
+            file_id, duration = await run_blocking(save)
+        except asyncio.CancelledError:
+            if saved is not None:
+                path = resolve_audio_file(session_id, saved[0])
+                if path is not None:
+                    path.unlink(missing_ok=True)
             raise
-        saved = (file_id, duration)
-        return saved
-
-    try:
-        file_id, duration = await run_blocking(save)
-    except asyncio.CancelledError:
-        if saved is not None:
-            path = resolve_audio_file(session_id, saved[0])
+        except (ValueError, VideoProcessError) as exc:
+            raise RequestError(status_code=422, message="无法读取音频，请重新录制或上传有效音频") from exc
+        try:
+            await enforce_session_quota(db, session_id, 0)
+            await db.commit()
+        except BaseException:
+            path = resolve_audio_file(session_id, file_id)
             if path is not None:
                 path.unlink(missing_ok=True)
-        raise
-    except (ValueError, VideoProcessError) as exc:
-        raise RequestError(status_code=422, message="无法读取音频，请重新录制或上传有效音频") from exc
-    try:
-        await enforce_session_quota(db, session_id, 0)
-        await db.commit()
-    except BaseException:
-        path = resolve_audio_file(session_id, file_id)
-        if path is not None:
-            path.unlink(missing_ok=True)
-        raise
-    return ChatAudioUploadResponse(
-        url=attachment_audio_url(session_id, file_id), mime_type=audio_mime_for_ext(ext), duration=duration
-    )
+            raise
+        return ChatAudioUploadResponse(
+            url=attachment_audio_url(session_id, file_id), mime_type=audio_mime_for_ext(ext), duration=duration
+        )
 
 
 async def upload_chat_video(
@@ -137,7 +139,7 @@ async def upload_chat_video(
     )
     too_large = RequestError(
         status_code=413,
-        message=f"Video too large (max {max_bytes // (1024 * 1024)} MB){hint}",
+        message=f"视频最多 {max_bytes} 字节，请压缩后上传{hint}。",
         code="payload_too_large",
     )
     size = file.size
@@ -146,24 +148,25 @@ async def upload_chat_video(
     if size > max_bytes:
         raise too_large
     await db.commit()
-    await enforce_session_quota(db, session_id, size)
-    await db.commit()
-    saved: tuple[str, int] | None = None
+    async with _upload_locks[session_id]:
+        await enforce_session_quota(db, session_id, size)
+        await db.commit()
+        saved: tuple[str, int] | None = None
 
-    def save() -> tuple[str, int]:
-        nonlocal saved
-        saved = save_video_attachment(session_id, file.file, ext, max_bytes)
-        return saved
+        def save() -> tuple[str, int]:
+            nonlocal saved
+            saved = save_video_attachment(session_id, file.file, ext, max_bytes)
+            return saved
 
-    try:
-        file_id, size = await run_blocking(save)
-    except asyncio.CancelledError:
-        if saved is not None:
-            path = resolve_video_file(session_id, saved[0])
-            if path is not None:
-                path.unlink(missing_ok=True)
-        raise
-    except ValueError as exc:
-        raise too_large from exc
-    logger.info("chat video uploaded", extra={"session_id": session_id, "file_id": file_id, "size": size})
-    return ChatVideoUploadResponse(url=attachment_video_url(session_id, file_id))
+        try:
+            file_id, size = await run_blocking(save)
+        except asyncio.CancelledError:
+            if saved is not None:
+                path = resolve_video_file(session_id, saved[0])
+                if path is not None:
+                    path.unlink(missing_ok=True)
+            raise
+        except ValueError as exc:
+            raise too_large from exc
+        logger.info("chat video uploaded", extra={"session_id": session_id, "file_id": file_id, "size": size})
+        return ChatVideoUploadResponse(url=attachment_video_url(session_id, file_id))

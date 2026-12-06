@@ -21,17 +21,15 @@ async def serve_file(file_id: str) -> MediaFile:
 
 async def text_to_speech(body: TtsRequest, user_id: int) -> SpeechAudio:
     """走供应商链路的语音合成。"""
-    text = body.text.strip()
-    voice = body.voice.strip()
-    language = body.language.strip().lower()
-    if not text:
-        raise RequestError(status_code=400, message="text is required", code="missing_params")
+    text = body.text
     if len(text) > TTS_MAX_TEXT_CHARS:
         raise RequestError(
             status_code=413, message=f"text exceeds {TTS_MAX_TEXT_CHARS} chars", code="payload_too_large"
         )
     try:
-        result = await synthesize_speech(user_id, text, voice, language, task=AiTaskKey.speech_preview)
+        result = await synthesize_speech(
+            user_id, text, body.voice, body.language.lower(), task=AiTaskKey.speech_preview
+        )
     except MissingLlmConfigError:
         raise
     except Exception as e:

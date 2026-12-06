@@ -8,7 +8,7 @@ from infrastructure.assets.asset_store import client_asset_url
 from infrastructure.assets.references import asset_paths
 from infrastructure.models import id_in
 from runtime.events.emit import emit_ws_event
-from sqlalchemy import String, and_, cast, func, or_, select, union
+from sqlalchemy import String, cast, func, select, union
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -21,11 +21,13 @@ from features.assets.service import (
     has_referenced_asset_path,
     referenced_asset_paths,
 )
+from features.jobs.execution import enqueue_work
 
 from .models import LifeEpisodeMedia, LifeEvent, LifeState
 from .schemas import EpisodeImagePlan, EpisodeMediaKind, EpisodeMediaState, LifeEpisodeMediaView
 
 EPISODE_MEDIA_DIRECTORY = "life-media"
+EPISODE_MEDIA_WORK = "life.episode.media"
 _PENDING = ("queued", "running", "unknown")
 
 
@@ -62,9 +64,10 @@ async def add_generated_episode_media(
     plans: Sequence[dict[str, Any]],
 ) -> None:
     references: set[str] = set()
+    rows: list[LifeEpisodeMedia] = []
     for position, (item, plan) in enumerate(zip(items, plans, strict=True)):
         references.update(asset_paths(plan.get("input_paths"), user_id))
-        db.add(
+        rows.append(
             LifeEpisodeMedia(
                 user_id=user_id,
                 event_id=event_id,
@@ -77,6 +80,10 @@ async def add_generated_episode_media(
             )
         )
     await ensure_assets_in_session(db, user_id, references)
+    db.add_all(rows)
+    await db.flush()
+    for row in rows:
+        await enqueue_work(db, kind=EPISODE_MEDIA_WORK, user_id=user_id, subject_id=row.id, key=str(row.id))
 
 
 async def episode_asset_ids(db: AsyncSession, user_id: int, asset: EpisodeOriginalAsset) -> tuple[int, int | None]:
@@ -167,23 +174,6 @@ async def read_episode_media_work(
         row.checkpoint,
         row.job_id,
     )
-
-
-async def pending_episode_media_work(db: AsyncSession, user_id: int | None = None) -> list[tuple[int, int]]:
-    query = select(LifeEpisodeMedia.user_id, LifeEpisodeMedia.id).where(
-        LifeEpisodeMedia.source == "generated",
-        or_(
-            LifeEpisodeMedia.state.in_(("queued", "running")),
-            and_(
-                LifeEpisodeMedia.state == "unknown",
-                LifeEpisodeMedia.kind == "video",
-                LifeEpisodeMedia.job_id.is_not(None),
-            ),
-        ),
-    )
-    if user_id is not None:
-        query = query.where(LifeEpisodeMedia.user_id == user_id)
-    return list((await db.execute(query.order_by(LifeEpisodeMedia.updated_at, LifeEpisodeMedia.id))).tuples().all())
 
 
 async def pending_episode_video_job_ids(db: AsyncSession, user_id: int) -> set[int]:

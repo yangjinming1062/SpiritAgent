@@ -105,7 +105,7 @@ from workflows.companion_reactions import GestureReactionResponse, TapReactionRe
 from workflows.outfit_removal import delete_outfit_with_visuals
 
 from entrypoints.http.auth import CurrentUser, OptionalSession
-from entrypoints.http.rate_limit import limiter
+from entrypoints.http.rate_limit import limit_account_operation
 from entrypoints.http.routes._http_errors import missing_config_error
 from entrypoints.http.routing import get_router
 
@@ -196,12 +196,12 @@ async def get_avatar(user: CurrentUser, db: DbSession) -> AvatarAssetResponse:
     status_code=status.HTTP_201_CREATED,
     openapi_extra=operation_policy(upload="image", wait_for_model=True),
 )
-@limiter.limit(lambda: f"{SETTINGS.companion_avatar_generate_rate_limit_per_minute}/minute")
 async def post_avatar(
-    request: Request,  # 供 @limiter.limit 使用
+    request: Request,
     user: CurrentUser,
     body: Annotated[AvatarGenerateRequest | AvatarFromImageRequest, Body(discriminator="source")],
 ) -> AvatarAssetResponse:
+    limit_account_operation(request, user.id, SETTINGS.companion_avatar_generate_rate_limit_per_minute)
     try:
         if isinstance(body, AvatarFromImageRequest):
             raw, content_type = await _decode_upload_image(body.image, body.content_type)
@@ -258,8 +258,8 @@ async def _decode_optional_image(image_b64: str | None, content_type: str | None
 
 
 @router.post("/avatar/prompt", response_model=ImagePromptResponse, openapi_extra=operation_policy(wait_for_model=True))
-@limiter.limit(lambda: f"{SETTINGS.companion_avatar_generate_rate_limit_per_minute}/minute")
 async def post_avatar_prompt(request: Request, body: AvatarPromptRequest, user: CurrentUser) -> ImagePromptResponse:
+    limit_account_operation(request, user.id, SETTINGS.companion_avatar_generate_rate_limit_per_minute)
     try:
         return await prepare_avatar_prompt(user.id, feedback=body.feedback, has_reference=body.has_reference)
     except AvatarGenerationError as exc:
@@ -277,8 +277,8 @@ async def post_avatar_prompt(request: Request, body: AvatarPromptRequest, user: 
     status_code=status.HTTP_201_CREATED,
     openapi_extra=operation_policy(upload="image", wait_for_model=True),
 )
-@limiter.limit(lambda: f"{SETTINGS.companion_avatar_generate_rate_limit_per_minute}/minute")
 async def post_avatar_adopt(request: Request, body: FullbodyAdoptRequest, user: CurrentUser) -> AvatarAssetResponse:
+    limit_account_operation(request, user.id, SETTINGS.companion_avatar_generate_rate_limit_per_minute)
     raw, content_type = await _decode_upload_image(body.image, body.content_type)
     try:
         asset = await adopt_avatar_seed_view(user_id=user.id, data=raw, content_type=content_type)
@@ -310,10 +310,10 @@ async def put_avatar_select(avatar_id: ResourceId, user: CurrentUser, db: DbSess
     response_model=AvatarAssetResponse | FullbodyCandidateResponse,
     openapi_extra=operation_policy(upload="image", wait_for_model=True),
 )
-@limiter.limit(lambda: f"{SETTINGS.companion_avatar_generate_rate_limit_per_minute}/minute")
 async def post_fullbody_reference(
     request: Request, avatar_id: ResourceId, body: FullbodyReferenceGenerateRequest, user: CurrentUser
 ) -> AvatarAssetResponse | FullbodyCandidateResponse:
+    limit_account_operation(request, user.id, SETTINGS.companion_avatar_generate_rate_limit_per_minute)
     raw, content_type = await _decode_optional_image(body.image, body.content_type)
     try:
         asset = await generate_fullbody_reference_view(
@@ -366,10 +366,10 @@ async def post_fullbody_candidate_accept(
     response_model=AvatarAssetResponse,
     openapi_extra=operation_policy(wait_for_model=True),
 )
-@limiter.limit(lambda: f"{SETTINGS.companion_avatar_generate_rate_limit_per_minute}/minute")
 async def post_fullbody_confirm(
     request: Request, avatar_id: ResourceId, body: FullbodyConfirmRequest, user: CurrentUser
 ) -> AvatarAssetResponse:
+    limit_account_operation(request, user.id, SETTINGS.companion_avatar_generate_rate_limit_per_minute)
     try:
         asset = await confirm_fullbody_seed_view(user.id, avatar_id=avatar_id, expected_url=body.expected_url)
     except AvatarGenerationError as exc:
@@ -399,7 +399,6 @@ def _avatar_request_error(exc: AvatarGenerationError | VisualReasoningError) -> 
     response_model=ImagePromptResponse,
     openapi_extra=operation_policy(upload="image", wait_for_model=True),
 )
-@limiter.limit(lambda: f"{SETTINGS.companion_avatar_generate_rate_limit_per_minute}/minute")
 async def post_fullbody_prompt(
     request: Request,
     avatar_id: ResourceId,
@@ -407,6 +406,7 @@ async def post_fullbody_prompt(
     body: FullbodyPromptRequest = Body(default_factory=FullbodyPromptRequest),
 ) -> ImagePromptResponse:
     """自备图提示词：按种子参考图锚定组装，种子缺失与 AI 路径同样失败，不做生图。"""
+    limit_account_operation(request, user.id, SETTINGS.companion_avatar_generate_rate_limit_per_minute)
     raw, content_type = await _decode_optional_image(body.image, body.content_type)
     try:
         return await prepare_fullbody_prompt(
@@ -429,11 +429,11 @@ async def post_fullbody_prompt(
     status_code=status.HTTP_201_CREATED,
     openapi_extra=operation_policy(upload="image", wait_for_model=True),
 )
-@limiter.limit(lambda: f"{SETTINGS.companion_avatar_generate_rate_limit_per_minute}/minute")
 async def post_fullbody_adopt(
     request: Request, avatar_id: ResourceId, body: FullbodyAdoptRequest, user: CurrentUser
 ) -> AvatarAssetResponse | FullbodyCandidateResponse:
     """自备图采纳：用户外部生成的图像按对应种子生成成功的语义落库。"""
+    limit_account_operation(request, user.id, SETTINGS.companion_avatar_generate_rate_limit_per_minute)
     raw, content_type = await _decode_upload_image(body.image, body.content_type)
     try:
         asset = await adopt_fullbody_seed_view(

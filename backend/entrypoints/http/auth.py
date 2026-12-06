@@ -11,6 +11,7 @@ from features.accounts.deps import (
     get_current_session,
     get_current_user,
     get_optional_current_session,
+    identify_request_account,
     session_from_payload,
 )
 from features.accounts.gateway import GatewayIdentity
@@ -43,6 +44,7 @@ async def get_request_identity(
         # ctx 与会话鉴权共用同一份已验签 payload，不二次解码；exp 只在首次验签时校验，吊销由 DB 会话状态承担。
         payload = decode_bearer_token(credentials)
         user, identity = await session_from_payload(payload, db)
+        identify_request_account(request, user.id)
         raw_context = payload.get("ctx")
         return GatewayIdentity(
             user_id=user.id,

@@ -187,15 +187,25 @@ def raw_video_frames(
     path: Path,
     size: tuple[int, int],
     *,
-    pixel_format: Literal["rgb24", "gray"] = "rgb24",
+    pixel_format: Literal["rgb24", "rgba", "gray"] = "rgb24",
     origin: tuple[int, int] | None = None,
+    frame_indices: tuple[int, ...] = (),
+    display_box: tuple[int, int, int, int] | None = None,
     input_args: tuple[str, ...] = (),
     timeout: float | None = None,
 ) -> Iterator[Iterator[bytes]]:
     """按解码顺序流式读取，不在内存累积整段视频像素。"""
     width, height = size
     crop = f"crop={width}:{height}:{origin[0]}:{origin[1]}:exact=1," if origin else ""
-    byte_count = width * height * (3 if pixel_format == "rgb24" else 1)
+    filters = f"{crop}scale={width}:{height},setsar=1"
+    if frame_indices:
+        selector = "+".join(f"eq(n\\,{index})" for index in frame_indices)
+        filters = f"select={selector},{filters}"
+    if display_box is not None:
+        left, top, right, bottom = display_box
+        width, height = right - left, bottom - top
+        filters += f",format={pixel_format},crop={width}:{height}:{left}:{top}:exact=1"
+    byte_count = width * height * {"rgb24": 3, "rgba": 4, "gray": 1}[pixel_format]
     with TemporaryFile() as errors:
         try:
             process = subprocess.Popen(
@@ -211,7 +221,8 @@ def raw_video_frames(
                     "0:v:0",
                     "-an",
                     "-vf",
-                    f"{crop}scale={width}:{height},setsar=1",
+                    filters,
+                    *(["-frames:v", str(len(frame_indices))] if frame_indices else []),
                     "-fps_mode",
                     "passthrough",
                     "-pix_fmt",

@@ -22,7 +22,7 @@ def schedule_presentation_refresh(user_id: int) -> None:
     )
 
 
-async def initialize_visuals(user_id: int, _payload: dict[str, Any]) -> None:
+async def initialize_visuals(_event_id: int, user_id: int, _payload: dict[str, Any]) -> None:
     async with SESSION_LOCAL() as db:
         await ensure_builtin_actions(db, user_id)
         await db.commit()

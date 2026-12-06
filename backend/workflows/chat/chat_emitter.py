@@ -112,6 +112,10 @@ class HeadlessEmitter:
             self.tool_result_count += 1
 
     @property
+    def completed(self) -> bool:
+        return bool(self._final)
+
+    @property
     def final_text(self) -> str:
         if "reply" in self._final:
             return self._final["content"]

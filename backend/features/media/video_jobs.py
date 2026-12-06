@@ -25,6 +25,7 @@ from infrastructure.assets.write_protection import asset_write_context
 from infrastructure.async_io import KeyedLocks
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.domain_locks import lock_domain
+from infrastructure.library_visibility import library_work
 from infrastructure.logger import get_logger
 from infrastructure.request_errors import RequestError
 from infrastructure.text import utc_now
@@ -33,7 +34,6 @@ from infrastructure.video_processing.face_detail import face_sequence_sheet
 from infrastructure.video_processing.ffmpeg import VideoProcessError, probe_video
 from infrastructure.video_processing.motion_review import video_motion_profile
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from runtime.background import TaskScope
 from runtime.events.emit import emit_ws_event
 from runtime.paid_work import GenerationWorkPaused, require_new_generation_call
 from runtime.user_maintenance import is_user_in_maintenance
@@ -44,7 +44,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from features.accounts.queries import user_is_active
 from features.assets.lifecycle import cleanup_user_assets, enqueue_asset_cleanup
 from features.configuration.settings.timezone import resolve_user_timezone
+from features.jobs.execution import Work, WorkResult, enqueue_work
 from features.jobs.service import bind_job_assets
+from features.jobs.worker import cancel_running_work
 from features.media.chain import (
     VIDEO_SUBMISSION_UNCONFIRMED,
     FrozenMediaProvider,
@@ -104,7 +106,7 @@ from features.media.video_results import receive_video_attempt
 
 logger = get_logger(__name__)
 
-_POLL_TASKS = TaskScope("media.video_jobs")
+VIDEO_WORK_KIND = "media.video"
 _RESULT_LOCKS = KeyedLocks[int]()
 _TERMINAL_STATES = ("succeeded", "failed", "unknown", "cancelled")
 
@@ -208,16 +210,15 @@ class _JobSettledError(LlmCallBlockedError):
     """轮询期间任务行已删除或已由其他路径终结。"""
 
 
-async def _require_live_job(job_id: int) -> None:
+async def _require_live_job(job_id: int, *, before_submit: bool = False) -> None:
     async with SESSION_LOCAL() as db:
         row = await db.get(VideoGenJob, job_id)
         if row is None or _settled(row):
             raise _JobSettledError
-
-
-async def _require_video_review_call(job_id: int, user_id: int) -> None:
-    await _require_live_job(job_id)
-    require_new_generation_call(user_id)
+        if before_submit:
+            require_new_generation_call(row.user_id)
+            if not await user_is_active(db, row.user_id):
+                raise GenerationWorkPaused("账户已停用，未开始新的制作")
 
 
 async def _require_not_abandoned(job_id: int) -> None:
@@ -234,20 +235,6 @@ def _stored_asset_file(user_id: int, storage_path: str | None) -> Path | None:
         return None
     resolved = asset_store.resolve_companion_asset_path(*parsed)
     return resolved[0] if resolved is not None else None
-
-
-def _on_video_task_error(task: asyncio.Task) -> None:
-    """视频后台任务失败落日志；poll 路径自身已记录详细原因,这里只兜底未捕获异常。"""
-    if task.cancelled():
-        return
-    exc = task.exception()
-    if exc is not None:
-        logger.exception("video background task failed", exc_info=exc)
-
-
-async def drain() -> None:
-    """取消并等待所有后台视频任务完成，吞下 CancelledError。"""
-    await _POLL_TASKS.drain()
 
 
 async def _sync_changed_job_assets(db: AsyncSession) -> None:
@@ -491,6 +478,14 @@ async def prepare_video_job(
     )
     db.add(job)
     await db.flush()
+    await enqueue_work(
+        db,
+        kind=VIDEO_WORK_KIND,
+        user_id=user_id,
+        subject_id=job.id,
+        key=str(job.id),
+        payload={"library_work_id": job.library_work_id},
+    )
     if job.conversation_id is not None:
         await wait_for_media(
             db,
@@ -504,25 +499,6 @@ async def prepare_video_job(
         )
     await bind_job_assets(db, user_id, job.id, asset_paths(params.model_dump(mode="json"), user_id), "input")
     return await video_job_snapshot_async(db, job)
-
-
-async def submit_video_job(user_id: int, job_id: int) -> VideoJobSnapshot:
-    """提交已落库的新任务；打断后按原状态收尾，未知结果禁止自动重发。"""
-    async with SESSION_LOCAL() as db:
-        if await _get_job(db, job_id, user_id) is None:
-            raise ValueError("Video task is no longer available")
-    try:
-        submitted = await _submit_next_video(job_id, user_id)
-    except BaseException:
-        _spawn_poll(job_id, user_id)
-        raise
-    if submitted:
-        _spawn_poll(job_id, user_id)
-    async with SESSION_LOCAL() as db:
-        job = await _get_job(db, job_id, user_id)
-        if job is None:
-            raise ValueError("Video task is no longer available")
-        return await video_job_snapshot_async(db, job)
 
 
 async def enqueue_video_job(
@@ -577,17 +553,7 @@ async def enqueue_video_job(
     )
     await _sync_changed_job_assets(db)
     await db.commit()
-    return await submit_video_job(user_id, job.id), True
-
-
-def _spawn_poll(job_id: int, user_id: int) -> None:
-    _POLL_TASKS.spawn(
-        job_id,
-        lambda: _poll_and_finalize(job_id),
-        user_id=user_id,
-        cancel_on_maintenance=False,
-        on_error=_on_video_task_error,
-    )
+    return job, True
 
 
 async def _record_failure(job_id: int, *, reason: str, settle_unknown: bool = False) -> None:
@@ -628,7 +594,7 @@ async def _finalize_best_video(job_id: int) -> None:
                 task=params.task,
                 goal=params.goal,
                 required=params.required_dimensions,
-                before_submit=partial(_require_video_review_call, job_id, user_id),
+                before_submit=partial(_require_live_job, job_id, before_submit=True),
             )
     except CandidateReviewBlocked:
         await _record_failure(job_id, reason="content_policy_blocked")
@@ -762,7 +728,7 @@ async def _evaluate_stored_video(job_id: int) -> str:
             entry.review.status = "unavailable"
         await save_candidate()
 
-    before_submit = partial(_require_video_review_call, job_id, user_id)
+    before_submit = partial(_require_live_job, job_id, before_submit=True)
 
     needs_identity = params.identity_snapshot is not None
     reference_paths = params.reference_images
@@ -1022,12 +988,15 @@ async def _submit_next_video(job_id: int, user_id: int) -> bool:
             params = _VideoJobParams.model_validate(row.params_json)
             owner = _queue_owner(row, state)
             prompt = row.prompt
+            account_active = await user_is_active(db, user_id)
         if state.stop_reason or state.next_index >= state.attempt_count:
             await _fail_or_keep_best(job_id, state.stop_reason or "provider_unavailable")
             return False
         index = state.next_index
         frozen = state.provider_for_attempt(index)
         request_id = await find_video_attempt(owner, index, frozen)
+        if request_id is None and not account_active:
+            return False
         config = await resolve_frozen_media_provider(user_id, "video_gen", frozen) if request_id is None else None
         planned_detail = config is not None and await freeze_face_refinement(state, index, config)
         if request_id is None and (config is None or planned_detail):
@@ -1121,27 +1090,34 @@ async def _fail_or_keep_best(job_id: int, reason: str) -> None:
         await _record_failure(job_id, reason=reason)
 
 
+async def run_video_work(work: Work) -> WorkResult:
+    """按已存的供应商尝试和本地候选接续，未知提交只核对原结果。"""
+    with library_work((work.payload or {}).get("library_work_id")), asset_write_context(inherit=False):
+        async with SESSION_LOCAL() as db:
+            row = await _get_job(db, work.subject_id, work.user_id)
+        if row is None or _abandoned(row):
+            return WorkResult("cancelled")
+        if row.state == "unknown":
+            snapshot = await _receive_unknown_video_result(work.user_id, work.subject_id)
+            if snapshot.status == "result_unknown":
+                chain = MediaChainState.model_validate(row.checkpoint or {})
+                if chain.active_queue_request or chain.result_url:
+                    return WorkResult("retry", retry_after=30)
+                return WorkResult("uncertain", error=row.error_reason)
+        if row.state not in {"succeeded", "failed", "cancelled"}:
+            await _poll_and_finalize(work.subject_id)
+        async with SESSION_LOCAL() as db:
+            row = await _get_job(db, work.subject_id, work.user_id)
+            if row is None or _abandoned(row) or row.state == "cancelled":
+                return WorkResult("cancelled")
+            if row.state == "succeeded":
+                return WorkResult("succeeded")
+            if row.state == "failed":
+                return WorkResult("failed", error=row.error_reason)
+            return WorkResult("retry", retry_after=5 if await user_is_active(db, work.user_id) else 60)
+
+
 async def _poll_and_finalize(job_id: int) -> None:
-    """后台主循环：供应商任务和本地候选均可恢复；仅未知提交禁止自动重发。"""
-    with asset_write_context(inherit=False):
-        delay = 1
-        retrying = False
-        while True:
-            try:
-                await _poll_and_finalize_locked(job_id)
-            except SQLAlchemyError:
-                if not retrying:
-                    logger.warning("video job database operation awaits retry", extra={"job_id": job_id}, exc_info=True)
-                retrying = True
-                await asyncio.sleep(delay)
-                delay = min(delay * 2, 60)
-            else:
-                if retrying:
-                    logger.info("video job database operation resumed", extra={"job_id": job_id})
-                return
-
-
-async def _poll_and_finalize_locked(job_id: int, *, reattach: int = 0) -> None:
     async with SESSION_LOCAL() as db:
         job = await db.get(VideoGenJob, job_id)
         if job is None:
@@ -1152,11 +1128,14 @@ async def _poll_and_finalize_locked(job_id: int, *, reattach: int = 0) -> None:
             return
         user_id = job.user_id
         params = _VideoJobParams.model_validate(job.params_json)
+        allow_new = (
+            job.stage == "downloading" and not is_user_in_maintenance(user_id) and await user_is_active(db, user_id)
+        )
 
     try:
         if job.state == "queued":
             if await _submit_next_video(job_id, user_id):
-                return await _poll_and_finalize_locked(job_id)
+                return await _poll_and_finalize(job_id)
             return
         state = MediaChainState.model_validate(job.checkpoint or {})
         if state.stop_reason == VIDEO_SUBMISSION_UNCONFIRMED:
@@ -1186,7 +1165,7 @@ async def _poll_and_finalize_locked(job_id: int, *, reattach: int = 0) -> None:
                 await _update_job(job_id, state="running", stage="evaluating", candidate_video_url=candidate_path)
                 decision = await _evaluate_stored_video(job_id)
                 if decision == "recheck":
-                    return await _poll_and_finalize_locked(job_id)
+                    return await _poll_and_finalize(job_id)
                 if decision == "blocked":
                     await _record_failure(job_id, reason="content_policy_blocked")
                     return
@@ -1197,7 +1176,7 @@ async def _poll_and_finalize_locked(job_id: int, *, reattach: int = 0) -> None:
                     await _fail_or_keep_best(job_id, "quality_failed")
                     return
                 if await _submit_next_video(job_id, user_id):
-                    return await _poll_and_finalize_locked(job_id)
+                    return await _poll_and_finalize(job_id)
                 return
         if (job.state == "running" and job.stage == "downloading") and state.result_url:
             try:
@@ -1206,7 +1185,7 @@ async def _poll_and_finalize_locked(job_id: int, *, reattach: int = 0) -> None:
                     job=job,
                     chain=state,
                     params=params,
-                    allow_new=not is_user_in_maintenance(user_id),
+                    allow_new=allow_new,
                 )
             except (LlmCallBlockedError, SQLAlchemyError):
                 raise
@@ -1219,7 +1198,7 @@ async def _poll_and_finalize_locked(job_id: int, *, reattach: int = 0) -> None:
                     await _update_job(
                         job_id, state="queued", stage="retry_pending", checkpoint=state.model_dump(mode="json")
                     )
-                    return await _poll_and_finalize_locked(job_id)
+                    return await _poll_and_finalize(job_id)
                 await _fail_or_keep_best(job_id, exc.reason)
                 return
             except Exception:
@@ -1243,7 +1222,7 @@ async def _poll_and_finalize_locked(job_id: int, *, reattach: int = 0) -> None:
                 error_reason=None,
                 error=None,
             )
-            return await _poll_and_finalize_locked(job_id)
+            return await _poll_and_finalize(job_id)
         if (job.state == "running" and job.stage == "evaluating") and job.video_url:
             await _finalize_best_video(job_id)
             return
@@ -1270,15 +1249,15 @@ async def _poll_and_finalize_locked(job_id: int, *, reattach: int = 0) -> None:
         except GenerationWorkPaused:
             return
         if state.result_url:
-            return await _poll_and_finalize_locked(job_id)
+            return await _poll_and_finalize(job_id)
         elif state.stop_reason:
             await _fail_or_keep_best(job_id, reason or state.stop_reason)
         elif await _submit_next_video(job_id, user_id):
-            return await _poll_and_finalize_locked(job_id)
+            return await _poll_and_finalize(job_id)
 
     except (_JobSettledError, GenerationWorkPaused):
         return
-    except SQLAlchemyError:
+    except (SQLAlchemyError, ConnectionError):
         raise
     except Exception:
         logger.exception("unhandled exception in video poll worker", extra={"job_id": job_id})
@@ -1291,9 +1270,6 @@ async def _poll_and_finalize_locked(job_id: int, *, reattach: int = 0) -> None:
                     _queue_owner(latest, latest_state), index, latest_state.provider_for_attempt(index)
                 ):
                     logger.warning("registered video attempt awaits reattachment", extra={"job_id": job_id})
-                    if reattach < 3:
-                        await asyncio.sleep(2)
-                        return await _poll_and_finalize_locked(job_id, reattach=reattach + 1)
                     return
             if latest is not None and (latest.state == "running" and latest.stage == "processing"):
                 latest_state = MediaChainState.model_validate(latest.checkpoint)
@@ -1314,7 +1290,7 @@ async def _poll_and_finalize_locked(job_id: int, *, reattach: int = 0) -> None:
                     logger.warning("stored video awaits recovery", extra={"job_id": job_id, "path": candidate})
                     return
             await _fail_or_keep_best(job_id, "worker_failed")
-        except SQLAlchemyError:
+        except (SQLAlchemyError, ConnectionError):
             raise
         except Exception:
             logger.exception("could not update video job after worker error", extra={"job_id": job_id})
@@ -1348,26 +1324,9 @@ async def _download_and_store(
         allow_new=allow_new,
         save=save,
         guard=lambda: _require_live_job(job.id),
+        before_submit=partial(_require_live_job, job.id, before_submit=True),
         on_queue=partial(_queue_progress, job.id),
     )
-
-
-async def resume_pending_video_jobs(user_id: int | None = None) -> None:
-    async with SESSION_LOCAL() as db:
-        query = select(VideoGenJob.id, VideoGenJob.user_id, VideoGenJob.state).where(
-            VideoGenJob.cleanup_requested_at.is_(None), VideoGenJob.state.in_(("queued", "running", "unknown"))
-        )
-        if user_id is not None:
-            query = query.where(VideoGenJob.user_id == user_id)
-        jobs = list(await db.execute(query))
-    for job_id, owner, state in jobs:
-        if state == "unknown":
-            try:
-                await receive_video_result(owner, job_id)
-            except ValueError:
-                continue
-        else:
-            _spawn_poll(job_id, owner)
 
 
 def _result_lock(job_id: int) -> asyncio.Lock:
@@ -1385,8 +1344,8 @@ async def cleanup_user_video_jobs(user_id: int) -> None:
             )
         )
     for job_id in ids:
+        await cancel_running_work(VIDEO_WORK_KIND, user_id, job_id, message="discarded")
         async with _result_lock(job_id):
-            await _POLL_TASKS.cancel_and_wait(job_id)
             async with SESSION_LOCAL() as db:
                 row = await db.get(VideoGenJob, job_id)
                 if row is None or row.user_id != user_id or row.cleanup_requested_at is None:
@@ -1427,14 +1386,14 @@ async def _resnapshot_video(user_id: int, job_id: int) -> VideoJobSnapshot:
         return await video_job_snapshot_async(db, row)
 
 
-async def receive_video_result(user_id: int, job_id: int) -> VideoJobSnapshot:
+async def _receive_unknown_video_result(user_id: int, job_id: int) -> VideoJobSnapshot:
     """按原句柄接收已付费结果，再由原任务自动检查和交付。"""
     async with _result_lock(job_id):
         async with SESSION_LOCAL() as db:
             row = await _get_job(db, job_id, user_id)
             if row is None:
                 raise ValueError("找不到视频任务")
-            if _abandoned(row) or row.state not in {"unknown", "running"} or _POLL_TASKS.running(job_id) is not None:
+            if _abandoned(row) or row.state != "unknown":
                 return await video_job_snapshot_async(db, row)
         params = _VideoJobParams.model_validate(row.params_json)
         state = MediaChainState.model_validate(row.checkpoint or {})
@@ -1492,7 +1451,6 @@ async def receive_video_result(user_id: int, job_id: int) -> VideoJobSnapshot:
             await db.commit()
         if request_id and request_id != state.face_request_id:
             await acknowledge_video_attempt(request_id)
-        _spawn_poll(job_id, user_id)
         return await _resnapshot_video(user_id, job_id)
 
 

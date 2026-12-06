@@ -2,6 +2,8 @@ import json
 import logging
 import re
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 
@@ -23,6 +25,17 @@ def set_request_user_id(user_id: int | None) -> None:
 
 def set_request_id(request_id: str | None) -> None:
     _request_id_var.set(request_id)
+
+
+@contextmanager
+def request_log_context(request_id: str) -> Iterator[None]:
+    request_token = _request_id_var.set(request_id)
+    user_token = _user_id_var.set(None)
+    try:
+        yield
+    finally:
+        _user_id_var.reset(user_token)
+        _request_id_var.reset(request_token)
 
 
 def current_request_id() -> str | None:

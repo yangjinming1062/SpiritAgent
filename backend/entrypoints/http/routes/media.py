@@ -20,7 +20,7 @@ from infrastructure.http_contracts import operation_policy
 from infrastructure.request_errors import RequestError
 
 from entrypoints.http.auth import CurrentUser
-from entrypoints.http.rate_limit import limiter
+from entrypoints.http.rate_limit import limit_account_operation
 from entrypoints.http.routes._http_errors import missing_config_error, provider_request_error
 from entrypoints.http.routing import get_router
 
@@ -32,10 +32,10 @@ router = get_router()
     response_model=VoiceSampleResponse,
     openapi_extra=operation_policy(identities=("desktop", "remote"), upload="audio"),
 )
-@limiter.limit(lambda: f"{SETTINGS.media_stt_rate_limit_per_minute}/minute")
 async def upload_voice_reference(
     request: Request, user: CurrentUser, file: UploadFile = File(...)
 ) -> VoiceSampleResponse:
+    limit_account_operation(request, user.id, SETTINGS.media_stt_rate_limit_per_minute)
     return await upload_voice_sample(user.id, file)
 
 
@@ -64,10 +64,10 @@ async def serve_session_audio(session_id: str, file_id: str, db: DbSession, user
     response_model=ChatAudioUploadResponse,
     openapi_extra=operation_policy(identities=("desktop", "remote"), upload="audio"),
 )
-@limiter.limit(lambda: f"{SETTINGS.media_stt_rate_limit_per_minute}/minute")
 async def upload_chat_audio(
     request: Request, db: DbSession, user: CurrentUser, file: UploadFile = File(...), session_id: str = Form(...)
 ) -> ChatAudioUploadResponse:
+    limit_account_operation(request, user.id, SETTINGS.media_stt_rate_limit_per_minute)
     return await _uploads.upload_chat_audio(db=db, user_id=user.id, file=file, session_id=session_id)
 
 
@@ -76,18 +76,18 @@ async def upload_chat_audio(
     response_model=ChatVideoUploadResponse,
     openapi_extra=operation_policy(identities=("desktop", "remote"), upload="video"),
 )
-@limiter.limit(lambda: f"{SETTINGS.media_video_rate_limit_per_minute}/minute")
 async def upload_chat_video(
     request: Request, db: DbSession, user: CurrentUser, file: UploadFile | None = File(None), session_id: str = Form("")
 ) -> ChatVideoUploadResponse:
     """聊天视频附件上传：落会话目录（滚动配额）并返回附件 URL（本地相对 / 公网绝对）。"""
+    limit_account_operation(request, user.id, SETTINGS.media_video_rate_limit_per_minute)
     return await _uploads.upload_chat_video(db=db, user_id=user.id, file=file, session_id=session_id)
 
 
 @router.post("/tts", openapi_extra=operation_policy(identities=("desktop", "remote"), wait_for_model=True))
-@limiter.limit(lambda: f"{SETTINGS.media_tts_rate_limit_per_minute}/minute")
 async def text_to_speech(request: Request, body: TtsRequest, user: CurrentUser) -> StreamingResponse:
     """走供应商链路的语音合成。"""
+    limit_account_operation(request, user.id, SETTINGS.media_tts_rate_limit_per_minute)
     try:
         result = await _media.text_to_speech(body=body, user_id=user.id)
         return StreamingResponse(

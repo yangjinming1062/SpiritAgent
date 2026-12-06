@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from features.appearance.identity import visual_identity_is_current
 from features.assets.lifecycle import enqueue_asset_cleanup
 from features.companion.proactive_runtime import get_presentation_snapshot
+from features.jobs.execution import cancel_work, hold_work
 from features.jobs.service import bind_job_assets, bind_job_request, requested_job_id
 from features.life.schemas import LifeStepRequest
 from features.life.use_cases import presentation_revision_matches, require_step_submission
@@ -32,7 +33,6 @@ from .generation import (
     cinematic_image_block_reason,
     initialize_visual_video_chain,
     pause_visual_job,
-    schedule_visual_job,
 )
 from .geometry import visual_aspect_ratio
 from .image_upgrade import read_upgrade_image
@@ -107,6 +107,7 @@ from .schemas import (
 )
 from .static_presentation import restore_static_presentation
 from .wardrobe import change_outfit, ensure_current_outfit, outfit_reference
+from .work import VISUAL_WORK_KIND, enqueue_visual_job
 
 _LOCKS = KeyedLocks[int]()
 
@@ -402,7 +403,6 @@ async def create_visual_job(
         await bind_creation_step(db, user_id, job, life_step)
         await notify_visuals_updated(db, user_id)
         view = await _commit_visual_admission(db, job, verify_admission)
-    schedule_visual_job(user_id, job.id)
     return view
 
 
@@ -414,6 +414,7 @@ async def _commit_visual_admission(
         # 外键和素材引用先落入事务，核对执行资格之后只提交。
         await db.flush()
         await verify_admission(db, job.id)
+    await enqueue_visual_job(db, job)
     await db.commit()
     return view
 
@@ -537,7 +538,6 @@ async def upgrade_image_to_video(user_id: int, visual_id: int, body: VisualImage
         await bind_job_request(db, user_id, job.id, request_id, fingerprint)
         await notify_visuals_updated(db, user_id)
         view = await _commit_visual_admission(db, job, None)
-    schedule_visual_job(user_id, job.id)
     return view
 
 
@@ -635,9 +635,7 @@ async def regenerate_visual(
             "input",
         )
         await notify_visuals_updated(db, user_id)
-        view = await job_view(db, job)
-        await db.commit()
-    schedule_visual_job(user_id, job.id)
+        view = await _commit_visual_admission(db, job, None)
     return view
 
 
@@ -1251,8 +1249,9 @@ async def pause_job(user_id: int, job_id: int) -> VisualJobView:
             job.checkpoint = progress.model_dump(mode="json")
             await settle_visual_steps(db, user_id, job)
             await notify_visuals_updated(db, user_id)
+            await hold_work(db, kind=VISUAL_WORK_KIND, user_id=user_id, subject_id=job_id, key=str(job_id))
             await db.commit()
-        await pause_visual_job(job_id, progress=progress)
+        await pause_visual_job(user_id, job_id, progress=progress)
         async with SESSION_LOCAL() as db:
             return await job_view(db, await visual_job_row(db, user_id, job_id))
 
@@ -1270,8 +1269,8 @@ async def resume_job(user_id: int, job_id: int) -> VisualJobView:
         await settle_visual_steps(db, user_id, job)
         await notify_visuals_updated(db, user_id)
         view = await job_view(db, job)
+        await enqueue_visual_job(db, job, wake=True)
         await db.commit()
-    schedule_visual_job(user_id, job_id)
     return view
 
 
@@ -1289,8 +1288,9 @@ async def cancel_job(user_id: int, job_id: int) -> VisualJobView:
         await db.flush()
         await db.refresh(job)
         view = await job_view(db, job)
+        await cancel_work(db, kind=VISUAL_WORK_KIND, user_id=user_id, subject_id=job_id, key=str(job_id))
         await db.commit()
-    cancel_visual_job(job_id)
+    await cancel_visual_job(user_id, job_id)
     if progress is not None:
         await cancel_stored_video_attempt(user_id, job_id, progress)
     return view

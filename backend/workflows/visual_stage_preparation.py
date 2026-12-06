@@ -27,7 +27,6 @@ from features.media.identity_contracts import VisualIdentitySnapshot
 from features.media.image_generation import resolve_image_gen_chain
 from features.scenes.queries import ScenePlanningMaterial, ready_scene_planning_materials
 from features.visuals.eligibility import existing_asset
-from features.visuals.generation import schedule_visual_job
 from features.visuals.queries import creation_preferences, read_current_outfit_reference
 from features.visuals.repository import VisualCapabilityError
 from features.visuals.schemas import (
@@ -696,9 +695,8 @@ async def _run(user_id: int) -> None:
 
 async def _reconcile(user_id: int) -> None:
     async with SESSION_LOCAL() as db:
-        if (job_id := await queue_waiting_preparation(db, user_id)) is not None:
+        if await queue_waiting_preparation(db, user_id) is not None:
             await db.commit()
-            schedule_visual_job(user_id, job_id)
             return
         saved = await saved_preparation(db, user_id)
         input_revision = await preparation_input_revision(db, user_id)

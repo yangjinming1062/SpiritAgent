@@ -21,7 +21,6 @@ dependencies = [
     "croniter>=6.2.4",
     "psycopg[binary]>=3.3.4",
     "asyncpg>=0.31.0",
-    "slowapi==0.1.10",
     "Pillow>=10.4",
     "numpy>=2.0",
     # 静态透明图的 alpha 与前景颜色估计，避免直接使用分割概率作为透明度
