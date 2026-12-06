@@ -1,7 +1,6 @@
 import type React from 'react'
 
 import { openCreation } from '@/app/navigation/app-navigation'
-import { VisualVersionPreview } from '@/features/media'
 import { useStrings } from '@/shared/strings'
 import { BTN_SUBTLE } from '@/ui'
 
@@ -19,18 +18,6 @@ export function LifeResultLinks({ reference }: { reference: LifeEpisode['result_
   return (
     <>
       {lifeResults(reference).map(link => {
-        if (link.kind === 'visual') {
-          return (
-            <VisualVersionPreview
-              className="life-notes"
-              id={link.id}
-              key={lifeResultKey(link)}
-              label={t.openVisual}
-              versionId={link.versionId}
-            />
-          )
-        }
-
         const { id, kind } = link
         const { section, target, label } = targets[kind]
 

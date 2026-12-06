@@ -4,6 +4,7 @@ from collections.abc import Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from features.life.episode_media import EpisodeOriginalAsset
 from features.life.schemas import LifeEventInput, LifeStepRequest
 from features.life.use_cases import (
     bind_step_in_session,
@@ -42,6 +43,7 @@ async def settle_visual_steps(
     *,
     result_ref: dict | None = None,
     additional_events: Sequence[LifeEventInput] = (),
+    original_media: EpisodeOriginalAsset | None = None,
 ) -> None:
     if job.state == "paused":
         progress = visual_progress(job)
@@ -88,6 +90,7 @@ async def settle_visual_steps(
         failure_code=failure_code,
         next_step="结合生活情境决定是否呈现" if completed else None,
         additional_events=additional_events,
+        original_media=original_media,
     )
 
 

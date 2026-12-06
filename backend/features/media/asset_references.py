@@ -22,7 +22,9 @@ async def live_asset_paths(db: AsyncSession, user_id: int) -> set[str]:
         db,
         user_id,
         select(MediaManualOperation.snapshot_json, MediaManualOperation.result_json).where(
-            MediaManualOperation.user_id == user_id, MediaManualOperation.created_at >= utc_now() - timedelta(days=90)
+            MediaManualOperation.user_id == user_id,
+            MediaManualOperation.retain_audit_assets.is_(True),
+            MediaManualOperation.created_at >= utc_now() - timedelta(days=90),
         ),
     )
     referenced |= await scanned_asset_paths(

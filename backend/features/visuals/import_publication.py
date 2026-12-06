@@ -1,4 +1,4 @@
-"""分析结果追加不可变版本，并在同一事务完成分析任务。"""
+"""采纳原件分析结果并在同一事务结算分析任务。"""
 
 from typing import Literal
 
@@ -20,7 +20,7 @@ from .import_jobs import (
 from .import_operations import import_operations
 from .models import VisualImportJob
 from .publication import publish_import_revision
-from .repository import VisualStateError, notify_visuals_updated, require_presentation_row, visual_import_entry
+from .repository import VisualStateError, notify_visuals_updated, require_presentation_row, visual_import_source
 from .schemas import (
     ActorClipSource,
     AnalyzingVisualSource,
@@ -114,23 +114,32 @@ async def _publish_pending_import(
     context: ImportContext,
     pending: PendingImportApplication,
 ) -> None:
-    """自动发布和人工确认在同一事务内核对版本、采纳成品并转移资产引用。"""
+    """采纳整理结果并交接引用，已升级的图片继续作为制作素材。"""
     user_id, visual_id = job.user_id, job.visual_id
-    item = await visual_import_entry(db, job)
-    job.expected_version = await publish_import_revision(
-        db,
-        user_id,
-        visual_id,
-        pending.expected_version,
-        asset=pending.asset,
-        snapshot=pending.snapshot,
-    )
+    entry = await visual_import_source(db, job)
+    source = pending.snapshot.source
+    if source.original_path != entry.original_path or source.original_content_hash != job.original_hash:
+        raise VisualStateError("上传原件已变化，请重新分析")
+    if job.source_snapshot_json is not None:
+        if pending.asset.media_kind != "image":
+            raise VisualStateError("上传原图已变化，请重新分析")
+        job.source_snapshot_json = pending.snapshot.model_dump(mode="json")
+    else:
+        await publish_import_revision(
+            db,
+            user_id,
+            visual_id,
+            pending.expected_version,
+            asset=pending.asset,
+            snapshot=pending.snapshot,
+        )
     job.state, job.stage, job.error = "succeeded", "complete", None
-    context = context.model_copy(update={"pending_application": None, "selected_materials": []})
+    context = context.model_copy(
+        update={"pending_application": None, "selected_materials": [], "actor_asset": None, "presentation_review": None}
+    )
     job.context_json = context.model_dump(mode="json")
     result = ImportAnalysisResult.model_validate(job.result_json) if job.result_json else None
-    original = pending.snapshot.source.original_path or item.media_path
-    await sync_import_assets(db, user_id, job.id, context, result, original)
+    await sync_import_assets(db, user_id, job.id, context, result, entry.original_path)
 
 
 async def complete_import_analysis(
@@ -247,7 +256,7 @@ async def complete_import_analysis(
             raise VisualStateError("分析任务已取消或更新")
         if any(entry.state in {"queued", "running"} for entry in import_operations(job.selections_json)):
             return False
-        item = await visual_import_entry(db, job, lock=True)
+        item = await visual_import_source(db, job, lock=True)
         source.analysis_revision = job.revision
         if work.context.animated_image:
             source.original_duration_ms = work.duration_ms
@@ -324,7 +333,7 @@ async def apply_import_result(user_id: int, visual_id: int, expected_revision: i
             .with_for_update()
         )
         if job is None or expected_revision is None or job.revision != expected_revision:
-            raise VisualStateError("分析版本已变化，请刷新")
+            raise VisualStateError("分析结果已更新，请刷新后重试")
         context = ImportContext.model_validate(job.context_json)
         pending = context.pending_application
         if pending is None or job.stage != "confirmation":

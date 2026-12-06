@@ -2,7 +2,6 @@ import { useStore } from '@nanostores/react'
 import type React from 'react'
 import { useEffect } from 'react'
 
-import { VisualVersionPreview } from '@/features/media'
 import { useAsyncLoader } from '@/shared/hooks/use-async-loader'
 import { ArrowLeft } from '@/shared/lib/icons'
 import { useStrings } from '@/shared/strings'
@@ -69,7 +68,7 @@ export function VisualJobRow({
         <div className="flex flex-wrap gap-2">
           {onOpen && (
             <button className={BTN_SUBTLE} onClick={onOpen} type="button">
-              {t.jobOpen}
+              {job.state === 'succeeded' && job.result_visual_id ? t.jobViewResult : t.jobOpen}
             </button>
           )}
           {job.commands.map(command => (
@@ -96,12 +95,14 @@ export function VisualJobDetail({
   busy,
   jobId,
   onBack,
-  onCommand
+  onCommand,
+  onOpenVisual
 }: {
   busy: boolean
   jobId: string
   onBack: () => void
   onCommand: (job: VisualJob, command: VisualJobCommand, onChanged: () => void) => void
+  onOpenVisual: (visualId: string) => void
 }): React.JSX.Element {
   const dict = useStrings()
   const t = dict.visuals
@@ -109,6 +110,7 @@ export function VisualJobDetail({
   const recent = useStore($visualsJobs).find(job => job.id === jobId)
   const job = recent && (!data || Date.parse(recent.updated_at) > Date.parse(data.updated_at)) ? recent : data
   const advancing = isAdvancingVisualState(job?.state)
+  const resultId = job?.state === 'succeeded' ? job.result_visual_id : null
 
   useEffect(() => {
     if (!advancing || isLoading) {
@@ -131,25 +133,13 @@ export function VisualJobDetail({
         {t.backToList}
       </button>
       {job ? (
-        <>
-          <VisualJobRow busy={busy} job={job} onCommand={command => onCommand(job, command, reload)} t={t} />
-          {job.result_visual_id && job.result_version_id ? (
-            <VisualVersionPreview
-              id={job.result_visual_id}
-              label={t.jobViewResult}
-              summaryClassName={BTN_SUBTLE}
-              versionId={job.result_version_id}
-            />
-          ) : null}
-          {job.result_image_id && job.result_image_version_id && job.result_image_id !== job.result_visual_id ? (
-            <VisualVersionPreview
-              id={job.result_image_id}
-              label={t.jobViewOpening}
-              summaryClassName={BTN_SUBTLE}
-              versionId={job.result_image_version_id}
-            />
-          ) : null}
-        </>
+        <VisualJobRow
+          busy={busy}
+          job={job}
+          onCommand={command => onCommand(job, command, reload)}
+          onOpen={resultId ? () => onOpenVisual(resultId) : undefined}
+          t={t}
+        />
       ) : error ? (
         <ErrorBanner message={t.jobLoadFailed} onRetry={reload} retryLabel={dict.common.retry} />
       ) : (

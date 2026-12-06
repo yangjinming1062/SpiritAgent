@@ -3,17 +3,13 @@ import type { ReactElement, ReactNode } from 'react'
 import { type LifeEpisode, lifeResultKey, lifeResults } from '../shared/life-trajectory'
 
 import type { RemoteApi } from './api'
-import { ResultPreview, VisualVersionPreview } from './ResultPreview'
+import { ResultPreview } from './ResultPreview'
 import { Media } from './ui'
 
 type ResultLink = ReturnType<typeof lifeResults>[number]
-const resultLabels = { visual: '查看影像', outfit: '查看造型', scene: '查看环境', action: '查看动作' }
+const resultLabels = { outfit: '查看造型', scene: '查看环境', action: '查看动作' }
 
 function LifeResult({ api, link }: { api: RemoteApi; link: ResultLink }): ReactElement {
-  if (link.kind === 'visual') {
-    return <VisualVersionPreview api={api} id={link.id} label={resultLabels.visual} versionId={link.versionId} />
-  }
-
   const load = async (): Promise<ReactNode> => {
     const { id, kind } = link
     switch (kind) {

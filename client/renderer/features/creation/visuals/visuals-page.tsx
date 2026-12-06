@@ -375,7 +375,14 @@ export function VisualsPage(): React.JSX.Element {
   if (target?.kind === 'job') {
     return (
       <SettingsContent scrollRef={scrollRef}>
-        <VisualJobDetail busy={busy} jobId={target.id} key={target.id} onBack={closeDetail} onCommand={jobCommand} />
+        <VisualJobDetail
+          busy={busy}
+          jobId={target.id}
+          key={target.id}
+          onBack={closeDetail}
+          onCommand={jobCommand}
+          onOpenVisual={id => openDetail({ kind: 'visual', id })}
+        />
       </SettingsContent>
     )
   }
@@ -600,7 +607,11 @@ export function VisualsPage(): React.JSX.Element {
                       onCommand={command => jobCommand(job, command)}
                       onOpen={() => {
                         focusReturn.current = 'records'
-                        openDetail({ kind: 'job', id: job.id })
+                        openDetail(
+                          job.state === 'succeeded' && job.result_visual_id
+                            ? { kind: 'visual', id: job.result_visual_id }
+                            : { kind: 'job', id: job.id }
+                        )
                       }}
                       t={t}
                     />

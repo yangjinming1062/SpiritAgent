@@ -1,4 +1,4 @@
-"""影像采纳的有界写入：身份、不可变版本、文件引用和任务结果同语句生效。"""
+"""核对制作结果，事务内切换成品并交接文件引用。"""
 
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -8,6 +8,8 @@ from infrastructure.assets.asset_store import normalize_asset_reference, resolve
 from infrastructure.library_visibility import record_work_outputs, visible_library_work
 from infrastructure.text import utc_now
 from pydantic import ConfigDict
+from runtime.events.emit import emit_ws_event
+from runtime.presentation import visual_surface_accepts
 from sqlalchemy import (
     BigInteger,
     ColumnElement,
@@ -27,12 +29,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.selectable import CTE
 
 from features.appearance.queries import ready_outfit_snapshot
+from features.assets.lifecycle import enqueue_asset_cleanup
 from features.assets.service import AssetReference, ensure_asset_references_in_session
-from features.jobs.service import CompletedJob, completion_cte
+from features.companion.proactive_runtime import get_presentation_snapshot
+from features.jobs.service import CompletedJob, completion_cte, replace_job_assets
 
-from .models import VisualItem, VisualJob, VisualVersion, VisualVersionAsset
-from .repository import VisualStateError, visual_item, visual_snapshot
-from .schemas import PresentedVisual, VisualAsset, VisualJobProgress, VisualSnapshot
+from .models import VisualImportJob, VisualItem, VisualJob, VisualVersion, VisualVersionAsset
+from .repository import (
+    VisualStateError,
+    dispatch_play_command,
+    presented_frame,
+    require_presentation_row,
+    retire_visual_versions,
+    stage_composition,
+    touch_presentation,
+    visual_item,
+    visual_plays_as_loop,
+    visual_snapshot,
+)
+from .schemas import PresentedVisual, VisualAsset, VisualSnapshot
 
 
 class PublishedVisual(PresentedVisual):
@@ -43,10 +58,8 @@ class PublishedVisual(PresentedVisual):
 @dataclass(frozen=True, slots=True)
 class VisualPublication:
     visual: PublishedVisual
-    image_id: int | None
-    image_version_id: int | None
     catalog_complete: bool
-    completed: CompletedJob | None = None
+    completed: CompletedJob
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,17 +168,13 @@ def _publish_entity(
     snapshot: VisualSnapshot,
     references: dict[str, AssetReference],
     *,
-    mode: Literal["create", "replace", "upgrade", "revise_original"] = "create",
-    opening_only: bool = False,
-    input_item: CTE | None = None,
-    input_version: CTE | None = None,
+    mode: Literal["create", "replace", "upgrade"] = "create",
 ) -> tuple[CTE, CTE, CTE]:
     items, versions, attachments = VisualItem.__table__, VisualVersion.__table__, VisualVersionAsset.__table__
     roles = _roles(asset, snapshot)
     media = references[roles["media"]]
     append_version = mode != "create"
     image_upgrade = mode == "upgrade"
-    keep_current = mode == "revise_original"
     allocation = select(
         (literal(job.target_visual_id, BigInteger) if append_version else _identity(items)).label("item_id"),
         _identity(versions).label("version_id"),
@@ -176,30 +185,25 @@ def _publish_entity(
         "current_version_id": allocation.c.version_id,
         **visual_version_summary(snapshot, asset.media_kind, description),
         "content_hash": media.content_hash,
-        "opening_only": opening_only,
         **source,
     }
     if append_version:
         if job.target_visual_id is None or job.expected_version is None:
-            raise VisualStateError("重做任务缺少有效目标与版本")
+            raise VisualStateError("重做任务缺少有效的作品")
         base = select(versions.c.id).where(
             versions.c.visual_id == job.target_visual_id,
             versions.c.number == job.expected_version,
             versions.c.media_kind == ("image" if image_upgrade else asset.media_kind),
-            versions.c.removed_at.is_(None),
         )
         write = update(items).where(items.c.id == allocation.c.item_id, items.c.user_id == job.user_id)
-        if keep_current:
-            write = write.where(base.exists())
-        else:
-            summary["title"] = func.coalesce(items.c.custom_title, asset.catalog_title)
-            if image_upgrade:
-                summary["media_kind"] = asset.media_kind
-            write = write.where(
-                items.c.media_kind == ("image" if image_upgrade else asset.media_kind),
-                *([] if isinstance(job, PublicationTarget) else [items.c.asset_kind == snapshot.kind]),
-                items.c.current_version_id.in_(base),
-            ).values(**summary, updated_at=utc_now())
+        summary["title"] = func.coalesce(items.c.custom_title, asset.catalog_title)
+        if image_upgrade:
+            summary["media_kind"] = asset.media_kind
+        write = write.where(
+            items.c.media_kind == ("image" if image_upgrade else asset.media_kind),
+            *([] if isinstance(job, PublicationTarget) else [items.c.asset_kind == snapshot.kind]),
+            items.c.current_version_id.in_(base),
+        ).values(**summary, updated_at=utc_now())
         item = (
             write.values(last_version_number=items.c.last_version_number + 1).returning(*items.c).cte(f"{prefix}_item")
         )
@@ -239,16 +243,13 @@ def _publish_entity(
             item_write = item_write.on_conflict_do_update(
                 index_elements=[items.c.user_id, items.c.content_hash, items.c.library_work_id],
                 index_where=text("media_kind = 'image' AND status <> 'removed' AND image_deduplicated"),
-                set_={
-                    "content_hash": item_write.excluded.content_hash,
-                    "opening_only": items.c.opening_only & item_write.excluded.opening_only,
-                },
+                set_={"content_hash": item_write.excluded.content_hash},
             )
         item = item_write.returning(*items.c).cte(f"{prefix}_item")
     input_path = _path(asset.input_image_path)
     body = asset.body if snapshot.kind == "actor" and asset.media_kind == "video" else None
     payload = {
-        "id": allocation.c.version_id if keep_current else item.c.current_version_id,
+        "id": item.c.current_version_id,
         "visual_id": item.c.id,
         "library_work_id": item.c.library_work_id,
         "user_id": job.user_id,
@@ -265,18 +266,10 @@ def _publish_entity(
         "duration_ms": asset.duration_ms,
         "snapshot_json": snapshot.model_dump(mode="json"),
         "body_json": body.model_dump(mode="json") if body is not None else None,
-        "input_image_id": input_item.c.id if input_item is not None else None,
-        "input_image_version_id": input_version.c.id if input_version is not None else None,
         "input_image_path": input_path,
         "input_image_hash": references[input_path].content_hash if input_path else None,
     }
     selected_version = select(*(_literal(versions, name, value) for name, value in payload.items())).select_from(item)
-    if keep_current:
-        selected_version = selected_version.join(allocation, allocation.c.item_id == item.c.id)
-    if input_item is not None and input_version is not None:
-        selected_version = selected_version.join(input_item, true()).join(
-            input_version, input_version.c.visual_id == input_item.c.id
-        )
     version_write = insert(versions).from_select(list(payload), selected_version, include_defaults=False)
     if asset.media_kind == "image" and not append_version:
         # UPSERT RETURNING 能读取并发获胜者的完整版本；普通SELECT仍使用语句开始时的快照。
@@ -303,46 +296,64 @@ def _publish_entity(
     return item, version, linked
 
 
-async def published_opening_version_id(db: AsyncSession, job: VisualJob, path: str) -> int | None:
-    """按本次实际输入匹配已入库的起始图版本。"""
-    if job.result_image_id is None or job.result_image_version_id is None:
-        return None
-    return await db.scalar(
-        select(VisualVersion.id)
-        .join(VisualItem, VisualItem.id == VisualVersion.visual_id)
-        .where(
-            VisualItem.user_id == job.user_id,
-            VisualItem.id == job.result_image_id,
-            VisualVersion.id == job.result_image_version_id,
-            VisualVersion.media_path == _path(path),
-            VisualVersion.media_kind == "image",
-        )
+async def _retire_replaced_visual(
+    db: AsyncSession, user_id: int, previous: VisualVersion, published: VisualItem | PublishedVisual
+) -> None:
+    state = await require_presentation_row(db, user_id, lock=True)
+    presence = get_presentation_snapshot(user_id)
+    shown = presented_frame(state, presence)
+    composition = stage_composition(state)
+    resume = (
+        isinstance(shown, PresentedVisual)
+        and (shown.id, shown.version) == (previous.visual_id, previous.number)
+        and state.current_version_id == state.loop_version_id == previous.id
     )
+    changed = await retire_visual_versions(db, state, [previous], reason="作品已更新")
+    if not changed:
+        return
+    snapshot = visual_snapshot(published)
+    if (
+        resume
+        and presence is not None
+        and state.pending_command_json is None
+        and visual_surface_accepts(presence.surface, published.asset_kind)
+        and (presence.surface != "desktop" or state.default_visual_id is None)
+        and snapshot.source.presentation_approved
+        and (snapshot.source.image_upgrade or visual_plays_as_loop(published, snapshot))
+    ):
+        await dispatch_play_command(
+            db,
+            user_id,
+            published,
+            source="restore",
+            version_id=published.current_version_id,
+            selection=composition.selection_source if composition else "base",
+            life_revision=composition.life_revision if composition else None,
+            life_activity_type=composition.life_activity_type if composition else None,
+        )
+    else:
+        if state.pending_command_json is None:
+            await touch_presentation(db, user_id)
+        emit_ws_event(db, user_id=user_id, event_type="companion.life.presentation_requested", payload={"force": True})
 
 
-async def _publish(
-    db: AsyncSession,
-    user_id: int,
-    job: VisualJob,
-    asset: VisualAsset,
-    *,
-    snapshot: VisualSnapshot,
-    role: Literal["opening", "result"],
-    checkpoint: dict | None = None,
+async def publish_visual_result(
+    db: AsyncSession, user_id: int, job: VisualJob, asset: VisualAsset, *, snapshot: VisualSnapshot, checkpoint: dict
 ) -> VisualPublication:
     if job.user_id != user_id:
         raise VisualStateError("制作任务不属于当前账户")
     if snapshot.kind != job.asset_kind:
         raise VisualStateError("冻结输入与制作目标类型不一致")
     await require_source_outfit(db, user_id, snapshot)
-    replace = role == "result" and job.purpose in {"regenerate", "upgrade"}
+    replace = job.purpose in {"regenerate", "upgrade"}
+    previous = None
     if replace:
-        # 上传分析也能追加版本，编号分配须持有同一作品行锁。
         if job.target_visual_id is None:
-            raise VisualStateError("制作任务缺少有效目标")
+            raise VisualStateError("制作任务缺少有效的作品")
         target = await visual_item(db, user_id, job.target_visual_id, lock=True)
-        if target.version != job.expected_version:
-            raise VisualStateError("影像版本已变化，本次结果未替换")
+        previous = target.current_version
+        if previous is None or previous.number != job.expected_version:
+            raise VisualStateError("作品已更新，请刷新后重试")
     if snapshot.kind == "actor" and (
         asset.media_kind != "video"
         or asset.body is None
@@ -356,7 +367,6 @@ async def _publish(
     media = references[roles["media"]]
     if asset.media_kind == "image" and (media.width != asset.width or media.height != asset.height):
         raise VisualStateError("成品尺寸与实际图片不一致，本次结果未采纳")
-    image_item = image_version = image_links = None
     if asset.media_kind == "video" and snapshot.kind != "actor":
         input_path = roles.get("input")
         if input_path is None:
@@ -364,35 +374,13 @@ async def _publish(
         image = references[input_path]
         if image.width is None or image.height is None:
             raise VisualStateError("起始画面的尺寸记录缺失")
-        opening_version_id = await published_opening_version_id(db, job, input_path)
-        if (upgrade_source := snapshot.source.image_upgrade) is not None and (
-            opening_version_id != upgrade_source.version_id
-            or job.result_image_id != job.target_visual_id
-            or image.content_hash != upgrade_source.content_hash
+        if (original := snapshot.source.image_upgrade) is not None and (
+            not replace
+            or input_path != _path(original.path)
+            or image.content_hash != original.content_hash
+            or (job.purpose == "upgrade" and (previous is None or previous.id != original.version_id))
         ):
-            raise VisualStateError("原图版本或文件已变化，本次结果未替换")
-        if opening_version_id is not None:
-            items, versions = VisualItem.__table__, VisualVersion.__table__
-            image_item = select(items.c.id).where(items.c.id == job.result_image_id).cte("opening_existing_item")
-            image_version = (
-                select(versions.c.id, versions.c.visual_id)
-                .where(versions.c.id == opening_version_id, versions.c.visual_id == job.result_image_id)
-                .cte("opening_existing_version")
-            )
-        else:
-            progress = checkpoint or job.checkpoint
-            opening_catalog = VisualJobProgress.model_validate(progress).opening_catalog if progress else None
-            opening = VisualAsset(
-                media_kind="image",
-                media_path=input_path,
-                width=image.width,
-                height=image.height,
-                catalog_title=opening_catalog.title if opening_catalog else "",
-                visual_description=opening_catalog.description if opening_catalog else "",
-            )
-            image_item, image_version, image_links = _publish_entity(
-                "opening", job, opening, snapshot, references, opening_only=True
-            )
+            raise VisualStateError("无法确认本次使用的原图，请刷新后重试")
     item, version, links = _publish_entity(
         "published",
         job,
@@ -400,28 +388,16 @@ async def _publish(
         snapshot,
         references,
         mode=("upgrade" if job.purpose == "upgrade" else "replace") if replace else "create",
-        opening_only=role == "opening",
-        input_item=image_item,
-        input_version=image_version,
     )
     details = VisualJob.__table__
-    pointers = (
-        {"result_image_id": item.c.id, "result_image_version_id": version.c.id}
-        if role == "opening"
-        else {
-            "result_visual_id": item.c.id,
-            "result_version_id": version.c.id,
-            "result_image_id": version.c.input_image_id,
-            "result_image_version_id": version.c.input_image_version_id,
-        }
-    )
     result = (
         update(details)
         .where(details.c.id == job.id, details.c.owner_id == item.c.user_id, version.c.visual_id == item.c.id)
-        .values(**pointers)
-        .returning(details.c.result_image_id, details.c.result_image_version_id)
+        .values(result_visual_id=item.c.id, result_version_id=version.c.id)
+        .returning(details.c.id)
         .cte("job_result")
     )
+    completed = completion_cte(user_id, job.id, job.revision, checkpoint)
     statement = (
         select(
             item.c.id,
@@ -447,39 +423,24 @@ async def _publish(
             version.c.outfit_id,
             version.c.scene_id,
             version.c.action_id,
-            version.c.input_image_version_id,
             version.c.input_image_path,
             version.c.input_image_hash,
-            result.c.result_image_id,
-            result.c.result_image_version_id,
-        )
-        .select_from(item.join(version, version.c.visual_id == item.c.id).join(result, true()))
-        .add_cte(links)
-    )
-    if image_links is not None:
-        statement = statement.add_cte(image_links)
-    if role == "result":
-        if checkpoint is None:
-            raise VisualStateError("采纳缺少完整的制作检查点")
-        completed = completion_cte(user_id, job.id, job.revision, checkpoint)
-        statement = statement.join(completed, completed.c.job_id == job.id).add_columns(
+            version.c.body_json,
             completed.c.revision.label("completed_revision"),
             completed.c.finished_at.label("completed_at"),
             completed.c.updated_at.label("completed_updated_at"),
         )
+        .select_from(item.join(version, version.c.visual_id == item.c.id).join(result, true()))
+        .join(completed, completed.c.job_id == result.c.id)
+        .add_cte(links)
+    )
     row = (await db.execute(statement)).mappings().one_or_none()
     if row is None:
-        raise VisualStateError("影像版本已变化，本次结果未替换")
+        raise VisualStateError("作品已更新，请刷新后重试")
     payload = dict(row)
-    image_id = payload.pop("result_image_id")
-    image_version_id = payload.pop("result_image_version_id")
     catalog_complete = bool(payload.pop("catalog_title") and payload["description"])
-    completion = (
-        CompletedJob(
-            payload.pop("completed_revision"), payload.pop("completed_at"), payload.pop("completed_updated_at")
-        )
-        if role == "result"
-        else None
+    completion = CompletedJob(
+        payload.pop("completed_revision"), payload.pop("completed_at"), payload.pop("completed_updated_at")
     )
     published = PublishedVisual.model_validate(payload)
     if resolve_asset_reference(published.media_path) is None:
@@ -488,19 +449,22 @@ async def _publish(
         db,
         user_id,
         job.library_work_id,
-        {
-            path
-            for role, path in roles.items()
-            if role in {"media", "poster", "input", "mask", "first_frame", "last_frame"}
-        },
+        {path for role, path in roles.items() if role in {"media", "poster", "mask", "first_frame", "last_frame"}},
     )
-    return VisualPublication(published, image_id, image_version_id, catalog_complete, completion)
-
-
-async def publish_visual_result(
-    db: AsyncSession, user_id: int, job: VisualJob, asset: VisualAsset, *, snapshot: VisualSnapshot, checkpoint: dict
-) -> VisualPublication:
-    return await _publish(db, user_id, job, asset, snapshot=snapshot, role="result", checkpoint=checkpoint)
+    if previous is not None:
+        if job.purpose == "upgrade":
+            analysis = await db.scalar(
+                select(VisualImportJob)
+                .where(VisualImportJob.user_id == user_id, VisualImportJob.visual_id == published.id)
+                .with_for_update()
+            )
+            if analysis is not None:
+                analysis.source_snapshot_json = previous.snapshot_json
+        await _retire_replaced_visual(db, user_id, previous, published)
+    released = await replace_job_assets(db, user_id, job.id, (), "input")
+    released |= await replace_job_assets(db, user_id, job.id, (), "dependency")
+    await enqueue_asset_cleanup(db, user_id, released, expedite=True)
+    return VisualPublication(published, catalog_complete, completion)
 
 
 async def publish_imported_visual(
@@ -530,7 +494,7 @@ async def publish_import_revision(
     *,
     asset: VisualAsset,
     snapshot: VisualSnapshot,
-) -> int:
+) -> None:
     if snapshot.source.original_path is None or snapshot.source.original_content_hash is None:
         raise VisualStateError("分析结果缺少上传来源")
     await require_source_outfit(db, user_id, snapshot)
@@ -546,22 +510,12 @@ async def publish_import_revision(
         action_id=source.action.action_id if getattr(source, "action", None) else None,
     )
     current = await visual_item(db, user_id, visual_id, lock=True)
-    keep_current = visual_snapshot(current).source.image_upgrade is not None
-    item, version, links = _publish_entity(
-        "analysis", target, asset, snapshot, references, mode="revise_original" if keep_current else "replace"
-    )
+    previous = current.current_version
+    if previous is None or previous.number != expected_version:
+        raise VisualStateError("作品已更新，请刷新后重试")
+    item, version, links = _publish_entity("analysis", target, asset, snapshot, references, mode="replace")
     result = await db.scalar(select(version.c.number).join(item, version.c.visual_id == item.c.id).add_cte(links))
     if result is None:
-        raise VisualStateError("影像版本已更新，分析结果尚未替换旧版本")
-    return result
-
-
-async def publish_opening_result(
-    db: AsyncSession, user_id: int, job: VisualJob, asset: VisualAsset, *, snapshot: VisualSnapshot
-) -> PublishedVisual:
-    if asset.media_kind != "image":
-        raise VisualStateError("起始画面必须是图片")
-    result = await _publish(
-        db, user_id, job, asset.model_copy(update={"input_image_path": None}), snapshot=snapshot, role="opening"
-    )
-    return result.visual
+        raise VisualStateError("作品已更新，请刷新后重试")
+    published = await visual_item(db, user_id, visual_id)
+    await _retire_replaced_visual(db, user_id, previous, published)

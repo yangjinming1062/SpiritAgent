@@ -2,7 +2,7 @@ import { onMount } from 'nanostores'
 
 import { captureAuthScope } from '@/shared/lib/authed-api'
 import { $dayPhase } from '@/shared/lib/day-phase'
-import { isUncertainMutationIpc } from '@/shared/lib/ipc-error'
+import { ipcErrorStatus, isUncertainMutationIpc } from '@/shared/lib/ipc-error'
 import { log } from '@/shared/lib/log'
 import { registerStorageClearHandler } from '@/shared/lib/storage'
 import { $presentation } from '@/shared/store/presentation'
@@ -123,6 +123,10 @@ export function loadVisualDetail(visualId: string, options: { fresh?: boolean } 
     })
     .catch(error => {
       if (scope?.() && visualsState.epoch === currentEpoch && visualsState.detailRequest?.request === request) {
+        if (ipcErrorStatus(error) === 404 && $visualsDetail.get()?.id === visualId) {
+          $visualsDetail.set(null)
+        }
+
         $visualsDetailError.set(String(error))
       }
 
@@ -384,10 +388,12 @@ export function handleVisualEvent(
       void refreshVisuals()
       void refreshVisualJobs()
       void refreshVisualPresentation()
-      const selected = $visualsDetail.get()
+      const selected = visualsState.detailRequest?.id ?? $visualsDetail.get()?.id
 
       if (selected) {
-        void loadVisualDetail(selected.id).catch(error => log.warn('visuals', 'Analysis detail refresh failed', error))
+        void loadVisualDetail(selected, { fresh: true }).catch(error =>
+          log.warn('visuals', 'Visual detail refresh failed', error)
+        )
       }
 
       return true

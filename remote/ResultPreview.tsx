@@ -1,9 +1,8 @@
 import type { ReactElement, ReactNode } from 'react'
 import { useState } from 'react'
 
-import type { RemoteApi } from './api'
 import { useAlive, useTask } from './tasks'
-import { Media, Notice } from './ui'
+import { Notice } from './ui'
 
 export function ResultPreview({ label, load }: { label: string; load: () => Promise<ReactNode> }): ReactElement {
   const [preview, setPreview] = useState<ReactNode>(null)
@@ -42,36 +41,5 @@ export function ResultPreview({ label, load }: { label: string; load: () => Prom
         </Notice>
       )}
     </details>
-  )
-}
-
-export function VisualVersionPreview({
-  api,
-  id,
-  label,
-  versionId
-}: {
-  api: RemoteApi
-  id: string
-  label: string
-  versionId: string
-}): ReactElement {
-  return (
-    <ResultPreview
-      key={versionId}
-      label={label}
-      load={async () => {
-        const item = await api.invoke('companion_visuals.get_visual_version', {
-          path: { visual_id: id, version_id: versionId }
-        })
-        return (
-          <>
-            {item.title && <strong>{item.title}</strong>}
-            <p className="muted">第 {item.version} 版</p>
-            <Media type={item.media_kind} url={item.media_url} />
-          </>
-        )
-      }}
-    />
   )
 }

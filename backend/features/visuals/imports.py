@@ -14,9 +14,8 @@ from infrastructure.database import SESSION_LOCAL
 from infrastructure.video_processing.desktop import extract_desktop_first_frame
 from infrastructure.video_processing.ffmpeg import VideoProcessError, probe_video
 from PIL import Image, ImageOps, UnidentifiedImageError
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
 
 from features.assets.lifecycle import cleanup_asset_directories_after_task
 from features.jobs.service import RETAINED_JOB_ASSET_ROLE, bind_job_assets
@@ -46,59 +45,33 @@ def _image_size(data: bytes) -> tuple[int, int]:
 
 
 async def _existing_import(db: AsyncSession, user_id: int, digest: str) -> int | None:
-    input_image = aliased(VisualVersion)
     imported = VisualItem.id.in_(
         select(VisualImportJob.visual_id).where(
             VisualImportJob.user_id == user_id, VisualImportJob.original_hash == digest
         )
     )
+    original_path = VisualVersion.snapshot_json["source"]["original_path"].astext
     row = (
         await db.execute(
             select(
                 VisualItem.id,
-                VisualItem.opening_only,
-                VisualVersion.snapshot_json["source"]["original_path"].astext,
-                VisualVersion.media_path,
-                input_image.media_path,
+                case((imported, original_path), else_=VisualVersion.media_path),
             )
-            .outerjoin(VisualVersion, VisualVersion.id == VisualItem.current_version_id)
-            .outerjoin(
-                input_image,
-                and_(
-                    input_image.id == VisualVersion.input_image_version_id,
-                    VisualItem.media_kind == "video",
-                    input_image.media_kind == "image",
-                    input_image.content_hash == digest,
-                    input_image.removed_at.is_(None),
-                ),
-            )
+            .join(VisualVersion, VisualVersion.id == VisualItem.current_version_id)
             .where(
                 VisualItem.user_id == user_id,
                 VisualItem.status != "removed",
-                or_(imported, input_image.id.is_not(None), VisualItem.content_hash == digest),
+                or_(imported, VisualItem.content_hash == digest),
             )
-            .order_by(
-                input_image.id.is_not(None).desc(),
-                (input_image.visual_id == VisualItem.id).desc().nulls_last(),
-                imported.desc(),
-                VisualItem.opening_only,
-                VisualItem.id,
-            )
+            .order_by(imported.desc(), VisualItem.id)
             .limit(1)
         )
     ).first()
     if row is None:
         return None
-    visual_id, opening_only, original_path, media_path, input_path = row
-    if resolve_asset_reference(input_path or original_path or media_path) is None:
+    visual_id, path = row
+    if resolve_asset_reference(path) is None:
         raise VisualStateError("同内容影像的原件已缺失，请先恢复原件")
-    if opening_only:
-        await db.execute(
-            update(VisualItem)
-            .where(VisualItem.user_id == user_id, VisualItem.id == visual_id)
-            .values(opening_only=False)
-        )
-        await notify_visuals_updated(db, user_id)
     return visual_id
 
 
@@ -172,7 +145,6 @@ async def import_visual(user_id: int, data: bytes, *, filename: str, title: str,
                     job = VisualImportJob(
                         user_id=user_id,
                         visual_id=visual_id,
-                        expected_version=1,
                         original_hash=digest,
                         context_json=ImportContext(user_notes=description).model_dump(mode="json", exclude_unset=True),
                         state="queued",

@@ -42,6 +42,7 @@ class ManualAction:
     restart_job_id: int | None = None
     audit_context: dict = field(default_factory=dict)
     result_snapshot: dict = field(default_factory=dict)
+    retain_audit_assets: bool = True
 
 
 type ManualHandler = Callable[[AsyncSession, int, int, MediaManualRequest], Awaitable[ManualAction]]
@@ -293,9 +294,11 @@ async def manual_media_action(user_id: int, job_id: int, request: MediaManualReq
             db.add(operation)
             action = await handle(db, user_id, job_id, request)
             operation.snapshot_json = {**operation.snapshot_json, **deepcopy(action.audit_context)}
+            operation.retain_audit_assets = action.retain_audit_assets
             await db.flush()
             current = await owned_job_control(db, user_id, job_id, include_checkpoint=True)
-            await protect_manual_assets(db, user_id, job_id, [current.checkpoint, action.result_snapshot])
+            if operation.retain_audit_assets:
+                await protect_manual_assets(db, user_id, job_id, [current.checkpoint, action.result_snapshot])
             result_job_id = action.restart_job_id or job_id
             operation.result_json = {
                 "accepted": True,

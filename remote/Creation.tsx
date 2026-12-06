@@ -173,6 +173,7 @@ export function Creation({
             setResult(null)
             focusAfterRender(TITLE_SELECTOR)
           }}
+          onOpenVisual={visual => finishEditor({ kind: 'visual', visual })}
           refresh={refresh}
         />
       </div>

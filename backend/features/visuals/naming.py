@@ -44,8 +44,6 @@ def _catalog_filters() -> tuple:
     source = VisualVersion.snapshot_json["source"]
     return (
         VisualItem.status == "ready",
-        VisualItem.opening_only.is_(False),
-        VisualVersion.removed_at.is_(None),
         or_(source["original_path"].astext.is_(None), source["image_upgrade"].astext.is_not(None)),
         or_(VisualVersion.title == "", VisualVersion.description == ""),
     )

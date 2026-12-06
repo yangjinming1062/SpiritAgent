@@ -112,7 +112,11 @@ async def trajectory_entries(db: AsyncSession, user_id: int, events: Sequence[Li
                 previous_episode_id=row.previous_episode_id,
                 pursuit_id=row.pursuit_id,
                 reading_result=readings.get(row.step_id),
-                result_ref=public_result_reference(row),
+                result_ref={
+                    key: value
+                    for key, value in public_result_reference(row).items()
+                    if key not in {"visual_id", "visual_version_id"}
+                },
                 media=media.get(row.id, []),
             )
         )

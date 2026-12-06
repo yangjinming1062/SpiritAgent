@@ -323,7 +323,11 @@ export function useDesktopVisualWallpaper(): void {
         const key = target?.visualId && target.visualVersion ? `${target.visualId}:${target.visualVersion}` : null
 
         if (current() && receipt.status === 'failed' && key) {
-          recordStageMediaFailure(key, target?.video?.url ?? target?.poster?.url)
+          const url = target?.video?.url ?? target?.poster?.url
+
+          if (url) {
+            recordStageMediaFailure(url)
+          }
         }
 
         if (
@@ -356,7 +360,7 @@ export function useDesktopVisualWallpaper(): void {
       }
 
       if (receipt.status === 'failed' && claimed?.play_id === receipt.playId && claimed.asset_kind !== 'actor') {
-        recordStageMediaFailure(`${claimed.visual_id}:${claimed.visual_version}`, claimed.media_path)
+        recordStageMediaFailure(claimed.media_path)
       }
 
       if (staticTarget && receipt.playId === staticPresentationKey(staticTarget)) {
@@ -406,12 +410,12 @@ export function useDesktopVisualWallpaper(): void {
       ? claimed
       : null
 
-  // 新的整景或环境点播可以再次尝试先前失败的版本。
+  // 新的整景或环境点播可以再次尝试先前失败的文件。
   useEffect(() => {
     if (activeCommand?.asset_kind === 'cinematic' || activeCommand?.asset_kind === 'scene') {
-      retryStageMedia(`${activeCommand.visual_id}:${activeCommand.visual_version}`)
+      retryStageMedia(activeCommand.media_path)
     }
-  }, [activeCommand?.asset_kind, activeCommand?.play_id, activeCommand?.visual_id, activeCommand?.visual_version])
+  }, [activeCommand?.asset_kind, activeCommand?.play_id, activeCommand?.media_path])
 
   useEffect(() => {
     if (claimed && (!active || !authSessionId || !activeCommand)) {
@@ -482,11 +486,10 @@ export function useDesktopVisualWallpaper(): void {
         log.warn('desktop-visual', 'Background publish failed', error)
         publishedKey.current = ''
 
-        if (attempt.visualId && attempt.visualVersion) {
-          recordStageMediaFailure(
-            `${attempt.visualId}:${attempt.visualVersion}`,
-            attempt.video?.url ?? attempt.poster?.url
-          )
+        const url = attempt.video?.url ?? attempt.poster?.url
+
+        if (attempt.visualId && attempt.visualVersion && url) {
+          recordStageMediaFailure(url)
         }
 
         if (activeCommand) {

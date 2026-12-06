@@ -31,7 +31,7 @@ from .repository import (
     VisualStateError,
     notify_visuals_updated,
     require_presentation_row,
-    visual_import_entry,
+    visual_import_source,
 )
 from .schemas import (
     ActionMaterialRef,
@@ -273,9 +273,8 @@ async def command_import_job(user_id: int, visual_id: int, body: ImportAnalysisR
                     correction_notes=context.correction_notes,
                 )
                 job.result_json, job.selections_json = None, []
-                item = await visual_import_entry(db, job)
-                original = VisualSnapshot.model_validate(item.snapshot_json).source.original_path or item.media_path
-                await sync_import_assets(db, user_id, job.id, context, None, original)
+                source = await visual_import_source(db, job)
+                await sync_import_assets(db, user_id, job.id, context, None, source.original_path)
             else:
                 if result is not None:
                     operations = resume_material_operations(result, operations, context.image_chains)
@@ -288,9 +287,8 @@ async def command_import_job(user_id: int, visual_id: int, body: ImportAnalysisR
                 context.correction_notes = body.notes.strip()
         job.context_json = context.model_dump(mode="json")
         if body.command == "apply" and job.state != "running":
-            item = await visual_import_entry(db, job)
-            original = VisualSnapshot.model_validate(item.snapshot_json).source.original_path or item.media_path
-            await sync_import_assets(db, user_id, job.id, context, result, original)
+            source = await visual_import_source(db, job)
+            await sync_import_assets(db, user_id, job.id, context, result, source.original_path)
         await db.flush()
         await notify_visuals_updated(db, user_id)
         await db.commit()
@@ -320,24 +318,23 @@ async def claim_import_job(user_id: int, job_id: int) -> ImportWork | None:
         )
         if job is None or job.state != "queued":
             return None
-        item = await visual_import_entry(db, job)
+        source = await visual_import_source(db, job)
         context = ImportContext.model_validate(job.context_json)
         context.execution_key = uuid4().hex
         job.state, job.context_json = "running", context.model_dump(mode="json")
         await notify_visuals_updated(db, user_id)
         await db.commit()
-        snapshot = VisualSnapshot.model_validate(item.snapshot_json)
         return ImportWork(
             id=job.id,
             user_id=user_id,
-            visual_id=item.id,
-            expected_version=item.version,
+            visual_id=job.visual_id,
+            expected_version=source.version,
             context=context,
             result=ImportAnalysisResult.model_validate(job.result_json) if job.result_json else None,
-            snapshot=snapshot,
-            media_kind=item.media_kind,
-            media_path=snapshot.source.original_path,
-            duration_ms=snapshot.source.original_duration_ms or item.duration_ms,
+            snapshot=source.snapshot,
+            media_kind=source.media_kind,
+            media_path=source.original_path,
+            duration_ms=source.snapshot.source.original_duration_ms,
         )
 
 

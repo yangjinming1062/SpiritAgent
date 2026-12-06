@@ -12,14 +12,14 @@
 | 账户、设备、配置 | [账户](../backend/features/accounts/models.py)、[手机授权](../backend/features/accounts/remote/models.py)、[模型配置](../backend/features/configuration/models.py)、[设置](../backend/features/configuration/settings/models.py) |
 | 会话、请求账本、派生统计 | [会话与消息](../backend/features/conversation/models.py)、[请求受理](../backend/features/conversation/submission_models.py)、[触发器](../backend/features/conversation/statistics.py) |
 | 任务、供应商尝试、正式文件 | [任务基类](../backend/infrastructure/job_models.py)、[任务与引用](../backend/features/jobs/models.py)、[视频队列](../backend/features/media/video_queue/models.py)、[资产](../backend/features/assets/models.py) |
-| 视觉身份、环境、动作、影像版本 | [外观](../backend/features/appearance/models.py)、[环境](../backend/features/scenes/models.py)、[动作](../backend/features/action_library/models.py)、[成品、版本和播放](../backend/features/visuals/models.py) |
+| 视觉身份、环境、动作、影像成品 | [外观](../backend/features/appearance/models.py)、[环境](../backend/features/scenes/models.py)、[动作](../backend/features/action_library/models.py)、[成品和播放](../backend/features/visuals/models.py) |
 | 生活轨迹、日记、记忆 | [生活](../backend/features/life/models.py)、[日记](../backend/features/journal/models.py)、[记忆](../backend/features/memory/models.py) |
 | 调度与事件交付 | [Cron](../backend/features/automation/models.py)、[夜间活动](../backend/workflows/nightly/models.py)、[Outbox](../backend/runtime/events/models.py) |
 
 ## 迁移与校验
 
 - 将结构和存量数据变更写入 [Alembic 修订](../backend/alembic/versions/)。在隔离 PostgreSQL 分别验证空库升级、已有数据升级和受影响的读写路径。
-- 旧上传影像的标题来源无法核对时，升级保留原有显示名称。此类影像重新分析并采纳后，标题按本次成品分析更新。
+- 影像迁移单向执行。迁移先登记已分享附件和续作素材的引用，再清除被替换的成品并登记文件回收。完成后应用直接读写当前结构。[影像迁移](../backend/alembic/versions/002_current_visuals.py)
 - 生产升级前停止写入，备份数据库和匹配的数据目录。Backend 启动执行 `alembic upgrade head`，启动后检查 `/health`，在 `backend/` 核对以下命令输出的修订一致。
 
 ```bash
@@ -35,5 +35,5 @@ docker compose exec backend uv run alembic heads
 |---|---|
 | 还原备份 | 停止 Backend 写入，成对还原同一时点的数据库和数据目录。在隔离环境核对文件引用和修订，防止恢复中的任务访问生产供应商。 |
 | 删除账户 | 走[账户维护入口](../backend/workflows/maintenance/admin_operations.py)，由应用收敛任务和文件后删除。仍未知的远端尝试由队列继续核对。 |
-| 回收文件、任务与历史影像 | 活引用保护正式文件。保留和回收条件见[资产](../backend/features/assets/README.md)、[任务清理](../backend/features/jobs/service.py)、[影像引用](../backend/features/visuals/asset_references.py)。 |
+| 回收文件与任务 | 活引用保护正式文件。保留和回收条件见[资产](../backend/features/assets/README.md)、[任务清理](../backend/features/jobs/service.py)、[影像引用](../backend/features/visuals/asset_references.py)。 |
 | 删除或遗忘记忆 | 从[记忆记录](../backend/features/memory/records.py)定位证据、修订和防止重学的遗忘指纹。 |

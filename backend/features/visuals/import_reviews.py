@@ -30,7 +30,7 @@ from .import_jobs import ImportContext, ImportWork, pause_for_import_input, sync
 from .import_operations import ImportOperation, import_operations, import_result_view
 from .import_publication import update_pending_import_review
 from .models import VisualImportJob
-from .repository import notify_visuals_updated, visual_import_entry, visual_snapshot
+from .repository import notify_visuals_updated, visual_import_source, visual_item
 from .schemas import ImportAnalysisResult
 
 
@@ -41,13 +41,12 @@ async def import_review_view(user_id: int, job_id: int) -> MediaJobView:
         )
         if job is None:
             raise RequestError(status_code=404, message="找不到导入任务")
+        await visual_item(db, user_id, job.visual_id)
         context = ImportContext.model_validate(job.context_json)
         report = context.presentation_review
-        item = await visual_import_entry(db, job)
         result = ImportAnalysisResult.model_validate(job.result_json) if job.result_json else None
         if result is not None:
             result = import_result_view(result, context.image_chains, import_operations(job.selections_json), job.state)
-        path = context.actor_asset.media_path if context.actor_asset else item.media_path
         slots = []
         # 原始上传已经是用户选定的影像，只有处理后的主体媒体需要人工采用。
         if context.actor_asset is not None:
@@ -61,7 +60,8 @@ async def import_review_view(user_id: int, job_id: int) -> MediaJobView:
                     basis_id=report.evidence.basis_id if report and report.evidence else None,
                     can_review=job.stage == "review_pending" and context.has_optional_actor_candidate,
                     candidates=await manual_candidate_views(
-                        [MediaCandidate(path=path, attempt=0, review=report)], media_type=item.media_kind
+                        [MediaCandidate(path=context.actor_asset.media_path, attempt=0, review=report)],
+                        media_type=context.actor_asset.media_kind,
                     )
                     if result and context.has_optional_actor_candidate
                     else [],
@@ -117,26 +117,25 @@ async def manually_review_import(
     original_context = deepcopy(job.context_json)
     context = ImportContext.model_validate(job.context_json)
     result = ImportAnalysisResult.model_validate(job.result_json) if job.result_json else None
-    item = await visual_import_entry(db, job)
-    snapshot = visual_snapshot(item)
-    presentation_slot = context.actor_asset is not None
+    source = await visual_import_source(db, job)
+    actor_asset = context.actor_asset
     component_slot_start = 1
     if (
         result is None
         or request.slot < 0
         or request.slot > len(result.components)
-        or (request.slot == 0 and not presentation_slot)
+        or (request.slot == 0 and actor_asset is None)
     ):
-        if not presentation_slot and request.slot == 0:
+        if actor_asset is None and request.slot == 0:
             raise RequestError(status_code=409, message="上传原件已经收藏，不需要采用候选")
         raise RequestError(status_code=409, message="原分析条目已变化，请刷新")
     if context.identity and not await visual_identity_is_current(db, user_id, context.identity):
         raise RequestError(status_code=409, message="原任务身份已失效，请另建分析或制作请求")
-    if presentation_slot and request.slot == 0:
+    if request.slot == 0 and actor_asset is not None:
         if request.action != "approve":
             raise RequestError(status_code=409, message="导入原件已经收藏，请通过原分析入口重新分析")
         selected = MediaCandidate(
-            path=context.actor_asset.media_path if context.actor_asset else item.media_path,
+            path=actor_asset.media_path,
             attempt=0,
             review=context.presentation_review,
         )
@@ -153,14 +152,14 @@ async def manually_review_import(
         work = ImportWork(
             id=job_id,
             user_id=user_id,
-            visual_id=item.id,
-            expected_version=job.expected_version,
+            visual_id=job.visual_id,
+            expected_version=source.version,
             context=context,
             result=result,
-            snapshot=snapshot,
-            media_kind=item.media_kind,
-            media_path=snapshot.source.original_path or item.media_path,
-            duration_ms=item.duration_ms,
+            snapshot=source.snapshot,
+            media_kind=source.media_kind,
+            media_path=source.original_path,
+            duration_ms=source.snapshot.source.original_duration_ms,
         )
         update_pending_import_review(work)
         job.context_json, job.result_json = context.model_dump(mode="json"), result.model_dump(mode="json")
@@ -174,6 +173,7 @@ async def manually_review_import(
             restart_job_id=job_id if not context.pending_application else None,
             audit_context={"context_json": original_context},
             result_snapshot={"context_json": context.model_dump(mode="json")},
+            retain_audit_assets=False,
         )
     component = result.components[request.slot - component_slot_start]
     if component.settled or component.observation.kind == "action":
@@ -229,11 +229,12 @@ async def manually_review_import(
     component.revision += 1
     context.pending_application, context.presentation_review = None, None
     job.context_json, job.result_json = context.model_dump(mode="json"), result.model_dump(mode="json")
-    await sync_import_assets(db, user_id, job_id, context, result, snapshot.source.original_path or item.media_path)
+    await sync_import_assets(db, user_id, job_id, context, result, source.original_path)
     job.state, job.stage, job.error = "queued", "organize", None
     await notify_visuals_updated(db, user_id)
     return ManualAction(
         restart_job_id=job_id,
         audit_context={"context_json": original_context},
         result_snapshot={"context_json": context.model_dump(mode="json")},
+        retain_audit_assets=False,
     )

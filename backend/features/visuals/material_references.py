@@ -25,8 +25,7 @@ async def material_has_external_references(
 ) -> bool:
     """判断素材是否仍被其它正式内容或分析结果使用。
 
-    ``exclude_visual_id`` 用于同一份导入影像修改关联时忽略它自己的旧版本；旧版本
-    仍保留冻结描述，但不应阻止这次导入清理自己创建且已不再使用的素材。
+    ``exclude_visual_id`` 让重新分析清理同一作品曾经创建且已不用的素材。
     """
 
     column_name = _MATERIAL_COLUMNS[kind]
@@ -59,7 +58,6 @@ async def material_has_external_references(
             and_(
                 (VisualJob.target_visual_id.is_(None) | (VisualJob.target_visual_id != exclude_visual_id)),
                 (VisualJob.result_visual_id.is_(None) | (VisualJob.result_visual_id != exclude_visual_id)),
-                (VisualJob.result_image_id.is_(None) | (VisualJob.result_image_id != exclude_visual_id)),
             )
         )
     # 播放快照冻结成品的素材 ID；静态舞台和基础组合各自持有素材引用。

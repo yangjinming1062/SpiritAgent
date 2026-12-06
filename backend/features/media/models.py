@@ -46,6 +46,7 @@ class MediaManualOperation(LibraryMaterial, ModelBase, TimestampMixin):
     slot: Mapped[int] = mapped_column(Integer)
     action: Mapped[str] = mapped_column(String(16))
     candidate_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    retain_audit_assets: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"))
     snapshot_json: Mapped[dict] = mapped_column(JSONB)
     result_json: Mapped[dict] = mapped_column(JSONB, default=dict)
 

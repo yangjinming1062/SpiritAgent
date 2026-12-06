@@ -38,11 +38,6 @@ def client_layer_media[T: StageLayerMedia | None](layer: T) -> T:
     return layer.model_copy(
         update={
             "media_url": client_asset_url(layer.media_url),
-            "fallback_image": layer.fallback_image.model_copy(
-                update={"media_url": client_asset_url(layer.fallback_image.media_url)}
-            )
-            if layer.fallback_image
-            else None,
             "poster_url": client_asset_url(layer.poster_url) if layer.poster_url else None,
             "body": client_body(layer.body),
         }

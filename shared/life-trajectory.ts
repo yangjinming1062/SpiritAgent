@@ -5,7 +5,7 @@ import { compareResourceIds, isResourceId } from './resource-id'
 export type LifeEpisode = ApiSchemas['LifeTrajectoryEntry']
 type LifeStep = ApiSchemas['LifeStepPublicView']
 type MaterialKind = 'outfit' | 'scene' | 'action'
-type LifeResult = { id: string; kind: MaterialKind } | { id: string; kind: 'visual'; versionId: string }
+type LifeResult = { id: string; kind: MaterialKind }
 
 type EpisodePosition = Pick<LifeEpisode, 'id' | 'occurred_at'>
 
@@ -74,16 +74,13 @@ export function lifeStepStatus(
 }
 
 export function lifeResultKey(item: LifeResult): string {
-  return item.kind === 'visual' ? 'visual/' + item.id + '/' + item.versionId : item.kind + '/' + item.id
+  return item.kind + '/' + item.id
 }
 
 export function lifeResults(reference: LifeEpisode['result_ref']): LifeResult[] {
   const results: LifeResult[] = []
   const references = Array.isArray(reference.results) ? [reference, ...reference.results.filter(isRecord)] : [reference]
   for (const ref of references) {
-    if (isResourceId(ref.visual_id) && isResourceId(ref.visual_version_id)) {
-      results.push({ id: ref.visual_id, kind: 'visual', versionId: ref.visual_version_id })
-    }
     for (const kind of ['outfit', 'scene', 'action'] as const) {
       const id = ref[kind + '_id']
       if (isResourceId(id)) {

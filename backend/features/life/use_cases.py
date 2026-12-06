@@ -17,6 +17,7 @@ from features.configuration.settings.timezone import resolve_user_timezone
 
 from .actions import CREATION_CAPABILITIES
 from .episode_media import (
+    EpisodeOriginalAsset,
     EpisodeOriginalResolver,
     add_generated_episode_media,
     add_original_episode_media,
@@ -396,18 +397,20 @@ async def share_life_event_in_session(
     media = share.media
     asset = None
     asset_ids = None
-    if (
-        public
-        and public_artifact
-        and original_resolver
-        and (isinstance(media, EpisodeOriginalPlan) or share.release_work)
-        and (asset := await original_resolver(db, user_id, result))
-    ):
-        try:
-            async with db.begin_nested():
-                asset_ids = await episode_asset_ids(db, user_id, asset)
-        except (OSError, ValueError):
-            logger.info("Life share original asset is unavailable", extra={"user_id": user_id, "event_id": source_id})
+    visual_result = "visual_id" in result
+    wants_original = isinstance(media, EpisodeOriginalPlan) or share.release_work or (media is None and visual_result)
+    if public and public_artifact and original_resolver and wants_original:
+        asset = await original_resolver(db, user_id, result)
+        if asset is not None:
+            try:
+                async with db.begin_nested():
+                    asset_ids = await episode_asset_ids(db, user_id, asset)
+            except (OSError, ValueError):
+                logger.info(
+                    "Life share original asset is unavailable", extra={"user_id": user_id, "event_id": source_id}
+                )
+    if release and visual_result and asset_ids is None:
+        raise LifeInputError("原作品已不可用")
     if isinstance(media, EpisodeImagesPlan):
         items, kind = media.images, "image"
     elif isinstance(media, EpisodeVideoPlan):
@@ -732,6 +735,7 @@ async def update_business_steps_in_session(
     progress: str | None = None,
     next_step: str | None = None,
     additional_events: Sequence[LifeEventInput] = (),
+    original_media: EpisodeOriginalAsset | None = None,
 ) -> None:
     """同一任务的步骤、事项、事实与投影批量结算，通知由调用方一并提交。"""
     await settle_business_steps(
@@ -746,7 +750,13 @@ async def update_business_steps_in_session(
         progress=progress,
         next_step=next_step,
         additional_events=additional_events,
+        original_media=original_media,
     )
+
+
+async def lock_life_result_delivery(db: AsyncSession, user_id: int) -> None:
+    """成品发布和经历分享按相同顺序锁定生活状态与媒体资产。"""
+    await get_or_create_state(db, user_id, lock=True)
 
 
 async def wait_business_media_in_session(

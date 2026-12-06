@@ -61,7 +61,6 @@ from .repository import (
     presented_item,
     presented_version,
     require_presentation_row,
-    resolve_upgrade_playback,
     stage_composition,
     touch_presentation,
     version_view,
@@ -455,7 +454,7 @@ async def upgrade_image_to_video(user_id: int, visual_id: int, body: VisualImage
             return await job_view(db, existing)
         item = await visual_item(db, user_id, visual_id, lock=True)
         if item.version != body.expected_version:
-            raise VisualRequestConflictError("影像版本已更新，请刷新后再升级")
+            raise VisualRequestConflictError("作品已更新，请刷新后再升级")
         if pending := await _active_target_job(db, user_id, visual_id):
             if (
                 pending.purpose != "upgrade"
@@ -526,8 +525,6 @@ async def upgrade_image_to_video(user_id: int, visual_id: int, body: VisualImage
             scene_id=item.scene_id,
             action_id=item.action_id,
             feedback=source.feedback,
-            result_image_id=visual_id,
-            result_image_version_id=opening.version_id,
             snapshot_json=snapshot.model_dump(mode="json"),
             checkpoint=progress.model_dump(mode="json"),
             video_feedback=body.description,
@@ -558,7 +555,7 @@ async def regenerate_visual(
         await require_presentation_row(db, user_id, lock=True)
         item = await visual_item(db, user_id, visual_id, lock=True)
         if item.version != expected_version:
-            raise VisualStateError("影像已按新版本更新，请刷新后重试")
+            raise VisualStateError("作品已更新，请刷新后重试")
         snapshot = visual_snapshot(item)
         await require_source_outfit(db, user_id, snapshot)
         if not visual_playable(item) and snapshot.source.image_upgrade is None:
@@ -583,8 +580,6 @@ async def regenerate_visual(
             await asyncio.to_thread(read_upgrade_image, original)
             source_image, reuse = original.path, True
         fixed_redo_opening = None
-        opening_item_id = item.id if original is not None else None
-        opening_version_id = original.version_id if original is not None else None
         if (
             original is None
             and reuse
@@ -592,21 +587,9 @@ async def regenerate_visual(
             and isinstance(snapshot.source, CinematicSource)
             and video_generation_kind(snapshot.source) == "loop"
         ):
-            opening_version_id = item.input_image_version_id
             opening_hash = item.input_image_hash
-            opening = await db.execute(
-                select(VisualVersion.visual_id, VisualVersion.media_path).where(
-                    VisualVersion.user_id == user_id,
-                    VisualVersion.visual_id == item.input_image_id,
-                    VisualVersion.id == opening_version_id,
-                    VisualVersion.media_kind == "image",
-                    VisualVersion.content_hash == opening_hash,
-                )
-            )
-            if (version := opening.one_or_none()) is None or opening_hash is None:
+            if opening_hash is None or await asyncio.to_thread(asset_file_hash, source_image) != opening_hash:
                 raise VisualStateError("无法确认视频原来的起始画面")
-            # 同哈希的首帧可在入库时去重到另一文件，以已绑定图片版本的路径为准。
-            opening_item_id, source_image = version
             fixed_redo_opening = VisualFrameRef(path=source_image, content_hash=opening_hash)
         progress = VisualJobProgress(
             generation_id=uuid4().hex,
@@ -633,8 +616,6 @@ async def regenerate_visual(
             expected_version=expected_version,
             asset_kind=snapshot.kind,
             snapshot_json=snapshot.model_dump(mode="json"),
-            result_image_id=opening_item_id,
-            result_image_version_id=opening_version_id,
             outfit_id=item.outfit_id,
             scene_id=item.scene_id,
             action_id=item.action_id,
@@ -650,7 +631,7 @@ async def regenerate_visual(
             db,
             user_id,
             job.id,
-            asset_paths([job.snapshot_json, fixed_redo_opening.path if fixed_redo_opening else None], user_id),
+            asset_paths([job.snapshot_json, progress.pose_path, progress.previous_pose_path], user_id),
             "input",
         )
         await notify_visuals_updated(db, user_id)
@@ -704,23 +685,10 @@ async def play_visual(
             and not await presentation_revision_matches(db, user_id, expected_life_revision)
         ):
             raise VisualPresentationConflictError("活动或呈现已变化，请重新判断")
-        current = await visual_item(db, user_id, visual_id)
-        item: VisualItem | PresentedVisual = current
-        version_id = current.current_version_id
+        item = await visual_item(db, user_id, visual_id)
+        version_id = item.current_version_id
         if version is not None and version != item.version:
-            selected = await db.scalar(
-                select(VisualVersion).where(
-                    VisualVersion.visual_id == visual_id,
-                    VisualVersion.user_id == user_id,
-                    VisualVersion.number == version,
-                    VisualVersion.removed_at.is_(None),
-                )
-            )
-            if selected is None:
-                raise VisualStateError("影像版本已不可用，请刷新后重试")
-            item, version_id = version_view(item, selected), selected.id
-        if version_id is not None and (item is current or item.media_kind == "image"):
-            item, version_id = await resolve_upgrade_playback(db, current, item, version_id)
+            raise VisualStateError("作品已更新，请刷新后重试")
         if not visual_playable(item):
             raise VisualStateError("影像文件缺失，请重新制作")
         snapshot = visual_snapshot(item)
@@ -774,7 +742,7 @@ async def play_visual(
                 scene_reference=getattr(media_source, "scene", None) is not None,
                 action_clip_kind=action.clip_kind if action else None,
             ):
-                raise VisualStateError("这个版本暂不支持自动演出，可以在影像库预览")
+                raise VisualStateError("这份影像暂不支持自动演出，可以在作品库预览")
         _play, command = await dispatch_play_command(
             db,
             user_id,
@@ -795,7 +763,7 @@ async def _validate_default_wallpaper(db: AsyncSession, state: VisualPresentatio
     """核对用户指定的默认壁纸；显式选择仍须通过呈现安全边界。"""
 
     if item.status != "ready" or item.current_version is None:
-        raise VisualStateError("影像当前版本尚未就绪")
+        raise VisualStateError("作品尚未就绪")
     if item.asset_kind not in {"scene", "cinematic"}:
         raise VisualStateError("只有环境或完整场景影像可以作为默认壁纸")
     if not visual_playable(item):
@@ -1003,10 +971,9 @@ async def restore_presentation(user_id: int) -> VisualPlayCommand | None:
         if visual_is_short_action(item) and not (
             version_id == state.loop_version_id and visual_snapshot(item).source.image_upgrade
         ):
-            if state.loop_version_id is None and visual_snapshot(item).source.image_upgrade:
-                return None
-            version_id = state.loop_version_id or item.input_image_version_id
+            version_id = state.loop_version_id
             if version_id is None:
+                await db.commit()
                 return None
             item = await presented_version(db, user_id, version_id)
             if (
@@ -1014,6 +981,7 @@ async def restore_presentation(user_id: int) -> VisualPlayCommand | None:
                 or (visual_is_short_action(item) and not visual_snapshot(item).source.image_upgrade)
                 or not visual_surface_accepts(presence.surface, item.asset_kind)
             ):
+                await db.commit()
                 return None
         # 恢复沿用组合既有选择来源与生活上下文：生活驱动的整片持续画面在恢复后
         # 仍按生活演出核对，用户手选画面保持 user；恢复动作本身不重置来源。
@@ -1031,10 +999,9 @@ async def restore_presentation(user_id: int) -> VisualPlayCommand | None:
             restored_selection = composition.selection_source
             restored_life_revision = composition.life_revision if composition.selection_source == "life" else None
             restored_life_activity = composition.life_activity_type if composition.selection_source == "life" else None
-        current = await visual_item(db, user_id, item.id)
-        item, version_id = await resolve_upgrade_playback(db, current, item, version_id)
         if not visual_playable(item):
-            raise VisualStateError("恢复的影像文件缺失")
+            await db.commit()
+            return None
         _play, command = await dispatch_play_command(
             db,
             user_id,
@@ -1204,28 +1171,18 @@ async def _local_visual(
 ) -> PresentedVisual:
     plan = view.stage_plan
     layers = [*plan.cinematic_variants, plan.wake_cinematic, plan.scene_media] if plan else []
-    allowed: set[tuple[int, int]] = set()
     wallpaper = view.default_wallpaper if body.target_surface == "desktop" else None
     if wallpaper is not None and (media := wallpaper.composition.media) is not None:
         layers.extend((media.cinematic, media.scene))
-    for layer in layers:
-        if layer is not None:
-            allowed.add((layer.visual_id, layer.version))
-            if body.receipt_kind == "image" and layer.fallback_image:
-                allowed.add((layer.visual_id, layer.fallback_image.version))
-    if body.visual_id is None or (body.visual_id, body.visual_version) not in allowed:
+    if body.visual_id is None or not any(
+        layer is not None and (body.visual_id, body.visual_version) == (layer.visual_id, layer.version)
+        for layer in layers
+    ):
         raise VisualStateError("影像已不在当前舞台候选中")
     item = await visual_item(db, user_id, body.visual_id)
-    version = await db.scalar(
-        select(VisualVersion).where(
-            VisualVersion.user_id == user_id,
-            VisualVersion.visual_id == item.id,
-            VisualVersion.number == body.visual_version,
-        )
-    )
-    if version is None:
-        raise VisualStateError("影像版本已不可用")
-    shown = version_view(item, version)
+    if item.current_version is None or item.version != body.visual_version:
+        raise VisualStateError("作品已更新，请刷新后重试")
+    shown = version_view(item, item.current_version)
     source = visual_snapshot(shown).source
     if carries_scene(source) and not await scene_reference_usable(db, user_id, source.scene):
         raise VisualStateError("影像引用的环境已不可用")
@@ -1241,15 +1198,11 @@ async def _local_visual(
             raise VisualStateError("起身视频缺少本次实际显示的安睡画面")
     if (
         shown.asset_kind not in {"cinematic", "scene"}
-        or not visual_playable(shown)
+        or (body.receipt_kind == shown.media_kind and not visual_playable(shown))
         or (body.receipt_kind == "video" and shown.media_kind != "video")
-        or (
-            body.receipt_kind == "image"
-            and shown.media_kind == "video"
-            and (source.image_upgrade or not existing_asset(shown.poster_path))
-        )
+        or (body.receipt_kind == "image" and shown.media_kind == "video" and not existing_asset(shown.poster_path))
     ):
-        raise VisualStateError("本地呈现与影像版本不符")
+        raise VisualStateError("本地呈现与当前成品不符")
     return shown.model_copy(
         update={
             "presentation_epoch": body.presentation_epoch,
@@ -1329,8 +1282,6 @@ async def cancel_job(user_id: int, job_id: int) -> VisualJobView:
             return await job_view(db, job)
         progress = visual_progress(job)
         await discard_job_draft(db, user_id, job)
-        if job.purpose == "upgrade":
-            job.result_image_id = job.result_image_version_id = None
         job.state, job.stage, job.error = "cancelled", "cancelled", None
         job.not_before = None
         await settle_visual_steps(db, user_id, job)
@@ -1375,26 +1326,13 @@ async def delete_visual(user_id: int, visual_id: int) -> None:
         ):
             raise VisualStateError("这份影像已有播放记录，不能删除")
         if await db.scalar(
-            select(VisualVersion.id)
-            .where(
-                VisualVersion.user_id == user_id,
-                VisualVersion.input_image_id == visual_id,
-                VisualVersion.visual_id != visual_id,
-            )
-            .limit(1)
-        ):
-            raise VisualStateError("这份影像已被其它成品作为起始画面引用，不能删除")
-        if await db.scalar(
             select(VisualJob.id)
             .where(
                 VisualJob.user_id == user_id,
-                (VisualJob.target_visual_id == visual_id)
-                | (VisualJob.result_visual_id == visual_id)
-                | (VisualJob.result_image_id == visual_id),
+                (VisualJob.target_visual_id == visual_id) | (VisualJob.result_visual_id == visual_id),
                 ~(
                     (VisualJob.purpose == "upgrade")
                     & (VisualJob.state == "cancelled")
-                    & VisualJob.result_image_id.is_(None)
                     & VisualJob.result_visual_id.is_(None)
                 ),
             )
@@ -1408,19 +1346,12 @@ async def delete_visual(user_id: int, visual_id: int) -> None:
         )
         if import_job is not None and import_job.state in {"queued", "running", "paused", "unknown"}:
             raise VisualStateError("影像分析尚未结束，请先取消或等待完成")
-        versions = list(
-            await db.scalars(
-                select(VisualVersion).where(VisualVersion.user_id == user_id, VisualVersion.visual_id == visual_id)
-            )
-        )
-        paths = set()
-        for version in versions:
-            paths |= asset_paths(version.snapshot_json, user_id)
-            paths |= asset_paths(version.body_json, user_id)
-            paths |= {path for path in (version.media_path, version.poster_path, version.input_image_path) if path}
+        paths = asset_paths((item.snapshot_json, item.body_json), user_id)
+        paths.update(path for path in (item.media_path, item.poster_path, item.input_image_path) if path)
         if import_job is not None:
-            paths |= asset_paths(import_job.result_json, user_id)
-            paths |= asset_paths(import_job.context_json, user_id)
+            paths |= asset_paths(
+                (import_job.source_snapshot_json, import_job.result_json, import_job.context_json), user_id
+            )
             # VisualImportJob 是 jobs 的 joined-table 子类；直接让 visual_id 的外键
             # 级联只会删除详情行，父任务和 job_assets 仍会留下。显式删除子类实例
             # 让 ORM 按 joined-table 生命周期一并删除共享任务父行。
@@ -1454,9 +1385,6 @@ async def update_presentation_preferences(
                     outfit = await change_outfit(db, state, source.outfit.material_id, sync_stage=True)
                     if outfit is not None:
                         outfit_changed_name = outfit.name
-                if item.opening_only:
-                    item.opening_only = False
-                    changed = True
             if state.default_visual_id != default_visual_id:
                 state.default_visual_id = default_visual_id
                 changed = True

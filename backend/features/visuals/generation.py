@@ -53,7 +53,6 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from runtime.background import TaskScope
 from runtime.events.emit import emit_ws_event
 from runtime.paid_work import GenerationWorkPaused, require_new_generation_call
-from runtime.presentation import visual_surface_accepts
 from runtime.user_maintenance import is_user_in_maintenance
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -64,10 +63,11 @@ from features.accounts.queries import active_account_ids, user_is_active
 from features.appearance.identity import visual_identity_is_current
 from features.appearance.visual_identity import align_character_reference
 from features.assets.lifecycle import cleanup_asset_directories_after_task
-from features.companion.proactive_runtime import get_presentation_snapshot
 from features.configuration.settings.values import get_user_setting
 from features.jobs.service import bind_job_assets
+from features.life.episode_media import EpisodeOriginalAsset
 from features.life.schemas import LifeEventInput
+from features.life.use_cases import lock_life_result_delivery
 from features.media.chain import (
     FrozenMediaProvider,
     MediaCandidate,
@@ -192,17 +192,14 @@ from .prompts import (
     VISUAL_VIDEO_IDENTITY_REVIEW,
     VISUAL_VIDEO_REVIEW,
 )
-from .publication import PublishedVisual, publish_opening_result, publish_visual_result, published_opening_version_id
+from .publication import PublishedVisual, publish_visual_result
 from .quality import quality_failure_message, unconfirmed_video_identity
 from .repository import (
     VisualCapabilityError,
     VisualNotFoundError,
     VisualStateError,
-    dispatch_play_command,
     notify_visuals_updated,
-    presented_frame,
     publication_rows,
-    stage_composition,
     visual_item,
     visual_job_row,
     visual_progress,
@@ -214,7 +211,6 @@ from .schemas import (
     CinematicSource,
     MediaSemantics,
     OpeningReview,
-    PresentedVisual,
     RejectedVisualVideo,
     SceneMediaSource,
     VisualAsset,
@@ -503,7 +499,7 @@ async def _job_inputs(user_id: int, job_id: int, generation_id: str, *, before_s
             target = await visual_item(db, user_id, job.target_visual_id)
             if target.version != job.expected_version:
                 progress.failure_reason = "stale_target"
-                job.state, job.stage, job.error = "failed", "failed", "原图版本已更新，本次升级已结束"
+                job.state, job.stage, job.error = "failed", "failed", "原图已更新，本次升级已结束"
         if job.state in {"cancelled", "failed"}:
             progress.recovery = None
             job.not_before = None
@@ -1827,7 +1823,7 @@ async def _finish_job(
     if fixed and await asyncio.to_thread(asset_file_hash, fixed.path) != fixed.content_hash:
         raise VisualCreationError("原来的起始画面已变化，未替换作品", "evidence_invalid")
     async with SESSION_LOCAL() as db:
-        job, presentation = await publication_rows(db, user_id, job_id)
+        job, _ = await publication_rows(db, user_id, job_id)
         saved = visual_progress(job)
         if saved is None or saved.generation_id != progress.generation_id or job.state not in {"queued", "running"}:
             return
@@ -1853,12 +1849,7 @@ async def _finish_job(
         asset = progress.candidate
         snapshot = _publication_snapshot(frozen, progress)
         if asset.media_kind == "video" and snapshot.kind != "actor":
-            if saved.fixed_redo_opening != fixed or (
-                fixed
-                and (
-                    progress.pose_path != fixed.path or await published_opening_version_id(db, job, fixed.path) is None
-                )
-            ):
+            if saved.fixed_redo_opening != fixed or (fixed and progress.pose_path != fixed.path):
                 raise VisualCreationError("无法核对重做沿用的原始首帧，未替换作品", "evidence_invalid")
             # 入库与恢复均绑定本次确认的输入图，处理后的首帧只属于视频派生物。
             asset = asset.model_copy(update={"input_image_path": progress.pose_path})
@@ -1867,11 +1858,11 @@ async def _finish_job(
         progress.recovery_stage = ""
         checkpoint = progress.model_dump(mode="json")
         emit_ws_event(db, user_id=user_id, event_type="media.review.updated", payload={"job_id": str(job_id)})
+        if job.request_source != "base_preparation":
+            await lock_life_result_delivery(db, user_id)
         publication = await publish_visual_result(db, user_id, job, asset, snapshot=snapshot, checkpoint=checkpoint)
         published = publication.visual
         completed = publication.completed
-        if completed is None:
-            raise VisualStateError("制作结果未完成提交")
         persisted = {
             "state": "succeeded",
             "stage": "complete",
@@ -1882,8 +1873,6 @@ async def _finish_job(
             "updated_at": completed.updated_at,
             "result_visual_id": published.id,
             "result_version_id": published.current_version_id,
-            "result_image_id": publication.image_id,
-            "result_image_version_id": publication.image_version_id,
         }
         for key, value in persisted.items():
             set_committed_value(job, key, value)
@@ -1896,6 +1885,9 @@ async def _finish_job(
                 "visual_version_id": published.current_version_id,
                 "version": published.version,
             },
+            original_media=EpisodeOriginalAsset(published.media_kind, published.media_path, published.poster_path)
+            if job.library_work_id is None
+            else None,
             additional_events=[]
             if job.request_source in {"base_preparation", "stage_preparation"}
             else [
@@ -1913,36 +1905,6 @@ async def _finish_job(
                 )
             ],
         )
-        if job.purpose in {"regenerate", "upgrade"} and not presentation.pending_command_json:
-            presence = get_presentation_snapshot(user_id)
-            if (
-                presence is not None
-                and visual_surface_accepts(presence.surface, published.asset_kind)
-                and (presence.surface != "desktop" or presentation.default_visual_id is None)
-            ):
-                if frozen.source.image_upgrade:
-                    shown = presented_frame(presentation, presence)
-                    composition = stage_composition(presentation)
-                    if (
-                        isinstance(shown, PresentedVisual)
-                        and shown.play_id is not None
-                        and (shown.id, shown.version) == (published.id, job.expected_version)
-                        and presentation.loop_version_id == presentation.current_version_id
-                    ):
-                        await dispatch_play_command(
-                            db,
-                            user_id,
-                            published,
-                            source="restore",
-                            selection=composition.selection_source if composition else "base",
-                            life_revision=composition.life_revision if composition else None,
-                            life_activity_type=composition.life_activity_type if composition else None,
-                        )
-                elif (
-                    presentation.current_visual_id == published.id
-                    and presentation.current_version_id == presentation.loop_version_id
-                ):
-                    await dispatch_play_command(db, user_id, published, source="restore")
         if published.asset_kind == "cinematic" and published.media_kind == "video":
             emit_ws_event(db, user_id=user_id, event_type="companion.visual.preparation_requested", payload={})
         await notify_visuals_updated(db, user_id)
@@ -2717,42 +2679,8 @@ async def _prepare_visual_inputs(
             await _finish_job(user_id, job_id, progress, allow_followup_work=allow_model_steps)
             return True
         await _check_confirmed_geometry(progress)
-        if allow_model_steps and snapshot.kind != "actor" and job.result_image_id is None:
-            await _describe_opening(user_id, job, progress, asset_kind=snapshot.kind)
         progress.image_confirmed = True
         await _save_progress(user_id, job_id, progress, stage="video")
-        if snapshot.kind != "actor":
-            async with SESSION_LOCAL() as db:
-                current_job, _ = await publication_rows(db, user_id, job_id)
-                saved = visual_progress(current_job)
-                if (
-                    current_job.state not in {"queued", "running"}
-                    or saved is None
-                    or saved.generation_id != progress.generation_id
-                ):
-                    return True
-                if await published_opening_version_id(db, current_job, progress.pose_path) is not None:
-                    return False
-                if progress.fixed_redo_opening is not None:
-                    raise VisualCreationError("原来的起始画面版本已不可用，本次重做已结束", "evidence_invalid")
-                opening_asset = _opening_asset(job, progress)
-                opening_progress = progress
-                if isinstance(snapshot.source, CinematicSource) and progress.opening_review is not None:
-                    opening_progress = progress.model_copy(
-                        update={"candidate": opening_asset, "review_result": progress.opening_review.report}
-                    )
-                opening = await publish_opening_result(
-                    db,
-                    user_id,
-                    current_job,
-                    opening_asset,
-                    snapshot=_publication_snapshot(snapshot, opening_progress),
-                )
-                set_committed_value(current_job, "result_image_id", opening.id)
-                set_committed_value(current_job, "result_image_version_id", opening.current_version_id)
-                current_job.updated_at = utc_now()
-                await notify_visuals_updated(db, user_id)
-                await db.commit()
     return False
 
 
@@ -3432,8 +3360,6 @@ async def _run_visual_job(user_id: int, job_id: int, *, allow_model_steps: bool 
                 await settle_visual_steps(db, user_id, row)
                 await notify_visuals_updated(db, user_id)
                 await db.commit()
-                if allow_model_steps and row.result_image_id is not None and row.purpose != "upgrade":
-                    notify_visual_ready(user_id)
     finally:
         if directory:
             try:

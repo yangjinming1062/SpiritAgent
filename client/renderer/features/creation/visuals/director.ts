@@ -1,6 +1,6 @@
 import { atom } from 'nanostores'
 
-import { markStageAssetFailed } from '@/shared/lib/stage-video-cache'
+import { markStageAssetFailed, stageAssetKey } from '@/shared/lib/stage-video-cache'
 import {
   accountStorageKey,
   persistString,
@@ -87,31 +87,31 @@ export function recordDisplayedCompleteVideo(video: DisplayedCompleteVideo | nul
 let refreshAtBoundary: () => Promise<void> = async () => {}
 export const $failedStageMedia = atom<ReadonlySet<string>>(new Set())
 
-/** 壁纸和自主动作共用版本失败记录，候选与轮换同时切换。 */
-export function recordStageMediaFailure(key: string, url?: string): void {
-  if (url) {
-    markStageAssetFailed(url)
-  }
+/** 视频和封面各自记录加载失败，仍对应同一份成品。 */
+export function recordStageMediaFailure(url: string): void {
+  markStageAssetFailed(url)
+  const failedKey = stageAssetKey(url)
+  const failedAssets = new Set($failedStageMedia.get())
 
-  const failedVersions = new Set($failedStageMedia.get())
-
-  if (failedVersions.has(key)) {
+  if (failedAssets.has(failedKey)) {
     return
   }
 
-  failedVersions.add(key)
-  const oldest = failedVersions.values().next().value
+  failedAssets.add(failedKey)
+  const oldest = failedAssets.values().next().value
 
-  if (failedVersions.size > 64 && oldest) {
-    failedVersions.delete(oldest)
+  if (failedAssets.size > 64 && oldest) {
+    failedAssets.delete(oldest)
   }
 
-  $failedStageMedia.set(failedVersions)
+  $failedStageMedia.set(failedAssets)
   syncAmbientChoice()
   scheduleAmbient()
 }
 
-export function retryStageMedia(key: string): void {
+export function retryStageMedia(url: string): void {
+  const key = stageAssetKey(url)
+
   if ($failedStageMedia.get().has(key)) {
     const remaining = new Set($failedStageMedia.get())
     remaining.delete(key)
@@ -224,7 +224,7 @@ function performInteraction(visual: ReactionVisual, eventId: string, at: number)
       candidate.clip_kind === 'once' &&
       candidate.performance_role === 'reaction' &&
       reactionAllowed(candidate) &&
-      !$failedStageMedia.get().has(mediaKey(candidate))
+      !$failedStageMedia.get().has(stageAssetKey(candidate.media_url))
   )
 
   if (!entry) {
@@ -340,7 +340,7 @@ export function recordLocalStagePlayback(id: string, status: 'started' | 'finish
     ambientStartedAt = Date.now()
     rememberLoop(entry, ambientStartedAt)
   } else if (entry && status === 'failed') {
-    recordStageMediaFailure(mediaKey(entry))
+    recordStageMediaFailure(entry.media_url)
 
     return
   }
@@ -570,26 +570,15 @@ export function bindPresentationDirector(
     }
   }
 
-  const retryUpgradedVideos = (): void => {
-    const plan = presentation?.stage_plan
-    const wallpaper = presentation?.default_wallpaper
-
-    const layers = [
-      ...(plan?.cinematic_variants ?? []),
-      plan?.scene_media,
-      wallpaper?.composition.media?.cinematic,
-      wallpaper?.composition.media?.scene
-    ]
-
-    for (const layer of layers) {
-      if (layer?.fallback_image) {
-        retryStageMedia(mediaKey(layer))
-        retryStageMedia(mediaKey({ visual_id: layer.visual_id, version: layer.fallback_image.version }))
-      }
+  const retryStageAssets = (): void => {
+    if ($failedStageMedia.get().size > 0) {
+      $failedStageMedia.set(new Set())
+      syncAmbientChoice()
+      scheduleAmbient()
     }
   }
 
-  window.addEventListener('online', retryUpgradedVideos)
+  window.addEventListener('online', retryStageAssets)
   window.addEventListener('storage', onStorage)
   window.addEventListener('focus', onFocus)
   const stopEligibility = eligibility.onChanged(refresh)
@@ -613,7 +602,7 @@ export function bindPresentationDirector(
     stopped = true
     stopEligibility()
     stopPerformance()
-    window.removeEventListener('online', retryUpgradedVideos)
+    window.removeEventListener('online', retryStageAssets)
     window.removeEventListener('storage', onStorage)
     window.removeEventListener('focus', onFocus)
     directorBound = false

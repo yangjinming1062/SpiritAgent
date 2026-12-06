@@ -295,6 +295,7 @@ async def preparation_result_version(db: AsyncSession, user_id: int, job_id: int
         select(VisualVersion.number)
         .select_from(VisualJob)
         .join(VisualVersion, VisualJob.result_version_id == VisualVersion.id)
+        .join(VisualItem, VisualItem.current_version_id == VisualVersion.id)
         .where(VisualJob.user_id == user_id, VisualJob.id == job_id)
     )
 
@@ -373,7 +374,6 @@ async def preparation_stock(
         VisualItem.user_id == user_id,
         VisualItem.asset_kind == "cinematic",
         VisualItem.status == "ready",
-        VisualVersion.removed_at.is_(None),
         source["kind"].astext == "cinematic",
         tuple_(VisualVersion.outfit_id, source["outfit"]["path"].astext).in_(outfits),
         source["identity"]["avatar_id"].astext == str(identity_id),
@@ -383,11 +383,9 @@ async def preparation_stock(
         conditions.append(VisualItem.id == visual_id)
     if version_number is not None:
         conditions.append(VisualVersion.number == version_number)
-    else:
-        conditions.append(VisualItem.current_version_id == VisualVersion.id)
     rows = await db.stream(
         select(VisualItem.id, VisualVersion)
-        .join(VisualVersion, VisualItem.id == VisualVersion.visual_id)
+        .join(VisualVersion, VisualItem.current_version_id == VisualVersion.id)
         .where(*conditions)
         .order_by(VisualVersion.id.desc()),
         execution_options={"yield_per": 32},

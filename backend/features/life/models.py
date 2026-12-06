@@ -122,15 +122,6 @@ class LifeActionAdmission(ModelBase):
 class LifeStep(ModelBase, TimestampMixin):
     __tablename__ = "life_steps"
     __table_args__ = (
-        ForeignKeyConstraint(
-            ["result_visual_id", "result_visual_version_id"],
-            ["visual_versions.visual_id", "visual_versions.id"],
-            name="fk_life_step_result_version",
-            match="FULL",
-            ondelete="SET NULL",
-            deferrable=True,
-            initially="DEFERRED",
-        ),
         CheckConstraint(
             "state IN ('planned', 'running', 'completed', 'failed', 'cancelled', 'unknown')", name="step_state"
         ),
@@ -170,9 +161,7 @@ class LifeStep(ModelBase, TimestampMixin):
     result_visual_id: Mapped[int | None] = mapped_column(
         ForeignKey("visual_items.id", ondelete="NO ACTION", deferrable=True, initially="DEFERRED")
     )
-    result_visual_version_id: Mapped[int | None] = mapped_column(
-        ForeignKey("visual_versions.id", ondelete="NO ACTION", deferrable=True, initially="DEFERRED")
-    )
+    result_visual_version_id: Mapped[int | None] = mapped_column(BigInteger)
     result_entry_id: Mapped[int | None] = mapped_column(ForeignKey("diary_entries.id", ondelete="SET NULL"))
     result_outfit_id: Mapped[int | None] = mapped_column(ForeignKey("companion_outfits.id", ondelete="SET NULL"))
     result_scene_id: Mapped[int | None] = mapped_column(ForeignKey("companion_scenes.id", ondelete="SET NULL"))
@@ -206,9 +195,8 @@ class LifeEvent(ModelBase, TimestampMixin):
     result_visual_id: Mapped[int | None] = mapped_column(
         ForeignKey("visual_items.id", ondelete="NO ACTION", deferrable=True, initially="DEFERRED")
     )
-    result_visual_version_id: Mapped[int | None] = mapped_column(
-        ForeignKey("visual_versions.id", ondelete="NO ACTION", deferrable=True, initially="DEFERRED")
-    )
+    # 记录当时完成的成品身份。可回看的文件由经历附件持有。
+    result_visual_version_id: Mapped[int | None] = mapped_column(BigInteger)
     result_entry_id: Mapped[int | None] = mapped_column(ForeignKey("diary_entries.id", ondelete="SET NULL"))
     result_outfit_id: Mapped[int | None] = mapped_column(ForeignKey("companion_outfits.id", ondelete="SET NULL"))
     result_scene_id: Mapped[int | None] = mapped_column(ForeignKey("companion_scenes.id", ondelete="SET NULL"))
@@ -222,15 +210,6 @@ class LifeEvent(ModelBase, TimestampMixin):
     previous_episode_id: Mapped[int | None] = mapped_column(BigInteger)
 
     __table_args__ = (
-        ForeignKeyConstraint(
-            ["result_visual_id", "result_visual_version_id"],
-            ["visual_versions.visual_id", "visual_versions.id"],
-            name="fk_life_event_result_version",
-            match="FULL",
-            ondelete="SET NULL",
-            deferrable=True,
-            initially="DEFERRED",
-        ),
         CheckConstraint("subject IN ('companion', 'user', 'system')", name="event_subject"),
         CheckConstraint("fact_type IN ('intent', 'virtual_activity', 'execution', 'result')", name="fact_type"),
         CheckConstraint("trajectory_kind IN ('virtual', 'milestone', 'result')", name="trajectory_kind"),

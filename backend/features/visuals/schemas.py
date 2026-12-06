@@ -197,7 +197,7 @@ class VisualFrameRef(BaseModel):
 
 
 class VisualUpgradeImageRef(VisualFrameRef):
-    """升级成片与同一作品原图版本的固定关联。"""
+    """升级时使用的原图文件及其当时的成品身份。"""
 
     version_id: ResourceId
     usage: MediaSemantics | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -276,7 +276,7 @@ class SceneMediaSource(VisualSourceMetadata):
     kind: Literal["scene"] = "scene"
     scene: SceneMediaRef
     clip_kind: ActionClipKind = Field(default="loop", exclude_if=lambda value: value == "loop")
-    # 冻结的适用时段；随版本保存，重做或定义编辑不追改历史版本。
+    # 当前成品发布时确认的适用时段。
     day_phase: DayPhase | None = None
     requirements: str = ""
     feedback: str = ""
@@ -764,16 +764,7 @@ class VisualItemView(BaseModel):
     body: ActorClipBody | None = None
     auto_playable: bool = Field(default=False, description="成品能否参与自动演出；不判断当前舞台是否适用")
     analysis_state: ImportAnalysisState | None = None
-    original_url: str | None = None
-
-
-class StageFallbackImage(BaseModel):
-    """同一作品中已通过呈现审核的原图版本。"""
-
-    version: int
-    media_url: str
-    width: int
-    height: int
+    has_original: bool = False
 
 
 class StageLayerMedia(BaseModel):
@@ -787,7 +778,6 @@ class StageLayerMedia(BaseModel):
     asset_kind: VisualAssetKind
     clip_kind: ActionClipKind | None = None
     media_url: str
-    fallback_image: StageFallbackImage | None = None
     poster_url: str | None = None
     width: int
     height: int
@@ -832,9 +822,6 @@ class VisualJobView(BaseModel):
     next_retry_at: datetime | None = None
     video_queue: VideoQueueInfo | None = None
     result_visual_id: ResourceId | None = None
-    result_version_id: ResourceId | None = None
-    result_image_id: ResourceId | None = None
-    result_image_version_id: ResourceId | None = None
     updated_at: datetime
 
 
@@ -842,8 +829,6 @@ class VisualDetailView(VisualItemView):
     """成品详情：完整预览、冻结来源与实际媒体信息。"""
 
     snapshot: VisualSnapshotView
-    is_opening_image: bool = False
-    input_image_url: str | None = None
     image_upgrade_state: VisualImageUpgradeState | None = None
     jobs: list[VisualJobView] = Field(default_factory=list)
     analysis: ImportAnalysisView | None = None
@@ -1008,9 +993,9 @@ class LocalVisualReceipt(BaseModel):
                 raise ValueError("空画面回执不能引用素材")
         elif self.scene_hash is not None:
             if self.visual_id is not None or self.visual_version is not None or self.receipt_kind != "image":
-                raise ValueError("环境图回执不能同时引用影像版本")
+                raise ValueError("环境图回执只能引用实际显示的环境")
         elif self.visual_id is None or self.visual_version is None:
-            raise ValueError("回执缺少影像版本或环境图")
+            raise ValueError("回执缺少实际显示的影像或环境")
         return self
 
 
@@ -1145,7 +1130,6 @@ class PresentedVisual(BaseModel):
     outfit_id: ResourceId | None
     scene_id: ResourceId | None
     action_id: ResourceId | None
-    input_image_version_id: ResourceId | None = None
     input_image_path: str | None
     input_image_hash: str | None
     created_at: datetime

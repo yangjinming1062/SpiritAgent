@@ -3,7 +3,7 @@
 from collections.abc import Collection
 from typing import Any
 
-from sqlalchemy import and_, delete, or_, select
+from sqlalchemy import and_, delete, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .contracts import CHAT_MEDIA_FOLLOWUP
@@ -37,6 +37,20 @@ async def remove_events(db: AsyncSession, user_id: int, ids: Collection[int]) ->
     if not ids:
         return
     await db.execute(delete(WSEvent).where(WSEvent.user_id == user_id, WSEvent.id.in_(ids)))
+
+
+async def retire_visual_play_events(db: AsyncSession, user_id: int, visuals: Collection[tuple[int, int]]) -> None:
+    if not visuals:
+        return
+    await db.execute(
+        delete(WSEvent).where(
+            WSEvent.user_id == user_id,
+            WSEvent.event_type == "companion.visual.play",
+            tuple_(WSEvent.payload["visual_id"].astext, WSEvent.payload["visual_version"].astext).in_(
+                [(str(visual_id), str(version)) for visual_id, version in visuals]
+            ),
+        )
+    )
 
 
 async def invalidate_history_events(

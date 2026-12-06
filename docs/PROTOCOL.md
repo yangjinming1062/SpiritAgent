@@ -58,7 +58,7 @@
 
 ### 场景素材与自主添置
 
-生活、聊天和夜间共用账户归属、执行资格和任务恢复边界。造型与环境制作、入库、采用及显示各自生效。两端和备片读取账户当前穿着，窗口可先显示静态造型，画面事实由首帧回执确认。删除造型同步移除影像库中的关联版本，作品回到最新可用版本。已分享的媒体仍按原版本读取。[生活能力](../backend/workflows/life_capabilities.py)
+生活、聊天和夜间共用账户归属、执行资格和任务恢复边界。造型与环境制作、入库、采用及显示各自生效。两端和备片读取账户当前穿着，窗口可先显示静态造型，画面事实由首帧回执确认。删除造型同步移除依赖它的影像成品及相关壁纸选择。[生活能力](../backend/workflows/life_capabilities.py)
 
 ### 视频排队与结果核对
 
@@ -70,18 +70,18 @@
 |---|---|---|
 | 生活与事实 | 生活状态供对话、夜间、日记和呈现共同读取。叙事、计划、虚拟日常与实际成果保存各自事实属性。真实成果由相应业务结算 | [上下文](../backend/features/life/context.py) · [事件工作流](../backend/workflows/life_events.py) |
 | 事项与执行 | 用户暂停须经用户明确恢复。未受理步骤服从当前状态和授权。已受理步骤沿原身份核对，未知结果保留待解决。结项以实际成果为据 | [事项操作](../backend/features/life/use_cases.py) · [执行流程](../backend/workflows/life_execution.py) · [结算](../backend/features/life/settlement.py) |
-| 私下经历与公开近况 | 私下内容须明确选出可分享部分。近况绑定当时选用的原件或已交付素材。浏览同源轨迹，仅展示合格的公开内容。更新通知触发两端回源 | [近况 API](../backend/entrypoints/http/routes/companion_life.py) · [轨迹](../backend/features/life/trajectory.py) · [媒体续交](../backend/workflows/life_media.py) |
+| 私下经历与公开近况 | 私下内容须明确选出可分享部分。近况的影像附件独立引用当时交付的文件。浏览同源轨迹，仅展示合格的公开内容。更新通知触发两端回源 | [近况 API](../backend/entrypoints/http/routes/companion_life.py) · [轨迹](../backend/features/life/trajectory.py) · [媒体续交](../backend/workflows/life_media.py) |
 
 ### 影像成品与模式隔离
 
 | 对象 | 跨端约定 | 源码入口 |
 |---|---|---|
-| 成品与任务 | 透明主体、环境媒体和完整场景有各自使用资格。制作冻结输入与版本。失败、暂停、取消期间保留已发布成品，迟到更新核对目标和修订 | [影像路由](../backend/entrypoints/http/routes/companion_visuals.py) · [影像 schema](../backend/features/visuals/schemas.py) · [制作入口](PIPELINE.md#组合影像制作) |
-| 成品资料 | 标题和短描述以实际成品的活动或状态为中心，有画面依据时可包含可辨认的地点和时段。穿搭和布景通过成品版本关联的造型与环境读取。作品库采用当前版本的成品资料及用户自行填写的标题 | [影像 schema](../backend/features/visuals/schemas.py) · [成品查询](../backend/features/visuals/queries.py) |
+| 成品与任务 | 透明主体、环境媒体和完整场景有各自使用资格。每个作品 ID 发布一份成品。制作冻结输入及预期修订，失败、暂停和取消期间使用已发布成品。采纳事务切换成品并登记回收，按正式引用清理旧文件 | [影像路由](../backend/entrypoints/http/routes/companion_visuals.py) · [发布](../backend/features/visuals/publication.py) · [制作入口](PIPELINE.md#组合影像制作) |
+| 成品资料 | 标题和短描述以实际成品的活动或状态为中心，有画面依据时可包含可辨认的地点和时段。穿搭和布景从当前成品读取，用户填写的标题随作品保留。修订标识供程序核对制作和播放 | [影像 schema](../backend/features/visuals/schemas.py) · [成品查询](../backend/features/visuals/queries.py) |
 | 后台恢复 | 两端展示后台修正、原结果核对和等待条件恢复的状态。用户可以暂停、继续自己暂停的任务或取消制作。自动恢复沿原任务接续，审核全部通过后入库 | [影像 schema](../backend/features/visuals/schemas.py) · [制作完成与恢复](../backend/features/visuals/generation.py) |
-| 摆放与呈现 | 窗口精灵使用透明主体或静态形象，桌面与生活区可使用完整场景或环境。正式播放绑定账户、版本、宿主和呈现代次，以实际开播回执确认。预览与本地轮换独立 | [呈现运行态](../backend/runtime/presentation.py) · [客户端消费](../client/renderer/app/workflows/visual-presentation.ts) · [静态呈现](../backend/features/visuals/static_presentation.py) |
+| 摆放与呈现 | 窗口精灵使用透明主体或静态形象，桌面与生活区可使用完整场景或环境。正式播放绑定账户、成品修订、宿主和呈现代次，以实际开播回执确认。替换使旧播放失效，默认壁纸依据作品 ID 读取当前成品。有效成品封面可作为视频加载失败时的静态画面 | [呈现运行态](../backend/runtime/presentation.py) · [客户端消费](../client/renderer/app/workflows/visual-presentation.ts) · [静态呈现](../backend/features/visuals/static_presentation.py) |
 
-桌面待机显示所选默认壁纸的有效版本，图片静止显示，视频循环播放。设置人物壁纸同时采用作品的造型，之后换装与人物壁纸失配时清除该选择。已有默认壁纸时，单独点播的视频播放一遍，临时展示的图片在首帧确认后停留五秒。「播放一次」指令保存本次播放意图。进行中的生活活动可使用匹配画面，安睡和起身依照实际显示的素材接续。演出结束或桌面恢复后按当前活动和壁纸重新选择。影像库按实际显示的首帧更新“当前呈现”。
+桌面待机中的图片静止显示，视频循环播放。设置人物壁纸同时采用作品的造型，之后换装与人物壁纸失配时清除该选择。已有默认壁纸时，单独点播的视频播放一遍，临时展示的图片在首帧确认后停留五秒。「播放一次」指令保存本次播放意图。进行中的生活活动可使用匹配画面，安睡和起身依照实际显示的素材接续。演出结束或桌面恢复后按当前活动和壁纸重新选择。影像库按实际显示的首帧更新“当前呈现”。
 
 ### 媒体检查与发布
 

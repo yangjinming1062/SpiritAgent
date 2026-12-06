@@ -1,7 +1,7 @@
 import type React from 'react'
 import { useEffect, useState } from 'react'
 
-import { InlineMedia, MediaPreview } from '@/features/media'
+import { MediaPreview } from '@/features/media'
 import { useResolvedMediaSrc } from '@/features/media'
 import { VideoSurface } from '@/features/media'
 import { ArrowLeft, ZoomIn } from '@/shared/lib/icons'
@@ -99,7 +99,7 @@ export function VisualDetailView({
           <ArrowLeft aria-hidden="true" className="size-3.5" />
           <span>{t.backToList}</span>
         </button>
-        {detail?.original_url ? (
+        {detail?.has_original ? (
           <button className={cn(BTN_SUBTLE, 'ml-auto text-danger-fg')} disabled={busy} onClick={onDelete} type="button">
             {t.delete}
           </button>
@@ -157,7 +157,6 @@ function VisualDetailContent({
   const [feedback, setFeedback] = useState('')
   const [videoFeedback, setVideoFeedback] = useState('')
   const [upgradeDescription, setUpgradeDescription] = useState('')
-  const [showOriginal, setShowOriginal] = useState(Boolean(detail.analysis && !detail.snapshot.source.image_upgrade))
   const [zoom, setZoom] = useState(false)
 
   const source = detail.snapshot.source
@@ -183,10 +182,7 @@ function VisualDetailContent({
     (canPlayDesktopVideoOnce && canShowOnDesktop && detail.media_kind === 'video')
 
   const wallpaperHint = detail.media_kind === 'image' ? t.defaultWallpaperImageHint : t.defaultWallpaperHint
-  const originalUrl = upgraded ? null : detail.original_url
-  const canCompare = Boolean(originalUrl && originalUrl !== detail.media_url)
-  const originalSource = showOriginal && originalUrl ? source : null
-  const mediaUrl = showOriginal && originalUrl ? originalUrl : detail.media_url
+  const mediaUrl = detail.media_url
   const mediaKind = detail.media_kind
 
   const preview = useResolvedMediaSrc({
@@ -195,19 +191,18 @@ function VisualDetailContent({
   })
 
   const poster = useResolvedMediaSrc({ type: 'image', url: detail.poster_url ?? '' })
-  const size = `${originalSource?.original_width ?? detail.width} × ${originalSource?.original_height ?? detail.height}`
+  const size = `${detail.width} × ${detail.height}`
 
-  const duration = formatDuration(originalSource?.original_duration_ms ?? detail.duration_ms, t.seconds)
+  const duration = formatDuration(detail.duration_ms, t.seconds)
 
   const targetDiffers = detail.snapshot.target_width !== detail.width || detail.snapshot.target_height !== detail.height
 
   const meta = [
-    detail.is_opening_image ? t.openingImage : mediaKind === 'video' ? t.mediaKindVideo : t.mediaKindImage,
+    mediaKind === 'video' ? t.mediaKindVideo : t.mediaKindImage,
     t.assetKindLabels[detail.asset_kind],
     upgraded && source.kind === 'scene' ? (isUpgradedShort ? t.clipOnce : t.clipLoop) : null,
     size,
     duration,
-    t.versionMark(detail.version),
     targetDiffers ? t.targetSize(detail.snapshot.target_width, detail.snapshot.target_height) : null
   ]
     .filter(Boolean)
@@ -246,13 +241,11 @@ function VisualDetailContent({
             {({ failed, onError, onRetry, src, status }) =>
               failed ? (
                 <div className="px-4 py-6">
-                  {upgraded && detail.input_image_url ? (
-                    <InlineMedia alt={title} audioUrl={null} mediaType="image" url={detail.input_image_url} />
+                  {mediaKind === 'video' && poster.status === 'ready' ? (
+                    <img alt={title} className="mx-auto mb-3 max-h-[min(62vh,640px)] object-contain" src={poster.src} />
                   ) : null}
                   <ErrorBanner
-                    message={
-                      upgraded && detail.input_image_url ? t.upgradeVideoUnavailable : dict.creation.previewFailed
-                    }
+                    message={dict.creation.previewFailed}
                     onRetry={onRetry}
                     retryLabel={dict.creation.retryLoad}
                   />
@@ -298,16 +291,6 @@ function VisualDetailContent({
         </div>
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line-hairline px-4 py-2.5">
           <p className="text-[11px] text-faint">{t.previewNote}</p>
-          {canCompare ? (
-            <button
-              aria-pressed={showOriginal}
-              className={BTN_SUBTLE}
-              onClick={() => setShowOriginal(value => !value)}
-              type="button"
-            >
-              {showOriginal ? t.showProcessed : t.showOriginal}
-            </button>
-          ) : null}
           {canPlayOnce ? (
             <button className={BTN_SUBTLE} disabled={busy} onClick={onPlayOnce} type="button">
               {t.playOnce}
@@ -349,12 +332,6 @@ function VisualDetailContent({
         <SettingCard divided={false}>
           <VisualJobRow busy={busy} job={upgradeJob} onCommand={command => onCommand(upgradeJob, command)} t={t} />
         </SettingCard>
-      ) : null}
-
-      {detail.input_image_url && !upgraded ? (
-        <Disclosure title={t.openingImage} variant="panel">
-          <InlineMedia alt={t.openingImage} audioUrl={null} mediaType="image" url={detail.input_image_url} />
-        </Disclosure>
       ) : null}
 
       {detail.description ? (

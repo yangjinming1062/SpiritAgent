@@ -19,9 +19,13 @@ const failedAssets = new Set<string>()
 const liveObjectUrls = new Set<string>()
 let generation = 0
 
+export function stageAssetKey(url: string): string {
+  return url.split('?')[0]
+}
+
 /** 解码失败的文件在下一次实际加载时回源，播放同一作品的备用图使用自己的路径。 */
 export function markStageAssetFailed(url: string): void {
-  failedAssets.add(url.split('?')[0])
+  failedAssets.add(stageAssetKey(url))
   const oldest = failedAssets.values().next().value
 
   if (failedAssets.size > 64 && oldest) {
@@ -30,12 +34,12 @@ export function markStageAssetFailed(url: string): void {
 }
 
 export function stageAssetRequest(url: string): { url: string; reload: boolean } {
-  return { url, reload: failedAssets.delete(url.split('?')[0]) }
+  return { url, reload: failedAssets.delete(stageAssetKey(url)) }
 }
 
 /** 主进程负责跨窗口磁盘缓存；本窗口的并发消费者共用对象地址。 */
 export async function acquireStageVideo(url: string): Promise<StageVideoLease> {
-  const key = url.split('?')[0]
+  const key = stageAssetKey(url)
   const request = stageAssetRequest(url)
   let entry = entries.get(key)
 

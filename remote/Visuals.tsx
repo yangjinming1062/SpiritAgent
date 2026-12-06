@@ -23,7 +23,6 @@ import { ApiError, errorText } from './api'
 import { AssetResultRecovery, useAssetSubmission } from './asset-submission'
 import { useLibraryPages } from './library-pages'
 import { usePageScroll, usePageState } from './page-state'
-import { VisualVersionPreview } from './ResultPreview'
 import { saveWithReadback } from './save-result'
 import { requireCurrentRead, useAlive, useTask, useVisiblePolling } from './tasks'
 import {
@@ -112,11 +111,13 @@ function VisualJobRow({
   api,
   job,
   onChanged,
+  onOpenVisual,
   visualTitle
 }: {
   api: RemoteApi
   job: VisualJob
   onChanged: () => Promise<void>
+  onOpenVisual?: (visualId: string) => Promise<void>
   visualTitle?: string
 }): ReactElement {
   const { run, busy, error } = useTask()
@@ -125,6 +126,7 @@ function VisualJobRow({
   const recovering = statusKey !== job.state
   const status = recovering || !queueStatus ? JOB_STATE_TEXT[statusKey] : queueStatus
   const diagnostic = visualJobDiagnostic(job)
+  const resultId = job.state === 'succeeded' ? job.result_visual_id : null
 
   return (
     <li className="recovery-item">
@@ -136,21 +138,10 @@ function VisualJobRow({
         {recovering && queueStatus ? <small>{queueStatus}</small> : null}
         <span className="muted">{timestamp(job.updated_at)}</span>
         {diagnostic ? <small>{diagnostic}</small> : null}
-        {job.result_visual_id && job.result_version_id ? (
-          <VisualVersionPreview
-            api={api}
-            id={job.result_visual_id}
-            label="查看成品"
-            versionId={job.result_version_id}
-          />
-        ) : null}
-        {job.result_image_id && job.result_image_version_id && job.result_image_id !== job.result_visual_id ? (
-          <VisualVersionPreview
-            api={api}
-            id={job.result_image_id}
-            label="查看已入库的起始图"
-            versionId={job.result_image_version_id}
-          />
+        {resultId && onOpenVisual ? (
+          <button disabled={busy} onClick={() => void run(() => onOpenVisual(resultId))} type="button">
+            查看作品
+          </button>
         ) : null}
         {error ? <Notice error={error} /> : null}
       </div>
@@ -200,37 +191,24 @@ function VisualDetailPanel({
     requestId: ''
   })
   const alive = useAlive()
-  const [showOriginal, setShowOriginal] = useState(Boolean(visual.analysis && !visual.snapshot.source.image_upgrade))
   const [wallpaperNotice, setWallpaperNotice] = useState('')
   const { check, clearSubmission, reconciled, submit, submitted } = useAssetSubmission(`visual.${visual.id}`, onChanged)
   const jobs = visual.jobs
-  const pendingAnalysis = isPendingVisualState(visual.analysis?.state)
   const source = visual.snapshot.source
+  const upgraded = Boolean(source.image_upgrade)
+  const pendingAnalysis = !upgraded && isPendingVisualState(visual.analysis?.state)
   const upgradeState = visual.image_upgrade_state
   const upgradeJob = upgradeState ? latestImageUpgrade(jobs) : undefined
   const activeUpgrade = Boolean(upgradeJob && activeImageUpgrade(upgradeJob))
   const history = jobs.filter(job => job.id !== upgradeJob?.id)
-  const upgraded = Boolean(source.image_upgrade)
-  const originalUrl = upgraded ? null : visual.original_url
   const kind = visual.media_kind
-  const original = showOriginal && originalUrl ? source : null
-  const shownWidth = original?.original_width ?? visual.width
-  const shownHeight = original?.original_height ?? visual.height
-  const shownDurationMs = original?.original_duration_ms ?? visual.duration_ms
   const defaultWallpaper = defaultVisualId === visual.id
   const canSetDefaultWallpaper =
     !pendingAnalysis &&
     (source.kind === 'scene' || source.kind === 'cinematic') &&
     source.presentation_approved &&
     (upgraded || visual.clip_kind !== 'once')
-  const mediaLabel =
-    visual.asset_kind === 'actor'
-      ? SECTION_LABELS.sprite
-      : kind === 'video'
-        ? '视频'
-        : visual.is_opening_image
-          ? '起始图'
-          : '图片'
+  const mediaLabel = visual.asset_kind === 'actor' ? SECTION_LABELS.sprite : kind === 'video' ? '视频' : '图片'
 
   const submitUpgrade = async () => {
     const requestId = upgrade.requestId || newRequestId()
@@ -281,37 +259,20 @@ function VisualDetailPanel({
         <h1 tabIndex={-1}>{visual.title || '未命名影像'}</h1>
       </div>
       <Media
-        fallbackImageUrl={upgraded ? visual.input_image_url : null}
+        fallbackImageUrl={kind === 'video' ? visual.poster_url : null}
         refresh={() => {
           void run(onChanged)
         }}
         type={kind}
-        url={showOriginal && originalUrl ? originalUrl : visual.media_url}
+        url={visual.media_url}
       />
       <p className="muted">
-        {mediaLabel} · {shownWidth} × {shownHeight}
+        {mediaLabel} · {visual.width} × {visual.height}
         {upgraded ? (visual.clip_kind === 'once' ? ' · 短片' : ' · 循环') : ''}
-        {durationText(shownDurationMs) ? ` · ${durationText(shownDurationMs)}` : ''} · 第 {visual.version} 版
+        {durationText(visual.duration_ms) ? ` · ${durationText(visual.duration_ms)}` : ''}
         {currentVisualId === visual.id ? ' · 当前呈现' : ''}
         {defaultVisualId === visual.id ? ' · 默认壁纸' : ''}
       </p>
-      {visual.input_image_url && !upgraded ? (
-        <details className="optional-details">
-          <summary>起始图</summary>
-          <Media
-            refresh={() => {
-              void run(onChanged)
-            }}
-            type="image"
-            url={visual.input_image_url}
-          />
-        </details>
-      ) : null}
-      {originalUrl && originalUrl !== visual.media_url && (
-        <button aria-pressed={showOriginal} onClick={() => setShowOriginal(value => !value)} type="button">
-          {showOriginal ? '查看可呈现版本' : '查看原始文件'}
-        </button>
-      )}
       {defaultWallpaper || source.kind === 'scene' || source.kind === 'cinematic' ? (
         <section className="card">
           <h3>默认桌面壁纸</h3>
@@ -483,7 +444,7 @@ function VisualDetailPanel({
         <>
           {!pendingAnalysis && !visual.auto_playable ? (
             <div className="muted">
-              <p>这个版本已完成并保留，目前不参与常驻轮换或生活演出。你仍可在影像库查看成品与检查记录。</p>
+              <p>这份影像目前只供预览。</p>
               {visual.snapshot.review_reason ? (
                 <details className="optional-details">
                   <summary>内容检查</summary>
@@ -504,7 +465,7 @@ function VisualDetailPanel({
           </ul>
         </details>
       ) : null}
-      {visual.original_url ? (
+      {visual.has_original ? (
         <button
           disabled={busy}
           onClick={() => {
@@ -534,11 +495,13 @@ export function VisualJobProgress({
   api,
   initialJob,
   onBack,
+  onOpenVisual,
   refresh
 }: {
   api: RemoteApi
   initialJob: VisualJob
   onBack: () => void
+  onOpenVisual: (visual: VisualDetail) => void
   refresh: number
 }): ReactElement {
   const alive = useAlive()
@@ -566,7 +529,17 @@ export function VisualJobProgress({
       <PageHeader plain title="制作进度" />
       {error ? <Notice>{error}</Notice> : null}
       <ul className="visual-list">
-        <VisualJobRow api={api} job={job} onChanged={() => runLatest(load)} />
+        <VisualJobRow
+          api={api}
+          job={job}
+          onChanged={() => runLatest(load)}
+          onOpenVisual={async visualId => {
+            const detail = await api.invoke('companion_visuals.get_visual', { path: { visual_id: visualId } })
+            if (alive()) {
+              onOpenVisual(detail)
+            }
+          }}
+        />
       </ul>
       <RefreshButton busy={busy} label="刷新制作进度" onClick={() => run(load)} />
     </>
@@ -657,6 +630,15 @@ export function Visuals({
   const selectDetail = (detail: VisualDetail | null): void => {
     invalidateRead()
     setSelected(detail)
+  }
+
+  const openVisual = async (visualId: string): Promise<void> => {
+    const opening = revision.current
+    const detail = await api.invoke('companion_visuals.get_visual', { path: { visual_id: visualId } })
+    if (alive() && revision.current === opening) {
+      selectDetail(detail)
+      focusAfterRender('.creation-page h1[tabindex="-1"]')
+    }
   }
 
   const patchFilters = (patch: Partial<VisualFilters>): void => {
@@ -848,6 +830,7 @@ export function Visuals({
                     job={job}
                     key={job.id}
                     onChanged={refreshCurrent}
+                    onOpenVisual={openVisual}
                     visualTitle={rows.find(row => row.id === (job.target_visual_id ?? job.result_visual_id))?.title}
                   />
                 ))}
@@ -879,18 +862,7 @@ export function Visuals({
                 imageUrl={row.poster_url || (row.media_kind === 'image' ? row.media_url : '')}
                 key={row.id}
                 meta={cardMarks(row, currentVisualId, defaultVisualId).join(' · ') || undefined}
-                onSelect={() => {
-                  const version = revision.current
-                  void run(async () => {
-                    const detail = await api.invoke('companion_visuals.get_visual', {
-                      path: { visual_id: row.id }
-                    })
-                    if (alive() && revision.current === version) {
-                      selectDetail(detail)
-                      focusAfterRender('.creation-page h1[tabindex="-1"]')
-                    }
-                  })
-                }}
+                onSelect={() => void run(() => openVisual(row.id))}
                 title={row.title || '未命名影像'}
               />
             ))}

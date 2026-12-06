@@ -1,25 +1,28 @@
 """影像库的行锁、状态读写、播放账本与成品发布；生成流程由应用层管理。"""
 
+from collections.abc import Collection
+from dataclasses import dataclass
 from datetime import timedelta
 from uuid import uuid4
 
 from infrastructure.assets.asset_store import resolve_asset_reference
 from infrastructure.assets.references import asset_paths
 from infrastructure.database import get_or_create_user_row
+from infrastructure.models import id_in
 from infrastructure.text import ensure_utc, utc_now
 from pydantic import ValidationError
 from runtime.events.emit import emit_ws_event
+from runtime.events.queries import retire_visual_play_events
 from runtime.presentation import visual_surface_accepts
-from sqlalchemy import literal, select, update
+from sqlalchemy import case, literal, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 
 from features.assets.lifecycle import enqueue_asset_cleanup
 from features.companion.proactive_runtime import PresentationSnapshot, get_presentation_snapshot
-from features.media.review_evidence import asset_file_hash
 
-from .asset_references import live_asset_paths
+from .asset_references import live_asset_paths, release_visual_assets
 from .client_assets import client_play_command
 from .models import VisualImportJob, VisualItem, VisualJob, VisualPlayback, VisualPresentation, VisualVersion
 from .schemas import (
@@ -31,6 +34,7 @@ from .schemas import (
     PresentedScene,
     PresentedVisual,
     StageComposition,
+    StageCompositionLayout,
     StagePresentation,
     VisualCatalogMetadata,
     VisualJobProgress,
@@ -59,6 +63,19 @@ class VisualStateError(VisualError):
 
 class VisualCapabilityError(VisualStateError):
     """当前配置的模型不能完成所选媒体制作。"""
+
+
+@dataclass(frozen=True, slots=True)
+class VisualImportSource:
+    version: int
+    snapshot: VisualSnapshot
+    original_path: str
+    media_kind: VisualMediaKind
+    media_path: str
+    poster_path: str | None
+    width: int
+    height: int
+    duration_ms: int | None
 
 
 def visual_progress(job: VisualJob) -> VisualJobProgress | None:
@@ -174,13 +191,12 @@ def stage_composition(state: VisualPresentation) -> StageComposition | None:
 
 
 def version_view(item: VisualItem, version: VisualVersion) -> PresentedVisual:
-    title = item.title if version.id == item.current_version_id else item.custom_title or version.title
     return PresentedVisual(
         id=item.id,
         user_id=item.user_id,
         media_kind=version.media_kind,
         asset_kind=VisualSnapshot.model_validate(version.snapshot_json).kind,
-        title=title,
+        title=item.title,
         status=item.status,
         media_path=version.media_path,
         poster_path=version.poster_path,
@@ -195,7 +211,6 @@ def version_view(item: VisualItem, version: VisualVersion) -> PresentedVisual:
         outfit_id=version.outfit_id,
         scene_id=version.scene_id,
         action_id=version.action_id,
-        input_image_version_id=version.input_image_version_id,
         input_image_path=version.input_image_path,
         input_image_hash=version.input_image_hash,
         created_at=version.created_at,
@@ -204,14 +219,15 @@ def version_view(item: VisualItem, version: VisualVersion) -> PresentedVisual:
     )
 
 
-async def presented_version(db: AsyncSession, user_id: int, version_id: int) -> PresentedVisual | None:
+async def presented_version(db: AsyncSession, user_id: int, version_id: int | None) -> PresentedVisual | None:
+    if version_id is None:
+        return None
     row = (
         await db.execute(
             select(VisualItem, VisualVersion)
-            .join(VisualVersion, VisualVersion.visual_id == VisualItem.id)
+            .join(VisualVersion, VisualVersion.id == VisualItem.current_version_id)
             .where(
                 VisualVersion.id == version_id,
-                VisualVersion.removed_at.is_(None),
                 VisualItem.user_id == user_id,
                 VisualItem.status != "removed",
             )
@@ -269,50 +285,37 @@ async def write_visual_catalog(
     return True
 
 
-async def resolve_upgrade_playback(
-    db: AsyncSession, current: VisualItem, item: VisualItem | PresentedVisual, version_id: int
-) -> tuple[VisualItem | PresentedVisual, int]:
-    """新的播放读取当前成片，已冻结的回执仍按实际播出的版本记账。"""
-    original = visual_snapshot(current).source.image_upgrade
-    if original is None or current.current_version_id is None:
-        return item, version_id
-    if version_id != current.current_version_id and not (
-        (item.media_kind == "image" and item.content_hash == original.content_hash)
-        or item.input_image_version_id == original.version_id
-    ):
-        return item, version_id
-    if visual_playable(current):
-        return current, current.current_version_id
-    fallback = await presented_version(db, item.user_id, original.version_id)
-    if (
-        fallback
-        and fallback.id == item.id
-        and fallback.media_kind == "image"
-        and asset_file_hash(fallback.media_path) == original.content_hash
-        and visual_snapshot(fallback).source.presentation_approved
-    ):
-        return fallback, original.version_id
-    return current, current.current_version_id
-
-
-async def visual_import_entry(
-    db: AsyncSession, job: VisualImportJob, *, lock: bool = False
-) -> VisualItem | PresentedVisual:
+async def visual_import_source(db: AsyncSession, job: VisualImportJob, *, lock: bool = False) -> VisualImportSource:
     item = await visual_item(db, job.user_id, job.visual_id, lock=lock)
-    if visual_snapshot(item).source.image_upgrade is None:
-        return item
-    original = await db.scalar(
-        select(VisualVersion).where(
-            VisualVersion.user_id == job.user_id,
-            VisualVersion.visual_id == item.id,
-            VisualVersion.number == job.expected_version,
-            VisualVersion.media_kind == "image",
-            VisualVersion.removed_at.is_(None),
-        )
+    snapshot = VisualSnapshot.model_validate(
+        job.source_snapshot_json if job.source_snapshot_json is not None else item.snapshot_json
     )
-    if original is None:
-        raise VisualStateError("上传原图的整理版本已不可用")
-    return version_view(item, original)
+    source = snapshot.source
+    if not source.original_path or source.original_content_hash != job.original_hash:
+        raise VisualStateError("上传原件不可用")
+    if job.source_snapshot_json is None:
+        return VisualImportSource(
+            version=item.version,
+            snapshot=snapshot,
+            original_path=source.original_path,
+            media_kind="image" if item.media_kind == "image" else "video",
+            media_path=item.media_path,
+            poster_path=item.poster_path,
+            width=item.width,
+            height=item.height,
+            duration_ms=item.duration_ms,
+        )
+    return VisualImportSource(
+        version=item.version,
+        snapshot=snapshot,
+        original_path=source.original_path,
+        media_kind="image",
+        media_path=source.original_path,
+        poster_path=None,
+        width=snapshot.target_width,
+        height=snapshot.target_height,
+        duration_ms=None,
+    )
 
 
 async def visual_job_row(db: AsyncSession, user_id: int, job_id: int, *, lock: bool = False) -> VisualJob:
@@ -351,6 +354,77 @@ def clear_presented_pointers(state: VisualPresentation) -> None:
     state.current_visual_id = state.current_version_id = None
     state.loop_visual_id = state.loop_version_id = None
     state.current_snapshot_json = state.loop_snapshot_json = None
+
+
+async def retire_visual_versions(
+    db: AsyncSession, state: VisualPresentation, versions: Collection[VisualVersion], *, reason: str
+) -> bool:
+    """撤销旧成品的呈现与播放，再释放成品及文件引用。"""
+    version_ids = {version.id for version in versions}
+    if not version_ids:
+        return False
+    pairs = {(version.visual_id, version.number) for version in versions}
+    changed = False
+    if state.current_version_id in version_ids:
+        state.current_visual_id = state.current_version_id = state.current_snapshot_json = None
+        changed = True
+    if state.loop_version_id in version_ids:
+        state.loop_visual_id = state.loop_version_id = state.loop_snapshot_json = None
+        changed = True
+    if (raw := state.local_snapshot_json) and "scene" not in raw:
+        shown = PresentedVisual.model_validate(raw)
+        if (shown.id, shown.version) in pairs:
+            state.local_snapshot_json = None
+            changed = True
+    if state.pending_command_json:
+        command = VisualPlayCommand.model_validate(state.pending_command_json)
+        if (command.visual_id, command.visual_version) in pairs:
+            state.pending_command_json = None
+            changed = True
+
+    if composition := stage_composition(state):
+        actor, cinematic = composition.actor, composition.cinematic
+        updated = None
+        if cinematic and (cinematic.visual_id, cinematic.version) in pairs:
+            updated = StageComposition(
+                mode="layered",
+                scene_material=composition.scene_material,
+                outfit_material=composition.outfit_material,
+                identity_path=composition.identity_path,
+                identity_hash=composition.identity_hash,
+                layout=StageCompositionLayout(),
+                selection_source="base",
+            )
+        else:
+            layers = {}
+            if actor and (actor.visual_id, actor.version) in pairs:
+                layers["actor"] = None
+            if (composition.scene_visual_id, composition.scene_version) in pairs:
+                layers.update(scene_visual_id=None, scene_version=None)
+            if layers:
+                updated = composition.model_copy(update={**layers, "media": None})
+        if updated is not None:
+            state.composition_json = updated.model_dump(mode="json")
+            changed = True
+
+    retired = (VisualPlayback.user_id == state.user_id, id_in(VisualPlayback.version_id, version_ids))
+    retired_plays = await db.execute(
+        update(VisualPlayback)
+        .where(*retired, VisualPlayback.status.in_(("queued", "claimed", "started")))
+        .values(
+            status=case((VisualPlayback.status == "started", "failed"), else_="expired"),
+            error=reason,
+            updated_at=utc_now(),
+        )
+        .returning(VisualPlayback.play_id, VisualPlayback.status, VisualPlayback.receipt_kind)
+    )
+    for play_id, status, receipt in retired_plays:
+        emit_playback_receipt(db, state.user_id, play_id, status, receipt)
+    await db.execute(update(VisualPlayback).where(*retired).values(snapshot_json=None))
+    await retire_visual_play_events(db, state.user_id, pairs)
+    await db.flush()
+    await release_visual_assets(db, state.user_id, version_ids)
+    return changed
 
 
 async def touch_presentation(db: AsyncSession, user_id: int) -> VisualPresentation:

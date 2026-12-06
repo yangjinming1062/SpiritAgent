@@ -32,7 +32,7 @@ from sqlalchemy.sql.elements import ColumnElement
 
 
 class VisualItem(LibraryMaterial, ModelBase, TimestampMixin):
-    """稳定的影像身份和查询摘要；文件及冻结输入归不可变版本。"""
+    """稳定的作品身份和查询摘要，文件及冻结输入归当前成品。"""
 
     __tablename__ = "visual_items"
     __table_args__ = (
@@ -68,9 +68,8 @@ class VisualItem(LibraryMaterial, ModelBase, TimestampMixin):
     status: Mapped[str] = mapped_column(String(24), default="ready", server_default="ready")
     description: Mapped[str] = mapped_column(Text, default="", server_default="")
     content_hash: Mapped[str] = mapped_column(String(64))
-    # 版本回退可能与另一作品的当前图片同内容；保留两份作品身份。
+    # 独立作品可以有同内容的成品。
     image_deduplicated: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"))
-    opening_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     # actor 继承动作定义的播放方式；scene/cinematic 图片恒为持续画面。
     clip_kind: Mapped[str | None] = mapped_column(String(8), nullable=True)
     allowed_triggers: Mapped[list[str]] = mapped_column(JSONB, default=list, server_default="[]")
@@ -138,16 +137,6 @@ class VisualItem(LibraryMaterial, ModelBase, TimestampMixin):
         return self.current_version.body_json if self.current_version is not None else None
 
     @property
-    def input_image_id(self) -> int | None:
-        if self.current_version is None:
-            raise ValueError("影像尚未发布版本")
-        return self.current_version.input_image_id
-
-    @property
-    def input_image_version_id(self) -> int | None:
-        return self.current_version.input_image_version_id if self.current_version is not None else None
-
-    @property
     def input_image_path(self) -> str | None:
         if self.current_version is None:
             raise ValueError("影像尚未发布版本")
@@ -161,21 +150,12 @@ class VisualItem(LibraryMaterial, ModelBase, TimestampMixin):
 
 
 class VisualVersion(LibraryMaterial, ModelBase):
-    """已发布版本只追加；当前呈现和播放账本直接保留版本引用。"""
+    """每件作品的当前成品。发布事务内可以短暂并存新旧修订。"""
 
     __tablename__ = "visual_versions"
     __table_args__ = (
-        UniqueConstraint("visual_id", "number", name="uq_visual_versions_number"),
+        UniqueConstraint("visual_id", name="uq_visual_versions_current_item", deferrable=True, initially="DEFERRED"),
         UniqueConstraint("visual_id", "id", name="uq_visual_versions_item_id"),
-        ForeignKeyConstraint(
-            ["input_image_id", "input_image_version_id"],
-            ["visual_versions.visual_id", "visual_versions.id"],
-            name="fk_visual_version_input_pair",
-            match="FULL",
-            ondelete="SET NULL",
-            deferrable=True,
-            initially="DEFERRED",
-        ),
         UniqueConstraint("user_id", "id", name="uq_visual_versions_user_id"),
         CheckConstraint("number > 0 AND width > 0 AND height > 0", name="visual_version_dimensions"),
         CheckConstraint("media_kind IN ('image', 'video')", name="ck_visual_versions_media_kind"),
@@ -203,13 +183,8 @@ class VisualVersion(LibraryMaterial, ModelBase):
     snapshot_json: Mapped[dict[str, Any]] = mapped_column(JSONB)
     # actor 专属主体元数据：透明遮罩/首末帧/锚点与命中区域；发布时由应用层保证仅 actor 有值。
     body_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
-    input_image_id: Mapped[int | None] = mapped_column(
-        ForeignKey("visual_items.id", ondelete="NO ACTION", deferrable=True, initially="DEFERRED")
-    )
-    input_image_version_id: Mapped[int | None] = mapped_column(BigInteger)
     input_image_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     input_image_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
 
 
@@ -255,26 +230,6 @@ class VisualJob(JobRecord):
     """制作工作项：新建或重做一份影像，与当前成品分离。"""
 
     __tablename__ = "visual_jobs"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["result_visual_id", "result_version_id"],
-            ["visual_versions.visual_id", "visual_versions.id"],
-            name="fk_visual_job_result_pair",
-            match="FULL",
-            ondelete="SET NULL",
-            deferrable=True,
-            initially="DEFERRED",
-        ),
-        ForeignKeyConstraint(
-            ["result_image_id", "result_image_version_id"],
-            ["visual_versions.visual_id", "visual_versions.id"],
-            name="fk_visual_job_image_pair",
-            match="FULL",
-            ondelete="SET NULL",
-            deferrable=True,
-            initially="DEFERRED",
-        ),
-    )
     __mapper_args__ = {"polymorphic_identity": "visual.generate"}
 
     id: Mapped[int] = mapped_column(BigInteger, ForeignKey("jobs.id", ondelete="CASCADE"), primary_key=True)
@@ -303,12 +258,8 @@ class VisualJob(JobRecord):
     result_visual_id: Mapped[int | None] = mapped_column(
         ForeignKey("visual_items.id", ondelete="NO ACTION", deferrable=True, initially="DEFERRED"), nullable=True
     )
-    # 视频任务的合格起始图可在制作记录中单独查看。
-    result_image_id: Mapped[int | None] = mapped_column(
-        ForeignKey("visual_items.id", ondelete="NO ACTION", deferrable=True, initially="DEFERRED"), nullable=True
-    )
+    # 结算来源标识，可用于验证任务成品是否仍为当前成品。
     result_version_id: Mapped[int | None] = mapped_column(BigInteger)
-    result_image_version_id: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class VisualImportJob(JobRecord):
@@ -324,8 +275,8 @@ class VisualImportJob(JobRecord):
     id: Mapped[int] = mapped_column(BigInteger, ForeignKey("jobs.id", ondelete="CASCADE"), primary_key=True)
     owner_id: Mapped[int] = mapped_column(BigInteger)
     visual_id: Mapped[int] = mapped_column(ForeignKey("visual_items.id", ondelete="CASCADE"), index=True)
-    expected_version: Mapped[int] = mapped_column(Integer)
     original_hash: Mapped[str] = mapped_column(String(64))
+    source_snapshot_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     context_json: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, server_default="{}")
     result_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
     selections_json: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list, server_default="[]")
@@ -407,6 +358,7 @@ class VisualPlayback(ModelBase, TimestampMixin):
             ["visual_id", "version_id"],
             ["visual_versions.visual_id", "visual_versions.id"],
             name="fk_playback_version_pair",
+            ondelete="SET NULL (version_id)",
             deferrable=True,
             initially="DEFERRED",
         ),
@@ -414,7 +366,7 @@ class VisualPlayback(ModelBase, TimestampMixin):
 
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     visual_id: Mapped[int] = mapped_column(ForeignKey("visual_items.id", ondelete="CASCADE"), index=True)
-    version_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    version_id: Mapped[int | None] = mapped_column(BigInteger, index=True)
     visual_version: Mapped[int] = mapped_column(Integer)
     play_id: Mapped[str] = mapped_column(String(36))
     presentation_epoch: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))

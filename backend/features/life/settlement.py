@@ -12,7 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_dirty, set_committed_value
 from sqlalchemy.sql.selectable import CTE
 
-from .models import LifeActionAdmission, LifeEvent, LifePursuit, LifeStep
+from .episode_media import EpisodeOriginalAsset, add_original_episode_media, episode_asset_ids
+from .models import LifeActionAdmission, LifeEpisodeMedia, LifeEvent, LifePursuit, LifeStep
 from .queries import result_reference
 from .schemas import TERMINAL_STEP_STATES, LifeEventInput
 from .service import (
@@ -73,6 +74,7 @@ async def settle_business_steps(
     progress: str | None = None,
     next_step: str | None = None,
     additional_events: Sequence[LifeEventInput] = (),
+    original_media: EpisodeOriginalAsset | None = None,
 ) -> int | None:
     if state != "running" and state not in TERMINAL_STEP_STATES:
         raise LifeInputError("不支持的步骤状态")
@@ -275,6 +277,26 @@ async def settle_business_steps(
     accepted = await _record_event_batch(
         db, user_id, events, life_state, state_changes=len(step_changes), changes=changes
     )
+    if original_media is not None and result_ref is not None:
+        version_id = result_ref.get("visual_version_id")
+        shared = {
+            row.id: row
+            for row in accepted
+            if row.shared_with_user and row.trajectory_kind == "result" and row.result_visual_version_id == version_id
+        }
+        if shared:
+            attached = await db.scalars(
+                select(LifeEpisodeMedia.event_id).where(
+                    LifeEpisodeMedia.user_id == user_id, LifeEpisodeMedia.event_id.in_(shared)
+                )
+            )
+            for event_id in attached:
+                shared.pop(event_id, None)
+            if shared:
+                asset_ids = await episode_asset_ids(db, user_id, original_media)
+                for row in shared.values():
+                    alt = (row.fact_json.get("title") or row.fact_json.get("description") or "")[:180]
+                    add_original_episode_media(db, user_id, row.id, original_media.kind, alt, asset_ids)
     for objects, updates in ((step_objects, step_changes), (pursuit_objects, pursuit_changes)):
         for identifier, change in updates.items():
             row = objects[identifier]
