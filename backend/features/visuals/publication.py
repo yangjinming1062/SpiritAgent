@@ -45,6 +45,7 @@ from .repository import (
     touch_presentation,
     visual_item,
     visual_plays_as_loop,
+    visual_replacement_target,
     visual_snapshot,
 )
 from .schemas import PresentedVisual, VisualAsset, VisualSnapshot
@@ -350,12 +351,8 @@ async def publish_visual_result(
     replace = job.purpose in {"regenerate", "upgrade"}
     previous = None
     if replace:
-        if job.target_visual_id is None:
-            raise VisualStateError("制作任务缺少有效的作品")
-        target = await visual_item(db, user_id, job.target_visual_id, lock=True)
+        target = await visual_replacement_target(db, job, lock=True)
         previous = target.current_version
-        if previous is None or previous.number != job.expected_version:
-            raise VisualStateError("作品已更新，请刷新后重试")
     if snapshot.kind == "actor" and (
         asset.media_kind != "video"
         or asset.body is None

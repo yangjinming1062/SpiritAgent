@@ -103,7 +103,7 @@ class XiaohongshuServiceClient:
         try:
             async with asyncio.timeout(_TIMEOUT_SECONDS):
                 async with trusted_service_async_client(
-                    _BASE_URL, timeout=httpx.Timeout(30, connect=10, pool=10)
+                    _BASE_URL, timeout=httpx.Timeout(_TIMEOUT_SECONDS, connect=10, pool=10)
                 ) as client:
                     async with client.stream("POST", _BASE_URL + path, json=payload) as response:
                         status_code = response.status_code

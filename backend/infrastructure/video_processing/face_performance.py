@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-from .desktop import scene_change_times
+from .desktop import video_scene_timeline
 from .face_detail import _MODEL, _face_box, _session, native_face_crops, review_model_path
 from .face_timeline import FaceBox
 from .ffmpeg import VideoProcessError, probe_video, raw_video_frames, run_ffmpeg, video_frame_times
@@ -90,10 +90,10 @@ def track_performance(path: Path, portrait: bytes, *, frame_count: int) -> FaceT
         if _face_box(source, _session(model, model.stat().st_mtime_ns), strict_single=True) is None:
             return None
     probe = probe_video(path)
-    times = video_frame_times(path)
-    if probe.has_alpha or len(times) != frame_count or not np.allclose(np.diff(times), 1 / 24, atol=0.001):
+    if probe.has_alpha:
         return None
-    if scene_change_times(path):
+    times, scene_changes = video_scene_timeline(path)
+    if scene_changes or len(times) != frame_count or not np.allclose(np.diff(times), 1 / 24, atol=0.001):
         return None
     size = probe.width, probe.height
     geometry = _geometry(path, size, frame_count)

@@ -1,6 +1,7 @@
 """桌面影像视频校验与适配；原始上传保留，派生视频按目标画幅裁切。"""
 
 import re
+from bisect import bisect_left
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -42,25 +43,38 @@ class DesktopVideoFrames:
     face_transient_times: tuple[float, ...] = ()
 
 
-def scene_change_times(src: Path) -> tuple[float, ...]:
+def video_scene_timeline(src: Path) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    """用一次解码取得精确帧时间和两处最强的转场。"""
     metadata = ffmpeg_stdout(
         [
+            "-copyts",
+            "-xerror",
             "-i",
             str(src),
             "-map",
             "0:v:0",
-            "-an",
             "-vf",
-            "setpts=PTS-STARTPTS,scale=96:64,select='gt(scene,0.25)',metadata=mode=print:key=lavfi.scene_score:file=-",
+            # 保留每帧的时间和场景分数，单镜头也有完整时间轴。
+            "settb=1/1000000,scale=96:64,select='gte(scene,0)',metadata=mode=print:key=lavfi.scene_score:file=-",
+            "-fps_mode",
+            "passthrough",
             "-f",
             "null",
             "-",
         ],
         failure_message="视频转场采样失败",
     )
-    changes = re.findall(rb"pts_time:([\d.eE+-]+)\s+lavfi\.scene_score=([\d.eE+-]+)", metadata)
-    ranked = sorted(((float(score), float(time)) for time, score in changes), key=lambda item: -item[0])
-    return tuple(time for _score, time in ranked[:2])
+    entries = re.findall(rb"pts:(\S+)\s+pts_time:\S+\s+lavfi\.scene_score=(\S+)", metadata)
+    try:
+        frames = [(int(pts) / 1_000_000, float(score)) for pts, score in entries]
+    except ValueError as exc:
+        raise VideoProcessError("视频缺少有效帧时间") from exc
+    if not frames:
+        raise VideoProcessError("视频没有可解码画面")
+    if len(frames) != metadata.count(b"lavfi.scene_score="):
+        raise VideoProcessError("视频帧时间读取不完整")
+    changes = sorted(((time, score) for time, score in frames if score > 0.25), key=lambda item: -item[1])
+    return tuple(time for time, _ in frames), tuple(time for time, _ in changes[:2])
 
 
 def sample_desktop_video_frames(
@@ -81,7 +95,9 @@ def sample_desktop_video_frames(
         raise ValueError("视频采样至少需要首尾两帧")
     if max_edge < 2:
         raise ValueError("视频采样尺寸无效")
-    times = video_frame_times(src)
+    times, changes = (
+        video_scene_timeline(src) if include_scene_changes and not at_times else (video_frame_times(src), ())
+    )
     first, last = times[0], times[-1]
     if at_times:
         targets = [first + offset for offset in at_times]
@@ -92,12 +108,16 @@ def sample_desktop_video_frames(
         if include_loop_boundary:
             offset = min(0.125, (last - first) / 3)
             targets.extend((first + offset, last - offset))
-        if include_scene_changes:
-            targets.extend(first + offset for offset in scene_change_times(src))
+        targets.extend(changes)
 
     def closest_frame(target: float) -> int:
-        return min(range(len(times)), key=lambda index: abs(times[index] - target))
+        index = bisect_left(times, target)
+        if index and (index == len(times) or target - times[index - 1] <= times[index] - target):
+            return bisect_left(times, times[index - 1])
+        return index
 
+    if any(left > right for left, right in zip(times, times[1:], strict=False)):
+        raise VideoProcessError("视频帧时间顺序无效")
     indices = tuple(sorted({closest_frame(target) for target in targets}))
     check_opening_scene = include_opening_transition and not at_times
     decode_indices = indices

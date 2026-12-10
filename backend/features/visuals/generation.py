@@ -206,12 +206,13 @@ from .quality import quality_failure_message, unconfirmed_video_identity
 from .repository import (
     VisualCapabilityError,
     VisualNotFoundError,
+    VisualReplacementTargetError,
     VisualStateError,
     notify_visuals_updated,
     publication_rows,
-    visual_item,
     visual_job_row,
     visual_progress,
+    visual_replacement_target,
     visual_snapshot,
 )
 from .schemas import (
@@ -518,12 +519,12 @@ async def _job_inputs(user_id: int, job_id: int, generation_id: str, *, before_s
             raise LlmCallBlockedError("影像制作任务已经失效")
         if job.purpose in {"regenerate", "upgrade"} and job.target_visual_id is None:
             job.state, job.stage, job.error = "cancelled", "cancelled", "制作目标已删除，制作已停止"
-        elif job.purpose == "upgrade" and (before_submit or not visual_progress_has_video_work(progress)):
-            # 已付费的尝试可继续接收结果，每次新的模型调用须以仍可采纳的原图为目标。
-            target = await visual_item(db, user_id, job.target_visual_id)
-            if target.version != job.expected_version:
+        elif job.purpose == "upgrade" and not before_submit and not visual_progress_has_video_work(progress):
+            try:
+                await visual_replacement_target(db, job)
+            except VisualReplacementTargetError as exc:
                 progress.failure_reason = "stale_target"
-                job.state, job.stage, job.error = "failed", "failed", "原图已更新，本次升级已结束"
+                job.state, job.stage, job.error = "failed", "failed", str(exc)
         if job.state in {"cancelled", "failed"}:
             progress.recovery = None
             job.not_before = None
@@ -3088,6 +3089,8 @@ async def _record_visual_failure(db: AsyncSession, job: VisualJob, progress: Vis
     classified = classify_api_error(exc).reason
     if classified == FailoverReason.content_policy_blocked:
         reason = "content_policy_blocked"
+    elif isinstance(exc, VisualReplacementTargetError):
+        reason = "stale_target"
     elif isinstance(exc, VisualCreationError):
         reason = exc.failure_reason
     elif isinstance(exc, ImageResultDownloadError):
@@ -3151,11 +3154,10 @@ async def _stale_recovery_reason(
     db: AsyncSession, job: VisualJob, snapshot: VisualSnapshot, *, check_replacement: bool = False
 ) -> tuple[str, str] | None:
     if job.purpose in {"regenerate", "upgrade"}:
-        if job.target_visual_id is None:
-            return "stale_target", "制作目标已删除"
-        target = await visual_item(db, job.user_id, job.target_visual_id)
-        if target.version != job.expected_version:
-            return "stale_target", "制作目标已更新"
+        try:
+            await visual_replacement_target(db, job)
+        except VisualReplacementTargetError as exc:
+            return "stale_target", str(exc)
         if check_replacement and await db.scalar(
             select(VisualJob.id)
             .where(

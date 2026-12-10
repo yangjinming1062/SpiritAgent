@@ -2,13 +2,12 @@
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
 
 from infrastructure.library_visibility import all_asset_references
 from sqlalchemy.ext.asyncio import AsyncSession
 
-type References = Callable[[AsyncSession, int], Awaitable[set[str]]]
-type Protection = Callable[[AsyncSession, int], Awaitable[dict[str, datetime]]]
+type References = Callable[[AsyncSession, int, set[int] | None], Awaitable[set[str]]]
+type Cleanup = Callable[[AsyncSession, int], Awaitable[set[str]]]
 type Forget = Callable[[AsyncSession, int, Sequence[str]], Awaitable[None]]
 
 
@@ -16,8 +15,7 @@ type Forget = Callable[[AsyncSession, int, Sequence[str]], Awaitable[None]]
 class AssetContribution:
     name: str
     references: References
-    cleanup: References | None = None
-    protection: Protection | None = None
+    cleanup: Cleanup | None = None
     forget: Forget | None = None
 
 
@@ -45,16 +43,6 @@ async def cleanup_obsolete_references(db: AsyncSession, user_id: int) -> set[str
             if contribution.cleanup is not None:
                 released |= await contribution.cleanup(db, user_id)
         return released
-
-
-async def protected_asset_paths(db: AsyncSession, user_id: int) -> dict[str, datetime]:
-    with all_asset_references(db):
-        protected: dict[str, datetime] = {}
-        for contribution in asset_contributions():
-            if contribution.protection is not None:
-                for path, until in (await contribution.protection(db, user_id)).items():
-                    protected[path] = max(until, protected.get(path, until))
-        return protected
 
 
 async def forget_deleted_references(db: AsyncSession, user_id: int, paths: Sequence[str]) -> None:

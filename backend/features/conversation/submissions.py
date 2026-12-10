@@ -1,10 +1,13 @@
 """用户消息提交的持久幂等账本，连接恢复不重新执行已受理操作。"""
 
 from collections.abc import Sequence
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 
+from infrastructure.assets.write_protection import user_asset_lock
 from infrastructure.database import SESSION_LOCAL
+from infrastructure.logger import get_logger
 from sqlalchemy import BigInteger, case, delete, literal, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,13 +15,18 @@ from sqlalchemy.orm import defer
 from sqlalchemy.orm.attributes import set_committed_value
 
 from features.conversation.asset_bindings import commit_conversation, flush_conversation
+from features.conversation.edit import replace_user_message
 from features.conversation.formatting import message_text
 from features.conversation.history import build_session_messages
 from features.conversation.models import Message
 from features.conversation.quotes import require_quote_targets
+from features.conversation.reply_audio import cancel_reply_audio
 from features.conversation.request_contracts import ChatMessageRequest
 from features.conversation.submission_models import PromptSubmission, SubmissionMessage
 from features.conversation.turn_store import build_persisted_content
+from features.media.video_jobs import cleanup_user_media
+
+logger = get_logger(__name__)
 
 
 class SubmissionConflictError(ValueError):
@@ -216,13 +224,17 @@ async def persist_submission_inputs(
     messages: Sequence[ChatMessageRequest],
     *,
     persisted_message_id: int | None = None,
+    edit_message_id: int | None = None,
     call_record_id: int | None = None,
-) -> list[int]:
+) -> tuple[list[int], list[dict] | None]:
     """整批输入及受理关联共用短事务；重复调用复用已受理的完整消息序列。"""
-    if not messages or (persisted_message_id is not None and len(messages) != 1):
-        raise SubmissionConflictError("提交必须包含完整输入，重试只能引用一条原消息")
+    if not messages or ((persisted_message_id is not None or edit_message_id is not None) and len(messages) != 1):
+        raise SubmissionConflictError("提交必须包含完整输入，重试和编辑只接受一条消息")
     contents = [build_persisted_content(message.content, message.attachments) for message in messages]
-    async with SESSION_LOCAL() as db:
+    asset_lock = user_asset_lock(user_id) if edit_message_id is not None else nullcontext()
+    removed: set[int] = set()
+    edited = None
+    async with asset_lock, SESSION_LOCAL() as db:
         submission = await db.scalar(
             select(PromptSubmission)
             .options(defer(PromptSubmission.message_ids, raiseload=True))
@@ -249,21 +261,31 @@ async def persist_submission_inputs(
             }
             if existing.keys() != set(identifiers):
                 raise SubmissionConflictError("提交的原输入消息已不存在")
-            if persisted_message_id is None and (
-                len(identifiers) != len(contents)
-                or any(
-                    (existing[identifier].content, existing[identifier].content_type) != content
-                    or existing[identifier].reply_to_json
-                    != (msg.reply_to.model_dump(mode="json") if msg.reply_to else None)
-                    for identifier, content, msg in zip(identifiers, contents, messages, strict=False)
+            if (
+                persisted_message_id is None
+                and edit_message_id is None
+                and (
+                    len(identifiers) != len(contents)
+                    or any(
+                        (existing[identifier].content, existing[identifier].content_type) != content
+                        or existing[identifier].reply_to_json
+                        != (msg.reply_to.model_dump(mode="json") if msg.reply_to else None)
+                        for identifier, content, msg in zip(identifiers, contents, messages, strict=False)
+                    )
                 )
             ):
                 raise SubmissionConflictError("这个提交已经用于不同的输入内容")
             await db.commit()
-            return identifiers
+            return identifiers, None
         if submission.status != "accepted":
             raise SubmissionConflictError("提交已结束，不能重新创建输入消息")
-        if persisted_message_id is None:
+        if edit_message_id is not None:
+            replacement, removed = await replace_user_message(
+                db, user_id, str(conversation_id), edit_message_id, messages[0].content
+            )
+            await flush_conversation(db)
+            identifiers = [replacement.id]
+        elif persisted_message_id is None:
             await require_quote_targets(db, conversation_id, (msg.reply_to for msg in messages if msg.reply_to))
             rows = [
                 Message(
@@ -283,8 +305,16 @@ async def persist_submission_inputs(
         else:
             identifiers = [persisted_message_id]
         await replace_submission_messages(db, submission, identifiers)
+        if edit_message_id is not None:
+            edited = await build_session_messages(conversation_id, db)
         await commit_conversation(db)
-    return identifiers
+    if edit_message_id is not None:
+        await cancel_reply_audio(user_id, removed)
+        try:
+            await cleanup_user_media(user_id)
+        except Exception:
+            logger.warning("Edited conversation media cleanup deferred", extra={"user_id": user_id}, exc_info=True)
+    return identifiers, edited
 
 
 async def record_submission_state(

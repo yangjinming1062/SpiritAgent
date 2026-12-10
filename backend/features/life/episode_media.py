@@ -21,7 +21,7 @@ from features.assets.service import (
     has_referenced_asset_path,
     referenced_asset_paths,
 )
-from features.jobs.execution import enqueue_work
+from features.jobs.execution import WorkTrigger, enqueue_work
 
 from .models import LifeEpisodeMedia, LifeEvent, LifeState
 from .schemas import EpisodeImagePlan, EpisodeMediaKind, EpisodeMediaState, LifeEpisodeMediaView
@@ -82,8 +82,7 @@ async def add_generated_episode_media(
     await ensure_assets_in_session(db, user_id, references)
     db.add_all(rows)
     await db.flush()
-    for row in rows:
-        await enqueue_work(db, kind=EPISODE_MEDIA_WORK, user_id=user_id, subject_id=row.id, key=str(row.id))
+    await enqueue_work(db, EPISODE_MEDIA_WORK, *(WorkTrigger(user_id, row.id, str(row.id)) for row in rows))
 
 
 async def episode_asset_ids(db: AsyncSession, user_id: int, asset: EpisodeOriginalAsset) -> tuple[int, int | None]:
@@ -320,7 +319,9 @@ async def episode_media_file_is_visible(db: AsyncSession, user_id: int, path: st
     )
 
 
-async def live_episode_media_asset_paths(db: AsyncSession, user_id: int) -> set[str]:
+async def live_episode_media_asset_paths(
+    db: AsyncSession, user_id: int, candidates: set[int] | None = None
+) -> set[str]:
     owned = select(LifeEpisodeMedia).where(LifeEpisodeMedia.user_id == user_id)
     paths = await referenced_asset_paths(
         db,
@@ -329,6 +330,7 @@ async def live_episode_media_asset_paths(db: AsyncSession, user_id: int) -> set[
             owned.with_only_columns(LifeEpisodeMedia.asset_id),
             owned.with_only_columns(LifeEpisodeMedia.poster_asset_id),
         ),
+        candidates=candidates,
     )
     pending = await db.execute(
         owned.with_only_columns(LifeEpisodeMedia.plan_json, LifeEpisodeMedia.checkpoint).where(

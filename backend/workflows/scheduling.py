@@ -1,15 +1,12 @@
 """周期扫描与到期任务派发；扫描只发现工作，业务模块拥有执行与持久状态。"""
 
-import asyncio
 import json
-import random
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from functools import partial
-from typing import Any
 
 from features.accounts.queries import active_account_ids, lock_active_user_ids, user_is_active
 from features.automation.cron_jobs import STANDARD_CRON_KIND
@@ -22,9 +19,11 @@ from features.automation.scheduling import (
 )
 from features.companion.disturbance import get_disturbance_tier
 from features.companion.intents import (
+    ScheduledContact,
     claim_companion_intent,
     due_companion_users,
     enqueue_companion_intent,
+    enqueue_scheduled_contacts,
     has_due_companion_intent,
 )
 from features.companion.persona_service import onboarded_user_ids
@@ -51,7 +50,7 @@ from infrastructure.ai.user_config import resolve_user_llm_config
 from infrastructure.config import SETTINGS
 from infrastructure.correlation import begin_local_scope
 from infrastructure.database import SESSION_LOCAL
-from infrastructure.domain_locks import lock_domain
+from infrastructure.domain_locks import lock_domains
 from infrastructure.logger import get_logger
 from infrastructure.text import resolve_language, resolve_prompt_text, utc_now
 from infrastructure.timezone import parse_timezone
@@ -62,7 +61,7 @@ from runtime.memory_scope import MemoryScope
 from runtime.presets import COMPANION_PRESET_ID
 from runtime.user_maintenance import is_user_in_maintenance, user_request_scope
 
-from workflows.automation.standard_turns import enqueue_standard_turn
+from workflows.automation.standard_turns import enqueue_standard_turns
 from workflows.companion_rhythm import ensure_personal_routine, update_account_rhythm
 from workflows.life_decisions import consider_life
 from workflows.life_presentation import evaluate_life_presentation
@@ -85,88 +84,38 @@ class ScheduledWork:
     key: str
     run: Callable[[], Awaitable[object]]
     user_id: int | None = None
-    # 周期工作首次发现先等待一个间隔；零表示立即执行。元组在首次发现及每次启动后重新抽取。
-    interval: float | tuple[float, float] = 0.0
-
-    def next_delay(self) -> float:
-        if isinstance(self.interval, tuple):
-            return random.uniform(*self.interval)
-        return self.interval
-
-
-@dataclass(frozen=True)
-class _Scan:
-    interval: float
-    discover: Callable[[], Awaitable[list[ScheduledWork]]]
 
 
 class ScanScheduler:
-    """周期扫描的小型调度描述：按周期间隔发现工作，按工作键单飞并记录下次启动时间。"""
+    """按周期间隔发现工作，按工作键单飞。"""
 
     def __init__(self, name: str) -> None:
         self._bag = TaskScope(name)
-        self._scans: dict[str, _Scan] = {}
         self._next_scan: dict[str, float] = {}
-        self._next_work: dict[tuple[str, int | None, str], float] = {}
 
-    def every(self, name: str, *, interval: float, discover: Callable[[], Awaitable[list[ScheduledWork]]]) -> None:
-        self._scans[name] = _Scan(interval, discover)
+    def scan(self, name: str, *, interval: float, discover: Callable[[], Awaitable[list[ScheduledWork]]]) -> None:
+        now = time.monotonic()
+        if now >= self._next_scan.get(name, 0.0) and self._bag.spawn(
+            name, lambda: self._discover(name, discover), name=f"scheduler.scan.{name}"
+        ):
+            self._next_scan[name] = now + interval
 
-    async def tick(self) -> None:
-        for name, scan in self._scans.items():
-            now = time.monotonic()
-            if self._bag.running(name) is not None or now < self._next_scan.get(name, 0.0):
-                continue
-            self._next_scan[name] = now + scan.interval
+    def submit(self, scan: str, item: ScheduledWork) -> None:
+        if item.user_id is None or not is_user_in_maintenance(item.user_id):
             self._bag.spawn(
-                name,
-                lambda: self._discover(name, scan),
-                name=f"scheduler.scan.{name}",
-                on_error=partial(_log_task_error, f"scan:{name}"),
+                (scan, item.user_id, item.key),
+                lambda: self._run_work(item),
+                name=f"scheduler.{scan}:{item.user_id}:{item.key}",
+                user_id=item.user_id,
             )
-
-    def spawn(self, coro: Coroutine[Any, Any, object], *, name: str, user_id: int | None = None) -> None:
-        task = asyncio.create_task(coro, name=f"scheduler.{name}")
-        self._bag.add(task, user_id=user_id, on_error=partial(_log_task_error, name))
 
     async def drain(self) -> None:
         await self._bag.drain()
 
-    async def _discover(self, name: str, scan: _Scan) -> None:
+    async def _discover(self, name: str, discover: Callable[[], Awaitable[list[ScheduledWork]]]) -> None:
         begin_local_scope()
-        try:
-            items = await scan.discover()
-        except Exception:
-            logger.exception("scheduler: scan discovery failed", extra={"scan": name})
-            return
-        now = time.monotonic()
-        discovered = {(name, item.user_id, item.key) for item in items}
-        # 暂时不符合资格不撤销仍有效的冷却；缺席且已过期的工作才回收。
-        for key in [
-            key
-            for key, deadline in self._next_work.items()
-            if key[0] == name and key not in discovered and deadline <= now
-        ]:
-            self._next_work.pop(key, None)
-        for item in items:
-            key = (name, item.user_id, item.key)
-            # 未结束的工作不推进冷却，完成后下一次 tick 可立即接续。
-            if self._bag.running(key) is not None:
-                continue
-            deadline = self._next_work.get(key)
-            if deadline is None:
-                deadline = self._next_work[key] = now + item.next_delay()
-            if now < deadline or (item.user_id is not None and is_user_in_maintenance(item.user_id)):
-                continue
-            self._next_work[key] = now + item.next_delay()
-            label = f"{name}:{item.user_id}:{item.key}"
-            self._bag.spawn(
-                key,
-                lambda: self._run_work(item),
-                name=f"scheduler.{label}",
-                user_id=item.user_id,
-                on_error=partial(_log_task_error, label),
-            )
+        for item in await discover():
+            self.submit(name, item)
 
     async def _run_work(self, item: ScheduledWork) -> None:
         # 后台工作跨越多个 tick，日志使用独立请求身份。
@@ -177,15 +126,6 @@ class ScanScheduler:
 # 扫描只发现并提交工作；同名发现与同一工作键各自单飞。
 _SCANS = ScanScheduler("scheduler.cron")
 _RHYTHM_SCANS = ScanScheduler("scheduler.rhythm")
-
-
-def _log_task_error(name: str, task: asyncio.Task) -> None:
-    """旁路 task 失败落日志不冒泡——扫描失败不该连坐停掉定时派发。"""
-    if task.cancelled():
-        return
-    exc = task.exception()
-    if exc is not None:
-        logger.error("cron: background task failed", exc_info=exc, extra={"task": name})
 
 
 async def drain() -> None:
@@ -211,23 +151,20 @@ async def _due_job_pages(now: datetime) -> AsyncIterator[list[DueJob]]:
 async def _bulk_cas_advance(due_jobs: list[DueJob], now: datetime) -> list[DueJob]:
     async with SESSION_LOCAL() as db:
         # 与编辑共用调度锁，再锁账户；旧快照不能在编辑撤销意图后重新交接。
-        for user_id in sorted({job.user_id for job in due_jobs}):
-            await lock_domain(db, user_id, "automation")
-        active_users = await lock_active_user_ids(db, {job.user_id for job in due_jobs})
+        users = {job.user_id for job in due_jobs}
+        await lock_domains(db, users, "automation")
+        active_users = await lock_active_user_ids(db, users)
         fired = await advance_due_jobs(db, due_jobs, now, active_users)
-        for job in sorted(fired, key=lambda row: (row.user_id, row.id)):
-            if job.kind == STANDARD_CRON_KIND:
-                await enqueue_standard_turn(db, job)
-            else:
-                await enqueue_companion_intent(
-                    db,
-                    job.user_id,
-                    job.prompt,
-                    source_kind="cron",
-                    cron_job_id=job.id,
-                    expires_at=job.expires_at,
-                    requires_desktop=job.requires_desktop,
-                )
+        ordered = sorted(fired, key=lambda row: (row.user_id, row.id))
+        await enqueue_standard_turns(db, [job for job in ordered if job.kind == STANDARD_CRON_KIND])
+        await enqueue_scheduled_contacts(
+            db,
+            [
+                ScheduledContact(job.user_id, job.id, job.prompt, job.expires_at, job.requires_desktop)
+                for job in ordered
+                if job.kind != STANDARD_CRON_KIND
+            ],
+        )
         await delete_consumed_one_shots(db, fired)
         await db.commit()
     return fired
@@ -246,7 +183,7 @@ async def _advance_due_jobs(due_jobs: list[DueJob], now: datetime) -> None:
         return
     fired = await _bulk_cas_advance(deliverable, now)
     for user_id in {job.user_id for job in fired if job.kind != STANDARD_CRON_KIND}:
-        _SCANS.spawn(claim_companion_intent(user_id), name=f"claim:{user_id}", user_id=user_id)
+        _SCANS.submit("companion_waits", ScheduledWork("claim", partial(claim_companion_intent, user_id), user_id))
 
 
 async def _discover_companion_waits() -> list[ScheduledWork]:
@@ -311,16 +248,15 @@ async def _discover_gc() -> list[ScheduledWork]:
 
 async def run_tick() -> None:
     """登记周期扫描并派发到期 job；扫描在后台执行，不阻塞 tick。"""
-    _SCANS.every("companion_waits", interval=0, discover=_discover_companion_waits)
-    _SCANS.every("contact_reviews", interval=60, discover=_discover_contact_reviews)
-    _SCANS.every("life_state", interval=60, discover=_discover_life_work)
-    _SCANS.every(
+    _SCANS.scan("companion_waits", interval=0, discover=_discover_companion_waits)
+    _SCANS.scan("contact_reviews", interval=60, discover=_discover_contact_reviews)
+    _SCANS.scan("life_state", interval=60, discover=_discover_life_work)
+    _SCANS.scan(
         "nightly_activity", interval=SETTINGS.nightly_scan_interval_seconds, discover=_discover_nightly_activity
     )
-    _SCANS.every("topic_discovery", interval=0, discover=_discover_topic_batches)
-    _SCANS.every("memory_review", interval=600, discover=_discover_memory_reviews)
-    _SCANS.every("outbox_gc", interval=900, discover=_discover_gc)
-    await _SCANS.tick()
+    _SCANS.scan("topic_discovery", interval=0, discover=_discover_topic_batches)
+    _SCANS.scan("memory_review", interval=600, discover=_discover_memory_reviews)
+    _SCANS.scan("outbox_gc", interval=900, discover=_discover_gc)
 
     now = utc_now()
     async for jobs in _due_job_pages(now):
@@ -372,9 +308,8 @@ async def _discover_rhythm_work() -> list[ScheduledWork]:
     ]
 
 
-async def run_rhythm_tick() -> None:
-    _RHYTHM_SCANS.every("companion_rhythm", interval=5, discover=_discover_rhythm_work)
-    await _RHYTHM_SCANS.tick()
+def run_rhythm_tick() -> None:
+    _RHYTHM_SCANS.scan("companion_rhythm", interval=5, discover=_discover_rhythm_work)
 
 
 async def _run_memory_review(scope: MemoryScope) -> None:

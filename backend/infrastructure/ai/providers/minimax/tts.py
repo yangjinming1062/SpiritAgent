@@ -6,6 +6,7 @@ from typing import ClassVar
 from urllib.parse import urlsplit
 
 from websockets.asyncio.client import ClientConnection
+from websockets.exceptions import ConnectionClosed
 
 from infrastructure.ai.providers._provider_errors import parse_stream_event
 from infrastructure.ai.providers.base import (
@@ -17,6 +18,7 @@ from infrastructure.ai.providers.base import (
     VoiceDesignResult,
     VoiceReferenceAudio,
 )
+from infrastructure.ai.providers.http import ProviderResultUnknownError
 from infrastructure.ai.providers.minimax._errors import extract_minimax_audio, raise_for_minimax_response
 from infrastructure.ai.providers.speech_style import speech_style_matches, styled_speech_text
 from infrastructure.ai.speech_contracts import MiniMaxSpeechStyle, SpeechStyle
@@ -759,10 +761,12 @@ class MiniMaxTTSProvider(TTSProvider):
             raise ValueError("MiniMax streaming TTS text is empty")
         payload = self._request_payload(text, voice, speech_style)
         stream_text = payload.pop("text", text)
+        stream_url = self._stream_url()
         websocket: ClientConnection | None = None
+        submitted = False
         try:
             websocket = await connect_service_websocket(
-                self._stream_url(),
+                stream_url,
                 headers={"Authorization": f"Bearer {self.config.api_key}"},
                 open_timeout=30,
             )
@@ -770,12 +774,11 @@ class MiniMaxTTSProvider(TTSProvider):
                 connected = parse_stream_event(await websocket.recv(), channel="MiniMax streaming TTS")
             self._check_event(connected, "connected_success")
             await self._start_stream(websocket, voice, speech_style)
+            submitted = True
             await websocket.send(json.dumps({"event": "task_continue", "text": stream_text}, ensure_ascii=False))
             while True:
                 async with asyncio.timeout(120):
                     event = parse_stream_event(await websocket.recv(), channel="MiniMax streaming TTS")
-                if event.get("event") == "task_failed":
-                    self._check_event(event, "task_continued")
                 self._check_event(event, "task_continued")
                 data = event.get("data")
                 audio_hex = data.get("audio") if isinstance(data, dict) else None
@@ -806,7 +809,13 @@ class MiniMaxTTSProvider(TTSProvider):
                             voice=payload["voice_setting"]["voice_id"],
                         )
                     break
-            await websocket.send(json.dumps({"event": "task_finish"}))
+            submitted = False
+            with contextlib.suppress(ConnectionClosed):
+                await websocket.send(json.dumps({"event": "task_finish"}))
+        except (ConnectionClosed, OSError) as exc:
+            if submitted:
+                raise ProviderResultUnknownError("WebSocket", stream_url) from exc
+            raise
         finally:
             if websocket is not None:
                 with contextlib.suppress(Exception):

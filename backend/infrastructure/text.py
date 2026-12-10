@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 TIME_NOTE_ZH_HEAD = "（系统时间："
 TIME_NOTE_EN_HEAD = "(System time:"
 # CJK 表意文字、兼容表意、扩展 B、全角形式与 CJK 标点/部首——与西文分别计价。
-_CJK_CHARS = re.compile("[⸀-⹿⺀-⻿　-〿㇀-㇯㈀-㏿㐀-䶿一-鿿豈-﫿＀-￯ -⁯𠀀-𲎯]")
+_CJK_RUNS = re.compile("[⸀-⹿⺀-⻿　-〿㇀-㇯㈀-㏿㐀-䶿一-鿿豈-﫿＀-￯ -⁯𠀀-𲎯]+")
 
 
 def apply_partial(obj: Any, payload: BaseModel, /, *, exclude: set[str] | None = None) -> None:
@@ -225,8 +225,10 @@ def coerce_int(value: Any, default: int | None) -> int | None:
 
 def approx_text_tokens(text: str) -> int:
     """CJK 字符约 1.3 token/字、西文约 4 字符/token；空串返 0。"""
-    if not text:
-        return 0
-    cjk_count = len(_CJK_CHARS.findall(text))
+    if text.isascii():
+        return (len(text) + 3) // 4
+    # 限制单次匹配分配，混排长文不会临时分配与字符数等量的对象。
+    span = 2048
+    cjk_count = sum(sum(map(len, _CJK_RUNS.findall(text, start, start + span))) for start in range(0, len(text), span))
     other_count = len(text) - cjk_count
     return max(1, int(cjk_count * 1.3 + (other_count + 3) // 4))

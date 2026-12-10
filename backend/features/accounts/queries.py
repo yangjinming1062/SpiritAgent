@@ -41,11 +41,12 @@ async def delete_account_record(db: AsyncSession, user_id: int) -> None:
 
 
 async def lock_active_user_ids(db: AsyncSession, user_ids: Collection[int]) -> set[int]:
+    """保持账户状态稳定，允许引用账户的并发事务获取外键检查锁。"""
     return set(
         await db.scalars(
             select(User.id)
             .where(User.id.in_(sorted(user_ids)), User.is_active.is_(True))
             .order_by(User.id)
-            .with_for_update()
+            .with_for_update(key_share=True)
         )
     )

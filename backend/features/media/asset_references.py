@@ -17,7 +17,7 @@ from .voice_queries import custom_voice_tokens
 from .voice_usage import used_voice_ids
 
 
-async def live_asset_paths(db: AsyncSession, user_id: int) -> set[str]:
+async def live_asset_paths(db: AsyncSession, user_id: int, candidates: set[int] | None = None) -> set[str]:
     referenced = await scanned_asset_paths(
         db,
         user_id,
@@ -44,19 +44,22 @@ async def live_asset_paths(db: AsyncSession, user_id: int) -> set[str]:
             or_(VideoGenJob.conversation_id.is_not(None), VideoGenJob.checkpoint.is_not(None)),
         ),
     )
-    selected_tokens = custom_voice_tokens(await get_user_setting(db, user_id, "companion.voice_id"))
-    rows = list(
-        await db.execute(
-            select(
-                CustomVoice.id,
-                CustomVoice.token,
-                CustomVoice.is_current,
-                CustomVoice.expires_at,
-                CustomVoice.reference_asset_id,
-                CustomVoice.preview_asset_id,
-            ).where(CustomVoice.user_id == user_id)
+    voices = select(
+        CustomVoice.id,
+        CustomVoice.token,
+        CustomVoice.is_current,
+        CustomVoice.expires_at,
+        CustomVoice.reference_asset_id,
+        CustomVoice.preview_asset_id,
+    ).where(CustomVoice.user_id == user_id)
+    if candidates is not None:
+        voices = voices.where(
+            or_(id_in(CustomVoice.reference_asset_id, candidates), id_in(CustomVoice.preview_asset_id, candidates))
         )
-    )
+    rows = list(await db.execute(voices))
+    if not rows:
+        return referenced
+    selected_tokens = custom_voice_tokens(await get_user_setting(db, user_id, "companion.voice_id"))
     used = await used_voice_ids(db, user_id, [row.id for row in rows])
     now = utc_now()
     ids = {
@@ -66,7 +69,9 @@ async def live_asset_paths(db: AsyncSession, user_id: int) -> set[str]:
         for asset_id in (row.reference_asset_id, row.preview_asset_id)
         if asset_id is not None
     }
-    referenced.update((await asset_paths_in_session(db, user_id, ids)).values())
+    referenced.update(
+        (await asset_paths_in_session(db, user_id, ids if candidates is None else ids & candidates)).values()
+    )
     return referenced
 
 

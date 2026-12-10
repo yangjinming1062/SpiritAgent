@@ -15,7 +15,7 @@ from features.life.context import read_life_context_in_session
 from features.memory.memory_admin import list_memories
 from features.memory.memory_bootstrap import read_user_profile
 from features.memory.memory_format import format_memory_record
-from features.memory.memory_learning import evidence_fingerprint, forgotten_source_fingerprints, memory_versions
+from features.memory.memory_learning import evidence_fingerprint, forgotten_source_fingerprints, memory_version_digest
 from features.memory.memory_narratives import load_companion_reflection, save_companion_reflection
 from features.memory.memory_review import review_memories
 from features.memory.memory_store import memory_write_lock, schedule_embedding_rebuild
@@ -34,7 +34,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from workflows.nightly.journal_nightly import project_today
-from workflows.nightly.models import NightlyActivityLog
+from workflows.nightly.models import NIGHTLY_FINISHED_STATUSES, NightlyActivityLog
 from workflows.nightly.nightly_planning import (
     ActionExecutionResult,
     DateContext,
@@ -144,7 +144,7 @@ async def _stage_4_reflection(
     log_id: int,
     *,
     user_timezone: str,
-    fact_versions: dict[int, int],
+    fact_version_digest: bytes,
     diagnostics: list[LlmAttemptDiagnostic] | None = None,
 ) -> bool:
     async with SESSION_LOCAL() as db:
@@ -234,7 +234,7 @@ async def _stage_4_reflection(
         return False
     async with SESSION_LOCAL() as db:
         await memory_write_lock(db, scope)
-        if await memory_versions(db, scope) != fact_versions:
+        if await memory_version_digest(db, scope) != fact_version_digest:
             return False
         await save_companion_reflection(db, scope, content, date.fromisoformat(local_date_str))
         await save_narrative_result(db, log_id, "reflection", True)
@@ -248,8 +248,8 @@ async def _update_log(
 ) -> None:
     """在独立事务中更新夜间活动日志行；各阶段在各自事务里跑，不复用流水线开头的 session。"""
     async with SESSION_LOCAL() as db:
-        log = await db.get(NightlyActivityLog, log_id)
-        if log is None:
+        log = await db.get(NightlyActivityLog, log_id, with_for_update=True)
+        if log is None or log.status in NIGHTLY_FINISHED_STATUSES:
             return
         log.status = status
         if summary is not None:
@@ -311,9 +311,9 @@ async def run_nightly_pipeline(scope: MemoryScope, target_date: date) -> bool:
         async with SESSION_LOCAL() as db:
             log = (
                 await db.execute(
-                    select(NightlyActivityLog).where(
-                        NightlyActivityLog.user_id == user_id, NightlyActivityLog.target_date == target_date
-                    )
+                    select(NightlyActivityLog)
+                    .where(NightlyActivityLog.user_id == user_id, NightlyActivityLog.target_date == target_date)
+                    .with_for_update()
                 )
             ).scalar_one_or_none()
             if log is None:
@@ -322,7 +322,7 @@ async def run_nightly_pipeline(scope: MemoryScope, target_date: date) -> bool:
                     return False
                 log = NightlyActivityLog(user_id=user_id, target_date=target_date, status="running")
                 db.add(log)
-            elif log.status in ("completed", "completed_with_errors"):
+            elif log.status in NIGHTLY_FINISHED_STATUSES:
                 logger.info(
                     "nightly_activity: target date already completed",
                     extra={"user_id": user_id, "target_date": target_date.isoformat()},
@@ -405,7 +405,7 @@ async def _run_nightly_pipeline_inner(scope: MemoryScope, target_date: date, log
     # 当日对话与 7 天基线共用同一会话范围（本预设下用户本人的对话），活动统计才可比较。
     async with SESSION_LOCAL() as db:
         await memory_write_lock(db, scope)
-        fact_versions = await memory_versions(db, scope)
+        fact_version_digest = await memory_version_digest(db, scope)
         today_messages = await nightly_messages(db, user_id, scope.system_preset_id, utc_start, utc_end)
         forgotten = await forgotten_source_fingerprints(db, scope)
         user_language = resolve_language(await get_user_setting(db, user_id, "language"))
@@ -544,7 +544,7 @@ async def _run_nightly_pipeline_inner(scope: MemoryScope, target_date: date, log
                 user_language,
                 log_id,
                 user_timezone=tz_str,
-                fact_versions=fact_versions,
+                fact_version_digest=fact_version_digest,
                 diagnostics=stage_diagnostics.setdefault("reflection", []),
             ),
             lambda ok: ("ok" if ok else "skipped", {}),

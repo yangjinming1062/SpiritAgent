@@ -5,7 +5,7 @@ import contextlib
 import random
 import secrets
 from collections.abc import Callable, Collection, Coroutine
-from datetime import timedelta
+from datetime import datetime, timedelta
 from functools import partial
 from typing import Any
 
@@ -15,9 +15,10 @@ from infrastructure.correlation import begin_local_scope
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.library_visibility import library_work
 from infrastructure.logger import get_logger
-from infrastructure.redact import redact_sensitive_text
+from infrastructure.redact import storage_diagnostic
 from infrastructure.text import utc_now
-from sqlalchemy import Row, and_, or_, select, update
+from sqlalchemy import Row, and_, func, or_, select, update
+from sqlalchemy.sql.elements import ColumnElement
 
 from runtime.background import BackgroundTask, TaskScope
 from runtime.desktop.connection import MANAGER, remote_event_types, set_event_loop_hooks
@@ -56,18 +57,7 @@ def register_durable_event_handler(event_type: str, handler: DurableEventHandler
     _durable_handlers[event_type] = handler
 
 
-class _WakeupState:
-    def __init__(self) -> None:
-        self.version: int = 0
-        self.event: asyncio.Event = asyncio.Event()
-
-    def notify(self) -> None:
-        self.version += 1
-        self.event.set()
-
-
-# 全局唤醒状态，用于即时冲刷（Instant Drain）与 NOTIFY 触发
-_WAKEUP_STATE: _WakeupState = _WakeupState()
+_WAKEUP = asyncio.Event()
 
 _EVENT_LOOP = BackgroundTask("event_store.event_loop")
 
@@ -96,14 +86,43 @@ def compute_backoff(retry_count: int) -> timedelta:
 async def _recover_stale_locks() -> None:
     """恢复超过 STALE_LOCK_TIMEOUT_SECONDS 仍处于 PROCESSING 的僵尸锁行。"""
     cutoff = utc_now() - timedelta(seconds=STALE_LOCK_TIMEOUT_SECONDS)
-    stale = update(WSEvent).where(WSEvent.status == "PROCESSING", WSEvent.locked_at < cutoff)
+    stale = select(WSEvent.id).where(WSEvent.status == "PROCESSING", WSEvent.locked_at < cutoff)
     # 当前单实例持有的任务可能仍在等待模型；重启后新进程会回收原 worker 的认领。
     running = [key[2] for key in _EVENT_TASKS if key[0] in _durable_handlers and _EVENT_TASKS.running(key)]
     if running:
         stale = stale.where(~and_(WSEvent.locked_by == WORKER_ID, WSEvent.id.in_(running)))
     async with SESSION_LOCAL() as db:
-        await db.execute(stale.values(status="PENDING", locked_by=None, locked_at=None))
+        await db.execute(
+            update(WSEvent)
+            .where(WSEvent.id.in_(stale.with_for_update(skip_locked=True)))
+            .values(status="PENDING", locked_by=None, locked_at=None)
+        )
         await db.commit()
+
+
+def _dispatchable(user_ids: list[int]) -> ColumnElement[bool]:
+    return or_(
+        WSEvent.event_type.in_((*_handlers, *_durable_handlers)),
+        WSEvent.user_id.in_(MANAGER.local_user_ids()),
+        and_(WSEvent.user_id.in_(user_ids), WSEvent.event_type.in_(remote_event_types())),
+    )
+
+
+async def _retry_wait(scan_started_at: datetime) -> float:
+    user_ids = MANAGER.event_user_ids()
+    if not user_ids and not (_handlers or _durable_handlers):
+        return _WAKEUP_WAIT_TIMEOUT_SECONDS
+    async with SESSION_LOCAL() as db:
+        retry_at = await db.scalar(
+            select(func.min(WSEvent.next_retry_at)).where(
+                _dispatchable(user_ids),
+                WSEvent.status == "PENDING",
+                WSEvent.next_retry_at > scan_started_at,
+            )
+        )
+    if retry_at is None:
+        return _WAKEUP_WAIT_TIMEOUT_SECONDS
+    return min(_WAKEUP_WAIT_TIMEOUT_SECONDS, max(0.0, (retry_at - utc_now()).total_seconds()))
 
 
 async def _claim_pending_events(local_user_ids: list[int]) -> list[Row]:
@@ -113,11 +132,7 @@ async def _claim_pending_events(local_user_ids: list[int]) -> list[Row]:
         subq = (
             select(WSEvent.id)
             .where(
-                or_(
-                    WSEvent.event_type.in_((*_handlers, *_durable_handlers)),
-                    WSEvent.user_id.in_(MANAGER.local_user_ids()),
-                    and_(WSEvent.user_id.in_(local_user_ids), WSEvent.event_type.in_(remote_event_types())),
-                ),
+                _dispatchable(local_user_ids),
                 WSEvent.status == "PENDING",
                 WSEvent.next_retry_at <= now,
             )
@@ -159,8 +174,9 @@ async def _mark_events_delivered(event_ids: list[int]) -> None:
         await db.commit()
 
 
-async def _mark_event_failure(event_id: int, current_retries: int, error: str) -> None:
+async def _mark_event_failure(event_id: int, current_retries: int, error: str, *, wake: bool = False) -> None:
     now = utc_now()
+    diagnostic = storage_diagnostic(error, max_chars=500)
     new_retry_count = current_retries + 1
     if new_retry_count >= MAX_OUTBOX_RETRIES:
         # FAILED 是终态死信，按 created_at 由 GC 清理，重试时间取当前时刻。
@@ -179,12 +195,18 @@ async def _mark_event_failure(event_id: int, current_retries: int, error: str) -
                 retry_count=new_retry_count,
                 next_retry_at=next_retry,
                 locked_by=None,
-                error_message=error[:500],
+                locked_at=None,
+                error_message=diagnostic,
             )
             .returning(WSEvent.event_type, WSEvent.user_id)
         )
         await db.commit()
-    if new_status == "FAILED" and (event := result.one_or_none()) is not None:
+    if (event := result.one_or_none()) is None:
+        return
+    if new_status == "PENDING":
+        if wake:
+            _WAKEUP.set()
+    else:
         logger.error(
             "outbox event reached dead letter state",
             extra={
@@ -193,14 +215,33 @@ async def _mark_event_failure(event_id: int, current_retries: int, error: str) -
                 "user_id": event.user_id,
                 "worker_id": WORKER_ID,
                 "retries": new_retry_count,
-                "error": redact_sensitive_text(error[:500]),
+                "error": diagnostic,
             },
         )
 
 
+async def _defer_backpressure(event_ids: list[int]) -> None:
+    if not event_ids:
+        return
+    async with SESSION_LOCAL() as db:
+        await db.execute(
+            update(WSEvent)
+            .where(WSEvent.id.in_(event_ids), WSEvent.status == "PROCESSING", WSEvent.locked_by == WORKER_ID)
+            .values(
+                status="PENDING",
+                next_retry_at=utc_now() + compute_backoff(0),
+                locked_by=None,
+                locked_at=None,
+                error_message="Waiting for a gateway with queue capacity",
+            )
+        )
+        await db.commit()
+
+
 async def _publish_internal_event(event_type: str, event_id: int, user_id: int, payload: dict) -> None:
     try:
-        await MANAGER.publish_event(user_id, event_type, payload, event_id=event_id)
+        # 业务确认独立结算；网关丢失这次刷新时须回源取快照。
+        await MANAGER.publish_event(user_id, event_type, payload)
     except Exception:
         logger.warning(
             "internal event client notification deferred to snapshot",
@@ -219,7 +260,7 @@ async def _consume_durable(
             "durable outbox handler failed",
             extra={"event_type": event_type, "event_id": event_id, "user_id": user_id, "attempt": retries + 1},
         )
-        await _mark_event_failure(event_id, retries, str(exc))
+        await _mark_event_failure(event_id, retries, str(exc), wake=True)
         return
     # 取消或进程中断保留 PROCESSING 供恢复。提交之后、确认之前的崩溃会重放同一事件。
     await _mark_events_delivered([event_id])
@@ -269,7 +310,7 @@ async def _listen_heartbeat(conn: asyncpg.Connection) -> None:
         except Exception:
             logger.warning("WS event loop LISTEN heartbeat failed", exc_info=True)
             conn.terminate()
-            _WAKEUP_STATE.notify()
+            _WAKEUP.set()
             return
 
 
@@ -278,11 +319,11 @@ async def ws_event_loop(dsn: str) -> None:
     logger.info("Starting background WS event loop with PG LISTEN/NOTIFY.")
 
     def _listener(_conn: asyncpg.Connection, _pid: int, _channel: str, _payload: str) -> None:
-        _WAKEUP_STATE.notify()
+        _WAKEUP.set()
 
     def _on_terminated(_conn: asyncpg.Connection) -> None:
         # 唤醒等待中的派发轮次，让循环立即发现断线并重连
-        _WAKEUP_STATE.notify()
+        _WAKEUP.set()
 
     flusher_task = asyncio.create_task(_periodic_flusher_loop())
     try:
@@ -293,11 +334,17 @@ async def ws_event_loop(dsn: str) -> None:
                     conn.add_termination_listener(_on_terminated)
                     await conn.add_listener("ws_events_channel", _listener)
                     # 首轮不等唤醒：启动前或断线期间提交的事件没有送达本连接的通知
-                    seen_version = -1
                     heartbeat_task = asyncio.create_task(_listen_heartbeat(conn), name="event_store.listen-heartbeat")
                     try:
                         while not conn.is_closed():
-                            seen_version = await _process_events(seen_version)
+                            _WAKEUP.clear()
+                            scan_started_at = utc_now()
+                            await _process_events()
+                            if not conn.is_closed() and not _WAKEUP.is_set():
+                                timeout = await _retry_wait(scan_started_at)
+                                if timeout:
+                                    with contextlib.suppress(TimeoutError):
+                                        await asyncio.wait_for(_WAKEUP.wait(), timeout=timeout)
                     finally:
                         await cancel_and_wait((heartbeat_task,))
                         with contextlib.suppress(Exception):
@@ -320,31 +367,15 @@ async def ws_event_loop(dsn: str) -> None:
             await _flush_gateway_delivered()
 
 
-async def _process_events(seen: int) -> int:
-    try:
-        begin_local_scope()
-        if _WAKEUP_STATE.version <= seen:
-            _WAKEUP_STATE.event.clear()
-            if _WAKEUP_STATE.version <= seen:
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(_WAKEUP_STATE.event.wait(), timeout=_WAKEUP_WAIT_TIMEOUT_SECONDS)
-
-        # 关键：在从 DB 认领事件前快照当前版本号
-        current_version = _WAKEUP_STATE.version
-
-        await _flush_gateway_delivered()
-        await _recover_stale_locks()
-        # 满批且都已交给派发器时可能还有积压，继续认领而不等下一次唤醒；出现投递背压则留给退避重试
-        while True:
-            claimed_count, backpressure = await _dispatch_claimed_batch()
-            if claimed_count < WS_EVENT_CLAIM_BATCH_SIZE or backpressure:
-                break
-        await _flush_gateway_delivered()
-        return current_version
-
-    except Exception:
-        logger.exception("Error processing events")
-        return _WAKEUP_STATE.version
+async def _process_events() -> None:
+    begin_local_scope()
+    await _flush_gateway_delivered()
+    await _recover_stale_locks()
+    while True:
+        claimed_count, backpressure = await _dispatch_claimed_batch()
+        if claimed_count < WS_EVENT_CLAIM_BATCH_SIZE or backpressure:
+            break
+    await _flush_gateway_delivered()
 
 
 async def _dispatch_claimed_batch() -> tuple[int, bool]:
@@ -354,7 +385,7 @@ async def _dispatch_claimed_batch() -> tuple[int, bool]:
         return 0, False
     claimed = await _claim_pending_events(local_user_ids)
 
-    backpressure = False
+    blocked_ids: list[int] = []
     handled_delivered_ids: list[int] = []
     for event_id, event_type, payload, user_id, _, retry_count, work_id in claimed:
         if payload is None:
@@ -395,21 +426,20 @@ async def _dispatch_claimed_batch() -> tuple[int, bool]:
                 "Failed to dispatch event to user",
                 extra={"event_id": event_id, "event_type": event_type, "user_id": user_id},
             )
-            backpressure = True
             await _mark_event_failure(event_id, retry_count, error=str(e))
             continue
         if not enqueued:
-            backpressure = True
-            await _mark_event_failure(event_id, retry_count, error="Outbox writer queue full")
+            blocked_ids.append(event_id)
 
+    await _defer_backpressure(blocked_ids)
     if handled_delivered_ids:
         await _mark_events_delivered(handled_delivered_ids)
-    return len(claimed), backpressure
+    return len(claimed), bool(blocked_ids)
 
 
 def start_event_loop(dsn: str) -> None:
     """装配传输层事件回路钩子并启动派发循环。"""
-    set_event_loop_hooks(notify=_WAKEUP_STATE.notify, deliver_ack=_persist_gateway_acks)
+    set_event_loop_hooks(notify=_WAKEUP.set, deliver_ack=_persist_gateway_acks)
     _EVENT_LOOP.start(ws_event_loop(dsn))
 
 

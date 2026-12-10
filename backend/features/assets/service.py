@@ -154,12 +154,19 @@ async def registered_asset_hash(db: AsyncSession, user_id: int, path: str) -> st
     return await db.scalar(select(Asset.content_hash).where(Asset.user_id == user_id, Asset.path == path))
 
 
-async def referenced_asset_paths(db: AsyncSession, user_id: int, asset_ids: Select | CompoundSelect) -> set[str]:
-    return set(
-        await db.scalars(
-            select(Asset.path).where(Asset.user_id == user_id, Asset.state != "deleted", Asset.id.in_(asset_ids))
+async def referenced_asset_paths(
+    db: AsyncSession, user_id: int, asset_ids: Select | CompoundSelect, *, candidates: set[int] | None = None
+) -> set[str]:
+    query = select(Asset.path).where(Asset.user_id == user_id, Asset.state != "deleted")
+    if candidates is None:
+        query = query.where(Asset.id.in_(asset_ids))
+    else:
+        bindings = asset_ids.subquery()
+        query = query.where(
+            id_in(Asset.id, candidates),
+            select(1).where(bindings.c[0] == Asset.id).correlate(Asset).exists(),
         )
-    )
+    return set(await db.scalars(query))
 
 
 async def has_referenced_asset_path(

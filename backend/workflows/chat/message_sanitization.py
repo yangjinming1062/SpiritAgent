@@ -71,7 +71,10 @@ def parse_tool_call_arguments(raw_args: str, tool_name: str) -> dict[str, Any] |
     if not raw_args:
         return {}
     raw = raw_args.strip()
-    parsed = _repair_json(raw, tool_name)
+    try:
+        parsed = _repair_json(raw, tool_name)
+    except RecursionError:
+        parsed = None
     if isinstance(parsed, dict):
         return parsed
     logger.warning(
@@ -195,26 +198,35 @@ def _user_run_start(items: list[dict[str, Any]], start: int, checkpoints: set[in
     return start
 
 
-def truncate_responses_context(
-    context: dict[str, Any],
-    *,
-    max_recent_items: int | None = None,
-    protected_start: int | None = None,
-) -> dict[str, Any]:
-    """按完整工具批次选取历史。检查点和本轮输入留到实际模型请求中按窗口取舍。"""
-    items = context["input"]
-    checkpoint_indices = set(context.get("checkpoint_indices", ()))
-    if protected_start is None:
-        protected_start = context.get("current_input_start")
-        if protected_start is None:
-            protected_start = _user_run_start(items, len(items), checkpoint_indices)
-    count = _MAX_RECENT_ITEMS if max_recent_items is None else max_recent_items
-    keep_start = min(protected_start, max(0, len(items) - count))
-    call_positions = {
+def _removed_history_item(count: int) -> dict[str, Any]:
+    return {
+        "role": "user",
+        "content": [
+            {
+                "type": "input_text",
+                "text": f"[... {count} early conversation items removed for context window management ...]",
+            }
+        ],
+    }
+
+
+def tool_call_positions(items: list[dict[str, Any]]) -> dict[str, int]:
+    return {
         item["call_id"]: index
         for index, item in enumerate(items)
         if item.get("type") == "function_call" and item.get("call_id")
     }
+
+
+def truncate_responses_context(context: dict[str, Any]) -> dict[str, Any]:
+    """按完整工具批次选取历史。检查点和本轮输入留到实际模型请求中按窗口取舍。"""
+    items = context["input"]
+    checkpoint_indices = set(context.get("checkpoint_indices", ()))
+    protected_start = context.get("current_input_start")
+    if protected_start is None:
+        protected_start = _user_run_start(items, len(items), checkpoint_indices)
+    keep_start = min(protected_start, max(0, len(items) - _MAX_RECENT_ITEMS))
+    call_positions = tool_call_positions(items)
     # 并行调用先成批写入，再写结果；按 call_id 扩展边界，不能只退到最近一个调用。
     for index in range(len(items) - 1, -1, -1):
         if index < keep_start:
@@ -243,8 +255,6 @@ def truncate_responses_context(
             ),
             None,
         )
-        if max_recent_items is not None and any(_is_user_anchor(item) for item in items[keep_start:]):
-            anchor_index = None
         retained_indices = sorted(index for index in checkpoint_indices if index < keep_start)
         if anchor_index is not None:
             retained_indices.append(anchor_index)
@@ -253,17 +263,7 @@ def truncate_responses_context(
         kept_indices = [*retained_indices, *kept_indices]
         removed = keep_start - len(retained_indices)
         if removed:
-            prefix.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "input_text",
-                            "text": f"[... {removed} early conversation items removed for context window management ...]",
-                        }
-                    ],
-                }
-            )
+            prefix.append(_removed_history_item(removed))
             kept_indices.insert(len(retained_indices), None)
         kept = prefix + kept
     user_indices = set(context.get("user_input_indices", ()))
@@ -338,11 +338,83 @@ def _fit_input_text(
     return best
 
 
+def _fit_history_suffix(
+    items: list[dict[str, Any]], costs: list[int], protected: int, checkpoints: set[int], room: int
+) -> tuple[list[dict[str, Any]], set[int], bool]:
+    if not protected:
+        return items, checkpoints, False
+    call_positions = tool_call_positions(items)
+    result_ends = [0] * protected
+    last_anchor = fallback = -1
+    for index, item in enumerate(items):
+        if item.get("type") == "function_call_output":
+            call = call_positions.get(item.get("call_id"), index)
+            if call < min(index, protected):
+                result_ends[call] = index
+        if _is_user_anchor(item):
+            last_anchor = index
+            if index not in checkpoints:
+                fallback = index
+
+    history = items.copy()
+    for index in range(protected):
+        if index not in checkpoints:
+            history[index] = _normalize_older_response_item(
+                items[index], replace_images=index < len(items) - _MEDIA_RECENT_ITEMS, max_chars=_MAX_CHARS_PER_ITEM
+            )
+            if history[index] != items[index]:
+                costs[index] = approx_responses_tokens("", history[index])
+    fallback_item = (
+        _normalize_older_response_item(items[fallback], replace_images=True, max_chars=_MAX_CHARS_PER_ITEM)
+        if fallback >= 0
+        else None
+    )
+    fallback_cost = approx_responses_tokens("", fallback_item)
+
+    # 只枚举不会切开工具调用和结果的边界。移动边界只扣除本次移出的条目。
+    total = sum(costs)
+    removed = 0
+    last_result = 0
+    chosen = 0
+    use_fallback = False
+    fits = False
+    marker = None
+    for cut in range(protected + 1):
+        if cut:
+            last_result = max(last_result, result_ends[cut - 1])
+            if cut - 1 not in checkpoints:
+                total -= costs[cut - 1]
+                removed += 1
+            if cut <= last_result:
+                continue
+        elif not result_ends[0]:
+            continue
+        chosen = cut
+        use_fallback = fallback >= 0 and cut > last_anchor
+        count = removed - int(use_fallback)
+        marker = _removed_history_item(count) if count else None
+        if total + (fallback_cost if use_fallback else 0) + approx_responses_tokens("", marker) <= room:
+            fits = True
+            break
+
+    ordered = sorted(index for index in checkpoints if index < chosen)
+    if use_fallback:
+        ordered.append(fallback)
+        ordered.sort()
+    prefix = [fallback_item if index == fallback and fallback_item is not None else items[index] for index in ordered]
+    mapped = {pos for pos, index in enumerate(ordered) if index in checkpoints}
+    if marker is not None:
+        prefix.append(marker)
+    mapped.update(len(prefix) + index - chosen for index in checkpoints if index >= chosen)
+    return [*prefix, *history[chosen:]], mapped, fits
+
+
 def fit_chat_history(context: dict[str, Any], request: dict[str, Any], config: ProviderConfig) -> list[dict[str, Any]]:
     """优先留出回复空间，依次缩减较早历史和检查点。必需输入单独超窗时才裁剪本轮正文。"""
     items = request["input"]
     room = material_input_window(config) - request_input_tokens({**request, "input": []})
-    if not items or approx_responses_tokens("", items) <= room:
+    costs = [approx_responses_tokens("", item) for item in items]
+    if not items or sum(costs) <= room:
         return items
 
     original = context["input"]
@@ -356,20 +428,13 @@ def fit_chat_history(context: dict[str, Any], request: dict[str, Any], config: P
     protected_items = {id(item) for item in original[anchor:]}
     protected = next((i for i, item in enumerate(items) if id(item) in protected_items), 0)
     checkpoint_items = {id(original[i]) for i in checkpoints}
-    checkpoint_indices = [i for i, item in enumerate(items) if id(item) in checkpoint_items]
+    checkpoint_indices = {i for i, item in enumerate(items) if id(item) in checkpoint_items}
     # 终端重试可移除推理帧、改写工具项，检查点位置按此次请求重新映射。
-    source = {"instructions": request["instructions"], "input": items, "checkpoint_indices": checkpoint_indices}
-    fitted = source
-    for drop_count in range(1, protected + 1):
-        fitted = truncate_responses_context(source, max_recent_items=len(items) - drop_count, protected_start=protected)
-        if approx_responses_tokens("", fitted["input"]) <= room:
-            return fitted["input"]
-
-    kept = fitted["input"]
-    if fitted["checkpoint_indices"]:
-        kept = _fit_input_text(
-            {**request, "input": kept}, config, set(fitted["checkpoint_indices"]), room, summary=True
-        )
+    kept, checkpoint_indices, fits = _fit_history_suffix(items, costs, protected, checkpoint_indices, room)
+    if fits:
+        return kept
+    if checkpoint_indices:
+        kept = _fit_input_text({**request, "input": kept}, config, checkpoint_indices, room, summary=True)
     try:
         request_output_budget(config, {**request, "input": kept})
     except ContextOverflowError:

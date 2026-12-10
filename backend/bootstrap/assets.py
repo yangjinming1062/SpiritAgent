@@ -15,11 +15,11 @@ from runtime.events import asset_references as events
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
-async def _episode_media_assets(db: AsyncSession, user_id: int) -> set[str]:
+async def _episode_media_assets(db: AsyncSession, user_id: int, candidates: set[int] | None = None) -> set[str]:
     pending = await pending_episode_video_job_ids(db, user_id)
     paths = await media.pending_video_delivery_asset_paths(db, user_id, pending)
     # 先读在途引用，再读正式引用，使两次查询之间完成的采纳仍能保护文件。
-    paths |= await live_episode_media_asset_paths(db, user_id)
+    paths |= await live_episode_media_asset_paths(db, user_id, candidates)
     return paths
 
 

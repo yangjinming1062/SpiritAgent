@@ -4,7 +4,7 @@ from io import BytesIO
 
 from PIL import Image, ImageOps
 
-from infrastructure.assets.asset_store import validate_image_bytes
+from infrastructure.assets.asset_store import open_valid_image
 from infrastructure.constants import REMOTE_ASSET_DOWNLOAD_MAX_BYTES
 from infrastructure.logger import get_logger
 from infrastructure.media_geometry import centered_crop_box
@@ -37,8 +37,7 @@ def prepare_rgb_frame(
     *,
     delivery_size: tuple[int, int] | None = None,
 ) -> tuple[bytes, int, int]:
-    validate_image_bytes(data)
-    with Image.open(BytesIO(data)) as image:
+    with open_valid_image(data) as (image, _mime):
         original_png = (
             image.format == "PNG"
             and image.mode == "RGB"

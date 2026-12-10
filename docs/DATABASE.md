@@ -22,6 +22,7 @@
 - 影像迁移单向执行。迁移先登记已分享附件和续作素材的引用，再清除被替换的成品并登记文件回收。完成后应用直接读写当前结构。[影像迁移](../backend/alembic/versions/002_current_visuals.py)
 - 视频队列迁移清除人工核对专用字段，将缺少远端任务 ID 的未确认提交结算为终态。[队列迁移](../backend/alembic/versions/003_remove_video_queue_admin.py)
 - 持久任务迁移为在途视频、影像和生活步骤补登记，保留原任务、暂停状态与供应商句柄。[持久任务迁移](../backend/alembic/versions/004_durable_work.py)
+- 检索迁移清除无法计算余弦距离的派生向量。正文与关键词索引继续用于查询，向量由原补建入口恢复。[检索迁移](../backend/alembic/versions/005_invalid_search_vectors.py)
 - 生产升级前停止写入，备份数据库和匹配的数据目录。Backend 启动执行 `alembic upgrade head`，启动后检查 `/health`，在 `backend/` 核对以下命令输出的修订一致。
 
 ```bash

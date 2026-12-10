@@ -2,7 +2,7 @@
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from features.jobs.execution import enqueue_work, wake_work
+from features.jobs.execution import WorkTrigger, enqueue_work, wake_work
 
 from .life import RECOVERY_PENDING
 from .models import VisualJob
@@ -15,12 +15,8 @@ async def enqueue_visual_job(db: AsyncSession, job: VisualJob, *, wake: bool = F
         return
     await enqueue_work(
         db,
-        kind=VISUAL_WORK_KIND,
-        user_id=job.user_id,
-        subject_id=job.id,
-        key=str(job.id),
-        payload={"library_work_id": job.library_work_id},
-        not_before=job.not_before,
+        VISUAL_WORK_KIND,
+        WorkTrigger(job.user_id, job.id, str(job.id), {"library_work_id": job.library_work_id}, job.not_before),
     )
     if wake:
         await wake_work(

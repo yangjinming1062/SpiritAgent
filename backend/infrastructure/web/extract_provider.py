@@ -82,8 +82,22 @@ async def extract_public_documents(
         return results
     if before_extract is not None:
         await before_extract()
-    for doc in await provider.extract(list(accepted)):
-        if not doc.error and doc.url not in accepted and (error := _source_error(doc.url)) is not None:
-            doc = WebDocument(url=doc.url, error=error)
+    unreported = set(accepted)
+    extracted = await provider.extract(list(accepted))
+    for doc in extracted:
+        if not doc.error:
+            if doc.url not in accepted and (error := _source_error(doc.url)) is not None:
+                doc = WebDocument(url=doc.url, error=error)
+            elif not doc.content or doc.content.isspace():
+                doc = WebDocument(url=doc.url, error="The source did not return readable content")
+        unreported.discard(doc.url)
+        if len(accepted) == len(extracted) == 1 and not doc.error:
+            # 单 URL 请求的有效重定向可以唯一归属。
+            unreported.clear()
         results.append(doc)
+    results.extend(
+        WebDocument(url=url, error="The extraction provider did not report this URL")
+        for url in accepted
+        if url in unreported
+    )
     return results

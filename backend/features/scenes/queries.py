@@ -44,19 +44,6 @@ async def existing_scene_ids(db: AsyncSession, user_id: int, scene_ids: set[int]
     return set(rows)
 
 
-async def ready_scene_paths(db: AsyncSession, user_id: int, scene_ids: set[int]) -> set[tuple[int, str]]:
-    if not scene_ids:
-        return set()
-    rows = await db.execute(
-        select(CompanionScene.id, CompanionScene.media_path).where(
-            CompanionScene.user_id == user_id,
-            id_in(CompanionScene.id, scene_ids),
-            CompanionScene.status == SceneStatus.READY,
-        )
-    )
-    return {(identifier, path) for identifier, path in rows}
-
-
 async def account_has_pending_scene_task(db: AsyncSession, user_id: int, *, wait_for_lock: bool = True) -> bool:
     """在受理事务内检查账户的场景制作位置。不等待锁的调用遇到竞争时也返回忙碌。"""
     if wait_for_lock:

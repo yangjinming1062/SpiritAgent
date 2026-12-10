@@ -17,7 +17,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.conversation.asset_releases import collect_message_asset_releases
 from features.conversation.attachments import copy_forked_media_attachments, prune_media_in_range
-from features.conversation.edit import replace_user_message
 from features.conversation.fork import fork_conversation_from_message
 from features.conversation.formatting import message_text
 from features.conversation.history import build_session_messages, count_conversation_bubbles
@@ -191,15 +190,6 @@ async def retry_message_text(user_id: int, session_id: str, message_id: int) -> 
 async def replacement_reply_input(user_id: int, session_id: str, message_id: int) -> ReplyReplacement:
     async with SESSION_LOCAL() as db:
         return await reply_replacement_target(db, user_id, session_id, message_id)
-
-
-async def edit_message_input(
-    user_id: int, session_id: str, conversation_id: int, message_id: int, text: str
-) -> tuple[int, list[dict[str, Any]]]:
-    async with SESSION_LOCAL() as db:
-        replacement = await replace_user_message(db, user_id, session_id, message_id, text)
-        await cleanup_user_media(user_id)
-        return replacement.id, await build_session_messages(conversation_id, db)
 
 
 async def clear_history(user_id: int, session_id: str) -> dict[str, Any]:

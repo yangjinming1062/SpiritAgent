@@ -174,9 +174,7 @@ async def store_performance_video(
             chain.face_motion_source = None
             await save(chain)
         await guard()
-        return await asset_store.save_video_job_asset_async(
-            await asyncio.to_thread(source.read_bytes), generation_id=generation_id, **keys
-        )
+        return await asset_store.save_video_job_asset_async(source, generation_id=generation_id, **keys)
 
     try:
         track = await run_blocking(track_performance, source, identity, frame_count=local_video_frame_count(duration))

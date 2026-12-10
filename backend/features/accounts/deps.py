@@ -1,5 +1,4 @@
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Collection
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials
@@ -7,11 +6,13 @@ from infrastructure.constants import POSTGRES_INT8_MAX
 from infrastructure.database import SESSION_LOCAL, get_db
 from infrastructure.http_contracts import find_http_operation
 from infrastructure.logger import set_request_user_id
+from infrastructure.models import id_in
 from infrastructure.text import ensure_utc, utc_now
-from runtime.user_maintenance import is_user_in_maintenance, user_request_scope
-from sqlalchemy import select
+from runtime.user_maintenance import is_user_in_maintenance
+from sqlalchemy import Select, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from features.accounts.locking import account_request_scope
 from features.accounts.models import AdminSession, LoginRecord, User
 from features.accounts.remote.models import RemoteSession
 from features.accounts.remote.schemas import REMOTE_TOKEN_MAX_LENGTH
@@ -27,7 +28,6 @@ from features.accounts.snapshots import (
     LoginIdentity,
     RemoteDeviceIdentity,
     account_identity,
-    login_identity,
     remote_identity,
 )
 
@@ -45,10 +45,10 @@ async def get_current_admin_token(
     jti = payload.get("jti")
     if not username or not jti:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="令牌无效。")
-    session = (
-        await db.execute(select(AdminSession).where(AdminSession.token_jti == jti, AdminSession.is_active.is_(True)))
-    ).scalar_one_or_none()
-    if session is None:
+    session_id = await db.scalar(
+        select(AdminSession.id).where(AdminSession.token_jti == jti, AdminSession.is_active.is_(True))
+    )
+    if session_id is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="管理员令牌已吊销或未登记，请重新登录。")
     # 读完即提交，理由同 get_current_session。
     await db.commit()
@@ -73,31 +73,41 @@ async def session_from_payload(payload: dict, db: AsyncSession) -> tuple[Account
 
     row = (
         await db.execute(
-            select(User, LoginRecord)
+            select(User.username, User.is_active, LoginRecord.id)
             .join(LoginRecord, LoginRecord.user_id == User.id)
             .where(LoginRecord.token_jti == token_jti, LoginRecord.user_id == uid, LoginRecord.is_active.is_(True))
         )
     ).one_or_none()
     if row is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="当前会话已失效，请重新登录")
-    user, login_record = row
-    if not user.is_active:
+    username, is_active, login_id = row
+    if not is_active:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="用户不存在或已停用。")
     if is_user_in_maintenance(uid):
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="用户数据正在维护，请稍后重试。")
-    # get_db 是请求级依赖，响应发送完毕才关闭会话；鉴权读取不能让事务跨过模型等待、文件与流式下发。提交（而非回滚）后 user 与 login_record 不过期，仍可使用。
+    # 认证事务须在等待模型、文件与流式下发前释放。
     await db.commit()
-    return account_identity(user), login_identity(login_record)
+    return AccountIdentity(uid, username), LoginIdentity(login_id, uid, token_jti)
+
+
+async def _authenticate_desktop_session(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None,
+    db: AsyncSession,
+) -> tuple[AccountIdentity, LoginIdentity]:
+    user, login = await session_from_payload(decode_bearer_token(credentials), db)
+    identify_request_account(request, user.id)
+    return user, login
 
 
 async def get_current_session(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(BEARER_SCHEME),
     db: AsyncSession = Depends(get_db),
-) -> tuple[AccountIdentity, LoginIdentity]:
-    user, login = await session_from_payload(decode_bearer_token(credentials), db)
-    identify_request_account(request, user.id)
-    return user, login
+) -> AsyncIterator[tuple[AccountIdentity, LoginIdentity]]:
+    session = await _authenticate_desktop_session(request, credentials, db)
+    async with account_request_scope(session[0].id):
+        yield session
 
 
 def identify_request_account(request: Request, user_id: int) -> None:
@@ -126,21 +136,10 @@ async def authenticate_request_session(
     request: Request, credentials: HTTPAuthorizationCredentials | None, db: AsyncSession, *, content_only: bool = True
 ) -> tuple[AccountIdentity, LoginIdentity | RemoteDeviceIdentity]:
     return (
-        await get_current_session(request, credentials, db)
+        await _authenticate_desktop_session(request, credentials, db)
         if credentials is not None
         else await authenticate_remote_session(request, db, content_only=content_only)
     )
-
-
-@asynccontextmanager
-async def account_request_scope(user_id: int) -> AsyncIterator[None]:
-    """鉴权后登记账户请求，维护开始后拒绝受理，并在退出时释放登记。"""
-    async with user_request_scope(user_id) as acquired:
-        if not acquired:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="用户数据正在维护，请稍后重试。"
-            )
-        yield
 
 
 async def get_current_user(
@@ -211,21 +210,37 @@ async def get_current_remote_session(
         yield session
 
 
+def _active_remote_sessions(user_id: int) -> Select[tuple[RemoteSession]]:
+    return (
+        select(RemoteSession)
+        .join(User, User.id == RemoteSession.user_id)
+        .where(
+            RemoteSession.user_id == user_id,
+            RemoteSession.revoked_at.is_(None),
+            RemoteSession.expires_at > utc_now(),
+            User.is_active.is_(True),
+        )
+    )
+
+
+async def active_remote_session_ids(user_id: int, device_ids: Collection[int]) -> set[int]:
+    if not device_ids:
+        return set()
+    async with SESSION_LOCAL() as db:
+        return set(
+            await db.scalars(
+                _active_remote_sessions(user_id)
+                .with_only_columns(RemoteSession.id)
+                .where(id_in(RemoteSession.id, device_ids))
+            )
+        )
+
+
 async def is_remote_session_active(user_id: int, device_id: int) -> bool:
     if is_user_in_maintenance(user_id):
         return False
     async with SESSION_LOCAL() as db:
-        device = await db.scalar(
-            select(RemoteSession)
-            .join(User, User.id == RemoteSession.user_id)
-            .where(
-                RemoteSession.id == device_id,
-                RemoteSession.user_id == user_id,
-                RemoteSession.revoked_at.is_(None),
-                RemoteSession.expires_at > utc_now(),
-                User.is_active.is_(True),
-            )
-        )
+        device = await db.scalar(_active_remote_sessions(user_id).where(RemoteSession.id == device_id))
         if device is None:
             return False
         if _touch_remote_seen(device):

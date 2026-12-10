@@ -23,7 +23,7 @@ class VoiceControl(BaseModel):
     playback_epoch: int = Field(default=0, ge=0, le=2**31 - 1)
     muted: bool = False
     sequence: int = Field(default=0, ge=0, le=2**31 - 1)
-    part_id: int = Field(default=0, ge=0, le=1024)
+    part_id: int = Field(default=0, ge=0, le=2**31 - 1)
 
     @property
     def version(self) -> TurnVersion:

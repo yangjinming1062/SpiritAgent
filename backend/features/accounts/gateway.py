@@ -3,6 +3,7 @@
 import hashlib
 import secrets
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -33,15 +34,15 @@ class GatewayTicketResponse(BaseModel):
     expires_in: int
 
 
-_tickets: dict[str, tuple[GatewayIdentity, float]] = {}
+_tickets: OrderedDict[str, tuple[GatewayIdentity, float]] = OrderedDict()
 
 
 def issue_gateway_ticket(identity: GatewayIdentity) -> GatewayTicketResponse:
     if (identity.login_record_id is None) == (identity.device_id is None):
         raise ValueError("Gateway identity must belong to one login or remote device")
     now = time.monotonic()
-    for key in [key for key, (_, expiry) in _tickets.items() if expiry <= now]:
-        del _tickets[key]
+    while _tickets and next(iter(_tickets.values()))[1] <= now:
+        _tickets.popitem(last=False)
     ticket = secrets.token_urlsafe(TICKET_BYTES)
     key = hashlib.sha256(ticket.encode()).hexdigest()
     _tickets[key] = (identity, now + TICKET_TTL_SECONDS)

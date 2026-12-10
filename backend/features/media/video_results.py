@@ -9,8 +9,9 @@ from infrastructure.assets.asset_store import (
     sniff_media_ext,
     video_job_asset_path,
 )
-from infrastructure.assets.media_download import download_media_result
+from infrastructure.assets.media_download import download_media_result_file
 from infrastructure.config import SETTINGS
+from infrastructure.temp_files import media_work_directory
 
 from .chain import MediaChainState, media_failure_reason, video_provider_failure_reason
 from .video_queue.contracts import VideoQueueInfo, VideoQueueStoppedError
@@ -83,13 +84,16 @@ async def download_and_store_video(
     stored = resolve_asset_reference(path)
     if stored is not None and stored[0].is_file():
         return path
-    data = await download_media_result(
-        download_url, max_bytes=SETTINGS.video_gen_download_max_bytes, service_base_url=service_base_url
-    )
-    if guard is not None:
-        await guard()
-    if sniff_media_ext(data) != "mp4":
-        raise RuntimeError("provider returned a payload that is not an mp4 stream")
-    return await save_video_job_asset_async(
-        data, user_id=user_id, job_id=job_id, attempt=attempt, generation_id=generation_id, directory=directory
-    )
+    async with media_work_directory(user_id) as workspace:
+        source = workspace / "provider.mp4"
+        await download_media_result_file(
+            download_url, source, max_bytes=SETTINGS.video_gen_download_max_bytes, service_base_url=service_base_url
+        )
+        if guard is not None:
+            await guard()
+        with source.open("rb") as stream:
+            if sniff_media_ext(stream.read(16)) != "mp4":
+                raise RuntimeError("provider returned a payload that is not an mp4 stream")
+        return await save_video_job_asset_async(
+            source, user_id=user_id, job_id=job_id, attempt=attempt, generation_id=generation_id, directory=directory
+        )

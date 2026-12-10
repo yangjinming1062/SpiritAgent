@@ -1,6 +1,9 @@
 """账户内聚合的事务锁；不同业务不会竞争同一 users 行。"""
 
-from sqlalchemy import ColumnElement, func, select
+from collections.abc import Collection
+
+from sqlalchemy import ColumnElement, String, func, literal, select
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import SessionTransaction
 
@@ -19,14 +22,28 @@ def transaction_owns(current: SessionTransaction | None, owner: SessionTransacti
     return False
 
 
-def _domain_key(user_id: int, domain: str) -> ColumnElement[int]:
+def _lock_name(user_id: int, domain: str) -> str:
     if user_id <= 0 or not domain:
         raise ValueError("领域锁需要有效账户与领域")
-    return func.hashtextextended(f"spiritagent:{domain}:{user_id}", 0)
+    return f"spiritagent:{domain}:{user_id}"
+
+
+def _domain_key(user_id: int, domain: str) -> ColumnElement[int]:
+    return func.hashtextextended(_lock_name(user_id, domain), 0)
 
 
 async def lock_domain(db: AsyncSession, user_id: int, domain: str) -> None:
     await db.execute(select(func.pg_advisory_xact_lock(_domain_key(user_id, domain))))
+
+
+async def lock_domains(db: AsyncSession, user_ids: Collection[int], domain: str) -> None:
+    if user_ids:
+        names = [_lock_name(user_id, domain) for user_id in sorted(set(user_ids))]
+        keys = func.unnest(literal(names, ARRAY(String))).table_valued("name", with_ordinality="position")
+        keys = keys.render_derived()
+        await db.execute(
+            select(func.pg_advisory_xact_lock(func.hashtextextended(keys.c.name, 0))).order_by(keys.c.position)
+        )
 
 
 async def try_lock_domain(db: AsyncSession, user_id: int, domain: str) -> bool:

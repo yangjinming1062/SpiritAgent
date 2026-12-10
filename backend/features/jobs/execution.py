@@ -8,8 +8,8 @@ from uuid import uuid4
 
 from infrastructure.backoff import backoff_for_poll
 from infrastructure.database import SESSION_LOCAL
-from infrastructure.redact import redact_sensitive_text
-from sqlalchemy import Integer, Select, String, case, column, func, select, true, update, values
+from infrastructure.redact import storage_diagnostic
+from sqlalchemy import DateTime, Integer, Select, String, bindparam, case, column, func, select, true, update, values
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -36,6 +36,15 @@ class Work:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkTrigger:
+    user_id: int
+    subject_id: int
+    key: str
+    payload: dict | None = None
+    not_before: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class WorkResult:
     state: Literal["succeeded", "failed", "cancelled", "uncertain", "retry", "hold"]
     error: str | None = None
@@ -43,33 +52,28 @@ class WorkResult:
     on_settled: Callable[[AsyncSession], None] | None = None
 
 
-async def enqueue_work(
-    db: AsyncSession,
-    *,
-    kind: str,
-    user_id: int,
-    subject_id: int,
-    key: str,
-    payload: dict | None = None,
-    not_before: datetime | None = None,
-) -> bool:
+async def enqueue_work(db: AsyncSession, kind: str, *triggers: WorkTrigger) -> set[tuple[int, int, str]]:
     """同一身份只登记一次。同一业务对象最多保留一次在途执行和一次后续触发。"""
-    return (
-        await db.scalar(
-            insert(DurableWorkItem)
-            .values(
-                kind=kind,
-                user_id=user_id,
-                subject_id=subject_id,
-                key=key,
-                payload=payload,
-                not_before=not_before if not_before is not None else func.now(),
-            )
-            .on_conflict_do_nothing()
-            .returning(DurableWorkItem.id)
-        )
-        is not None
+    if not triggers:
+        return set()
+    item = DurableWorkItem
+    rows = await db.execute(
+        insert(item.__table__)
+        .values(kind=kind, not_before=func.coalesce(bindparam("start_at", type_=DateTime(timezone=True)), func.now()))
+        .on_conflict_do_nothing()
+        .returning(item.user_id, item.subject_id, item.key),
+        [
+            {
+                "user_id": trigger.user_id,
+                "subject_id": trigger.subject_id,
+                "key": trigger.key,
+                "payload": trigger.payload,
+                "start_at": trigger.not_before,
+            }
+            for trigger in triggers
+        ],
     )
+    return {(user_id, subject_id, key) for user_id, subject_id, key in rows}
 
 
 def _ready_work() -> Select[tuple[int]]:
@@ -195,7 +199,13 @@ async def recover_leases(*, restart: bool = False) -> list[tuple[int, str, int, 
     async with SESSION_LOCAL() as db:
         leased = update(item).where(item.state == "leased")
         if not restart:
-            leased = leased.where(item.lease_until <= func.now())
+            # 一次结算或连接卡顿期间仍可派发其他工作；被锁住的过期租约留给下一轮。
+            expired = (
+                select(item.id)
+                .where(item.state == "leased", item.lease_until <= func.now())
+                .with_for_update(skip_locked=True)
+            )
+            leased = leased.where(item.id.in_(expired))
         recovered = (
             await db.execute(
                 leased.values(
@@ -247,30 +257,30 @@ async def begin_effects(work: Work, *, db: AsyncSession | None = None) -> bool:
         return marked is not None
 
 
-async def settle_work(db: AsyncSession, work: Work, result: WorkResult) -> bool:
+async def settle_work(db: AsyncSession, work: Work, result: WorkResult) -> str | None:
     item = DurableWorkItem
-    error = (redact_sensitive_text(result.error) or "").replace("\x00", "�")[:512]
-    values = {"lease_token": None, "lease_until": None, "error": error.encode("utf-8", "replace").decode() or None}
-    if result.state == "retry":
-        delay = result.retry_after
-        if delay is None:
-            delay = backoff_for_poll(work.attempt - 1, base_interval=2, max_interval=120)
+    values = {"lease_token": None, "lease_until": None, "error": storage_diagnostic(result.error, max_chars=512)}
+    if result.state in ("retry", "hold"):
         values.update(
-            state=case((item.effects_started.is_(True), "uncertain"), else_="retry"),
-            finished_at=case((item.effects_started.is_(True), func.now()), else_=None),
-            error=case((item.effects_started.is_(True), "执行中断，外部结果尚未核实"), else_=values["error"]),
-            not_before=func.now() + timedelta(seconds=max(0, delay)),
-        )
-    elif result.state == "hold":
-        values.update(
-            state=case((item.effects_started.is_(True), "uncertain"), else_="held"),
+            state=case(
+                (item.effects_started.is_(True), "uncertain"), else_="retry" if result.state == "retry" else "held"
+            ),
             finished_at=case((item.effects_started.is_(True), func.now()), else_=None),
         )
+        if result.state == "retry" or values["error"] is None:
+            values["error"] = case(
+                (item.effects_started.is_(True), "执行中断，外部结果尚未核实"), else_=values["error"]
+            )
+        if result.state == "retry":
+            delay = result.retry_after
+            if delay is None:
+                delay = backoff_for_poll(work.attempt - 1, base_interval=2, max_interval=120)
+            values["not_before"] = func.now() + timedelta(seconds=max(0, delay))
     else:
         values.update(state=result.state, finished_at=func.now())
         if result.state != "uncertain":
             values["payload"] = None
-    settled = await db.scalar(_leased(work).values(**values).returning(item.id))
+    settled = await db.scalar(_leased(work).values(**values).returning(item.state))
     if settled is not None and result.on_settled is not None:
         result.on_settled(db)
-    return settled is not None
+    return settled

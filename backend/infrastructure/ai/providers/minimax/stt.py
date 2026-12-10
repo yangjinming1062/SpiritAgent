@@ -1,6 +1,7 @@
 from typing import ClassVar
 
 from infrastructure.ai.providers._audio_mime import audio_extension_for_mime
+from infrastructure.ai.providers._provider_errors import transcription_result
 from infrastructure.ai.providers.base import STTProvider, STTResult
 from infrastructure.ai.providers.minimax._errors import raise_for_minimax_response
 
@@ -18,5 +19,4 @@ class MiniMaxSTTProvider(STTProvider):
         headers = {"language": language} if language and language != "auto" else None
 
         resp = await self.http_client.post("/v1/speech_to_text", files=files, data=data, headers=headers)
-        body = raise_for_minimax_response(resp)
-        return STTResult(text=body.get("text", "").strip())
+        return transcription_result(raise_for_minimax_response(resp), family=self.provider_name)

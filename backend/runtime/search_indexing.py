@@ -1,7 +1,5 @@
 """账户检索向量的单飞补齐与运行生命周期。"""
 
-import asyncio
-
 from infrastructure.ai.llm_client import embedding_model_key, generate_embeddings, resolve_embedding_provider
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.logger import get_logger
@@ -26,7 +24,6 @@ class SearchIndexWorker:
         self._model = model
         self._embedding_text = model.search_text if embedding_text is None else embedding_text
         self._targets: dict[int, tuple[str, int]] = {}
-        self._requests: set[int] = set()
         self._bag = TaskScope(name)
 
     def schedule(self, user_id: int, vector: QueryEmbedding | None = None) -> None:
@@ -34,12 +31,11 @@ class SearchIndexWorker:
             return
         if vector is not None:
             self._targets[user_id] = (vector.model_key, len(vector.vector))
-        self._requests.add(user_id)
-        self._bag.spawn(user_id, lambda: self._rebuild(user_id), name=f"{self._name}-{user_id}", user_id=user_id)
+        self._bag.schedule(user_id, lambda: self._rebuild(user_id), name=f"{self._name}-{user_id}", user_id=user_id)
 
     def invalidate(self, user_id: int) -> None:
         self._targets.pop(user_id, None)
-        self._requests.discard(user_id)
+        self._bag.drop(user_id)
         if (task := self._bag.running(user_id)) is not None:
             task.cancel()
 
@@ -47,7 +43,6 @@ class SearchIndexWorker:
         model = self._model
         try:
             while not is_user_in_maintenance(user_id):
-                self._requests.discard(user_id)
                 async with SESSION_LOCAL() as db:
                     provider = await resolve_embedding_provider(db, user_id)
                     if provider is None:
@@ -71,15 +66,12 @@ class SearchIndexWorker:
                         )
                     )
                 if not rows:
-                    if user_id in self._requests:
-                        continue
                     return
                 vectors = await generate_embeddings([row.embedding_text for row in rows], provider, user_id=user_id)
-                if (
-                    vectors is None
-                    or not valid_vectors(vectors, len(rows), dimensions)
-                    or is_user_in_maintenance(user_id)
-                ):
+                if vectors is None or is_user_in_maintenance(user_id):
+                    return
+                if not valid_vectors(vectors, len(rows), dimensions):
+                    logger.warning("Invalid search embeddings", extra={"owner": self._name, "user_id": user_id})
                     return
                 async with SESSION_LOCAL() as db:
                     batch = (
@@ -101,14 +93,10 @@ class SearchIndexWorker:
                         .execution_options(synchronize_session=False)
                     )
                     await db.commit()
-        except asyncio.CancelledError:
-            raise
         except Exception:
             logger.warning(
                 "search embedding rebuild failed", extra={"owner": self._name, "user_id": user_id}, exc_info=True
             )
-        finally:
-            self._requests.discard(user_id)
 
     def participant(self) -> RuntimeParticipant:
         return RuntimeParticipant(self._name, invalidate_user=self.invalidate, drain=self._bag.drain)

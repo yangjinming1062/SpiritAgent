@@ -8,12 +8,12 @@ import json
 import shutil
 import subprocess
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryFile
 from threading import Event, Timer
-from typing import Literal
+from typing import BinaryIO, Literal
 
 from infrastructure.logger import get_logger
 
@@ -172,14 +172,19 @@ def _alpha_mode(stream: dict) -> int:
     return 0
 
 
-def ffmpeg_stdout(
+def ffmpeg_output(
     args: list[str], *, failure_message: str, input_bytes: bytes | None = None, timeout: float | None = None
-) -> bytes:
-    """执行输出到标准输出的 ffmpeg 并返回 stdout；非零退出码转 VideoProcessError（stderr 摘要进 internal）。"""
+) -> subprocess.CompletedProcess[bytes]:
     proc = _run([_binary("ffmpeg"), "-v", "error", *args], input_bytes=input_bytes, timeout=timeout)
     if proc.returncode != 0:
         raise VideoProcessError(failure_message, internal=proc.stderr.decode("utf-8", "replace")[:2000])
-    return proc.stdout
+    return proc
+
+
+def ffmpeg_stdout(
+    args: list[str], *, failure_message: str, input_bytes: bytes | None = None, timeout: float | None = None
+) -> bytes:
+    return ffmpeg_output(args, failure_message=failure_message, input_bytes=input_bytes, timeout=timeout).stdout
 
 
 @contextmanager
@@ -192,6 +197,7 @@ def raw_video_frames(
     frame_indices: tuple[int, ...] = (),
     display_box: tuple[int, int, int, int] | None = None,
     input_args: tuple[str, ...] = (),
+    frame_rate: int | None = None,
     timeout: float | None = None,
 ) -> Iterator[Iterator[bytes]]:
     """按解码顺序流式读取，不在内存累积整段视频像素。"""
@@ -201,6 +207,8 @@ def raw_video_frames(
     if frame_indices:
         selector = "+".join(f"eq(n\\,{index})" for index in frame_indices)
         filters = f"select={selector},{filters}"
+    if frame_rate is not None:
+        filters += f",fps={frame_rate}"
     if display_box is not None:
         left, top, right, bottom = display_box
         width, height = right - left, bottom - top
@@ -214,6 +222,7 @@ def raw_video_frames(
                     "-v",
                     "error",
                     "-nostdin",
+                    "-xerror",
                     *input_args,
                     "-i",
                     str(path),
@@ -268,6 +277,35 @@ def raw_video_frames(
                     process.kill()
 
 
+@contextmanager
+def ffmpeg_stdin(args: list[str], *, failure_message: str) -> Iterator[BinaryIO]:
+    with TemporaryFile() as errors:
+        try:
+            process = subprocess.Popen(
+                [_binary("ffmpeg"), "-v", "error", "-nostdin", "-y", *args], stdin=subprocess.PIPE, stderr=errors
+            )
+        except OSError as exc:
+            raise VideoToolUnavailableError("视频编码进程启动失败", internal=str(exc)) from exc
+        with process:
+            stream = process.stdin
+            try:
+                try:
+                    yield stream
+                    stream.close()
+                except BrokenPipeError:
+                    process.wait()
+                else:
+                    if not process.wait():
+                        return
+                errors.seek(0)
+                raise VideoProcessError(failure_message, internal=errors.read(2000).decode("utf-8", "replace"))
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                with suppress(BrokenPipeError):
+                    stream.close()
+
+
 def video_frame_times(path: Path) -> tuple[float, ...]:
     """读取实际解码帧时间；循环采样不能用平均帧率推算 VFR 视频的尾帧。"""
     proc = _run(
@@ -289,11 +327,10 @@ def video_frame_times(path: Path) -> tuple[float, ...]:
     if proc.returncode != 0:
         raise VideoProcessError("视频帧时间读取失败", internal=proc.stderr.decode("utf-8", "replace")[:2000])
     payload = json.loads(proc.stdout)
-    times = tuple(
-        float(frame["best_effort_timestamp_time"])
-        for frame in payload.get("frames", ())
-        if frame.get("best_effort_timestamp_time") is not None
-    )
+    try:
+        times = tuple(float(frame["best_effort_timestamp_time"]) for frame in payload.get("frames", ()))
+    except (KeyError, ValueError) as exc:
+        raise VideoProcessError("视频缺少有效帧时间") from exc
     if not times:
         raise VideoProcessError("视频没有可解码画面")
     return times

@@ -24,6 +24,7 @@ from infrastructure.ai.providers.base import (
 from infrastructure.ai.providers.http import ProviderResultUnknownError
 from infrastructure.ai.providers.openai_compat import transcribe_input_audio
 from infrastructure.ai.speech_contracts import join_transcript_sentences
+from infrastructure.async_io import cancel_and_wait
 from infrastructure.network import connect_service_websocket
 
 
@@ -140,12 +141,12 @@ class QwenSTTProvider(STTProvider):
             yield struct.pack("<h", samples[-1])
 
     async def _send_audio(
-        self, websocket: ClientConnection, audio: AsyncIterable[bytes], task_id: str, audio_sent: asyncio.Event
+        self, websocket: ClientConnection, audio: AsyncIterable[bytes], task_id: str, input_drained: asyncio.Event
     ) -> None:
         async for chunk in audio:
             if chunk:
                 await websocket.send(chunk)
-        audio_sent.set()
+        input_drained.set()
         await websocket.send(
             json.dumps(
                 {
@@ -154,6 +155,22 @@ class QwenSTTProvider(STTProvider):
                 }
             )
         )
+
+    @staticmethod
+    async def _receive(websocket: ClientConnection, sender: asyncio.Task[None] | None) -> str | bytes:
+        if sender is None:
+            return await websocket.recv()
+        if sender.done():
+            sender.result()
+            return await websocket.recv()
+        incoming = asyncio.create_task(websocket.recv())
+        try:
+            await asyncio.wait((incoming, sender), return_when=asyncio.FIRST_COMPLETED)
+            if sender.done():
+                sender.result()
+            return await incoming
+        finally:
+            await cancel_and_wait([incoming])
 
     async def transcribe_stream(
         self,
@@ -175,7 +192,7 @@ class QwenSTTProvider(STTProvider):
             parameters["language_hints"] = [language]
         websocket: ClientConnection | None = None
         sender: asyncio.Task[None] | None = None
-        audio_sent = asyncio.Event()
+        input_drained = asyncio.Event()
         request_pending = False
         try:
             websocket = await connect_service_websocket(
@@ -201,7 +218,7 @@ class QwenSTTProvider(STTProvider):
             )
             while True:
                 async with asyncio.timeout(30 if sender is None else 120):
-                    event = parse_stream_event(await websocket.recv(), channel="Qwen streaming STT")
+                    event = parse_stream_event(await self._receive(websocket, sender), channel="Qwen streaming STT")
                 header = event.get("header") or {}
                 event_type = header.get("event")
                 if event_type == "task-failed":
@@ -214,7 +231,7 @@ class QwenSTTProvider(STTProvider):
                         raise ProviderError("Qwen realtime STT task did not start", status_code=502, body=event)
                     sender = asyncio.create_task(
                         self._send_audio(
-                            websocket, self._resample_pcm(audio, source_rate, sample_rate), task_id, audio_sent
+                            websocket, self._resample_pcm(audio, source_rate, sample_rate), task_id, input_drained
                         ),
                         name="qwen.stt.audio",
                     )
@@ -236,20 +253,20 @@ class QwenSTTProvider(STTProvider):
                         else None,
                     )
                 elif event_type == "task-finished":
-                    if not audio_sent.is_set():
+                    if not input_drained.is_set():
                         raise ProviderError(
                             "Qwen realtime STT finished before receiving the full input", status_code=502
                         )
+                    await sender
                     break
         except Exception as exc:
             if request_pending:
                 raise ProviderResultUnknownError("WebSocket", stream_url) from exc
             raise
         finally:
-            if sender is not None:
-                sender.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await sender
-            if websocket is not None:
-                with contextlib.suppress(Exception):
-                    await websocket.close()
+            try:
+                await cancel_and_wait([sender])
+            finally:
+                if websocket is not None:
+                    with contextlib.suppress(Exception):
+                        await websocket.close()

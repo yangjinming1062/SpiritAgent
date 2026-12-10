@@ -3,8 +3,8 @@ import ipaddress
 import re
 import socket
 import unicodedata
-from collections.abc import Iterable
-from contextlib import AsyncExitStack
+from collections.abc import AsyncIterator, Iterable
+from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -397,20 +397,30 @@ def ai_http_timeout() -> httpx.Timeout:
     return httpx.Timeout(None, connect=_CONNECT_TIMEOUT, pool=_CONNECT_TIMEOUT)
 
 
+async def iter_capped_response(
+    response: httpx.Response, *, max_bytes: int, too_large: Exception, chunk_size: int | None = None
+) -> AsyncIterator[bytes]:
+    size = 0
+    async for chunk in response.aiter_bytes(chunk_size):
+        size += len(chunk)
+        if size > max_bytes:
+            raise too_large
+        yield chunk
+
+
 async def read_capped_response(response: httpx.Response, *, max_bytes: int, too_large: Exception) -> bytes:
     """有界读取响应体；响应的关闭与错误翻译由调用方负责。"""
     body = bytearray()
-    async for chunk in response.aiter_bytes():
-        if len(body) + len(chunk) > max_bytes:
-            raise too_large
+    async for chunk in iter_capped_response(response, max_bytes=max_bytes, too_large=too_large):
         body.extend(chunk)
     return bytes(body)
 
 
-async def download_capped(
-    url: str, *, max_bytes: int, timeout: float | None = None, service_base_url: str | None = None
-) -> bytes:
-    """有界下载。成品从冻结端点的同源地址开始时可使用该服务的连接策略。"""
+@asynccontextmanager
+async def open_download(
+    url: str, *, timeout: float | None = None, service_base_url: str | None = None
+) -> AsyncIterator[httpx.Response]:
+    """打开完整内容的响应。同源成品地址可使用冻结端点的连接策略。"""
     current = _absolute_url(url, ("http", "https"))
     origin = _url_origin(current)
     origins = (
@@ -428,11 +438,10 @@ async def download_capped(
             async with client.stream("GET", current) as response:
                 if not response.is_redirect:
                     response.raise_for_status()
-                    return await read_capped_response(
-                        response,
-                        max_bytes=max_bytes,
-                        too_large=ValueError(f"download exceeded size limit of {max_bytes} bytes"),
-                    )
+                    if response.status_code != 200 or "content-range" in response.headers:
+                        raise ValueError(f"Expected a complete download response, got HTTP {response.status_code}")
+                    yield response
+                    return
                 if hop == _MAX_REDIRECTS:
                     break
                 location = response.headers.get("location")
@@ -451,3 +460,14 @@ async def download_capped(
                 client = await open_client(None)
                 origins = None
         raise ValueError(f"Download exceeded the redirect limit of {_MAX_REDIRECTS}")
+
+
+async def download_capped(
+    url: str, *, max_bytes: int, timeout: float | None = None, service_base_url: str | None = None
+) -> bytes:
+    async with open_download(url, timeout=timeout, service_base_url=service_base_url) as response:
+        return await read_capped_response(
+            response,
+            max_bytes=max_bytes,
+            too_large=ValueError(f"download exceeded size limit of {max_bytes} bytes"),
+        )

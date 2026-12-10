@@ -15,7 +15,7 @@ from features.conversation.quotes import QuoteUnavailableError
 from features.conversation.replacement import ReplyReplacementNotAllowedError
 from features.conversation.request_contracts import ChatMessageRequest, ChatRequest
 from features.conversation.retry import ReplyRetryNotAllowedError
-from features.conversation.session_operations import edit_message_input, replacement_reply_input, retry_message_text
+from features.conversation.session_operations import replacement_reply_input, retry_message_text
 from features.conversation.submissions import (
     SubmissionConflictError,
     find_submission,
@@ -137,22 +137,18 @@ def create_submission_handler(
         )
 
         persisted_message_id: int | None = replacement.source_message_id if replacement else retry_message_id
-        edited_messages: list[dict] | None = None
-        if edit_message_id is not None:
-            try:
-                persisted_message_id, edited_messages = await edit_message_input(
-                    user_id, runtime.session_id, runtime.conversation_id, edit_message_id, text
-                )
-            except EditNotAllowedError as exc:
-                raise RequestError(422, str(exc)) from exc
-        input_ids = await persist_submission_inputs(
-            user_id,
-            runtime.conversation_id,
-            params["request_id"],
-            [*precursor_messages, req.message],
-            persisted_message_id=persisted_message_id,
-            call_record_id=call_record_id,
-        )
+        try:
+            input_ids, edited_messages = await persist_submission_inputs(
+                user_id,
+                runtime.conversation_id,
+                params["request_id"],
+                [*precursor_messages, req.message],
+                persisted_message_id=persisted_message_id,
+                edit_message_id=edit_message_id,
+                call_record_id=call_record_id,
+            )
+        except EditNotAllowedError as exc:
+            raise RequestError(422, str(exc)) from exc
         persisted_message_id = input_ids[-1]
         if edited_messages is not None:
             await publish_history_change(

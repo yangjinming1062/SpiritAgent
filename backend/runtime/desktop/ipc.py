@@ -1,5 +1,4 @@
 import asyncio
-import contextlib
 import json
 from typing import Any
 
@@ -11,15 +10,15 @@ from runtime.desktop.connection import MANAGER
 
 logger = get_logger(__name__)
 
-_PENDING: dict[tuple[int, str], asyncio.Future[str]] = {}
+_PENDING: dict[int, dict[str, asyncio.Future[str]]] = {}
 
 
-def _outcome_unknown_result(message: str) -> str:
-    """与客户端回传的结果未知同一信封（ok=false + error），循环守卫按失败计数，模型按正文核对而不是重做。"""
+def _device_failure_result(message: str) -> str:
+    """与客户端回传的失败同一信封，循环守卫按失败计数。"""
     return json.dumps({"ok": False, "error": message}, ensure_ascii=False)
 
 
-_DESKTOP_GONE_ERROR = _outcome_unknown_result(
+_DESKTOP_GONE_ERROR = _device_failure_result(
     "Desktop disconnected before the tool call completed, so the outcome is unknown: the tool may or may "
     "not have run. Do not rerun it automatically; check its effects or ask the user first."
 )
@@ -30,19 +29,23 @@ async def dispatch_device_call(user_id: int, call_id: str, payload: dict[str, An
     dispatcher = MANAGER.get_dispatcher(user_id)
     if dispatcher is None or not MANAGER.is_connected(user_id):
         return None
-    key = (user_id, call_id)
-    fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
-    _PENDING[key] = fut
+    calls = _PENDING.setdefault(user_id, {})
+    if call_id in calls:
+        return _device_failure_result("This tool call is already pending. Check its result before attempting it again.")
+    calls[call_id] = fut = asyncio.get_running_loop().create_future()
     try:
-        # writer 吞掉发送异常，WS 掉线只体现为入队返回 False；不看返回值会白等满超时。
-        if not await dispatcher.enqueue_event("tool.call", payload):
+        if not dispatcher.enqueue_event("tool.call", payload):
             return None
         timeout = SETTINGS.ipc_future_timeout_seconds
         try:
             return await asyncio.wait_for(fut, timeout=timeout)
         except TimeoutError:
+            if dispatcher.cancel_unsent_tool(call_id):
+                return _device_failure_result(
+                    f"Tool call {call_id} timed out in the queue and was withdrawn before delivery."
+                )
             # 超时不代表未执行，工具可能仍在本机运行：按结果未知告知模型，由其核对实际效果或询问用户，不能直接重做。
-            return _outcome_unknown_result(
+            return _device_failure_result(
                 f"Tool execution timeout for call {call_id} (no response within {timeout}s), so the outcome is "
                 "unknown: the tool may or may not have run, or may still be running. Do not rerun it "
                 "automatically; check its effects or ask the user first."
@@ -54,8 +57,10 @@ async def dispatch_device_call(user_id: int, call_id: str, payload: dict[str, An
         raise
     finally:
         # 覆盖成功 / 未入队 / 超时 / 外部取消：不清理会在 _PENDING 里留下永久句柄。
-        if _PENDING.get(key) is fut:
-            del _PENDING[key]
+        if calls.get(call_id) is fut:
+            del calls[call_id]
+        if not calls and _PENDING.get(user_id) is calls:
+            del _PENDING[user_id]
 
 
 async def _send_tool_cancel(user_id: int, call_id: str) -> None:
@@ -64,7 +69,7 @@ async def _send_tool_cancel(user_id: int, call_id: str) -> None:
     try:
         async with asyncio.timeout_at(deadline):
             while (current := MANAGER.get_dispatcher(user_id)) is not None:
-                if await current.enqueue_event("tool.cancel", {"call_id": call_id}):
+                if current.enqueue_event("tool.cancel", {"call_id": call_id}):
                     return
                 await asyncio.sleep(0.25)
     except TimeoutError:
@@ -73,7 +78,8 @@ async def _send_tool_cancel(user_id: int, call_id: str) -> None:
 
 
 def resolve_future(user_id: int, call_id: str, result: str) -> bool:
-    fut = _PENDING.pop((user_id, call_id), None)
+    calls = _PENDING.get(user_id)
+    fut = calls.get(call_id) if calls is not None else None
     if fut is None or fut.done():
         return False
     fut.set_result(result)
@@ -81,14 +87,11 @@ def resolve_future(user_id: int, call_id: str, result: str) -> bool:
 
 
 def pending_call_ids(user_id: int) -> list[str]:
-    return [call_id for (owner, call_id), future in _PENDING.items() if owner == user_id and not future.done()]
+    return [call_id for call_id, future in _PENDING.get(user_id, {}).items() if not future.done()]
 
 
 def discard_user(user_id: int) -> None:
-    """以「桌面离线」错误兑现该用户所有未决等待。刻意不用 cancel()：CancelledError 继承 BaseException，会穿透 chat 回合各层的 except Exception 导致回合静默死亡；用错误兑现能让回合正常收尾并如实告知。"""
-    for key in [k for k in _PENDING if k[0] == user_id]:
-        fut = _PENDING.pop(key)
-        # 与 wait_for 的取消存在竞态：done() 与 set_result 之间 future 可能已被取消；单条失败不能中断整轮清理
+    """桌面离线时用结果未知收尾，让回合继续完成。"""
+    for fut in _PENDING.pop(user_id, {}).values():
         if not fut.done():
-            with contextlib.suppress(asyncio.InvalidStateError):
-                fut.set_result(_DESKTOP_GONE_ERROR)
+            fut.set_result(_DESKTOP_GONE_ERROR)

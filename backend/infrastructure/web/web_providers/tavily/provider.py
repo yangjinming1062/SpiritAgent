@@ -26,14 +26,17 @@ async def aclose_tavily() -> None:
 
 def _normalize_tavily_search_results(response: dict[str, Any]) -> WebSearchResult:
     """将 Tavily ``/search`` 响应映射为 ``{success, data: {web: [...]}}`` 格式。"""
+    results = response.get("results")
+    if not isinstance(results, list):
+        raise ValueError("Invalid Tavily search results")
     web_results = [
         WebSearchItem(
             title=result.get("title", ""),
-            url=result.get("url", ""),
+            url=result["url"],
             description=result.get("content", ""),
             position=i + 1,
         )
-        for i, result in enumerate(response.get("results", []))
+        for i, result in enumerate(results)
     ]
     return WebSearchResult(success=True, data=WebSearchData(web=web_results))
 
@@ -44,22 +47,35 @@ def _failed_document(url: str, error: str) -> WebDocument:
 
 def _normalize_tavily_documents(response: dict[str, Any], fallback_url: str = "") -> list[WebDocument]:
     """将 Tavily ``/extract`` 响应映射为标准文档；失败项（``failed_results``、``failed_urls``）转为带 ``error`` 字段的条目而非抛错。"""
+    results = response.get("results")
+    if not isinstance(results, list):
+        raise ValueError("Invalid Tavily extraction results")
     documents: list[WebDocument] = []
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        url = result.get("url", fallback_url)
+        if not isinstance(url, str) or not url:
+            continue
+        try:
+            documents.append(
+                WebDocument(
+                    url=url,
+                    title=result.get("title", ""),
+                    content=result.get("raw_content", "") or result.get("content", ""),
+                )
+            )
+        except ValueError:
+            documents.append(_failed_document(url, "Tavily returned invalid document fields"))
     documents.extend(
-        WebDocument(
-            url=result.get("url", fallback_url),
-            title=result.get("title", ""),
-            content=result.get("raw_content", "") or result.get("content", ""),
-        )
-        for result in response.get("results", [])
+        _failed_document(url, str(fail.get("error") or "extraction failed"))
+        for fail in response.get("failed_results") or []
+        if isinstance(fail, dict) and isinstance((url := fail.get("url", fallback_url)), str) and url
     )
     documents.extend(
-        _failed_document(fail.get("url", fallback_url), fail.get("error", "extraction failed"))
-        for fail in response.get("failed_results", [])
-    )
-    documents.extend(
-        _failed_document(fail_url if isinstance(fail_url, str) else str(fail_url), "extraction failed")
-        for fail_url in response.get("failed_urls", [])
+        _failed_document(url, "extraction failed")
+        for url in response.get("failed_urls") or []
+        if isinstance(url, str) and url
     )
     return documents
 
@@ -103,7 +119,10 @@ class TavilyWebSearchProvider(WebSearchProvider):
             body = await read_capped_response(
                 response, max_bytes=16 * 1024 * 1024, too_large=ValueError("Tavily response too large")
             )
-        return json.loads(body)
+        result = json.loads(body)
+        if not isinstance(result, dict):
+            raise ValueError("Invalid Tavily response")
+        return result
 
     async def search(self, query: str, limit: int = 5) -> WebSearchResult:
         try:

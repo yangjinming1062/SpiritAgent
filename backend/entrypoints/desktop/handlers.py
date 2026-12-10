@@ -1,18 +1,18 @@
 import asyncio
 import contextlib
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from typing import Any
 
 from fastapi import WebSocket, WebSocketDisconnect
-from features.accounts.deps import is_remote_session_active
+from features.accounts.deps import active_remote_session_ids, is_remote_session_active
 from features.accounts.gateway import GatewayIdentity
 from features.accounts.session_operations import is_login_active
 from features.companion.proactive_runtime import observe_companion_presence
 from features.conversation.session_operations import ensure_main_conversation
 from infrastructure.api_ids import ResourceId
-from infrastructure.async_io import KeyedLocks, cancel_and_wait, cancel_tasks
+from infrastructure.async_io import KeyedLocks, cancel_and_wait, cancel_tasks, wait_for_task
 from infrastructure.config import SETTINGS
 from infrastructure.constants import JSONRPC_INVALID_PARAMS
 from infrastructure.correlation import REQUEST_ID_HEADER, adopt_inbound
@@ -27,7 +27,7 @@ from runtime.chat_accounts import (
 from runtime.conversation import ToolsSyncResult
 from runtime.desktop.connection import MANAGER
 from runtime.desktop.ipc import discard_user, pending_call_ids, resolve_future
-from runtime.desktop.jsonrpc import JsonRpcDispatcher, JsonRpcError
+from runtime.desktop.jsonrpc import GatewayResumeReply, JsonRpcDispatcher, JsonRpcError
 from runtime.task_supervisor import TASK_SUPERVISOR
 from runtime.tools.registry import REGISTRY
 from runtime.user_maintenance import is_user_in_maintenance
@@ -100,9 +100,9 @@ async def drain() -> None:
         await terminate_remote_sessions(user_id)
 
 
-async def _terminate_user_gateway_locked(user_id: ResourceId, login_record_id: ResourceId | None = None) -> None:
+async def _terminate_user_gateway_locked(user_id: ResourceId, login_record_ids: Collection[int] | None = None) -> None:
     session = _USER_SESSIONS.get(user_id)
-    if session is None or (login_record_id is not None and session.login_record_id != login_record_id):
+    if session is None or (login_record_ids is not None and session.login_record_id not in login_record_ids):
         release_unused_account_runtime(user_id)
         return
     _USER_SESSIONS.pop(user_id, None)
@@ -110,39 +110,67 @@ async def _terminate_user_gateway_locked(user_id: ResourceId, login_record_id: R
     if (websocket := MANAGER.active_connections.get(user_id)) is not None:
         MANAGER.disconnect(websocket, user_id)
         with contextlib.suppress(Exception):
-            await websocket.close(code=1012 if is_user_in_maintenance(user_id) else 1008)
+            async with asyncio.timeout(5):
+                await websocket.close(code=1012 if is_user_in_maintenance(user_id) else 1008)
     await cancel_and_wait([session.grace_timer_task, *session.background_tasks])
-    await observe_companion_presence(user_id, False, presentation_mode=None)
-    await interrupt_unavailable_companion_turns(user_id)
     await MANAGER.aunregister_dispatcher(user_id)
     REGISTRY.clear_runner_tools(user_id)
     discard_user(user_id)
     forget_companion_state(user_id)
     release_account_runtime(user_id, "desktop")
+    await observe_companion_presence(user_id, False, presentation_mode=None)
+    await interrupt_unavailable_companion_turns(user_id)
 
 
-async def terminate_user_gateway(user_id: ResourceId, *, login_record_id: ResourceId | None = None) -> None:
+async def terminate_user_gateway(
+    user_id: ResourceId, *, login_record_ids: Collection[int] | None = None, revoked_only: bool = False
+) -> None:
     async with _user_lock(user_id):
-        await _terminate_user_gateway_locked(user_id, login_record_id)
+        if revoked_only:
+            session = _USER_SESSIONS.get(user_id)
+            if session is None or await is_login_active(user_id, session.login_record_id):
+                return
+        # 撤权已提交，取消请求不能在移除会话索引后中断资源释放。
+        await wait_for_task(asyncio.create_task(_terminate_user_gateway_locked(user_id, login_record_ids)))
 
 
-async def terminate_remote_sessions(user_id: ResourceId, device_id: ResourceId | None = None) -> None:
-    async with _user_lock(user_id):
-        for connection_id, session in list(_REMOTE_SESSIONS.get(user_id, {}).items()):
-            if device_id is not None and session.device_id != device_id:
-                continue
-            _REMOTE_SESSIONS[user_id].pop(connection_id, None)
-            session.dispatcher.set_sender(None)
-            if session.websocket is not None:
-                with contextlib.suppress(Exception):
+async def _terminate_remote_sessions_locked(user_id: ResourceId, sessions: list[UserGatewaySession]) -> None:
+    for session in sessions:
+        connection_id = session.connection_id
+        _REMOTE_SESSIONS[user_id].pop(connection_id, None)
+        session.dispatcher.set_sender(None)
+        if session.websocket is not None:
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(5):
                     await session.websocket.close(code=1012 if is_user_in_maintenance(user_id) else 1008)
-            await cancel_and_wait([session.grace_timer_task, *session.background_tasks])
+        await cancel_and_wait([session.grace_timer_task, *session.background_tasks])
+        try:
             await MANAGER.unregister_remote(user_id, connection_id)
+        finally:
             release_account_runtime(user_id, connection_id)
-        if not _REMOTE_SESSIONS.get(user_id):
-            _REMOTE_SESSIONS.pop(user_id, None)
-            await interrupt_unavailable_companion_turns(user_id)
-        release_unused_account_runtime(user_id)
+    if not _REMOTE_SESSIONS.get(user_id):
+        _REMOTE_SESSIONS.pop(user_id, None)
+        await interrupt_unavailable_companion_turns(user_id)
+    release_unused_account_runtime(user_id)
+
+
+async def terminate_remote_sessions(
+    user_id: ResourceId, device_ids: Collection[int] | None = None, *, revoked_only: bool = False
+) -> None:
+    async with _user_lock(user_id):
+        sessions = [
+            session
+            for session in _REMOTE_SESSIONS.get(user_id, {}).values()
+            if device_ids is None or session.device_id in device_ids
+        ]
+        if revoked_only:
+            active_ids = await active_remote_session_ids(
+                user_id, {session.device_id for session in sessions if session.device_id is not None}
+            )
+            sessions = [session for session in sessions if session.device_id not in active_ids]
+            if not sessions:
+                return
+        await wait_for_task(asyncio.create_task(_terminate_remote_sessions_locked(user_id, sessions)))
 
 
 async def _expire_disconnected_gateway(user_id: ResourceId) -> None:
@@ -171,23 +199,20 @@ async def _expire_disconnected_remote(user_id: ResourceId, connection_id: str, s
         pass
 
 
-def _ws_sender(websocket: WebSocket) -> Callable[[dict[str, Any]], Awaitable[bool]]:
+def _ws_transport(
+    websocket: WebSocket,
+) -> tuple[Callable[[dict[str, Any]], Awaitable[bool]], Callable[[], Awaitable[None]]]:
     async def send(data: dict[str, Any]) -> bool:
-        try:
-            async with asyncio.timeout(15):
-                await websocket.send_json(data)
-            return True
-        except WebSocketDisconnect:
-            return False
-        except RuntimeError as e:
-            if "close message" not in str(e):
-                logger.debug("websocket send RuntimeError", extra={"error": str(e)})
-            return False
-        except Exception as e:
-            logger.debug("websocket send unexpected", extra={"error": str(e)}, exc_info=True)
-            return False
+        async with asyncio.timeout(15):
+            await websocket.send_json(data)
+        return True
 
-    return send
+    async def disconnect() -> None:
+        with contextlib.suppress(WebSocketDisconnect, RuntimeError, TimeoutError):
+            async with asyncio.timeout(1):
+                await websocket.close(code=1013, reason="Gateway transport needs recovery")
+
+    return send, disconnect
 
 
 async def _read_socket(websocket: WebSocket, session: UserGatewaySession) -> None:
@@ -216,9 +241,9 @@ async def _read_socket(websocket: WebSocket, session: UserGatewaySession) -> Non
                     session.track(dispatch_task)
             if not valid:
                 if session.device_id is not None:
-                    await terminate_remote_sessions(session.user_id, session.device_id)
+                    await terminate_remote_sessions(session.user_id, {session.device_id})
                 else:
-                    await terminate_user_gateway(session.user_id, login_record_id=session.login_record_id)
+                    await terminate_user_gateway(session.user_id, login_record_ids={session.login_record_id})
                 return
     finally:
         # 请求归当前连接；已受理的聊天回合归账户，不随断连取消。
@@ -251,7 +276,7 @@ async def handle_chat_websocket(websocket: WebSocket, ticket: GatewayIdentity) -
                 session = UserGatewaySession(
                     user_id=user_id,
                     login_record_id=ticket.login_record_id,
-                    dispatcher=JsonRpcDispatcher(_ws_sender(websocket)),
+                    dispatcher=JsonRpcDispatcher(*_ws_transport(websocket)),
                     websocket=websocket,
                 )
                 _USER_SESSIONS[user_id] = session
@@ -260,7 +285,7 @@ async def handle_chat_websocket(websocket: WebSocket, ticket: GatewayIdentity) -
                 if session.grace_timer_task is not None:
                     cancel_tasks((session.grace_timer_task,))
                     session.grace_timer_task = None
-                session.dispatcher.set_sender(_ws_sender(websocket))
+                session.dispatcher.set_sender(*_ws_transport(websocket))
                 session.websocket = websocket
             session.dispatcher.enable_hold()
             MANAGER.register_dispatcher(
@@ -284,7 +309,6 @@ async def handle_chat_websocket(websocket: WebSocket, ticket: GatewayIdentity) -
         async with _user_lock(user_id):
             if MANAGER.active_connections.get(user_id) is websocket:
                 MANAGER.disconnect(websocket, user_id)
-                await observe_companion_presence(user_id, False, presentation_mode=None)
                 session.dispatcher.set_sender(None)
                 session.websocket = None
                 task = asyncio.create_task(_expire_disconnected_gateway(user_id))
@@ -292,6 +316,7 @@ async def handle_chat_websocket(websocket: WebSocket, ticket: GatewayIdentity) -
                 TASK_SUPERVISOR.register(task, owner="channels.desktop.grace", user_id=user_id)
                 task.add_done_callback(_GRACE_TIMER_TASKS.discard)
                 session.grace_timer_task = task
+                await observe_companion_presence(user_id, False, presentation_mode=None)
                 await interrupt_unavailable_companion_turns(user_id)
 
 
@@ -314,7 +339,7 @@ async def handle_remote_websocket(websocket: WebSocket, identity: GatewayIdentit
                 if candidate is not None and candidate.device_id == identity.device_id and candidate.websocket is None:
                     session = candidate
             if session is None:
-                dispatcher = JsonRpcDispatcher(_ws_sender(websocket))
+                dispatcher = JsonRpcDispatcher(*_ws_transport(websocket))
                 connection_id = dispatcher.stream_id
                 acquire_account_runtime(user_id, connection_id)
                 session = UserGatewaySession(
@@ -331,7 +356,7 @@ async def handle_remote_websocket(websocket: WebSocket, identity: GatewayIdentit
                 if session.grace_timer_task is not None:
                     cancel_tasks((session.grace_timer_task,))
                     session.grace_timer_task = None
-                session.dispatcher.set_sender(_ws_sender(websocket))
+                session.dispatcher.set_sender(*_ws_transport(websocket))
                 session.websocket = websocket
             session.dispatcher.enable_hold()
             MANAGER.register_remote(user_id, session.connection_id, session.dispatcher, device_id=identity.device_id)
@@ -366,7 +391,6 @@ async def handle_remote_websocket(websocket: WebSocket, identity: GatewayIdentit
 
 def _register_session_handlers(session: UserGatewaySession) -> None:
     dispatcher = session.dispatcher
-    replay_buffer = dispatcher.replay_buffer
     user_id = session.user_id
 
     def register(method: str, handler: Callable[[dict], Awaitable[Any]]) -> None:
@@ -387,26 +411,26 @@ def _register_session_handlers(session: UserGatewaySession) -> None:
 
         dispatcher.register(method, validated, concurrent=contract.concurrent)
 
-    async def gateway_resume(params: dict) -> dict:
-        replayed = None
-        if params.get("stream_id") == dispatcher.stream_id and params.get("last_seq") is not None:
-            replayed = await dispatcher.replay(params["last_seq"])
-        if replayed is None:
-            await dispatcher.flush_unsent()
-        return GatewayResumeResult(
-            stream_id=dispatcher.stream_id,
-            current_seq=replay_buffer.max_seq,
-            recovery="snapshot_required" if replayed is None else "replayed",
-            pending_calls=pending_call_ids(user_id) if session.device_id is None else [],
-        ).model_dump()
+    async def gateway_resume(params: dict) -> GatewayResumeReply:
+        def build_result(replayed: bool, current_seq: int) -> dict[str, Any]:
+            return GatewayResumeResult(
+                stream_id=dispatcher.stream_id,
+                current_seq=current_seq,
+                recovery="replayed" if replayed else "snapshot_required",
+                pending_calls=pending_call_ids(user_id) if session.device_id is None else [],
+            ).model_dump()
+
+        last_seq = params.get("last_seq") if params.get("stream_id") == dispatcher.stream_id else None
+        return GatewayResumeReply(last_seq, build_result)
 
     register("gateway.resume", gateway_resume)
 
     async def gateway_ack(params: dict) -> dict:
         seq = params["seq"]
-        if seq > replay_buffer.max_seq:
-            raise JsonRpcError(JSONRPC_INVALID_PARAMS, "Acknowledgement exceeds the current stream sequence")
-        return {"acked": seq, "pruned": replay_buffer.ack(seq)}
+        pruned = await dispatcher.ack(seq)
+        if pruned is None:
+            raise JsonRpcError(JSONRPC_INVALID_PARAMS, "Acknowledgement exceeds the last sent stream sequence")
+        return {"acked": seq, "pruned": pruned}
 
     register("gateway.ack", gateway_ack)
 

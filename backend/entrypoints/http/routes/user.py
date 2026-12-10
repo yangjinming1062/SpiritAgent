@@ -3,7 +3,7 @@ from features.accounts.schemas import ActivateRequest, RefreshRequest, TokenResp
 from features.accounts.session_operations import activate_account, logout_login, refresh_login
 from infrastructure.database import DbSession
 from infrastructure.http_contracts import operation_policy
-from runtime.channels import terminate_user_gateway
+from runtime.channels import reconcile_revoked_channels, terminate_user_gateway
 from runtime.responses import MessageResponse
 
 from entrypoints.http.auth import CurrentSession
@@ -22,7 +22,7 @@ async def activate(payload: ActivateRequest, request: Request, db: DbSession) ->
         ip_address=getattr(request.client, "host", "") or "",
         user_agent=request.headers.get("user-agent", ""),
     )
-    await terminate_user_gateway(result.user.id)
+    await reconcile_revoked_channels(result.user.id, desktop=True)
     return result
 
 
@@ -30,11 +30,10 @@ async def activate(payload: ActivateRequest, request: Request, db: DbSession) ->
 async def refresh_session(
     payload: RefreshRequest, request: Request, session: CurrentSession, db: DbSession
 ) -> TokenResponse:
-    user, login_record = session
+    _, login_record = session
     limit_authenticated_session(request, f"desktop:{login_record.id}")
     return await refresh_login(
-        user.id,
-        login_record.id,
+        login_record,
         payload,
         db,
         ip_address=getattr(request.client, "host", "") or "",
@@ -46,5 +45,5 @@ async def refresh_session(
 async def logout(session: CurrentSession, db: DbSession) -> MessageResponse:
     user, login_record = session
     await logout_login(user.id, login_record.id, db)
-    await terminate_user_gateway(user.id, login_record_id=login_record.id)
+    await terminate_user_gateway(user.id, login_record_ids={login_record.id})
     return MessageResponse(message="已退出登录。")

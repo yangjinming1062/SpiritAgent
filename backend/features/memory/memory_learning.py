@@ -11,7 +11,8 @@ from infrastructure.search import extract_search_terms
 from infrastructure.text import resolve_language, utc_now
 from pydantic import BaseModel
 from runtime.memory_scope import MemoryScope, MemorySource
-from sqlalchemy import ColumnElement, and_, delete, or_, select, update
+from sqlalchemy import ColumnElement, LargeBinary, and_, delete, func, literal, or_, select, update
+from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.accounts.queries import active_account_ids
@@ -58,7 +59,7 @@ class ReviewMessage(BaseModel):
 class MemoryReviewContext:
     messages: list[ReviewMessage]
     memories: list[MemoryRecord]
-    versions: dict[int, int]
+    version_digest: bytes
     timezone: str | None = None
     language: str = DEFAULT_LANGUAGE
 
@@ -101,9 +102,12 @@ async def forgotten_source_fingerprints(db: AsyncSession, scope: MemoryScope) ->
     )
 
 
-async def memory_versions(db: AsyncSession, scope: MemoryScope) -> dict[int, int]:
-    rows = await db.execute(select(Memory.id, Memory.content_version).where(scope_filter(scope), learning_filter()))
-    return dict(rows.tuples().all())
+async def memory_version_digest(db: AsyncSession, scope: MemoryScope) -> bytes:
+    versions = func.string_agg(
+        func.concat(Memory.id, ":", Memory.content_version), aggregate_order_by(literal(","), Memory.id)
+    )
+    digest = func.sha256(func.convert_to(func.coalesce(versions, ""), "UTF8"), type_=LargeBinary)
+    return (await db.execute(select(digest).where(scope_filter(scope), learning_filter()))).scalar_one()
 
 
 async def load_review_context(
@@ -203,7 +207,7 @@ async def load_review_context(
     return MemoryReviewContext(
         messages,
         records,
-        await memory_versions(db, scope),
+        await memory_version_digest(db, scope),
         timezone=await resolve_user_timezone(db, scope.user_id),
         language=resolve_language(language),
     )
@@ -239,7 +243,7 @@ async def apply_memory_decisions(
     unchanged_ids: list[int] = []
     async with SESSION_LOCAL() as db:
         await memory_write_lock(db, scope)
-        if await memory_versions(db, scope) != context.versions:
+        if await memory_version_digest(db, scope) != context.version_digest:
             raise MemoryConflictError("Memory changed during review; inspect again before writing")
         blocked = await forgotten_source_fingerprints(db, scope)
         originals: dict[int, OriginalMessageSnapshot] = {}

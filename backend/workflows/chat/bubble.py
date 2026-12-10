@@ -1,7 +1,7 @@
 """流式助手气泡切分。结构化回复用 JSON 表达气泡边界；文本流只按 Markdown ``---`` 分隔线拆泡（代码围栏内的 ``---`` 是代码内容，不拆），空行和段落保留为正文。"""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 # 优先匹配最长分隔符，避免 ``\n\n---\n\n`` 被嵌套的 ``\n---\n`` 抢先命中。
 _SEPARATORS: tuple[str, ...] = ("\n\n---\n\n", "\n---\n")
@@ -30,15 +30,31 @@ class _FenceState:
     """Markdown 代码围栏进度：围栏内的 ``---`` 是代码内容，拆开会切断代码块。"""
 
     marker: str = ""  # 当前围栏的起始标记（如 "```"）；空串表示不在围栏内
-    line: str = ""  # 已收到但尚未结束的当前行
+    line: list[str] | None = field(default_factory=list)
 
     def copy(self) -> "_FenceState":
-        return _FenceState(self.marker, self.line)
+        return _FenceState(self.marker, self.line.copy() if self.line is not None else None)
+
+    def _append(self, fragment: str) -> None:
+        if self.line is None or not fragment:
+            return
+        if not self.line and fragment[0] not in " `~":
+            self.line = None
+        else:
+            self.line.append(fragment)
 
     def consume(self, text: str) -> None:
-        *lines, self.line = (self.line + text).split("\n")
+        first, newline, rest = text.partition("\n")
+        self._append(first)
+        if not newline:
+            return
+        if self.line:
+            self._apply("".join(self.line).removesuffix("\r"))
+        *lines, last = rest.split("\n")
         for line in lines:
             self._apply(line.removesuffix("\r"))
+        self.line = []
+        self._append(last)
 
     def _apply(self, line: str) -> None:
         if (match := _FENCE_LINE_RE.match(line)) is None:
@@ -69,23 +85,21 @@ class BubbleSplitter:
 
     def flush(self) -> list[BubbleEvent]:
         """流结束时丢弃尾部残留的分隔符/不完整连字符前缀再输出残余文本，避免尾部 ``---`` 暴露为 break 或字面文本。"""
-        if self._at_start and self._buf.strip() == "---":
-            self._buf = ""
-        while True:
-            stripped = False
-            for sep in _SEPARATORS:
-                if self._buf.endswith(sep):
-                    self._buf = self._buf[: -len(sep)]
-                    stripped = True
-            if not stripped:
-                break
-        for prefix in _INCOMPLETE_DASH_PREFIXES:
-            if self._buf.endswith(prefix):
-                self._buf = self._buf[: -len(prefix)]
-                break
-        out = [BubbleEvent(is_break=False, text=self._buf)] if self._buf else []
-        self._buf = ""
-        return out
+        tail, self._buf = self._buf, ""
+        if not tail:
+            return []
+        if tail.startswith("\n"):
+            fence = self._fence.copy()
+            fence.consume("\n")
+            if fence.marker:
+                return [BubbleEvent(is_break=False, text=tail)]
+        if self._at_start and tail.strip() == "---":
+            return []
+        while separator := next((sep for sep in _SEPARATORS if tail.endswith(sep)), None):
+            tail = tail[: -len(separator)]
+        if prefix := next((prefix for prefix in _INCOMPLETE_DASH_PREFIXES if tail.endswith(prefix)), None):
+            tail = tail[: -len(prefix)]
+        return [BubbleEvent(is_break=False, text=tail)] if tail else []
 
     def _drain(self) -> list[BubbleEvent]:
         events: list[BubbleEvent] = []
@@ -128,7 +142,7 @@ class BubbleSplitter:
 
     def _next_separator(self) -> tuple[int, int] | None:
         """缓冲区内第一个位于代码围栏之外的分隔符的位置与长度。"""
-        fence = self._fence.copy()
+        fence = None
         scanned = start = 0
         while True:
             idx = sep_len = -1
@@ -139,6 +153,8 @@ class BubbleSplitter:
             if idx == -1:
                 return None
             # 分隔符的首个换行结束上一行，围栏状态要算到该行结束之后。
+            if fence is None:
+                fence = self._fence.copy()
             fence.consume(self._buf[scanned : idx + 1])
             scanned = idx + 1
             if not fence.marker:

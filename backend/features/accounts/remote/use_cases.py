@@ -3,11 +3,10 @@ from datetime import timedelta
 
 from infrastructure.request_errors import RequestError
 from infrastructure.text import ensure_utc, utc_now
-from runtime.user_maintenance import is_user_in_maintenance
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from features.accounts.locking import lock_account
+from features.accounts.locking import account_request_scope, lock_account
 from features.accounts.models import User
 from features.accounts.remote.models import RemotePairing, RemoteSession
 from features.accounts.remote.schemas import (
@@ -102,40 +101,39 @@ async def exchange_pairing(payload: ExchangeRequest, db: AsyncSession, old_token
     user_id = await db.scalar(select(RemotePairing.user_id).where(RemotePairing.token_hash == digest))
     if user_id is None:
         raise RequestError(status_code=401, message="二维码无效，请重新连接。")
-    # 与二维码刷新、凭据重置共用用户锁；对待兑换码再取行锁。
-    user = await db.scalar(select(User).where(User.id == user_id, User.is_active.is_(True)).with_for_update())
-    if is_user_in_maintenance(user_id):
-        raise RequestError(status_code=503, message="用户数据正在维护，请稍后重试。")
-    pairing = await db.scalar(select(RemotePairing).where(RemotePairing.token_hash == digest).with_for_update())
-    if (
-        user is None
-        or pairing is None
-        or pairing.consumed_at is not None
-        or pairing.cancelled_at is not None
-        or ensure_utc(pairing.expires_at) <= utc_now()
-    ):
-        raise RequestError(status_code=401, message="二维码已失效，请重新连接。")
-    pairing.consumed_at = utc_now()
-    token = new_remote_token()
-    device = RemoteSession(
-        user_id=user_id,
-        token_hash=hash_remote_token(token),
-        name=payload.device_name.strip() or "手机浏览器",
-        expires_at=utc_now() + timedelta(seconds=REMOTE_SESSION_TTL_SECONDS),
-        last_seen_at=utc_now(),
-    )
-    db.add(device)
-    old_device = None
-    if old_token and len(old_token) <= REMOTE_TOKEN_MAX_LENGTH:
-        old_device = await db.scalar(
-            select(RemoteSession).where(RemoteSession.token_hash == hash_remote_token(old_token))
+    async with account_request_scope(user_id):
+        # 与二维码刷新、凭据重置共用用户锁；对待兑换码再取行锁。
+        user = await db.scalar(select(User).where(User.id == user_id, User.is_active.is_(True)).with_for_update())
+        pairing = await db.scalar(select(RemotePairing).where(RemotePairing.token_hash == digest).with_for_update())
+        if (
+            user is None
+            or pairing is None
+            or pairing.consumed_at is not None
+            or pairing.cancelled_at is not None
+            or ensure_utc(pairing.expires_at) <= utc_now()
+        ):
+            raise RequestError(status_code=401, message="二维码已失效，请重新连接。")
+        pairing.consumed_at = utc_now()
+        token = new_remote_token()
+        device = RemoteSession(
+            user_id=user_id,
+            token_hash=hash_remote_token(token),
+            name=payload.device_name.strip() or "手机浏览器",
+            expires_at=utc_now() + timedelta(seconds=REMOTE_SESSION_TTL_SECONDS),
+            last_seen_at=utc_now(),
         )
-        if old_device is not None:
-            await revoke_remote_grants(db, old_device.user_id, old_device.id)
-    await db.commit()
-    previous_device = (old_device.user_id, old_device.id) if old_device is not None else None
-    result = session_response(user_id, user.username, remote_identity(device), token)
-    return RemoteExchangeResult(result, token, previous_device)
+        db.add(device)
+        old_device = None
+        if old_token and len(old_token) <= REMOTE_TOKEN_MAX_LENGTH:
+            old_device = await db.scalar(
+                select(RemoteSession).where(RemoteSession.token_hash == hash_remote_token(old_token))
+            )
+            if old_device is not None:
+                await revoke_remote_grants(db, old_device.user_id, old_device.id)
+        await db.commit()
+        previous_device = (old_device.user_id, old_device.id) if old_device is not None else None
+        result = session_response(user_id, user.username, remote_identity(device), token)
+        return RemoteExchangeResult(result, token, previous_device)
 
 
 async def logout_remote_session(user_id: int, device_id: int, db: AsyncSession) -> None:

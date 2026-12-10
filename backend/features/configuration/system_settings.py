@@ -1,3 +1,4 @@
+import asyncio
 import json
 from typing import Any
 
@@ -7,6 +8,7 @@ from infrastructure.ai.decision import cancel_decision_request
 from infrastructure.ai.providers.http import rotate_http_clients
 from infrastructure.ai.providers.registry import provider_configuration_defaults, providers_supporting
 from infrastructure.ai.tasks import AI_TASKS
+from infrastructure.async_io import wait_for_task
 from infrastructure.config import SETTINGS
 from infrastructure.logger import get_logger, setup_logging
 from pydantic import ValidationError
@@ -172,6 +174,13 @@ async def save_system_settings(db: AsyncSession, updates: dict[str, Any]) -> Non
         }
         changed_keys = {key for key in pending if getattr(SETTINGS, key) != getattr(candidate, key)}
 
+        async def commit_and_apply() -> None:
+            await db.commit()
+            SETTINGS.apply_runtime_candidate(candidate)
+            if changed_keys:
+                logger.info("System settings updated: %s", ", ".join(sorted(changed_keys)))
+                await _apply_runtime_side_effects(changed_keys)
+
         try:
             if serialized:
                 stmt = insert(SystemSetting).values(
@@ -184,12 +193,8 @@ async def save_system_settings(db: AsyncSession, updates: dict[str, Any]) -> Non
                         set_={"setting_value": stmt.excluded.setting_value, "updated_at": func.now()},
                     )
                 )
-            await db.commit()
+            # 请求取消不能打断已提交的配置和运行时同步。
+            await wait_for_task(asyncio.create_task(commit_and_apply()))
         except Exception:
             await db.rollback()
             raise
-
-        SETTINGS.apply_runtime_candidate(candidate)
-        if changed_keys:
-            logger.info("System settings updated: %s", ", ".join(sorted(changed_keys)))
-            await _apply_runtime_side_effects(changed_keys)

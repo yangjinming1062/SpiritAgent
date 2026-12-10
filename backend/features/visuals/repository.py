@@ -61,6 +61,10 @@ class VisualStateError(VisualError):
     pass
 
 
+class VisualReplacementTargetError(VisualStateError):
+    """冻结的重做或升级目标已无法采纳。"""
+
+
 class VisualCapabilityError(VisualStateError):
     """当前配置的模型不能完成所选媒体制作。"""
 
@@ -246,6 +250,18 @@ async def visual_item(db: AsyncSession, user_id: int, visual_id: int, *, lock: b
     if item is None:
         raise VisualNotFoundError("找不到对应的成品")
     return item
+
+
+async def visual_replacement_target(db: AsyncSession, job: VisualJob, *, lock: bool = False) -> VisualItem:
+    if job.target_visual_id is None:
+        raise VisualReplacementTargetError("制作目标已删除")
+    try:
+        target = await visual_item(db, job.user_id, job.target_visual_id, lock=lock)
+    except VisualNotFoundError as exc:
+        raise VisualReplacementTargetError("制作目标已删除") from exc
+    if target.current_version is None or target.version != job.expected_version:
+        raise VisualReplacementTargetError("制作目标已更新")
+    return target
 
 
 async def write_visual_catalog(

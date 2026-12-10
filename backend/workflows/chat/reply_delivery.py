@@ -96,6 +96,8 @@ def normalize_companion_reply_content(raw: str) -> str:
     content = unwrap_companion_reply_fence(raw)
     try:
         json.loads(content)
+    except RecursionError:
+        return content
     except ValueError:
         stripped = content.strip()
         if not stripped.startswith("{") or not stripped.endswith("}"):
@@ -136,7 +138,7 @@ def normalize_companion_reply_content(raw: str) -> str:
         repaired = "".join(output)
         try:
             json.loads(repaired)
-        except ValueError:
+        except (ValueError, RecursionError):
             return content
         return repaired
     return content
@@ -219,7 +221,7 @@ def reply_draft_parts(raw: str, topic_ids: Collection[int]) -> tuple[list[dict] 
     """提取可修复气泡、须保留顺序的原文卡，以及草稿已使用的获准来源。"""
     try:
         values = json.loads(normalize_companion_reply_content(raw))
-    except ValueError:
+    except (ValueError, RecursionError):
         return None, [], set()
 
     def authorized(ids: Iterable[object]) -> list[int]:
@@ -735,12 +737,12 @@ def resolve_companion_reply(
     """
     raw_reply = normalize_companion_reply_content(text)
     draft = None
-    with suppress(ValueError):
+    with suppress(ValueError, RecursionError):
         draft = json.loads(raw_reply)
     kind_value = draft.get("kind") if isinstance(draft, dict) else None
     original: dict = {}
     if repair is not None:
-        with suppress(ValueError):
+        with suppress(ValueError, RecursionError):
             parsed = json.loads(normalize_companion_reply_content(repair.raw_reply))
             if isinstance(parsed, dict):
                 original = parsed

@@ -4,18 +4,17 @@ import asyncio
 import contextlib
 import time
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
 
 from features.conversation.http_contracts import PromptSubmitRequest
 from features.conversation.replies import CompanionReply, LinkBubble, MediaBubble, TextBubble, VoiceBubble
-from features.conversation.reply_audio import (
-    client_reply_bubbles,
-)
+from features.conversation.reply_audio import client_reply_bubbles
 from features.media.speech import stream_synthesize_speech, synthesize_speech
 from features.realtime_voice.contracts import MAX_INPUT_BYTES, SAMPLE_RATE, TurnVersion
 from features.realtime_voice.session import CallSession
+from infrastructure.ai.error_classifier import classify_api_error
 from infrastructure.ai.providers.base import ProviderCapabilityError
 from infrastructure.ai.speech_contracts import join_transcript_sentences
 from infrastructure.ai.stt_service import SpeechAudioSource, stream_transcribe_audio
@@ -45,6 +44,26 @@ class CallInputOverflowError(ValueError):
     """实时识别输入队列溢出；当前发言必须作废并重新开始。"""
 
 
+@dataclass(slots=True)
+class _CallInput:
+    pcm: bytearray = field(default_factory=bytearray)
+    queue: asyncio.Queue[bytes] = field(default_factory=lambda: asyncio.Queue(maxsize=4096))
+    finished: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def finish(self, *, discard: bool = False) -> None:
+        if discard:
+            self.pcm.clear()
+        self.queue.shutdown(immediate=discard)
+        self.finished.set()
+
+    async def chunks(self) -> AsyncIterator[bytes]:
+        while True:
+            try:
+                yield await self.queue.get()
+            except asyncio.QueueShutDown:
+                return
+
+
 class RealtimeVoicePipeline:
     def __init__(self, session: CallSession, actor: BusinessActor, record_id: int) -> None:
         self.session = session
@@ -54,9 +73,7 @@ class RealtimeVoicePipeline:
         self._operations = chat_operations(
             actor, event_publisher=self, reply_delivery=self, call_record_id=record_id, call_owner=session
         )
-        self._input: bytearray | None = None
-        self._input_queue: asyncio.Queue[bytes | None] | None = None
-        self._input_finished = False
+        self._input: _CallInput | None = None
         self._finish_task: asyncio.Task[None] | None = None
         self._cancel_task: asyncio.Task[None] | None = None
         self._turn: CallTurn | None = None
@@ -68,23 +85,14 @@ class RealtimeVoicePipeline:
         self._partial_queue: asyncio.Queue[tuple[int, dict[str, Any], asyncio.Future[None]]] | None = None
         self._partial_worker: asyncio.Task[None] | None = None
         self._partial_worker_error: Exception | None = None
-        self._input_error: str | None = None
-        self._input_finished_event: asyncio.Event | None = None
-        self._source: SpeechAudioSource | None = None
         self._latency: dict[str, float] = {}
         self._latency_logged = False
 
     async def begin_input(self, version: TurnVersion) -> None:
         if not await self.session.begin_input(version):
             return
-        self._input = bytearray()
-        # 4096 × 20 ms 高于 60 s 的输入预算，结束标记总能入队而不阻塞 socket。
-        queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=4096)
-        self._input_queue = queue
-        self._input_finished = False
-        self._input_error = None
-        finished = asyncio.Event()
-        self._input_finished_event = finished
+        self._discard_input()
+        self._input = recording = _CallInput()
         self._latency = {"input": time.monotonic()}
         self._latency_logged = False
         # Stop the previous turn without holding the websocket receive loop.  The
@@ -108,23 +116,17 @@ class RealtimeVoicePipeline:
 
             self._cancel_task = asyncio.create_task(cancel_previous(), name="call.cancel")
             self.actor.account.track(self._cancel_task)
-        self._source = SpeechAudioSource(
-            chunks=self._input_chunks(queue),
-            snapshot=lambda: bytes(self._input or b""),
-            finished=finished,
-            sample_rate=SAMPLE_RATE,
-        )
-        self._finish_task = asyncio.create_task(self._recognize(version, self._source), name="call.transcribe")
+        self._finish_task = asyncio.create_task(self._recognize(version, recording), name="call.transcribe")
         self.actor.account.track(self._finish_task)
+
+    def _discard_input(self) -> None:
+        if self._input is not None:
+            self._input.finish(discard=True)
+            self._input = None
 
     async def cancel_input(self) -> None:
         """取消尚未提交的识别，不触碰已经受理的伙伴回合。"""
-        self._input = None
-        self._input_queue = None
-        self._input_finished = True
-        self._input_error = None
-        if self._input_finished_event is not None:
-            self._input_finished_event.set()
+        self._discard_input()
         if self._turn is not None:
             return
         finish_task = self._finish_task
@@ -135,68 +137,36 @@ class RealtimeVoicePipeline:
             await self.session.set_state("listening", version)
 
     def receive_audio(self, pcm: bytes) -> None:
-        if self._input is None or self._input_finished or self.session.muted:
+        recording = self._input
+        if recording is None or recording.finished.is_set() or self.session.muted:
             return
-        if len(self._input) + len(pcm) > MAX_INPUT_BYTES:
-            self._input = None
-            self._input_finished = True
-            self._input_error = "duration"
-            self._input_queue = None
-            if self._input_finished_event is not None:
-                self._input_finished_event.set()
+        if len(recording.pcm) + len(pcm) > MAX_INPUT_BYTES:
+            self._discard_input()
             if self._finish_task is not None:
                 self._finish_task.cancel()
             raise ValueError("单次发言超过 60 秒，请缩短后重试")
-        self._input.extend(pcm)
-        if self._input_queue is not None:
-            try:
-                self._input_queue.put_nowait(pcm)
-            except asyncio.QueueFull as exc:
-                self._input = None
-                self._input_finished = True
-                self._input_error = "backpressure"
-                self._input_queue = None
-                if self._input_finished_event is not None:
-                    self._input_finished_event.set()
-                if self._finish_task is not None:
-                    self._finish_task.cancel()
-                raise CallInputOverflowError("实时识别输入过载，请重新开始发言") from exc
-
-    async def finish_input(self, version: TurnVersion) -> None:
-        if not self.session.current(version) or self._input is None or self._input_finished:
-            return
-        self._input_finished = True
-        self._mark("end")
-        if self._input_finished_event is not None:
-            self._input_finished_event.set()
-        pcm_length = len(self._input)
-        queue = self._input_queue
-        if queue is not None:
-            try:
-                queue.put_nowait(None)
-            except asyncio.QueueFull:
-                # Dropping an older frame would make the final transcript
-                # unknowingly depend on a hole in the recording. Invalidate the
-                # input and stop recognition instead of forcing a bad fallback.
-                self._input = None
-                self._input_queue = None
-                self._input_error = "backpressure"
-                finish_task = self._finish_task
-                self._finish_task = None
-                await cancel_and_wait([finish_task])
-                await self.session.set_state("listening", version)
-                await self.session.emit(
-                    "error", {"message": "语音接收过载，请重新开始发言", "fatal": False}, version=version
-                )
-                return
-        if pcm_length < SAMPLE_RATE // 5:  # 少于 100ms 的声音不能形成有效发言。
+        try:
+            recording.queue.put_nowait(pcm)
+        except asyncio.QueueFull as exc:
+            self._discard_input()
             if self._finish_task is not None:
                 self._finish_task.cancel()
-                self._finish_task = None
-            self._input = None
-            self._input_queue = None
+            raise CallInputOverflowError("实时识别输入过载，请重新开始发言") from exc
+        recording.pcm.extend(pcm)
+
+    async def finish_input(self, version: TurnVersion) -> None:
+        recording = self._input
+        if not self.session.current(version) or recording is None or recording.finished.is_set():
+            return
+        self._mark("end")
+        if len(recording.pcm) < SAMPLE_RATE // 5:  # 少于 100ms 的声音不能形成有效发言。
+            self._discard_input()
+            if self._finish_task is not None:
+                self._finish_task.cancel()
             await self.session.set_state("listening", version)
             return
+        # 关闭队列让识别端读完已有数据，不占用最后一个音频位置。
+        recording.finish()
 
     async def _wait_previous_cancel(self) -> None:
         task = self._cancel_task
@@ -205,13 +175,6 @@ class RealtimeVoicePipeline:
         await asyncio.shield(task)
         if self._cancel_task is task:
             self._cancel_task = None
-
-    async def _input_chunks(self, queue: asyncio.Queue[bytes | None]) -> AsyncIterator[bytes]:
-        while True:
-            chunk = await queue.get()
-            if chunk is None:
-                return
-            yield chunk
 
     async def _stream_text(self, source: SpeechAudioSource, version: TurnVersion) -> str:
         final_sentences: dict[int, str] = {}
@@ -248,14 +211,17 @@ class RealtimeVoicePipeline:
         # event must not become a user message when the stream closes.
         return join_transcript_sentences(final_sentences[index] for index in sorted(final_sentences))
 
-    async def _recognize(self, version: TurnVersion, source: SpeechAudioSource) -> None:
+    async def _recognize(self, version: TurnVersion, recording: _CallInput) -> None:
         try:
             await self._wait_previous_cancel()
+            source = SpeechAudioSource(
+                chunks=recording.chunks(),
+                snapshot=lambda: bytes(recording.pcm),
+                finished=recording.finished,
+                sample_rate=SAMPLE_RATE,
+            )
             text = await self._stream_text(source, version)
             self._mark("asr")
-            if self._input_error is not None:
-                await self.session.set_state("listening", version)
-                return
             if not self.session.current(version):
                 return
             if self.session.muted:
@@ -288,11 +254,8 @@ class RealtimeVoicePipeline:
             )
             await self.session.set_state("listening", version)
         finally:
-            if self._source is source:
-                self._source = None
+            if self._input is recording:
                 self._input = None
-                self._input_queue = None
-                self._input_finished = True
             if self._finish_task is asyncio.current_task():
                 self._finish_task = None
 
@@ -303,17 +266,6 @@ class RealtimeVoicePipeline:
                 await self._operations.cancel_and_settle(self.session.session_id, turn.request_id)
         finally:
             await self.stop_partial_delivery()
-
-    async def cancel_current(self, *, clear_input: bool = True) -> None:
-        if clear_input:
-            self._input = None
-            self._input_queue = None
-            self._input_finished = True
-        finish_task = self._finish_task
-        turn = self._turn
-        self._finish_task = None
-        self._turn = None
-        await self._cancel_refs(finish_task, turn)
 
     def _start_partial_worker(self, turn: CallTurn) -> None:
         # The confirmation ledger belongs to the submitted turn. Reset it
@@ -490,7 +442,7 @@ class RealtimeVoicePipeline:
                         if chunk.final:
                             continue
                         raise ValueError("Streaming TTS returned an empty non-terminal PCM chunk")
-                    if not chunk.mime.startswith("audio/pcm") or len(chunk.audio) % 2:
+                    if chunk.mime != f"audio/pcm;rate={SAMPLE_RATE}" or len(chunk.audio) % 2:
                         raise ValueError("Streaming TTS returned invalid PCM")
                     self._mark("tts")
                     for offset in range(0, len(chunk.audio), 9600):
@@ -516,6 +468,8 @@ class RealtimeVoicePipeline:
         except Exception as exc:
             if sent:
                 raise _PartialAudioError("Streaming TTS stopped after audio was sent") from exc
+            if not classify_api_error(exc).should_fallback:
+                raise
             raise ProviderCapabilityError("Streaming TTS unavailable") from exc
 
     async def _deliver_full_voice(
@@ -606,6 +560,7 @@ class RealtimeVoicePipeline:
             raise asyncio.CancelledError
         await self._finish_partial_worker()
         self._terminal_reply = reply
+        client_bubbles = None
         for index, bubble in enumerate(reply.bubbles):
             if not self.session.current(turn.version):
                 raise asyncio.CancelledError
@@ -634,7 +589,9 @@ class RealtimeVoicePipeline:
             if isinstance(bubble, VoiceBubble):
                 await self._deliver_voice(index, bubble, turn.version, confirm, started)
             else:
-                await self.session.deliver_part(index, client_reply_bubbles(reply)[index], turn.version, confirm)
+                if client_bubbles is None:
+                    client_bubbles = client_reply_bubbles(reply)
+                await self.session.deliver_part(index, client_bubbles[index], turn.version, confirm)
             if isinstance(bubble, (TextBubble, VoiceBubble)):
                 await self.session.emit("transcript.assistant", {"text": bubble.text}, version=turn.version)
 
@@ -672,10 +629,11 @@ class RealtimeVoicePipeline:
         )
 
     async def close(self) -> None:
-        if self._input_finished_event is not None:
-            self._input_finished_event.set()
+        self._discard_input()
         await self.session.close()
         try:
             await self._wait_previous_cancel()
         finally:
-            await self.cancel_current()
+            finish_task, turn = self._finish_task, self._turn
+            self._finish_task = self._turn = None
+            await self._cancel_refs(finish_task, turn)

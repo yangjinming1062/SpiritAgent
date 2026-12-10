@@ -5,7 +5,7 @@ from features.accounts.remote.security import REMOTE_SESSION_TTL_SECONDS, remote
 from infrastructure.api_ids import ResourceId
 from infrastructure.database import DbSession
 from infrastructure.http_contracts import operation_policy
-from runtime.channels import terminate_remote_sessions
+from runtime.channels import reconcile_revoked_channels, terminate_remote_sessions
 from runtime.responses import MessageResponse
 
 from entrypoints.http.auth import CurrentRemoteSession, CurrentSession
@@ -46,7 +46,8 @@ async def exchange_pairing(
     cookie = remote_session_cookie()
     exchange = await remote_use_cases.exchange_pairing(payload, db, request.cookies.get(cookie.name))
     if exchange.previous_device is not None:
-        await terminate_remote_sessions(*exchange.previous_device)
+        previous_user_id, previous_device_id = exchange.previous_device
+        await terminate_remote_sessions(previous_user_id, {previous_device_id})
     response.set_cookie(
         cookie.name,
         exchange.token,
@@ -71,7 +72,7 @@ async def current_remote_session(request: Request, session: CurrentRemoteSession
 async def logout_remote_session(response: Response, session: CurrentRemoteSession, db: DbSession) -> MessageResponse:
     user, device = session
     await remote_use_cases.logout_remote_session(user.id, device.id, db)
-    await terminate_remote_sessions(user.id, device.id)
+    await terminate_remote_sessions(user.id, {device.id})
     cookie = remote_session_cookie()
     response.delete_cookie(cookie.name, secure=cookie.secure, httponly=True, samesite="strict", path="/")
     return MessageResponse(message="已退出登录。")
@@ -85,12 +86,12 @@ async def list_remote_devices(session: CurrentSession, db: DbSession) -> DeviceL
 @router.delete("/devices/{device_id}", response_model=MessageResponse)
 async def revoke_remote_device(device_id: ResourceId, session: CurrentSession, db: DbSession) -> MessageResponse:
     await remote_use_cases.revoke_remote_device(device_id, session[0].id, db)
-    await terminate_remote_sessions(session[0].id, device_id)
+    await terminate_remote_sessions(session[0].id, {device_id})
     return MessageResponse(message="设备授权已撤销。")
 
 
 @router.delete("/devices", response_model=MessageResponse)
 async def revoke_all_remote_devices(session: CurrentSession, db: DbSession) -> MessageResponse:
     await remote_use_cases.revoke_all_remote_devices(session[0].id, db)
-    await terminate_remote_sessions(session[0].id)
+    await reconcile_revoked_channels(session[0].id, remote=True)
     return MessageResponse(message="全部设备授权已撤销。")

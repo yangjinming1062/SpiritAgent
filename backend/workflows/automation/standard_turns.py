@@ -8,7 +8,7 @@ from features.accounts.queries import user_is_active
 from features.automation.cron_jobs import StandardTurnInput, read_standard_turn, resolve_job_conversation
 from features.automation.scheduling import DueJob
 from features.conversation.request_contracts import ChatMessageRequest, ChatRequest
-from features.jobs.execution import Work, WorkResult, begin_effects, enqueue_work
+from features.jobs.execution import Work, WorkResult, WorkTrigger, begin_effects, enqueue_work
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.domain_locks import lock_domain
 from infrastructure.logger import get_logger
@@ -34,28 +34,28 @@ _INCOMPLETE_OUTCOME_MESSAGES = {
 }
 
 
-async def enqueue_standard_turn(db: AsyncSession, job: DueJob) -> bool:
+async def enqueue_standard_turns(db: AsyncSession, jobs: list[DueJob]) -> None:
     """随游标推进或一次性任务删除持久化当前触发。"""
-    payload = None
-    if job.one_shot:
-        payload = _TURN_INPUT.dump_python(
-            StandardTurnInput(job.name, job.prompt, job.conversation_id, job.expires_at), mode="json"
+    triggers = [
+        WorkTrigger(
+            job.user_id,
+            job.id,
+            job.next_run_at.astimezone(UTC).isoformat(),
+            _TURN_INPUT.dump_python(
+                StandardTurnInput(job.name, job.prompt, job.conversation_id, job.expires_at), mode="json"
+            )
+            if job.one_shot
+            else None,
         )
-    scheduled_for = job.next_run_at.astimezone(UTC).isoformat()
-    enqueued = await enqueue_work(
-        db,
-        kind=STANDARD_CRON_WORK_KIND,
-        user_id=job.user_id,
-        subject_id=job.id,
-        key=scheduled_for,
-        payload=payload,
-    )
-    if not enqueued:
-        logger.info(
-            "standard cron trigger already recorded or coalesced",
-            extra={"user_id": job.user_id, "cron_job_id": job.id, "scheduled_for": scheduled_for},
-        )
-    return enqueued
+        for job in jobs
+    ]
+    enqueued = await enqueue_work(db, STANDARD_CRON_WORK_KIND, *triggers)
+    for trigger in triggers:
+        if (trigger.user_id, trigger.subject_id, trigger.key) not in enqueued:
+            logger.info(
+                "standard cron trigger already recorded or coalesced",
+                extra={"user_id": trigger.user_id, "cron_job_id": trigger.subject_id, "scheduled_for": trigger.key},
+            )
 
 
 async def _run_turn(work: Work, conversation_id: int, prompt: str) -> tuple[WorkResult, str]:

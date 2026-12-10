@@ -217,6 +217,12 @@ def redact_sensitive_text(text: str | None) -> str | None:
     return text
 
 
+def storage_diagnostic(text: str | None, *, max_chars: int) -> str | None:
+    """限制持久化诊断的长度，并替换 PostgreSQL 文本无法存储的字符。"""
+    clean = (redact_sensitive_text(text) or "").replace("\x00", "�")[:max_chars]
+    return clean.encode("utf-8", "replace").decode() or None
+
+
 def redact_sensitive_data(value: JsonValue) -> JsonValue:
     """按值脱敏 JSON，保留字段、数值和结构，避免文本正则吞掉序列化分隔符。"""
     if isinstance(value, str):

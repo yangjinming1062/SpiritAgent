@@ -171,7 +171,7 @@ async def replace_job_assets(
     return await referenced_asset_paths(db, user_id, select(released.c.asset_id))
 
 
-async def job_asset_paths(db: AsyncSession, user_id: int) -> set[str]:
+async def job_asset_paths(db: AsyncSession, user_id: int, candidates: set[int] | None = None) -> set[str]:
     ids = (
         select(JobAsset.asset_id)
         .join(JobRecord, JobRecord.id == JobAsset.job_id)
@@ -185,7 +185,7 @@ async def job_asset_paths(db: AsyncSession, user_id: int) -> set[str]:
             ),
         )
     )
-    return await referenced_asset_paths(db, user_id, ids)
+    return await referenced_asset_paths(db, user_id, ids, candidates=candidates)
 
 
 async def cleanup_job_assets(db: AsyncSession, user_id: int) -> set[str]:

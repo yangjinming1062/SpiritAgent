@@ -4,7 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .queries import live_event_payloads, remove_events, settled_event_payloads
 
 
-async def live_asset_paths(db: AsyncSession, user_id: int) -> set[str]:
+async def live_asset_paths(db: AsyncSession, user_id: int, _candidates: set[int] | None = None) -> set[str]:
     return asset_paths(await live_event_payloads(db, user_id), user_id)
 
 

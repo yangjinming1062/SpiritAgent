@@ -24,9 +24,9 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from features.assets.contributions import cleanup_obsolete_references, forget_deleted_references, protected_asset_paths
+from features.assets.contributions import cleanup_obsolete_references, forget_deleted_references
 from features.assets.models import Asset
-from features.assets.references import AssetReferencesUnavailable, collect_live_asset_paths
+from features.assets.references import collect_live_asset_paths
 
 logger = get_logger(__name__)
 _ASSET_SUFFIXES = {
@@ -49,14 +49,10 @@ _ASSET_SUFFIXES = {
 }
 
 
-async def enqueue_asset_cleanup_entries(
-    db: AsyncSession, user_id: int, entries: Iterable[tuple[str, datetime | None]], *, expedite: bool = False
+async def enqueue_asset_cleanup(
+    db: AsyncSession, user_id: int, paths: Iterable[str], *, not_before: datetime | None = None, expedite: bool = False
 ) -> None:
-    owned = {
-        path: not_before
-        for path, not_before in entries
-        if (parsed := parse_companion_asset_path(path)) and parsed[0] == user_id
-    }
+    owned = {path for path in paths if (parsed := parse_companion_asset_path(path)) and parsed[0] == user_id}
     if not owned:
         return
     now = utc_now()
@@ -65,7 +61,7 @@ async def enqueue_asset_cleanup_entries(
     if expedite:
         updates["not_before"] = func.least(Asset.not_before, statement.excluded.not_before)
     statement = statement.on_conflict_do_update(index_elements=[Asset.user_id, Asset.path], set_=updates)
-    for batch in batched(sorted(owned.items()), 1000):
+    for batch in batched(sorted(owned), 1000):
         await db.execute(
             statement.values(
                 [
@@ -76,16 +72,15 @@ async def enqueue_asset_cleanup_entries(
                         "not_before": not_before or now,
                         "state": "cleanup",
                     }
-                    for path, not_before in batch
+                    for path in batch
                 ]
             )
         )
 
 
-async def enqueue_asset_cleanup(
-    db: AsyncSession, user_id: int, paths: Iterable[str], *, not_before: datetime | None = None, expedite: bool = False
-) -> None:
-    await enqueue_asset_cleanup_entries(db, user_id, ((path, not_before) for path in paths), expedite=expedite)
+def _report_scan_error(error: OSError) -> None:
+    if not isinstance(error, (FileNotFoundError, NotADirectoryError)):
+        raise error
 
 
 def _disk_assets(user_id: int, directory: str = "") -> set[str]:
@@ -100,7 +95,7 @@ def _disk_assets(user_id: int, directory: str = "") -> set[str]:
         if scan_root.is_symlink() or not scan_root.exists():
             return set()
     result: set[str] = set()
-    for folder, dirs, files in scan_root.walk(follow_symlinks=False):
+    for folder, dirs, files in scan_root.walk(on_error=_report_scan_error, follow_symlinks=False):
         dirs[:] = [name for name in dirs if not (folder / name).is_symlink()]
         for filename in files:
             if Path(filename).suffix.lower() not in _ASSET_SUFFIXES:
@@ -169,17 +164,9 @@ async def _cleanup_user_assets(user_id: int, *, discover: bool = False) -> int:
         released = await cleanup_obsolete_references(db, user_id)
         await db.flush()
         if discover:
-            try:
-                referenced = await collect_live_asset_paths(db, user_id)
-            except AssetReferencesUnavailable:
-                logger.warning(
-                    "Asset discovery deferred: references unavailable", extra={"user_id": user_id}, exc_info=True
-                )
-            else:
-                released |= await asyncio.to_thread(_disk_assets, user_id) - referenced
-        protected_until = await protected_asset_paths(db, user_id)
-        entries = [(path, protected_until.get(path)) for path in released]
-        await enqueue_asset_cleanup_entries(db, user_id, entries)
+            referenced = await collect_live_asset_paths(db, user_id)
+            released |= await asyncio.to_thread(_disk_assets, user_id) - referenced
+        await enqueue_asset_cleanup(db, user_id, released)
         await db.commit()
 
     deleted_paths: list[str] = []
@@ -196,11 +183,7 @@ async def _cleanup_user_assets(user_id: int, *, discover: bool = False) -> int:
         )
         if not pending:
             return 0
-        try:
-            referenced = await collect_live_asset_paths(db, user_id)
-        except AssetReferencesUnavailable:
-            logger.warning("Asset cleanup deferred: references unavailable", extra={"user_id": user_id}, exc_info=True)
-            return 0
+        referenced = await collect_live_asset_paths(db, user_id, candidates={entry.id: entry.path for entry in pending})
         # 本轮仍受保护或删除失败的文件排到已到期队列末尾，给后续待办留出处理机会。
         retry_at = utc_now()
         for entry in pending:

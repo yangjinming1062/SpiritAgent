@@ -3,7 +3,6 @@
 from collections.abc import Sequence
 from datetime import date
 
-from infrastructure.domain_locks import lock_domain
 from infrastructure.models import id_in
 from runtime.events.emit import emit_ws_event
 from sqlalchemy import select, update
@@ -35,7 +34,6 @@ async def get_diary_by_date(db: AsyncSession, user_id: int, entry_date: date) ->
 async def publish_diary(
     db: AsyncSession, user_id: int, *, entry_date: date, content: DiaryContent
 ) -> DiaryEntryResponse:
-    await lock_domain(db, user_id, "journal")
     row = await db.scalar(
         insert(DiaryEntry)
         .values(user_id=user_id, entry_date=entry_date, title=content.title, body=content.body)

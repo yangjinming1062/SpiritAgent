@@ -109,9 +109,9 @@ async def flush_conversation(db: AsyncSession) -> None:
     await db.flush()
 
 
-async def message_binding_paths(db: AsyncSession, user_id: int) -> set[str]:
+async def message_binding_paths(db: AsyncSession, user_id: int, candidates: set[int] | None = None) -> set[str]:
     ids = select(MessageAsset.asset_id).where(MessageAsset.user_id == user_id)
-    return await referenced_asset_paths(db, user_id, ids)
+    return await referenced_asset_paths(db, user_id, ids, candidates=candidates)
 
 
 async def used_message_voice_ids(db: AsyncSession, user_id: int, candidates: Collection[int]) -> set[int]:

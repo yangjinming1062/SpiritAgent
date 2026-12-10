@@ -47,7 +47,13 @@ def validate_response(response: Response) -> None:
     details = response.incomplete_details
     if is_content_policy_response(response.model_extra or {}) or (details and details.reason == "content_filter"):
         raise LLMRuntimeError(ClassifiedError(FailoverReason.content_policy_blocked, None, "LLM response refused"))
-    validate_response_output(response.output or ())
+    output = getattr(response, "output", None)
+    if not isinstance(output, list) or any(
+        not hasattr(item, "type") or (item.type == "message" and not isinstance(getattr(item, "content", None), list))
+        for item in output
+    ):
+        raise IncompleteLlmResponseError("invalid_output_shape", _failure_detail(response))
+    validate_response_output(output)
     if response.status != "completed":
         raise IncompleteLlmResponseError(
             details.reason if details and details.reason else "unknown", _failure_detail(response)

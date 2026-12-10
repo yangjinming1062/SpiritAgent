@@ -68,6 +68,8 @@ async def _heartbeat(work: Work, runner: asyncio.Task) -> None:
             if loop.time() - last_renewed < LEASE_SECONDS - _STORAGE_RETRY_SECONDS:
                 delay = _STORAGE_RETRY_SECONDS
                 continue
+        except Exception:
+            logger.exception("Durable work heartbeat failed", extra=_fields(work))
         else:
             if renewed:
                 last_renewed = loop.time()
@@ -82,7 +84,7 @@ async def _store_result(work: Work, result: WorkResult) -> None:
     while True:
         try:
             async with asyncio.timeout(10), SESSION_LOCAL() as db:
-                changed = await settle_work(db, work, result)
+                state = await settle_work(db, work, result)
                 await db.commit()
             break
         except (OSError, TimeoutError, SQLAlchemyError) as exc:
@@ -91,8 +93,10 @@ async def _store_result(work: Work, result: WorkResult) -> None:
                 extra={**_fields(work), "result": result.state, "error_type": type(exc).__name__},
             )
             await asyncio.sleep(_STORAGE_RETRY_SECONDS)
-    if changed and result.state in ("failed", "uncertain"):
-        logger.warning("Durable work settled with incomplete result", extra={**_fields(work), "result": result.state})
+    if state is None:
+        logger.info("Durable work outcome no longer owns the lease", extra={**_fields(work), "result": result.state})
+    elif state in ("failed", "uncertain"):
+        logger.warning("Durable work settled with incomplete result", extra={**_fields(work), "result": state})
 
 
 async def _run_claimed(work: Work, handler: WorkHandler) -> None:

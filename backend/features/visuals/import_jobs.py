@@ -123,7 +123,6 @@ class ImportWork(BaseModel):
     duration_ms: int | None
     active_operation: ImportOperation | None = None
     candidates: list[ImportCatalogCandidate] = Field(default_factory=list)
-    review_only: bool = False
 
     @property
     def active_component_key(self) -> str | None:

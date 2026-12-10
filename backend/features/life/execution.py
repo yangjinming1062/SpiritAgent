@@ -14,7 +14,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.configuration.settings.values import get_user_setting
-from features.jobs.execution import enqueue_work
+from features.jobs.execution import WorkTrigger, enqueue_work
 from features.jobs.service import requested_job_id
 
 from .actions import CREATION_CAPABILITIES, LIFE_ACTION, NextAction, ReadingResult
@@ -112,9 +112,7 @@ async def enqueue_action(
                 row.not_before = retry_at
                 row.disposition, row.wait_reason, row.failure_code = "waiting", "上次执行失败，稍后再试", "retry_wait"
         await db.flush()
-        await enqueue_work(
-            db, kind=LIFE_STEP_WORK, user_id=user_id, subject_id=row.id, key=str(row.id), not_before=row.not_before
-        )
+        await enqueue_work(db, LIFE_STEP_WORK, WorkTrigger(user_id, row.id, str(row.id), not_before=row.not_before))
         if row.not_before > utc_now():
             await notify_shared_step(db, user_id, row)
     return step_view(row)

@@ -8,6 +8,8 @@ import re
 import secrets
 import shutil
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import unquote, urlencode, urlsplit
@@ -133,8 +135,9 @@ class ImagePixelLimitError(ValueError):
     """Pillow 拒绝解码的超大图片。"""
 
 
-def validate_image_bytes(data: bytes, *, max_edge: int | None = None) -> tuple[bytes, str]:
-    """按实际字节校验并完整解码；指定尺寸上限时输出按显示方向缩放的 PNG。"""
+@contextmanager
+def open_valid_image(data: bytes) -> Iterator[tuple[Image.Image, str]]:
+    """验证输入大小与实际格式，完整解码后交由调用方读取。"""
     if not data or len(data) > REMOTE_ASSET_DOWNLOAD_MAX_BYTES:
         raise ValueError("image size exceeds limit")
     try:
@@ -146,6 +149,12 @@ def validate_image_bytes(data: bytes, *, max_edge: int | None = None) -> tuple[b
         if mime is None:
             raise UnsupportedImageFormatError("unsupported image format")
         image.load()
+        yield image, mime
+
+
+def validate_image_bytes(data: bytes, *, max_edge: int | None = None) -> tuple[bytes, str]:
+    """按实际字节校验并完整解码；指定尺寸上限时输出按显示方向缩放的 PNG。"""
+    with open_valid_image(data) as (image, mime):
         if max_edge is not None or image.format in {"GIF", "MPO"} or getattr(image, "is_animated", False):
             image.seek(0)
             output = io.BytesIO()
@@ -158,7 +167,7 @@ def validate_image_bytes(data: bytes, *, max_edge: int | None = None) -> tuple[b
             if len(normalized) > REMOTE_ASSET_DOWNLOAD_MAX_BYTES:
                 raise ValueError("normalized image size exceeds limit")
             return normalized, "image/png"
-    return data, mime
+        return data, mime
 
 
 def _assets_root() -> Path:
@@ -299,7 +308,7 @@ def video_job_asset_path(user_id: int, job_id: int, attempt: int, *, generation_
     return _asset_path(user_id, directory, f"chat_video_job_{job_id}_{generation_id}_a{attempt}.mp4")
 
 
-def _save_generation_asset(data: bytes, user_id: int, bare_path: str) -> str:
+def _save_generation_asset(data: bytes | Path, user_id: int, bare_path: str) -> str:
     parsed = parse_companion_asset_path(bare_path)
     if parsed is None or parsed[0] != user_id:
         raise ValueError("invalid generation asset path")
@@ -315,7 +324,7 @@ def _save_generation_asset(data: bytes, user_id: int, bare_path: str) -> str:
     return bare_path
 
 
-async def _save_generation_asset_async(data: bytes, user_id: int, bare_path: str) -> str:
+async def _save_generation_asset_async(data: bytes | Path, user_id: int, bare_path: str) -> str:
     """固定路径由任务先行登记；取消时等原子写盘完成，已落盘结果保留给恢复路径，不当作失败清理。"""
     async with user_asset_lock(user_id):
         with asset_write_context():
@@ -323,7 +332,7 @@ async def _save_generation_asset_async(data: bytes, user_id: int, bare_path: str
 
 
 async def save_video_job_asset_async(
-    data: bytes, *, user_id: int, job_id: int, attempt: int, generation_id: str, directory: str
+    data: bytes | Path, *, user_id: int, job_id: int, attempt: int, generation_id: str, directory: str
 ) -> str:
     return await _save_generation_asset_async(
         data, user_id, video_job_asset_path(user_id, job_id, attempt, generation_id=generation_id, directory=directory)

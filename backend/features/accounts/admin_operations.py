@@ -1,6 +1,6 @@
 from infrastructure.request_errors import RequestError
 from infrastructure.text import apply_partial
-from runtime.channels import terminate_remote_sessions, terminate_user_gateway
+from runtime.channels import reconcile_revoked_channels
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -65,8 +65,7 @@ async def update_user(user_id: int, payload: UserUpdate, db: AsyncSession) -> Us
         await revoke_active_logins(db, user_id)
     await db.commit()
     if not user.is_active:
-        await terminate_remote_sessions(user_id)
-        await terminate_user_gateway(user_id)
+        await reconcile_revoked_channels(user_id, desktop=True, remote=True)
     return UserResponse.model_validate(user)
 
 
@@ -78,5 +77,5 @@ async def regenerate_activation(user_id: int, payload: RegenerateActivationReque
     user.activation_code = encode_activation_code(payload.base_url or previous_url, raw_token)
     await revoke_remote_grants(db, user_id)
     await db.commit()
-    await terminate_remote_sessions(user_id)
+    await reconcile_revoked_channels(user_id, remote=True)
     return UserResponse.model_validate(user)

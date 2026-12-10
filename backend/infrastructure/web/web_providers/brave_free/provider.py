@@ -1,7 +1,9 @@
+import json
+
 import httpx
 
 from infrastructure.logger import get_logger
-from infrastructure.network import trusted_service_async_client
+from infrastructure.network import read_capped_response, trusted_service_async_client
 from infrastructure.web.web_providers.base import WebSearchData, WebSearchItem, WebSearchProvider, WebSearchResult
 
 logger = get_logger(__name__)
@@ -34,37 +36,42 @@ class BraveFreeWebSearchProvider(WebSearchProvider):
         count = max(1, min(int(limit), 20))
 
         try:
-            resp = await _HTTP_CLIENT.get(
+            async with _HTTP_CLIENT.stream(
+                "GET",
                 "res/v1/web/search",
-                params={"q": query, "count": count},
+                params={"q": query, "count": count, "result_filter": "web"},
                 headers={"X-Subscription-Token": self._api_key, "Accept": "application/json"},
-            )
-            resp.raise_for_status()
+            ) as resp:
+                resp.raise_for_status()
+                data = json.loads(
+                    await read_capped_response(
+                        resp, max_bytes=4 * 1024 * 1024, too_large=ValueError("Brave Search response too large")
+                    )
+                )
+            if not isinstance(data, dict) or data.get("type") != "search" or not isinstance(data.get("query"), dict):
+                raise ValueError("Invalid Brave Search response")
+            web = data.get("web")
+            raw_results = [] if web is None else web.get("results") if isinstance(web, dict) else None
+            if not isinstance(raw_results, list):
+                raise ValueError("Invalid Brave Search results")
+            web_results = [
+                WebSearchItem(
+                    title=r.get("title", ""),
+                    url=r["url"],
+                    description=r.get("description", ""),
+                    position=i + 1,
+                )
+                for i, r in enumerate(raw_results[:count])
+            ]
         except httpx.HTTPStatusError as exc:
             logger.warning("Brave Search HTTP error", extra={"status_code": exc.response.status_code})
             return WebSearchResult(success=False, error=f"Brave Search returned HTTP {exc.response.status_code}")
-        except (httpx.RequestError, ValueError) as exc:
+        except httpx.RequestError as exc:
             logger.warning("Brave Search request error", extra={"error_type": type(exc).__name__})
             return WebSearchResult(success=False, error="Could not reach Brave Search")
-
-        try:
-            data = resp.json()
-        except Exception as exc:
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
             logger.warning("Brave Search response parse error", extra={"error_type": type(exc).__name__})
-            return WebSearchResult(success=False, error="Could not parse Brave Search response as JSON")
-
-        raw_results = (data.get("web") or {}).get("results", []) or []
-        truncated = raw_results[:limit]
-
-        web_results = [
-            WebSearchItem(
-                title=str(r.get("title", "")),
-                url=str(r.get("url", "")),
-                description=str(r.get("description", "")),
-                position=i + 1,
-            )
-            for i, r in enumerate(truncated)
-        ]
+            return WebSearchResult(success=False, error="Invalid Brave Search response")
 
         # 查询词来自对话内容，不写入日志
         logger.debug(

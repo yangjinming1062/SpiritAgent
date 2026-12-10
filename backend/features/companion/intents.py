@@ -10,13 +10,14 @@ from infrastructure.ai.decision import DecisionOption, choose_decision, decision
 from infrastructure.api_ids import parse_resource_id
 from infrastructure.config import SETTINGS
 from infrastructure.database import SESSION_LOCAL
-from infrastructure.domain_locks import lock_domain
+from infrastructure.domain_locks import lock_domain, lock_domains
+from infrastructure.models import id_in
 from infrastructure.redact import redact_sensitive_text
 from infrastructure.text import utc_now
 from runtime.events.contracts import COMPANION_MESSAGE_TURN_EVENT, COMPANION_TURN_EVENT
 from runtime.events.emit import emit_ws_event
 from runtime.user_maintenance import is_user_in_maintenance, user_request_scope
-from sqlalchemy import ColumnElement, case, delete, func, or_, select, update
+from sqlalchemy import ColumnElement, case, delete, func, insert, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.accounts.queries import active_account_ids, user_is_active
@@ -69,6 +70,15 @@ class ScheduledWait:
     wake_on: CompanionWakeEvent | None
     expires_at: datetime
     requires_desktop: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduledContact:
+    user_id: int
+    cron_job_id: int
+    intent: str
+    expires_at: datetime | None
+    requires_desktop: bool
 
 
 @dataclass
@@ -192,15 +202,13 @@ async def enqueue_companion_intent(
     intent: str,
     *,
     source_kind: str,
-    cron_job_id: int | None = None,
     life_event_id: int | None = None,
     not_before: datetime | None = None,
     expires_at: datetime | None = None,
-    requires_desktop: bool = False,
 ) -> bool:
     """在生产者事务中保存触发意图；同来源尚未完成时合并，不重复堆积。"""
-    if not source_kind or (source_kind == "cron") != (cron_job_id is not None):
-        raise ValueError("Cron intents require their source schedule")
+    if not source_kind or source_kind == "cron":
+        raise ValueError("Use the schedule trigger for cron intents")
     if (source_kind == "life") != (life_event_id is not None):
         raise ValueError("Life contact requires its source experience")
     if not intent.strip():
@@ -215,14 +223,7 @@ async def enqueue_companion_intent(
         if await db.scalar(select(CompanionIntent.id).where(scope, CompanionIntent.life_event_id == life_event_id)):
             return False
     elif await db.scalar(
-        select(CompanionIntent.id)
-        .where(
-            scope,
-            CompanionIntent.source_kind == source_kind,
-            CompanionIntent.cron_job_id == cron_job_id,
-            *active,
-        )
-        .limit(1)
+        select(CompanionIntent.id).where(scope, CompanionIntent.source_kind == source_kind, *active).limit(1)
     ):
         return False
     db.add(
@@ -230,9 +231,7 @@ async def enqueue_companion_intent(
             user_id=user_id,
             intent=intent,
             source_kind=source_kind,
-            cron_job_id=cron_job_id,
             life_event_id=life_event_id,
-            requires_desktop=requires_desktop,
             not_before_at=not_before or now,
             wake_at=not_before or now,
             expires_at=expires_at or now + timedelta(days=1),
@@ -240,6 +239,43 @@ async def enqueue_companion_intent(
     )
     await db.flush()
     return True
+
+
+async def enqueue_scheduled_contacts(db: AsyncSession, contacts: Sequence[ScheduledContact]) -> None:
+    """在调度事务中合并同一计划尚未兑现的触发。"""
+    if not contacts:
+        return
+    await lock_domains(db, {contact.user_id for contact in contacts}, "companion_intents")
+    now = utc_now()
+    item = CompanionIntent
+    existing = set(
+        await db.execute(
+            select(item.user_id, item.cron_job_id).where(
+                id_in(item.cron_job_id, {contact.cron_job_id for contact in contacts}),
+                item.source_kind == "cron",
+                item.status.in_(_ACTIVE_STATUSES),
+                item.expires_at > now,
+            )
+        )
+    )
+    pending = [
+        {
+            "user_id": contact.user_id,
+            "cron_job_id": contact.cron_job_id,
+            "intent": contact.intent,
+            "source_kind": "cron",
+            "requires_desktop": contact.requires_desktop,
+            "not_before_at": now,
+            "wake_at": now,
+            "expires_at": contact.expires_at or now + timedelta(days=1),
+        }
+        for contact in contacts
+        if (contact.user_id, contact.cron_job_id) not in existing
+        and contact.intent.strip()
+        and (contact.expires_at is None or contact.expires_at > now)
+    ]
+    if pending:
+        await db.execute(insert(item.__table__), pending)
 
 
 def _apply_wait(row: CompanionIntent, request: ScheduledWait) -> None:

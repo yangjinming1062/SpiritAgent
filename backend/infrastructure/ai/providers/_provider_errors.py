@@ -6,7 +6,7 @@ from html.parser import HTMLParser
 
 import httpx
 
-from infrastructure.ai.providers.base import ProviderError
+from infrastructure.ai.providers.base import ProviderError, STTResult
 from infrastructure.redact import redact_sensitive_text
 
 
@@ -80,11 +80,18 @@ def parse_stream_event(raw: str | bytes, *, channel: str) -> dict:
     """解析供应商音频流的 WebSocket 事件对象。"""
     try:
         value = json.loads(raw)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise ProviderError(f"{channel} returned invalid JSON", status_code=502) from exc
     if not isinstance(value, dict):
         raise ProviderError(f"{channel} returned an invalid event", status_code=502)
     return value
+
+
+def transcription_result(body: dict, *, family: str) -> STTResult:
+    text = body.get("text")
+    if not isinstance(text, str):
+        raise ProviderError(f"{family} transcription response has no text field", status_code=502)
+    return STTResult(text=text.strip())
 
 
 def _format_err(family: str, err: object) -> str:

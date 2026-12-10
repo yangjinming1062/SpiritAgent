@@ -1,10 +1,9 @@
 """定时任务归属的到期查询与事务内 CAS 推进。"""
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
 
-from sqlalchemy import DateTime, bindparam, delete, select, text, tuple_, update
+from sqlalchemy import ARRAY, BigInteger, Boolean, DateTime, String, delete, func, literal, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.accounts.queries import active_account_ids
@@ -13,7 +12,7 @@ from .cron_jobs import compute_next_run_at
 from .models import CronJob
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DueJob:
     id: int
     user_id: int
@@ -28,6 +27,21 @@ class DueJob:
     requires_desktop: bool
 
 
+_DUE_COLUMNS = (
+    CronJob.id,
+    CronJob.user_id,
+    CronJob.name,
+    CronJob.schedule,
+    CronJob.next_run_at,
+    CronJob.prompt,
+    CronJob.one_shot,
+    CronJob.kind,
+    CronJob.conversation_id,
+    CronJob.expires_at,
+    CronJob.requires_desktop,
+)
+
+
 async def due_jobs(
     db: AsyncSession,
     now: datetime,
@@ -36,19 +50,7 @@ async def due_jobs(
     cursor: tuple[datetime, int] | None = None,
 ) -> list[DueJob]:
     """到期计划按时交接；陪伴意图负责有效期和现场资格。"""
-    query = select(
-        CronJob.id,
-        CronJob.user_id,
-        CronJob.name,
-        CronJob.schedule,
-        CronJob.next_run_at,
-        CronJob.prompt,
-        CronJob.one_shot,
-        CronJob.kind,
-        CronJob.conversation_id,
-        CronJob.expires_at,
-        CronJob.requires_desktop,
-    ).where(
+    query = select(*_DUE_COLUMNS).where(
         CronJob.user_id.in_(active_account_ids()),
         CronJob.is_paused.is_(False),
         CronJob.next_run_at.is_not(None),
@@ -63,52 +65,48 @@ async def due_jobs(
 async def advance_due_jobs(
     db: AsyncSession, due_jobs: list[DueJob], now: datetime, active_users: set[int]
 ) -> list[DueJob]:
-    next_runs = {job.id: compute_next_run_at(job.schedule, now) for job in due_jobs if not job.one_shot}
-    won: set[int] = set()
     # 内容或轨别修改未必改变调度游标；持有用户锁后核对快照，防止撤销的旧意图再次交接。
-    current_jobs: dict[int, CronJob] = {
-        job.id: job
-        for job in (await db.execute(select(CronJob).where(CronJob.id.in_([job.id for job in due_jobs])))).scalars()
+    ids = [job.id for job in due_jobs if job.user_id in active_users]
+    if not ids:
+        return []
+    current_jobs = {
+        row.id: DueJob(*row)
+        for row in await db.execute(select(*_DUE_COLUMNS).where(CronJob.id.in_(ids), CronJob.is_paused.is_(False)))
     }
-    due_jobs = [
-        job
-        for job in due_jobs
-        if (current := current_jobs.get(job.id)) is not None
-        and job.user_id in active_users
-        and not current.is_paused
-        and all(getattr(current, key) == value for key, value in asdict(job).items())
-    ]
-    recurring = [job for job in due_jobs if not job.one_shot]
-    one_shots = [job for job in due_jobs if job.one_shot]
-    if recurring:
-        case_clauses = " ".join(f"WHEN :id_{i} THEN :next_{i}" for i in range(len(recurring)))
-        stmt = text(
-            f"UPDATE cron_jobs SET "
-            f"next_run_at = CASE id {case_clauses} END, "
-            f"is_paused = (CASE id {case_clauses} END) IS NULL "
-            f"WHERE (id, next_run_at, schedule) IN :match "
-            f"RETURNING id"
-        ).bindparams(
-            bindparam("match", expanding=True),
-            *(bindparam(f"next_{i}", type_=DateTime(timezone=True)) for i in range(len(recurring))),
+    ready = [job for job in due_jobs if current_jobs.get(job.id) == job]
+    if not ready:
+        return []
+    next_runs = [None if job.one_shot else compute_next_run_at(job.schedule, now) for job in ready]
+    times = ARRAY(DateTime(timezone=True))
+    advances = (
+        func.unnest(
+            literal([job.id for job in ready], ARRAY(BigInteger)),
+            literal([job.schedule for job in ready], ARRAY(String)),
+            literal([job.next_run_at for job in ready], times),
+            literal(next_runs, times),
+            literal([job.one_shot for job in ready], ARRAY(Boolean)),
         )
-        params: dict[str, Any] = {"match": [(j.id, j.next_run_at, j.schedule) for j in recurring]}
-        for i, j in enumerate(recurring):
-            params[f"id_{i}"] = j.id
-            params[f"next_{i}"] = next_runs[j.id]
-        res = await db.execute(stmt, params)
-        won.update(r[0] for r in res.all())
-    if one_shots:
-        # 先认领，待意图引用落库后再删除；否则新意图会引用已删除的源任务。
-        stmt = (
+        .table_valued("id", "schedule", "previous_run", "next_run", "one_shot")
+        .render_derived("advances")
+    )
+    won = set(
+        await db.scalars(
             update(CronJob)
-            .where(tuple_(CronJob.id, CronJob.next_run_at).in_(bindparam("match", expanding=True)))
-            .values(next_run_at=None)
+            .where(
+                CronJob.id == advances.c.id,
+                CronJob.schedule == advances.c.schedule,
+                CronJob.next_run_at == advances.c.previous_run,
+                CronJob.is_paused.is_(False),
+            )
+            .values(next_run_at=advances.c.next_run, is_paused=~advances.c.one_shot & advances.c.next_run.is_(None))
             .returning(CronJob.id)
         )
-        res = await db.execute(stmt, {"match": [(j.id, j.next_run_at) for j in one_shots]})
-        won.update(r[0] for r in res.all())
-    return [job for job in due_jobs if job.id in won and (job.one_shot or next_runs[job.id] is not None)]
+    )
+    return [
+        job
+        for job, next_run in zip(ready, next_runs, strict=True)
+        if job.id in won and (job.one_shot or next_run is not None)
+    ]
 
 
 async def delete_consumed_one_shots(db: AsyncSession, jobs: list[DueJob]) -> None:

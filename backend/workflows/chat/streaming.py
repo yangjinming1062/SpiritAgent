@@ -101,7 +101,7 @@ class _ReplyBubbleExtractor:
                 return []
             try:
                 header = json.loads(content[: marker.end()] + "]}")
-            except ValueError:
+            except (ValueError, RecursionError):
                 return []
             if not isinstance(header, dict):
                 return []
@@ -111,7 +111,7 @@ class _ReplyBubbleExtractor:
                     return []
                 try:
                     envelope = json.loads(content)
-                except ValueError:
+                except (ValueError, RecursionError):
                     return []
                 self._done = True
                 if isinstance(envelope, dict) and envelope.get("kind") == "dialogue":
@@ -140,7 +140,7 @@ class _ReplyBubbleExtractor:
                 break
             try:
                 bubble, self._cursor = self._decoder.raw_decode(self._buffer, self._cursor)
-            except ValueError:
+            except (ValueError, RecursionError):
                 break
             result.append(bubble)
             self._after_bubble = True
@@ -188,7 +188,7 @@ def _misdirected_reply(tool_calls: list[dict[str, Any]], active_schemas: list[di
     arguments = tool_calls[0].get("arguments")
     try:
         parsed = json.loads(arguments) if isinstance(arguments, str) else None
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if (
         isinstance(parsed, dict)
@@ -313,7 +313,7 @@ async def generate_provider_response(
         if reply_repair:
             # 编辑对象只有未交付响应；人设单独传递，不随历史压缩或截断丢失。
             draft = reply_format_error.raw_reply
-            with contextlib.suppress(ValueError):
+            with contextlib.suppress(ValueError, RecursionError):
                 draft = json.loads(draft)
             request_input = [
                 {
@@ -440,6 +440,7 @@ async def generate_provider_response(
     pending_reasoning: list[str] = []
     reasoning_items: list[dict[str, Any]] = []
     tool_calls_list: list[dict] = []
+    completed_tool_ids: set[str] = set()
     tool_call_started = False
     final_prompt_tokens = final_completion_tokens = 0
     final_usage_payload: dict | None = None
@@ -649,35 +650,42 @@ async def generate_provider_response(
                 raise FinalReplyStreamError(exc.classified) from exc
             raise
 
-    async def _collect_output_item(item: Any) -> None:
-        if delivery != "complete":
-            _check_refusal([item], final_reply=_has_final_reply(None))
-        if getattr(item, "type", None) == "function_call":
-            # Responses shape dict 与 DB / 工具派发共用。
-            tool_calls_list.append(item.model_dump(exclude_none=True))
-        elif getattr(item, "type", None) == "reasoning":
-            if hasattr(item, "model_dump"):
+    async def _collect_terminal_output(terminal: Response) -> None:
+        has_reasoning_deltas = bool(reasoning_parts)
+        seen_calls: set[str] = set()
+        for item in terminal.output:
+            if item.type == "function_call":
+                if not item.call_id or item.call_id in seen_calls or item.status not in (None, "completed"):
+                    raise IncompleteResponseError("invalid_terminal_tool_calls", text_emitted=text_emitted)
+                seen_calls.add(item.call_id)
+                tool_calls_list.append(item.model_dump(exclude_none=True))
+            elif item.type == "reasoning":
                 reasoning_items.append(item.model_dump(exclude_none=True))
-            if delivery == "complete" or not reasoning_parts:
-                extracted = _reasoning_item_text(item)
-                if extracted:
+                if not has_reasoning_deltas and (extracted := _reasoning_item_text(item)):
                     await _collect_reasoning(extracted)
+        if (tool_call_started and not seen_calls) or not completed_tool_ids.issubset(seen_calls):
+            raise IncompleteResponseError("terminal_tool_call_missing", text_emitted=text_emitted)
 
     def _has_final_reply(response: Any) -> bool:
+        output = getattr(response, "output", None)
         has_tools = (
             tool_call_started
             or bool(tool_calls_list)
-            or any(getattr(item, "type", None) == "function_call" for item in getattr(response, "output", ()))
+            or (isinstance(output, list) and any(getattr(item, "type", None) == "function_call" for item in output))
         )
-        text = getattr(response, "output_text", "") or "".join([*pending_text, *turn_parts, *bubble_parts])
-        return not has_tools and bool(text.strip())
+        if has_tools:
+            return False
+        with contextlib.suppress(AttributeError, TypeError):
+            if (text := getattr(response, "output_text", "")) and text.strip():
+                return True
+        text = "".join([*pending_text, *turn_parts, *bubble_parts])
+        return bool(text.strip())
 
     if delivery == "complete":
         completed_response = response
         _validate_terminal(response)
         # 必须先检查全部输出项；完整响应也可能同时包含正文和工具调用。
-        for item in response.output:
-            await _collect_output_item(item)
+        await _collect_terminal_output(response)
         misdirected = _misdirected_reply(tool_calls_list, active_schemas) if reply_preference is not None else None
         if misdirected is not None:
             logger.warning(
@@ -700,11 +708,10 @@ async def generate_provider_response(
             async for chunk in response:
                 event_type = str(getattr(chunk, "type", ""))
                 if event_type == "response.output_text.delta":
-                    if delivery in {"buffered", "reply_stream"}:
-                        pending_text.append(chunk.delta)
-                        if delivery == "reply_stream":
-                            await _emit_reply_bubbles(chunk.delta)
-                    else:
+                    pending_text.append(chunk.delta)
+                    if delivery == "reply_stream":
+                        await _emit_reply_bubbles(chunk.delta)
+                    elif delivery == "stream":
                         await _emit_bubble_events(bubbles.feed(chunk.delta))
                 elif event_type in (
                     "response.reasoning_text.delta",
@@ -714,11 +721,15 @@ async def generate_provider_response(
                     delta = getattr(chunk, "delta", None)
                     if isinstance(delta, str) and delta:
                         await _collect_reasoning(delta)
-                elif event_type == "response.output_item.done":
-                    await _collect_output_item(getattr(chunk, "item", None))
-                elif event_type == "response.output_item.added":
-                    if getattr(getattr(chunk, "item", None), "type", None) == "function_call":
+                elif event_type in {"response.output_item.added", "response.output_item.done"}:
+                    item = getattr(chunk, "item", None)
+                    if getattr(item, "type", None) == "function_call":
                         tool_call_started = True
+                        call_id = getattr(item, "call_id", None)
+                        if event_type == "response.output_item.done" and isinstance(call_id, str) and call_id:
+                            completed_tool_ids.add(call_id)
+                    elif item is not None and event_type == "response.output_item.done":
+                        _check_refusal([item], final_reply=_has_final_reply(None))
                 elif event_type in ("response.function_call_arguments.delta", "response.function_call_arguments.done"):
                     tool_call_started = True
                 elif event_type in ("response.refusal.delta", "response.refusal.done"):
@@ -728,9 +739,24 @@ async def generate_provider_response(
                 elif event_type in ("response.completed", "response.incomplete", "response.failed"):
                     completed_response = getattr(chunk, "response", None)
                     _validate_terminal(completed_response)
-                    response_finished = True
                     if usage := getattr(completed_response, "usage", None):
                         _record_usage(usage)
+                    await _collect_terminal_output(completed_response)
+                    if not tool_calls_list:
+                        output_text = completed_response.output_text
+                        prefix = "".join(pending_text)
+                        if (delivery == "stream" or incremental_receipts) and not output_text.startswith(prefix):
+                            raise IncompleteResponseError(
+                                "terminal_text_mismatch",
+                                text_emitted=text_emitted,
+                                final_reply=bool(output_text.strip()),
+                            )
+                        if delivery == "stream":
+                            await _emit_bubble_events(bubbles.feed(output_text[len(prefix) :]))
+                        else:
+                            pending_text = [output_text]
+                    response_finished = True
+                    break
                 elif event_type == "error":
                     stream_error = _StreamErrorEvent(getattr(chunk, "code", None), getattr(chunk, "message", None))
                     raise LLMRuntimeError(classify_api_error(stream_error)) from stream_error
@@ -756,9 +782,11 @@ async def generate_provider_response(
             except Exception as exc:
                 logger.warning("Failed to close LLM response stream", extra={"error_type": type(exc).__name__})
             # 工作台已显示的增量在失败时也须收尾；缓冲的未确认正文始终丢弃；flush 失败不得覆盖正在传播的原始流异常。
-            if delivery == "stream" and (text_emitted or response_finished):
+            if delivery == "stream" and text_emitted and not response_finished:
                 with contextlib.suppress(Exception):
                     await _emit_bubble_events(bubbles.flush())
+        if delivery == "stream" and response_finished:
+            await _emit_bubble_events(bubbles.flush())
 
     if final_only and tool_calls_list:
         failure = CompanionReplyFormatError(

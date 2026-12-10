@@ -1,7 +1,7 @@
 from typing import ClassVar
 
 from infrastructure.ai.providers._audio_mime import audio_extension_for_mime
-from infrastructure.ai.providers._provider_errors import raise_for_provider_response
+from infrastructure.ai.providers._provider_errors import raise_for_provider_response, transcription_result
 from infrastructure.ai.providers.base import STTProvider, STTResult
 
 
@@ -18,6 +18,6 @@ class GrokSTTProvider(STTProvider):
         files = {"file": (f"audio.{ext}", audio, mime_type)}
 
         resp = await self.http_client.post("/stt", files=files)
-        body = raise_for_provider_response(resp, family=self.provider_name)
-        text = body.get("text", "")
-        return STTResult(text=text.strip())
+        return transcription_result(
+            raise_for_provider_response(resp, family=self.provider_name), family=self.provider_name
+        )

@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from datetime import datetime
 
-from features.accounts.models import LoginRecord, User
+from features.accounts.models import User
 from features.accounts.remote.models import RemoteSession
 
 
@@ -17,6 +17,7 @@ class AccountIdentity:
 class LoginIdentity:
     id: int
     user_id: int
+    token_jti: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,10 +32,6 @@ class RemoteDeviceIdentity:
 
 def account_identity(user: User) -> AccountIdentity:
     return AccountIdentity(user.id, user.username)
-
-
-def login_identity(login: LoginRecord) -> LoginIdentity:
-    return LoginIdentity(login.id, login.user_id)
 
 
 def remote_identity(device: RemoteSession) -> RemoteDeviceIdentity:

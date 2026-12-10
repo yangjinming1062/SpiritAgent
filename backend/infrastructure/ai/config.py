@@ -83,28 +83,6 @@ class AIConfig(BaseModel):
             system.find_model(model_id) if system is not None else None
         )
 
-    def validate_references(self, system: Self | None = None) -> None:
-        if system is not None:
-            own_ids = {card.id for card in self.providers} | {card.id for _, card in self.models()}
-            system_ids = {card.id for card in system.providers} | {card.id for _, card in system.models()}
-            if own_ids & system_ids:
-                raise ValueError("用户配置的 ID 不能覆盖系统供应商或模型卡片")
-        for service, card in self.models():
-            provider = self.find_provider(card.provider_id, system)
-            if provider is None:
-                raise ValueError(f"{service} 模型 {card.model_name} 引用的供应商不存在：{card.provider_id}")
-        for task, value in self.tasks.items():
-            definition = AI_TASK_BY_ID[task]
-            for service, policy in value.chains.items():
-                if service not in definition.services:
-                    raise ValueError(f"任务 {definition.label} 不支持 {service} 能力")
-                for model_id in policy.chain:
-                    model = self.find_model(model_id, system)
-                    if model is None:
-                        raise ValueError(f"任务 {definition.label} 引用的模型卡片不存在：{model_id}")
-                    if model[0] != service:
-                        raise ValueError(f"任务 {definition.label} 的 {service} 链只能引用 {service} 模型卡片")
-
     @model_validator(mode="after")
     def validate_cards(self) -> Self:
         ids = [card.id for card in self.providers] + [card.id for _, card in self.models()]

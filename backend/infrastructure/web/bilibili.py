@@ -146,13 +146,15 @@ async def _get(
     return payload, delivered
 
 
-def _result(payload: dict[str, Any], *, missing_codes: frozenset[int] = frozenset()) -> tuple[Any, bool]:
+def _result(payload: dict[str, Any], *, missing_codes: frozenset[int] = frozenset()) -> Any:
     """校验平台业务码并取 data；missing_codes 内的业务码表示内容已不存在，按缺失返回。"""
     code = payload.get("code")
+    if type(code) is not int or (code == 0 and "data" not in payload):
+        raise SocialSourceError("Bilibili returned an invalid result envelope", code=422, reason="response_invalid")
     if code == 0:
-        return payload.get("data"), False
+        return payload["data"]
     if code in missing_codes:
-        return None, True
+        return None
     if code == -101:
         raise SocialSourceError("Bilibili login is required", code=401, reason="login_required")
     if code in {-412, -352, -799}:
@@ -222,7 +224,7 @@ class BilibiliWebClient:
             cookies=self._cookies,
             before_request=before_request,
         )
-        return _result(payload)[0]
+        return _result(payload)
 
     async def video_detail(self, bvid: str, *, before_request: RequestGuard | None) -> Any:
         payload, _ = await _get(
@@ -233,8 +235,7 @@ class BilibiliWebClient:
             before_request=before_request,
         )
         # view 对不存在或已删除的视频返回 -400/-404，交给调用方当作内容消失丢弃。
-        data, missing = _result(payload, missing_codes=frozenset({-400, -404}))
-        return None if missing else data
+        return _result(payload, missing_codes=frozenset({-400, -404}))
 
 
 def _remember_expiry(session_id: str, expires_at: datetime) -> datetime:
@@ -280,7 +281,7 @@ class BilibiliLoginClient:
         payload, _ = await _get(
             _PASSPORT_BASE, "/x/passport-login/web/qrcode/generate", params=None, cookies=None, before_request=None
         )
-        data, _ = _result(payload)
+        data = _result(payload)
         link = data.get("url") if isinstance(data, dict) else None
         key = data.get("qrcode_key") if isinstance(data, dict) else None
         if (
@@ -305,7 +306,7 @@ class BilibiliLoginClient:
             cookies=None,
             before_request=None,
         )
-        data, _ = _result(payload)
+        data = _result(payload)
         if not isinstance(data, dict):
             raise SocialSourceError("Bilibili login session is invalid", code=422, reason="response_invalid")
         state = _POLL_STATES.get(data.get("code"))

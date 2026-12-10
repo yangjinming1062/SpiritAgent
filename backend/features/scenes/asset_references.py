@@ -44,11 +44,11 @@ async def sync_scene_assets(db: AsyncSession, row: CompanionScene) -> None:
         )
 
 
-async def live_asset_paths(db: AsyncSession, user_id: int) -> set[str]:
+async def live_asset_paths(db: AsyncSession, user_id: int, candidates: set[int] | None = None) -> set[str]:
     asset_ids = union_all(
         select(CompanionScene.media_asset_id).where(CompanionScene.user_id == user_id),
         select(CompanionScene.upload_asset_id).where(CompanionScene.user_id == user_id),
     )
-    return await referenced_asset_paths(db, user_id, asset_ids) | await scanned_asset_paths(
+    return await referenced_asset_paths(db, user_id, asset_ids, candidates=candidates) | await scanned_asset_paths(
         db, user_id, select(CompanionScene.review_result_json).where(CompanionScene.user_id == user_id)
     )

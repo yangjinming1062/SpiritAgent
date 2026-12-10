@@ -5,6 +5,8 @@ from sqlalchemy import CheckConstraint, Date, DateTime, ForeignKey, Integer, Str
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
+NIGHTLY_FINISHED_STATUSES = ("completed", "completed_with_errors")
+
 
 class NightlyActivityLog(ModelBase):
     __tablename__ = "nightly_activity_logs"

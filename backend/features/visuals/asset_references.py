@@ -15,9 +15,9 @@ from features.assets.service import referenced_asset_paths
 from .models import VisualJob, VisualPlayback, VisualPresentation, VisualVersion, VisualVersionAsset
 
 
-async def live_asset_paths(db: AsyncSession, user_id: int) -> set[str]:
+async def live_asset_paths(db: AsyncSession, user_id: int, candidates: set[int] | None = None) -> set[str]:
     ids = select(VisualVersionAsset.asset_id).where(VisualVersionAsset.user_id == user_id)
-    paths = await referenced_asset_paths(db, user_id, ids)
+    paths = await referenced_asset_paths(db, user_id, ids, candidates=candidates)
     paths |= await scanned_asset_paths(
         db,
         user_id,

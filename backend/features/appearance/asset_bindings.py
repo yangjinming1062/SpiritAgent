@@ -95,7 +95,7 @@ async def flush_appearance(db: AsyncSession, user_id: int) -> None:
     await db.flush()
 
 
-async def appearance_asset_paths(db: AsyncSession, user_id: int) -> set[str]:
+async def appearance_asset_paths(db: AsyncSession, user_id: int, candidates: set[int] | None = None) -> set[str]:
     queries = [select(AppearanceAsset.asset_id).where(AppearanceAsset.user_id == user_id)]
     queries.extend(
         select(getattr(model, field)).where(model.user_id == user_id, getattr(model, field).is_not(None))
@@ -118,6 +118,6 @@ async def appearance_asset_paths(db: AsyncSession, user_id: int) -> set[str]:
             OutfitCreationJob.user_id == user_id, OutfitCreationJob.state.in_(live_states), outfit_path.is_not(None)
         ),
     )
-    return await referenced_asset_paths(db, user_id, union_all(*queries)) | asset_paths(
+    return await referenced_asset_paths(db, user_id, union_all(*queries), candidates=candidates) | asset_paths(
         list(await db.scalars(pending)), user_id
     )

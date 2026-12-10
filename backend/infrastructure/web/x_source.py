@@ -204,7 +204,7 @@ class XSource:
                 )
         except httpx.HTTPError:
             raise SocialSourceError("X source network error", reason="network_error") from None
-        except ValueError:
+        except (ValueError, RecursionError):
             raise SocialSourceError("X returned an invalid response", code=422, reason="response_invalid") from None
         if isinstance(payload, dict) and payload.get("errors"):
             errors = payload["errors"] if isinstance(payload["errors"], list) else []

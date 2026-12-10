@@ -22,10 +22,6 @@ class MessageAssetSnapshot(Protocol):
 MESSAGE_ASSET_FIELDS = ("content", "tool_calls", "media_json", "reply_json")
 
 
-class AssetReferencesUnavailable(RuntimeError):
-    """引用目录不可读时阻止整个账户的回收，不能将未知当作无引用。"""
-
-
 def message_asset_paths(message: MessageAssetSnapshot, user_id: int) -> set[str]:
     fields = (
         MESSAGE_ASSET_FIELDS
@@ -35,11 +31,24 @@ def message_asset_paths(message: MessageAssetSnapshot, user_id: int) -> set[str]
     return asset_paths([getattr(message, field) for field in fields], user_id)
 
 
-async def collect_live_asset_paths(db: AsyncSession, user_id: int) -> set[str]:
+async def collect_live_asset_paths(
+    db: AsyncSession, user_id: int, *, candidates: dict[int, str] | None = None
+) -> set[str]:
+    """发现阶段读完整目录；删除阶段只核对这一批已锁定的资产。"""
     with all_asset_references(db):
         referenced: set[str] = set()
+        remaining = candidates.copy() if candidates is not None else None
         for contribution in asset_contributions():
-            referenced |= await contribution.references(db, user_id)
+            if remaining is None:
+                referenced.update(await contribution.references(db, user_id, None))
+                continue
+            if not remaining:
+                break
+            paths = await contribution.references(db, user_id, set(remaining))
+            for asset_id, path in list(remaining.items()):
+                if path in paths:
+                    referenced.add(path)
+                    del remaining[asset_id]
         return referenced
 
 

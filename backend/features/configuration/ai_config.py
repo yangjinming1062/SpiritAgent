@@ -13,24 +13,39 @@ from pydantic import ValidationError
 
 def validate_ai_config(config: AIConfig, system: AIConfig | None = None) -> None:
     """校验当前作用域的引用与适配器能力；系统卡片始终从系统信息库解析。"""
-    config.validate_references(system)
-    registered = {name for service in CAPABILITY_SERVICES for name in providers_supporting(service)}
+    providers = {card.id: card for card in config.providers}
+    models = {card.id: (service, card) for service, card in config.models()}
+    system_providers = {card.id: card for card in system.providers} if system is not None else {}
+    system_models = {card.id: (service, card) for service, card in system.models()} if system is not None else {}
+    if (providers.keys() | models.keys()) & (system_providers.keys() | system_models.keys()):
+        raise ValueError("用户配置的 ID 不能覆盖系统供应商或模型卡片")
+    providers.update(system_providers)
+
+    supported = {service: set(providers_supporting(service)) for service in CAPABILITY_SERVICES}
+    registered = set().union(*supported.values())
     for provider in config.providers:
         if provider.provider_type not in registered:
             raise ValueError(f"供应商 {provider.name} 的类型未注册：{provider.provider_type}")
     for service, card in config.models():
-        provider = config.find_provider(card.provider_id, system)
-        if provider is None or provider.provider_type not in providers_supporting(service):
+        provider = providers.get(card.provider_id)
+        if provider is None:
+            raise ValueError(f"{service} 模型 {card.model_name} 引用的供应商不存在：{card.provider_id}")
+        if provider.provider_type not in supported[service]:
             raise ValueError(f"模型 {card.model_name} 的供应商不支持 {service} 能力")
     for task, value in config.tasks.items():
         definition = AI_TASK_BY_ID[task]
         for service, policy in value.chains.items():
+            if service not in definition.services:
+                raise ValueError(f"任务 {definition.label} 不支持 {service} 能力")
             for model_id in policy.chain:
-                model = config.find_model(model_id, system)
+                owned = models.get(model_id)
+                model = owned or system_models.get(model_id)
                 if model is None:
                     raise ValueError(f"任务 {definition.label} 引用的模型卡片不存在：{model_id}")
-                _, card, owner = model
-                provider = owner.find_provider(card.provider_id, system if owner is config else None)
+                model_service, card = model
+                if model_service != service:
+                    raise ValueError(f"任务 {definition.label} 的 {service} 链只能引用 {service} 模型卡片")
+                provider = (providers if owned else system_providers).get(card.provider_id)
                 if provider is None or not model_supports_task(
                     provider.provider_type,
                     service,

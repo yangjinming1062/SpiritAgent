@@ -21,6 +21,7 @@ from infrastructure.ai.user_config import load_user_llm_config
 from infrastructure.logger import get_logger
 from infrastructure.text import resolve_prompt_text
 
+from workflows.chat.message_sanitization import tool_call_positions
 from workflows.chat.prompts import (
     COMPANION_CONTEXT_SUMMARY_PROMPTS,
     COMPRESSION_CHECKPOINT_TITLE_TEXTS,
@@ -122,22 +123,15 @@ def _pick_compressible_block(
     if current_input_start is not None:
         keep_start = min(keep_start, current_input_start)
     keep_start = min(keep_start, next((i for i, mid in enumerate(source_message_ids) if mid is None), len(rest)))
-    call_positions = {
-        item["call_id"]: index
-        for index, item in enumerate(rest)
-        if item.get("type") == "function_call" and item.get("call_id")
-    }
+    call_positions = tool_call_positions(rest)
     # 一条持久化消息可展开成多个输入项，工具批次也不可在 call/result 之间断开。
-    while keep_start:
-        previous_start = keep_start
-        for item in rest[keep_start:]:
-            if item.get("type") == "function_call_output":
-                keep_start = min(keep_start, call_positions.get(item.get("call_id"), keep_start))
-        if keep_start < len(source_message_ids):
-            while keep_start and source_message_ids[keep_start - 1] == source_message_ids[keep_start]:
-                keep_start -= 1
-        if keep_start == previous_start:
-            break
+    for index in range(len(rest) - 1, -1, -1):
+        if index < keep_start:
+            if source_message_ids[index] != source_message_ids[index + 1]:
+                break
+            keep_start = index
+        if rest[index].get("type") == "function_call_output":
+            keep_start = min(keep_start, call_positions.get(rest[index].get("call_id"), index))
     return rest[:keep_start], rest[keep_start:]
 
 

@@ -3,17 +3,14 @@
 import json
 import re
 
-from infrastructure.assets.write_protection import user_asset_lock
 from infrastructure.text import safe_json_loads
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from features.conversation.asset_bindings import commit_conversation
 from features.conversation.asset_releases import collect_message_asset_releases
 from features.conversation.formatting import message_text
 from features.conversation.last_user_message import find_user_message
 from features.conversation.models import Message
-from features.conversation.reply_audio import cancel_reply_audio
 
 _ATTACHMENT_DIRECTIVE = re.compile(r"^@(file|folder):", re.IGNORECASE)
 
@@ -24,8 +21,8 @@ class EditNotAllowedError(ValueError):
 
 async def replace_user_message(
     db: AsyncSession, user_id: int, session_id: str, source_message_id: int, text: str
-) -> Message:
-    """调用方持有会话锁且确认没有在途回合；本函数提交替换并返回新用户行。"""
+) -> tuple[Message, set[int]]:
+    """会话及资产锁由调用方持有，替换和受理账本在同一事务提交。"""
     if not text.strip():
         raise EditNotAllowedError("编辑后的消息不能为空")
     conv, source = await find_user_message(db, user_id, session_id, source_message_id)
@@ -54,11 +51,8 @@ async def replace_user_message(
         content_type=source.content_type,
         reply_to_json=source.reply_to_json,
     )
-    async with user_asset_lock(user_id):
-        removed = await collect_message_asset_releases(db, user_id, [conv.id], from_message_id=source_message_id)
-        await db.execute(delete(Message).where(Message.conversation_id == conv.id, Message.id >= source_message_id))
-        conv.history_revision += 1
-        db.add(replacement)
-        await commit_conversation(db)
-    await cancel_reply_audio(user_id, removed)
-    return replacement
+    removed = await collect_message_asset_releases(db, user_id, [conv.id], from_message_id=source_message_id)
+    await db.execute(delete(Message).where(Message.conversation_id == conv.id, Message.id >= source_message_id))
+    conv.history_revision += 1
+    db.add(replacement)
+    return replacement, removed

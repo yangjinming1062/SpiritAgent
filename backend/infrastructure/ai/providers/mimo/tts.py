@@ -2,6 +2,8 @@ import base64
 from collections.abc import AsyncGenerator
 from typing import ClassVar
 
+import httpx
+
 from infrastructure.ai.providers.base import (
     ProviderCapabilityError,
     ProviderConfig,
@@ -13,7 +15,7 @@ from infrastructure.ai.providers.base import (
     VoiceReferenceAudio,
     pick_catalog_voice,
 )
-from infrastructure.ai.providers.http import get_async_client
+from infrastructure.ai.providers.http import ProviderResultUnknownError, get_async_client
 from infrastructure.ai.providers.speech_style import speech_style_matches, styled_speech_text
 from infrastructure.ai.speech_contracts import MiMoSpeechStyle, SpeechStyle
 from infrastructure.constants import MAX_VOICE_DESIGN_PROMPT_CHARS, VOICE_REFERENCE_MAX_BASE64_BYTES
@@ -238,6 +240,7 @@ class MiMoTTSProvider(TTSProvider):
         )
         pending = b""
         emitted = False
+        completed = False
         try:
             async for chunk in stream:
                 choice = chunk.choices[0] if chunk.choices else None
@@ -245,11 +248,12 @@ class MiMoTTSProvider(TTSProvider):
                     continue
                 if choice.finish_reason not in (None, "stop"):
                     raise ProviderError(f"MiMo streaming TTS did not complete: {choice.finish_reason}", status_code=502)
+                completed |= choice.finish_reason == "stop"
                 encoded = _delta_audio(choice.delta)
                 if not encoded:
                     continue
                 try:
-                    pending += base64.b64decode(encoded)
+                    pending += base64.b64decode(encoded, validate=True)
                 except (TypeError, ValueError) as exc:
                     raise ProviderError("MiMo streaming TTS returned invalid audio", status_code=502) from exc
                 # 分片边界可能落在采样中间，保留余量让每块都是完整 PCM16。
@@ -259,8 +263,12 @@ class MiMoTTSProvider(TTSProvider):
                 emitted = True
                 yield TTSStreamChunk(audio=pending[:cut], mime=PCM_MIME, voice=chosen_voice)
                 pending = pending[cut:]
+        except httpx.TransportError as exc:
+            raise ProviderResultUnknownError("POST", str(self._client.base_url.join("chat/completions"))) from exc
         finally:
             await stream.close()
+        if not completed or pending:
+            raise ProviderError("MiMo streaming TTS ended without a complete PCM result", status_code=502)
         if not emitted:
             raise ProviderCapabilityError("MiMo streaming TTS returned no audio")
         yield TTSStreamChunk(audio=b"", mime=PCM_MIME, final=True, voice=chosen_voice)

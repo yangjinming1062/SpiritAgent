@@ -26,7 +26,6 @@ from .records import clear_memory_details
 
 logger = get_logger(__name__)
 _EMBEDDING_TARGETS: dict[int, tuple[str, int]] = {}
-_EMBEDDING_REQUESTS: set[int] = set()
 _EMBEDDINGS = TaskScope("memory.embeddings")
 
 
@@ -35,8 +34,7 @@ def schedule_embedding_rebuild(user_id: int, vector: QueryEmbedding | None = Non
         return
     if vector is not None:
         _EMBEDDING_TARGETS[user_id] = (vector.model_key, len(vector.vector))
-    _EMBEDDING_REQUESTS.add(user_id)
-    _EMBEDDINGS.spawn(
+    _EMBEDDINGS.schedule(
         user_id, lambda: _rebuild_embeddings(user_id), name=f"memory-embedding-{user_id}", user_id=user_id
     )
 
@@ -44,18 +42,16 @@ def schedule_embedding_rebuild(user_id: int, vector: QueryEmbedding | None = Non
 async def drain_memory_embeddings() -> None:
     await _EMBEDDINGS.drain()
     _EMBEDDING_TARGETS.clear()
-    _EMBEDDING_REQUESTS.clear()
 
 
 def invalidate_memory_embeddings(user_id: int) -> None:
     _EMBEDDING_TARGETS.pop(user_id, None)
-    _EMBEDDING_REQUESTS.discard(user_id)
+    _EMBEDDINGS.drop(user_id)
 
 
 async def _rebuild_embeddings(user_id: int) -> None:
     try:
         while not is_user_in_maintenance(user_id):
-            _EMBEDDING_REQUESTS.discard(user_id)
             async with SESSION_LOCAL() as db:
                 if not await user_is_active(db, user_id):
                     return
@@ -87,9 +83,6 @@ async def _rebuild_embeddings(user_id: int) -> None:
                     )
                 )
             if not rows:
-                # 查询完成到会话关闭期间仍可能有新提交；在退出前消费这次唤醒。
-                if user_id in _EMBEDDING_REQUESTS:
-                    continue
                 return
             scopes: dict[str, list[EmbeddingItem]] = {}
             for row in rows:
@@ -103,8 +96,6 @@ async def _rebuild_embeddings(user_id: int) -> None:
                     return
     except Exception:
         logger.warning("memory embedding rebuild failed", extra={"user_id": user_id}, exc_info=True)
-    finally:
-        _EMBEDDING_REQUESTS.discard(user_id)
 
 
 def scope_filter(scope: MemoryScope) -> ColumnElement[bool]:
@@ -308,7 +299,10 @@ async def _backfill_embeddings(
 ) -> bool:
     try:
         vectors = await generate_embeddings([row.content for row in rows], provider, user_id=scope.user_id)
-        if vectors is None or not valid_vectors(vectors, len(rows), expected_dimensions):
+        if vectors is None:
+            return False
+        if not valid_vectors(vectors, len(rows), expected_dimensions):
+            logger.warning("Invalid memory embeddings", extra={"scope": str(scope)})
             return False
         dimensions = len(vectors[0])
         model_key = embedding_model_key(provider.config)

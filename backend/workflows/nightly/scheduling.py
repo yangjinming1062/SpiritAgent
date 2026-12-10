@@ -8,10 +8,9 @@ from infrastructure.models import id_in
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .models import NightlyActivityLog
+from .models import NIGHTLY_FINISHED_STATUSES, NightlyActivityLog
 
 NIGHTLY_UNFINISHED_STATUSES: tuple[str, ...] = ("running", "failed")
-_COMPLETED_STATUSES = ("completed", "completed_with_errors")
 
 
 @dataclass(frozen=True)
@@ -23,7 +22,7 @@ class NightlyLog:
 
     @property
     def is_completed(self) -> bool:
-        return self.status in _COMPLETED_STATUSES
+        return self.status in NIGHTLY_FINISHED_STATUSES
 
 
 async def nightly_logs(db: AsyncSession, user_ids: Collection[int], *, since: date) -> dict[int, list[NightlyLog]]:

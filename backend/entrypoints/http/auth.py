@@ -5,7 +5,6 @@ from typing import Annotated
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials
 from features.accounts.deps import (
-    account_request_scope,
     authenticate_remote_session,
     get_current_remote_session,
     get_current_session,
@@ -15,6 +14,7 @@ from features.accounts.deps import (
     session_from_payload,
 )
 from features.accounts.gateway import GatewayIdentity
+from features.accounts.locking import account_request_scope
 from features.accounts.security import BEARER_SCHEME, decode_bearer_token
 from features.accounts.snapshots import AccountIdentity, LoginIdentity, RemoteDeviceIdentity
 from infrastructure.database import DbSession

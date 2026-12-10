@@ -36,7 +36,7 @@ async def scheduler_loop() -> None:
 async def rhythm_scheduler_loop() -> None:
     while True:
         try:
-            await scheduling.run_rhythm_tick()
+            scheduling.run_rhythm_tick()
         except Exception:
             logger.exception("Rhythm scheduler tick failed")
         await asyncio.sleep(5)

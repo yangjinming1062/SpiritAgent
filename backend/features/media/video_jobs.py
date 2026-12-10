@@ -31,7 +31,7 @@ from infrastructure.request_errors import RequestError
 from infrastructure.text import utc_now
 from infrastructure.video_processing.desktop import face_motion_comparison, sample_desktop_video_frames
 from infrastructure.video_processing.face_detail import face_sequence_sheet
-from infrastructure.video_processing.ffmpeg import VideoProcessError, probe_video
+from infrastructure.video_processing.ffmpeg import VideoProcessError, VideoToolUnavailableError, probe_video
 from infrastructure.video_processing.motion_review import video_motion_profile
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from runtime.events.emit import emit_ws_event
@@ -44,7 +44,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from features.accounts.queries import user_is_active
 from features.assets.lifecycle import cleanup_user_assets, enqueue_asset_cleanup
 from features.configuration.settings.timezone import resolve_user_timezone
-from features.jobs.execution import Work, WorkResult, enqueue_work
+from features.jobs.execution import Work, WorkResult, WorkTrigger, enqueue_work
 from features.jobs.service import bind_job_assets
 from features.jobs.worker import cancel_running_work
 from features.media.chain import (
@@ -485,12 +485,7 @@ async def prepare_video_job(
     db.add(job)
     await db.flush()
     await enqueue_work(
-        db,
-        kind=VIDEO_WORK_KIND,
-        user_id=user_id,
-        subject_id=job.id,
-        key=str(job.id),
-        payload={"library_work_id": job.library_work_id},
+        db, VIDEO_WORK_KIND, WorkTrigger(user_id, job.id, str(job.id), {"library_work_id": job.library_work_id})
     )
     if job.conversation_id is not None:
         await wait_for_media(
@@ -706,7 +701,10 @@ async def _evaluate_stored_video(job_id: int) -> str:
             include_face_details=entry.result_json is None
             or (params.identity_snapshot is not None and entry.evidence is None),
         )
-    except Exception:
+    except VideoToolUnavailableError:
+        raise
+    except VideoProcessError:
+        logger.warning("video candidate cannot be decoded", extra={"job_id": job_id}, exc_info=True)
         return "invalid"
     uris = tuple(build_data_uri(frame, "image/webp") for frame in samples.frames)
 
@@ -784,7 +782,10 @@ async def _evaluate_stored_video(job_id: int) -> str:
                     character=needs_identity,
                     full_frames=samples.frames,
                 )
-            except (VideoProcessError, OSError, ValueError):
+            except VideoToolUnavailableError:
+                raise
+            except (VideoProcessError, ValueError):
+                logger.warning("video motion evidence is invalid", extra={"job_id": job_id}, exc_info=True)
                 return "invalid"
         face_sheet = None
         face_motion = None
@@ -1172,7 +1173,17 @@ async def _poll_and_finalize(job_id: int) -> None:
                     candidate_path = None
             if candidate_path:
                 await _update_job(job_id, state="running", stage="evaluating", candidate_video_url=candidate_path)
-                decision = await _evaluate_stored_video(job_id)
+                try:
+                    decision = await _evaluate_stored_video(job_id)
+                except VideoToolUnavailableError:
+                    if job.error_reason != "quality_unavailable":
+                        logger.warning("stored video awaits local review", extra={"job_id": job_id}, exc_info=True)
+                        await _update_job(
+                            job_id,
+                            error_reason="quality_unavailable",
+                            error=video_failure_message("quality_unavailable"),
+                        )
+                    return
                 if decision == "recheck":
                     return await _poll_and_finalize(job_id)
                 if decision == "blocked":

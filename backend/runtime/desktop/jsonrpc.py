@@ -1,6 +1,8 @@
 import asyncio
 import json
-from collections.abc import Awaitable, Callable
+from collections import OrderedDict, deque
+from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
 
@@ -32,6 +34,10 @@ def configure_event_serializer(serializer: Callable[[str, Any], dict[str, JsonVa
     _EVENT_SERIALIZER = serializer
 
 
+def serialize_event(event_type: str, payload: Any) -> Any:
+    return _EVENT_SERIALIZER(event_type, payload) if _EVENT_SERIALIZER is not None else payload
+
+
 class JsonRpcError(Exception):
     def __init__(self, code: int, message: str, *, details: JsonValue = None) -> None:
         super().__init__(message)
@@ -43,96 +49,96 @@ class JsonRpcError(Exception):
 # Handler 返回 JSON-RPC result。raise JsonRpcError 会以结构化错误回复；其他异常统一变 -32603。
 Handler = Callable[[dict[str, Any]], Awaitable[Any]]
 
-# 发送单个 JSON 帧，返回是否确认写出；连接已断开时返回 False 而不抛出。
 Sender = Callable[[dict[str, Any]], Awaitable[bool]]
+Disconnect = Callable[[], Awaitable[None]]
 
 _HOLD_TIMEOUT_SECONDS = 10.0
 
 
+@dataclass(frozen=True, slots=True)
+class GatewayResumeReply:
+    last_seq: int | None
+    build_result: Callable[[bool, int], dict[str, Any]]
+
+
 class JsonRpcDispatcher:
-    def __init__(self, send: Sender) -> None:
+    def __init__(self, send: Sender, disconnect: Disconnect | None = None) -> None:
         self.stream_id = uuid4().hex
         self._sender: Sender | None = send
+        self._disconnect = disconnect
         self.connected_at_ms = int(utc_now().timestamp() * 1000)
         self.replay_buffer = ReplayBuffer()
         self._handlers: dict[str, Handler] = {}
         self._concurrent_methods: set[str] = set()
         self._request_lock = asyncio.Lock()
         self._send_lock = asyncio.Lock()
-        self._hold_events: bool = False
-        self._hold_timeout_task: asyncio.Task | None = None
-        self._outbox: asyncio.Queue[tuple[int, dict[str, Any]]] = asyncio.Queue(
-            maxsize=OUTBOX_QUEUE_MAX + _TOOL_CANCEL_QUEUE_RESERVE
-        )
-        self._writer_task: asyncio.Task | None = None
-        self._delivered_ids: list[int] = []
-        self._outbox_event_ids: dict[int, int] = {}
-        self._queued_sequences: set[int] = set()
-        self._pending_outbox_events: dict[
-            int, int
-        ] = {}  # seq → outbox 事件 ID：任一发送路径送达时回收为 delivered 记账
+        self._hold_events = False
+        self._hold_timeout_task: asyncio.Task[None] | None = None
+        self._outbox = deque[BufferedFrame]()
+        self._writer_ready = asyncio.Event()
+        self._writer_task: asyncio.Task[None] | None = None
+        self._closed = False
+        self._snapshot_generation = 0
+        self._pending_event_ids: set[int] = set()
+        self._settled_event_ids: OrderedDict[int, None] = OrderedDict()
+        self._delivered_ids: set[int] = set()
 
-    def set_sender(self, send: Sender | None) -> None:
+    def set_sender(self, send: Sender | None, disconnect: Disconnect | None = None) -> None:
         if send is not None:
             self.connected_at_ms = int(utc_now().timestamp() * 1000)
         self._sender = send
+        self._disconnect = disconnect
+        self._writer_ready.set()
 
     @property
     def has_sender(self) -> bool:
         return self._sender is not None
 
+    async def _disconnect_sender(self, sender: Sender) -> None:
+        if self._sender is sender:
+            disconnect = self._disconnect
+            self.set_sender(None)
+            if disconnect is not None:
+                await disconnect()
+
     async def _send(self, frame: dict[str, Any]) -> bool:
         sender = self._sender
-        return await sender(frame) if sender is not None else False
+        if sender is None:
+            return False
+        try:
+            if await sender(frame):
+                return True
+        except Exception:
+            logger.warning("gateway socket write failed", extra={"stream_id": self.stream_id}, exc_info=True)
+        await self._disconnect_sender(sender)
+        return False
 
     def start_writer(self) -> None:
         if self._writer_task is None or self._writer_task.done():
             self._writer_task = asyncio.create_task(self._writer_loop())
 
     async def stop_writer(self) -> None:
-        tasks = [task for task in (self._writer_task, self._hold_timeout_task) if task is not None]
+        self._closed = True
+        await cancel_and_wait((self._writer_task, self._hold_timeout_task))
         self._writer_task = self._hold_timeout_task = None
-        await cancel_and_wait(tasks)
+        self._outbox.clear()
+        self._pending_event_ids.clear()
 
-    def drain_delivered_ids(self) -> list[int]:
-        ids = self._delivered_ids[:]
-        self._delivered_ids.clear()
+    def drain_delivered_ids(self) -> set[int]:
+        ids, self._delivered_ids = self._delivered_ids, set()
         return ids
 
-    def _record_delivered(self, seq: int) -> None:
-        if (event_id := self._pending_outbox_events.pop(seq, None)) is not None:
-            self._delivered_ids.append(event_id)
-
     async def _writer_loop(self) -> None:
-        try:
-            while True:
-                # 等 hold 释放再拉，避免和 flush_unsent / replay 抢同一帧的发送路径
-                while self._hold_events:
-                    await asyncio.sleep(0.05)
-                seq, frame = await self._outbox.get()
-                try:
-                    async with self._send_lock:
-                        if self._hold_events:
-                            # 极小竞态：拉取瞬间又进 hold；该帧仍为 sent=False，留给 flush_unsent 发送
-                            continue
-                        if self.replay_buffer.is_sent(seq):
-                            # flush_unsent / replay 已发，跳过物理发送但仍需记账
-                            self._record_delivered(seq)
-                            continue
-                        if await self._send(frame):
-                            self.replay_buffer.mark_sent(seq)
-                            self._record_delivered(seq)
-                        else:
-                            # 不标记 sent，留给重连后的 flush_unsent；outbox 事件由僵尸锁恢复重投
-                            logger.warning(
-                                "outbox writer send failed, deferring to stale-lock recovery",
-                                extra={"seq": seq, "event_id": self._pending_outbox_events.get(seq)},
-                            )
-                finally:
-                    self._queued_sequences.discard(seq)
-                    self._outbox.task_done()
-        except asyncio.CancelledError:
-            pass
+        while True:
+            await self._writer_ready.wait()
+            self._writer_ready.clear()
+            async with self._send_lock:
+                if self._hold_events or (sender := self._sender) is None:
+                    continue
+                if self._snapshot_generation:
+                    await self._disconnect_sender(sender)
+                elif self._outbox and await self._send_next() and self._outbox:
+                    self._writer_ready.set()
 
     def _cancel_hold_timeout(self) -> None:
         task = self._hold_timeout_task
@@ -168,7 +174,7 @@ class JsonRpcDispatcher:
         """解析原始 WS 帧并派发：JSON 非法返回 -32700，非对象返回 -32600；错误回复 id 按 JSON-RPC 2.0 §5.1 为 null。"""
         try:
             msg = json.loads(data)
-        except ValueError:
+        except (ValueError, RecursionError):
             await self._reply_error(None, JSONRPC_PARSE_ERROR, "Parse error: malformed JSON")
             return
         if not isinstance(msg, dict):
@@ -234,116 +240,130 @@ class JsonRpcDispatcher:
             return
         await self._reply_result(msg_id, result)
 
-    async def enqueue_event(
+    def enqueue_event(
         self, event_type: str, payload: Any = None, session_id: str | None = None, event_id: int | None = None
     ) -> bool:
-        """新事件入缓冲后交给 writer；重投复用原帧，排队失败返回 False。"""
-        buffered = None
-        previous_seq = self._outbox_event_ids.get(event_id) if event_id is not None else None
-        if event_id is not None and previous_seq is not None:
-            if previous_seq not in self._pending_outbox_events:
-                # 物理送达之后写库可能失败；重投只补送达标记，不重复发送客户端事件。
-                if event_id not in self._delivered_ids:
-                    self._delivered_ids.append(event_id)
+        return self.enqueue_serialized(event_type, serialize_event(event_type, payload), session_id, event_id)
+
+    def cancel_unsent_tool(self, call_id: str) -> bool:
+        for entry in self._outbox:
+            params = entry.frame["params"]
+            if not entry.attempted and params["type"] == "tool.call" and params["payload"]["call_id"] == call_id:
+                # 保留原序号。已尝试发送的调用由正常取消指令接续。
+                entry.frame["params"] = {
+                    "type": "tool.cancel",
+                    "stream_id": self.stream_id,
+                    "seq": entry.seq,
+                    "payload": {"call_id": call_id},
+                }
                 return True
-            if previous_seq in self._queued_sequences:
+        return False
+
+    def require_snapshot(self) -> None:
+        self._snapshot_generation += 1
+        self._writer_ready.set()
+
+    def enqueue_serialized(self, event_type: str, payload: Any, session_id: str | None, event_id: int | None) -> bool:
+        if self._closed:
+            return False
+        if event_id is not None:
+            if event_id in self._settled_event_ids:
+                self._delivered_ids.add(event_id)
                 return True
-            buffered = self.replay_buffer.get_frame(previous_seq)
-        if buffered is None and _EVENT_SERIALIZER is not None:
-            payload = _EVENT_SERIALIZER(event_type, payload)
+            if event_id in self._pending_event_ids:
+                return True
+        if event_type == "tool.cancel" and self.cancel_unsent_tool(payload["call_id"]):
+            return True
         if session_id is None and isinstance(payload, dict) and isinstance(payload.get("session_id"), str):
             session_id = payload["session_id"]
-        writer_running = self._writer_task is not None and not self._writer_task.done()
-        # 判定到入队之间没有 await，拒绝的 tool.call 不分配序号、不进入重放缓冲。
-        # 保留取消已接收调用的容量，仍按同一事件序列投递。
-        queue_limit = self._outbox.maxsize if event_type == "tool.cancel" else OUTBOX_QUEUE_MAX
-        if not self._hold_events and writer_running and self._outbox.qsize() >= queue_limit:
-            logger.warning(
-                "outbox writer queue full, rejecting event",
-                extra={"event_type": event_type, "queue_size": self._outbox.qsize()},
-            )
+        params: dict[str, Any] = {"type": event_type, "stream_id": self.stream_id}
+        if session_id is not None:
+            params["session_id"] = session_id
+        if payload is not None:
+            params["payload"] = payload
+        queue_limit = OUTBOX_QUEUE_MAX + (_TOOL_CANCEL_QUEUE_RESERVE if event_type == "tool.cancel" else 0)
+        if len(self._outbox) >= queue_limit:
+            logger.warning("outbox writer queue full", extra={"event_type": event_type, "event_id": event_id})
+            if event_id is None and event_type not in ("tool.call", "tool.cancel"):
+                self.require_snapshot()
             return False
-        if buffered is None:
-            params: dict[str, Any] = {"type": event_type, "stream_id": self.stream_id}
-            if session_id is not None:
-                params["session_id"] = session_id
-            if payload is not None:
-                params["payload"] = payload
-            seq, frame = self.replay_buffer.append({"jsonrpc": JSON_RPC_VERSION, "method": "event", "params": params})
-            if event_id is not None:
-                if previous_seq is not None:
-                    self._pending_outbox_events.pop(previous_seq, None)
-                self._pending_outbox_events[seq] = event_id
-                self._outbox_event_ids[event_id] = seq
-                if len(self._outbox_event_ids) > OUTBOX_QUEUE_MAX * 2:
-                    self._outbox_event_ids.pop(next(iter(self._outbox_event_ids)))
-        else:
-            # writer 发送失败后复用原序号重排，避免制造缺口触发完整状态恢复。
-            seq, frame = buffered.seq, buffered.frame
-
-        if self._hold_events:
-            return True
-
-        if writer_running:
-            self._queued_sequences.add(seq)
-            self._outbox.put_nowait((seq, frame))
-            return True
-
-        # writer 未运行（注销后仍被在途任务引用）：同步发送
-        self._queued_sequences.add(seq)
-        try:
-            async with self._send_lock:
-                if not await self._send(frame):
-                    self.replay_buffer.discard(seq)
-                    self._pending_outbox_events.pop(seq, None)
-                    if event_id is not None:
-                        self._outbox_event_ids.pop(event_id, None)
-                    return False
-                self.replay_buffer.mark_sent(seq)
-                self._record_delivered(seq)
-                return True
-        finally:
-            self._queued_sequences.discard(seq)
-
-    async def _send_frames(self, frames: list[BufferedFrame]) -> bool:
-        """按序发送缓冲帧并记账；发送失败即停，未发帧不得标记 sent，否则 writer 会误记 delivered、outbox 事件失去重投。"""
-        for f in frames:
-            if not await self._send(f.frame):
-                return False
-            self.replay_buffer.mark_sent(f.seq)
-            self._record_delivered(f.seq)
+        self._outbox.append(
+            self.replay_buffer.append({"jsonrpc": JSON_RPC_VERSION, "method": "event", "params": params}, event_id)
+        )
+        if event_id is not None:
+            self._pending_event_ids.add(event_id)
+        self._writer_ready.set()
         return True
 
-    async def _flush_locked(self, after_seq: int, *, replay_cancels: bool = False) -> bool:
-        # 外层循环覆盖发送挂起期间新入缓冲的帧。
-        while unsent := self.replay_buffer.get_unsent(after_seq, replay_cancels=replay_cancels):
-            if not await self._send_frames(unsent):
-                return False
-            replay_cancels = False
+    async def _send_next(self) -> bool:
+        if self._sender is None:
+            return False
+        entry = self._outbox[0]
+        entry.attempted = True
+        if not await self._send(entry.frame):
+            return False
+        self._outbox.popleft()
+        self.replay_buffer.record_sent(entry)
+        if (event_id := entry.event_id) is not None:
+            self._pending_event_ids.remove(event_id)
+            self._delivered_ids.add(event_id)
+            self._settled_event_ids[event_id] = None
+            if len(self._settled_event_ids) > OUTBOX_QUEUE_MAX * 2:
+                self._settled_event_ids.popitem(last=False)
         return True
 
-    async def replay(self, last_seq: int) -> int | None:
-        """在 send lock 内重放 last_seq 之后的帧、补发新帧并释放 hold，返回重放帧数；缓冲已不覆盖 last_seq 时返回 None 且保持 hold。"""
+    async def _flush_locked(self, replay: Iterable[BufferedFrame]) -> bool:
+        sender = self._sender
+        for entry in replay:
+            if not await self._send(entry.frame) or self._sender is not sender:
+                return False
+        # 恢复只冲刷已入队的帧，新到帧由 writer 继续交付，避免慢连接一直无法挂载。
+        for _ in range(len(self._outbox)):
+            if not await self._send_next() or self._sender is not sender:
+                return False
+        return True
+
+    async def flush_unsent(self) -> bool:
+        """冲刷待处理帧，保留网关快照要求。"""
         async with self._send_lock:
-            frames = self.replay_buffer.replay_since(last_seq)
-            if frames is None:
-                return None
-            self._cancel_hold_timeout()
-            if not await self._send_frames(frames) or not await self._flush_locked(last_seq):
-                return None
-            self._hold_events = False
-            return len(frames)
+            if not await self._flush_locked(self.replay_buffer.recent_cancels()):
+                return False
+            self._finish_hold()
+            return True
 
-    async def flush_unsent(self) -> None:
-        """在 send lock 内按序补发所有未发缓冲帧，然后释放 hold。"""
+    def _finish_hold(self) -> None:
         self._cancel_hold_timeout()
+        self._hold_events = False
+        self._writer_ready.set()
+
+    async def ack(self, seq: int) -> int | None:
         async with self._send_lock:
-            await self._flush_locked(0, replay_cancels=True)
-            self._hold_events = False
+            return self.replay_buffer.ack(seq) if seq <= self.replay_buffer.sent_seq else None
 
     async def _reply_result(self, msg_id: Any, result: Any) -> None:
         async with self._send_lock:
-            await self._send({"jsonrpc": JSON_RPC_VERSION, "id": msg_id, "result": result})
+            if not isinstance(result, GatewayResumeReply):
+                await self._send({"jsonrpc": JSON_RPC_VERSION, "id": msg_id, "result": result})
+                return
+            sender = self._sender
+            replay = (
+                self.replay_buffer.replay_since(result.last_seq)
+                if not self._snapshot_generation and result.last_seq is not None
+                else None
+            )
+            frames = replay if replay is not None else self.replay_buffer.recent_cancels()
+            if sender is None or not await self._flush_locked(frames):
+                return
+            generation = self._snapshot_generation
+            payload = result.build_result(replay is not None and not generation, self.replay_buffer.sent_seq)
+            if not await self._send({"jsonrpc": JSON_RPC_VERSION, "id": msg_id, "result": payload}):
+                return
+            if self._sender is not sender:
+                return
+            # 写结果时发生的丢帧可能晚于客户端取快照，须保留恢复标记。
+            if self._snapshot_generation == generation:
+                self._snapshot_generation = 0
+            self._finish_hold()
 
     async def _reply_error(self, msg_id: Any, code: int, message: str, *, details: JsonValue = None) -> None:
         public = api_error(

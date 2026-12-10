@@ -1,4 +1,3 @@
-import asyncio
 import contextlib
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
@@ -7,7 +6,7 @@ from fastapi import WebSocket
 from infrastructure.logger import get_logger
 
 from runtime.client_context import ChatRequestClientContext
-from runtime.desktop.jsonrpc import JsonRpcDispatcher
+from runtime.desktop.jsonrpc import JsonRpcDispatcher, serialize_event
 
 logger = get_logger(__name__)
 
@@ -31,7 +30,7 @@ def remote_event_allowed(event_type: str) -> bool:
 
 # 事件回路钩子由 event_store 启动时装配（set_event_loop_hooks），传输层不反向依赖事件存储：注册唤醒认领，writer 送达确认批量落库。
 NotifyHook = Callable[[], None]
-DeliverAckHook = Callable[[list[int]], Awaitable[None]]
+DeliverAckHook = Callable[[Collection[int]], Awaitable[None]]
 _notify_hook: NotifyHook | None = None
 _deliver_ack_hook: DeliverAckHook | None = None
 
@@ -181,16 +180,22 @@ class ConnectionManager:
             desktop = self.get_dispatcher(user_id)
             if desktop is None or not desktop.has_sender or payload.get("timestamp", 0) < desktop.connected_at_ms:
                 payload = {**payload, "notify_desktop": False}
-        results = await asyncio.gather(
-            *(peer.enqueue_event(event_type, payload, session_id=session_id, event_id=event_id) for peer in peers),
-            return_exceptions=True,
-        )
-        for result in results:
-            if isinstance(result, BaseException):
-                logger.warning(
-                    "shared event enqueue failed", extra={"user_id": user_id, "event_type": event_type}, exc_info=result
-                )
-        return any(result is True for result in results)
+        try:
+            serialized = serialize_event(event_type, payload)
+        except Exception:
+            if event_id is not None:
+                raise
+            logger.warning(
+                "shared event validation failed", extra={"user_id": user_id, "event_type": event_type}, exc_info=True
+            )
+            return False
+        rejected = [peer for peer in peers if not peer.enqueue_serialized(event_type, serialized, session_id, event_id)]
+        accepted = len(rejected) < len(peers)
+        if accepted and event_id is not None:
+            # 其他连接送达后 outbox 可结算，拒收的连接须独立恢复。
+            for peer in rejected:
+                peer.require_snapshot()
+        return accepted
 
 
 class UserEventPublisher:
