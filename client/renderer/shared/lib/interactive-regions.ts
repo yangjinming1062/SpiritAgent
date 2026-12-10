@@ -158,8 +158,12 @@ export function useInteractiveRegion(
 }
 
 export interface WindowMouseCaptureOptions {
+  /** 探针所有者卸载后窗口的穿透状态；整屏透明宿主必须为 true。 */
+  inactiveIgnore?: boolean
   releaseDelayMs?: number
   setIgnoreMouseEvents?: (payload: { forward?: boolean; ignore: boolean }) => Promise<void>
+  /** 主进程复位穿透后交回的真实光标；reset 为真时同时清掉上一代捕获占用。 */
+  subscribeInputSync?: (callback: (payload: { reset: boolean; x: number; y: number }) => void) => () => void
   subscribePointerPosition?: (callback: (point: { x: number; y: number }) => void) => () => void
 }
 
@@ -169,10 +173,13 @@ export function useWindowMouseCapture(windowId: number = 0, options?: WindowMous
   setIgnoreFnRef.current = options?.setIgnoreMouseEvents
   const releaseDelayRef = useRef(options?.releaseDelayMs ?? 100)
   releaseDelayRef.current = options?.releaseDelayMs ?? 100
+  const inactiveIgnore = options?.inactiveIgnore ?? false
+  const subscribeInputSync = options?.subscribeInputSync
   const subscribePointerPosition = options?.subscribePointerPosition
 
   useEffect(() => {
     let active = true
+    let probeErrorLogged = false
     let requestedIgnore: boolean | undefined
     let latestRequest: Promise<void> | undefined
 
@@ -248,7 +255,19 @@ export function useWindowMouseCapture(windowId: number = 0, options?: WindowMous
         return
       }
 
-      if (isPointInteractive(p.x, p.y, windowId)) {
+      let interactive = false
+
+      try {
+        interactive = isPointInteractive(p.x, p.y, windowId)
+      } catch (error) {
+        // 命中数据异常不能让整屏宿主停在不穿透；按非交互处理并限频记录。
+        if (!probeErrorLogged) {
+          probeErrorLogged = true
+          log.warn('interactive-regions', 'interactive probe failed', error)
+        }
+      }
+
+      if (interactive) {
         captureImmediate()
       } else {
         releaseCapture()
@@ -256,6 +275,45 @@ export function useWindowMouseCapture(windowId: number = 0, options?: WindowMous
     }
 
     setCaptureProbe(probe, windowId)
+
+    // 指针全部抬起或窗口失焦都意味着手势结束；组件遗漏释放时在这里兜底，避免整屏停在不穿透。
+    const clearHolds = () => {
+      const holds = state.captureHoldsByWindow.get(windowId)
+
+      if (!holds?.size) {
+        return
+      }
+
+      holds.clear()
+      probe()
+    }
+
+    const onPointerRelease = (event: PointerEvent) => {
+      if (event.buttons === 0) {
+        clearHolds()
+      }
+    }
+
+    const unsubscribeInputSync = subscribeInputSync?.(({ reset, x, y }) => {
+      if (!active) {
+        return
+      }
+
+      if (reset) {
+        // 主进程已复位为穿透；先清掉上一代占用与待释放计时，避免 probe 立刻把复位撤销。
+        state.captureHoldsByWindow.get(windowId)?.clear()
+        cancelPendingRelease()
+        requestedIgnore = undefined
+        setIgnoreMouseEvents(true)
+      }
+
+      state.lastPointsByWindow.set(windowId, { x, y })
+      probe()
+    })
+
+    window.addEventListener('pointerup', onPointerRelease)
+    window.addEventListener('pointercancel', onPointerRelease)
+    window.addEventListener('blur', clearHolds)
 
     const updatePointerPosition = (point: { x: number; y: number }) => {
       if (!active) {
@@ -283,13 +341,17 @@ export function useWindowMouseCapture(windowId: number = 0, options?: WindowMous
 
     return () => {
       active = false
+      unsubscribeInputSync?.()
       unsubscribePointerPosition?.()
       window.removeEventListener('mousemove', onMouseMove)
       window.removeEventListener('focus', probe)
+      window.removeEventListener('pointerup', onPointerRelease)
+      window.removeEventListener('pointercancel', onPointerRelease)
+      window.removeEventListener('blur', clearHolds)
       cancelPendingRelease()
       setCaptureProbe(null, windowId)
       state.lastPointsByWindow.delete(windowId)
-      setIgnoreMouseEvents(false)
+      setIgnoreMouseEvents(inactiveIgnore)
     }
-  }, [subscribePointerPosition, windowId])
+  }, [inactiveIgnore, subscribeInputSync, subscribePointerPosition, windowId])
 }

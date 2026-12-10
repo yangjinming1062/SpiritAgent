@@ -61,6 +61,7 @@ function SurfaceLifecycle({ role }: { role: 'main' | 'desktop' }): React.JSX.Ele
 function DesktopLifecycle(): null {
   const auth = useStore($auth)
   useWindowMouseCapture(1, {
+    inactiveIgnore: true,
     releaseDelayMs: 0,
     setIgnoreMouseEvents: payload => shellApi().presentation.setIgnoreMouseEvents(payload),
     subscribePointerPosition: desktopPlatform() === 'darwin' ? shellApi().presentation.onPointerPosition : undefined

@@ -195,6 +195,7 @@ export function createDesktopBridge(
     },
     sprite: {
       onDefaultScaleChanged: subscribe(IPC.event.spriteDefaultScaleChanged),
+      onInputSync: subscribe(IPC.event.spriteInputSync),
       setDefaultScale: send(IPC.send.spriteSetDefaultScale),
       hide: request(IPC.invoke.spriteHide),
       setIgnoreMouseEvents: request(IPC.invoke.spriteSetIgnoreMouseEvents),

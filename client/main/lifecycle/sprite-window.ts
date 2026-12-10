@@ -4,6 +4,7 @@ import { errorMessage } from '@runtime'
 
 import { readRestPosition } from '../shared/sprite-position'
 
+import { resetSpriteInput, sampleSpritePointer } from './sprite-input'
 import type { ZoomPersistence } from './zoom-persistence'
 
 interface SpriteWindowDeps {
@@ -91,6 +92,18 @@ export function createSpriteWindowFactory(deps: SpriteWindowDeps): {
 
     // floating 层保持置顶，同时让 macOS 输入法候选窗等系统浮层显示在精灵上方。
     mainWindow.setAlwaysOnTop(true, 'floating')
+
+    // 显示、隐藏、焦点、崩溃或挂起都由主进程复位穿透；只有精灵窗渲染层能按真实指针重新捕获。
+    const resetInput = (notify: boolean): void => {
+      resetSpriteInput(mainWindow, { forward: deps.spriteTransparent, log: deps.rememberLog, notify })
+    }
+
+    mainWindow.on('hide', () => resetInput(false))
+    mainWindow.on('show', () => resetInput(true))
+    mainWindow.on('focus', () => sampleSpritePointer(mainWindow, deps.rememberLog))
+    mainWindow.on('unresponsive', () => resetInput(false))
+    mainWindow.on('responsive', () => resetInput(true))
+    mainWindow.webContents.on('render-process-gone', () => resetInput(false))
 
     if (deps.isMac && icon) {
       deps.app.dock?.setIcon(icon)

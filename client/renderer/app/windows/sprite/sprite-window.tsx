@@ -42,7 +42,7 @@ import { ProactiveBubble } from './proactive-bubble'
 import { toggleWhisper, WhisperOverlay } from './whisper'
 
 export function SpriteWindow(): React.JSX.Element {
-  useWindowMouseCapture()
+  useWindowMouseCapture(0, { inactiveIgnore: true, subscribeInputSync: shellApi().sprite.onInputSync })
   const auth = useStore($auth)
   const gatewayState = useStore($gatewayState)
   const surfaceOpen = useStore($surfaceOpen)

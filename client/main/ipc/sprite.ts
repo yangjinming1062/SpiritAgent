@@ -36,9 +36,22 @@ export function registerSpriteIpc({ deps, ipcMain }: { deps: SpriteIpcDeps; ipcM
 
   ipcMain.handle(IPC.invoke.spriteHide, () => hideAndSkipTaskbar(getSpriteWindow()))
 
-  ipcMain.handle(IPC.invoke.spriteSetIgnoreMouseEvents, (_event, payload?: { forward?: boolean; ignore: boolean }) =>
-    setWindowIgnoreMouseEvents(getSpriteWindow(), payload)
-  )
+  ipcMain.handle(IPC.invoke.spriteSetIgnoreMouseEvents, (event, raw: unknown) => {
+    const win = getSpriteWindow()
+    const ignore = (raw as { ignore?: unknown } | null | undefined)?.ignore
+    const forward = (raw as { forward?: unknown } | null | undefined)?.forward
+
+    if (
+      !win ||
+      !isSenderWindow(event.sender, win) ||
+      typeof ignore !== 'boolean' ||
+      (forward !== undefined && typeof forward !== 'boolean')
+    ) {
+      throw new Error('无效精灵鼠标捕获。')
+    }
+
+    setWindowIgnoreMouseEvents(win, { forward, ignore })
+  })
 
   ipcMain.handle(IPC.invoke.spriteGetPosition, () => readRestPosition(getUserDataDir()))
 

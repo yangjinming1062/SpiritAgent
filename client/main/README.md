@@ -21,6 +21,8 @@
 
 [surfaces.ts](lifecycle/surfaces.ts)管理生命周期和真实几何，[sprite.ts](ipc/sprite.ts)管理精灵跨屏位置，[shortcuts.ts](ipc/shortcuts.ts)报告快捷键冲突。Windows 透明主窗由自身保存展开和还原矩形，实时通话的临时尺寸不参与持久化。生活区资格取原生窗口状态与渲染层的实际舞台布局。
 
+精灵窗默认鼠标穿透：显隐、渲染进程崩溃或挂起后由 [sprite-input.ts](lifecycle/sprite-input.ts) 复位穿透；焦点变化只把真实光标交给渲染层，由渲染层按命中区域决定是否重新捕获。只有精灵窗渲染层能关闭自身穿透。
+
 ## 桌面承载与恢复
 
 [desktop-presentation.ts](lifecycle/desktop-presentation.ts)负责串行交接，[desktop/](lifecycle/desktop/)管理窗口、资格和恢复标记，[desktop-host.ts](lifecycle/desktop-host.ts)装配 [Windows helper](lifecycle/explorer-desktop-host.ts) 或 [macOS 模块](lifecycle/desktop-macos-host.ts)。
