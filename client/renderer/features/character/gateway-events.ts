@@ -4,7 +4,7 @@ import { $auth } from '@/shared/store/auth'
 
 import { refreshAvatarSeeds } from './avatar-seeds-store'
 import { hydrateFullbodyReference } from './fullbody-reference-store'
-import { $companionMood } from './persona-store'
+import { setCompanionMood } from './persona-store'
 import { $activeAvatarId } from './portrait-store'
 import { applyServerCompanionVoiceId } from './prefs'
 
@@ -19,7 +19,7 @@ export function onCharacterEvent(event: GatewayEvent): void {
       const mood = event.payload.mood.trim()
 
       if (mood) {
-        $companionMood.set(mood)
+        setCompanionMood(mood)
       }
 
       break

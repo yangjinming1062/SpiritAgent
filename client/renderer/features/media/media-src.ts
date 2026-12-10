@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 
 import { log } from '@/shared/lib/log'
+import { createMediaObjectUrl } from '@/shared/lib/media-object-url'
 import { currentClearEpoch, registerStorageClearHandler } from '@/shared/lib/storage'
 import { trimOldest } from '@/shared/lib/trim-oldest'
 import { backendApi, fileApi } from '@/shared/platform/desktop'
@@ -9,7 +10,7 @@ import type { ChatMediaItem } from '@protocol'
 // 图片结果与在途读取分别缓存，淘汰旧图片不影响仍在等待的消费者。
 const MAX_IMAGE_SRC_ENTRIES = 80
 const imageSrcCache = new Map<string, string>()
-const imageSrcRequests = new Map<string, Promise<string | null>>()
+const imageSrcRequests = new Map<string, { reload: boolean; promise: Promise<string | null> }>()
 
 function setImageSrc(url: string, dataUrl: string): void {
   imageSrcCache.set(url, dataUrl)
@@ -39,11 +40,17 @@ const MEDIA_MIME_BY_EXT: Record<string, string> = {
 
 /** 图片本地路径读盘，其余走后端资产通道。 */
 function resolveImageSrc(url: string, reload: boolean): string | Promise<string | null> {
+  const pending = imageSrcRequests.get(url)
+
+  if (pending && (!reload || pending.reload)) {
+    return pending.promise
+  }
+
   if (reload) {
     imageSrcCache.delete(url)
   }
 
-  const cached = imageSrcCache.get(url) ?? imageSrcRequests.get(url)
+  const cached = imageSrcCache.get(url)
 
   if (cached) {
     return cached
@@ -51,27 +58,30 @@ function resolveImageSrc(url: string, reload: boolean): string | Promise<string 
 
   const epoch = currentClearEpoch()
 
-  const load = (async () => {
-    const dataUrl = await (LOCAL_PATH_RE.test(url) && !url.startsWith('/api/')
+  const request =
+    LOCAL_PATH_RE.test(url) && !url.startsWith('/api/')
       ? fileApi().readFileDataUrl(url)
-      : backendApi().apiAsset({ url, preferCache: true, reload }))
+      : backendApi().apiAsset({ url, preferCache: true, reload })
 
-    if (epoch !== currentClearEpoch()) {
-      return null
-    }
+  const load = request
+    .then(dataUrl => {
+      if (epoch !== currentClearEpoch()) {
+        return null
+      }
 
-    if (dataUrl) {
-      setImageSrc(url, dataUrl)
-    }
+      if (dataUrl && imageSrcRequests.get(url)?.promise === load) {
+        setImageSrc(url, dataUrl)
+      }
 
-    return dataUrl
-  })().finally(() => {
-    if (imageSrcRequests.get(url) === load) {
-      imageSrcRequests.delete(url)
-    }
-  })
+      return dataUrl
+    })
+    .finally(() => {
+      if (imageSrcRequests.get(url)?.promise === load) {
+        imageSrcRequests.delete(url)
+      }
+    })
 
-  imageSrcRequests.set(url, load)
+  imageSrcRequests.set(url, { reload, promise: load })
 
   return load
 }
@@ -110,14 +120,16 @@ export function useResolvedMediaSrc(item: ChatMediaItem, reload = false): MediaS
             return
           }
 
+          if (!buf.byteLength) {
+            throw new Error('Media asset returned no data')
+          }
+
           const clean = item.url.split(/[?#]/)[0]
           const ext = clean.slice(clean.lastIndexOf('.')).toLowerCase()
-          // 拷贝进全新 ArrayBuffer —— IPC 返回的 Uint8Array 类型上可能是 SharedArrayBuffer 视图，不满足 BlobPart。
-          objectUrl = URL.createObjectURL(
-            new Blob([new Uint8Array(buf)], {
-              type: MEDIA_MIME_BY_EXT[ext] || (item.type === 'audio' ? 'audio/mpeg' : 'video/mp4')
-            })
-          )
+          objectUrl = createMediaObjectUrl({
+            bytes: buf,
+            mime: MEDIA_MIME_BY_EXT[ext] || (item.type === 'audio' ? 'audio/mpeg' : 'video/mp4')
+          })
           src = objectUrl
         }
 

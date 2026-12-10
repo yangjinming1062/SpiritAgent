@@ -18,16 +18,27 @@ interface DesktopWindowsOptions {
   onFailure: (reason: string) => void
 }
 
+interface DesktopWindow {
+  win: BrowserWindow
+  bounds: Electron.Rectangle
+  inputGeneration: number
+  blurGeneration: number
+  loading?: { ready: () => void; cancel: (error: Error) => void }
+}
+
 // 桌面窗口、原生边界与页面就绪等待使用同一所有者，模式协调方先恢复系统再销毁。
 export function createDesktopWindows(options: DesktopWindowsOptions) {
-  let interactive: BrowserWindow | null = null
-  const backgrounds = new Set<BrowserWindow>()
-  const displayBoundsByWindow = new WeakMap<BrowserWindow, Electron.Rectangle>()
-  const inputGenerations = new WeakMap<BrowserWindow, number>()
-  const blurGenerations = new WeakMap<BrowserWindow, number>()
-  const readyWindows = new Map<BrowserWindow, { resolve: () => void; reject: (error: Error) => void }>()
+  const surfaces = new Map<DesktopWindowRole, DesktopWindow>()
 
-  function trackInactivePointer(win: BrowserWindow): void {
+  function findWindow(win: BrowserWindow): DesktopWindow | undefined {
+    for (const surface of surfaces.values()) {
+      if (surface.win === win) {
+        return surface
+      }
+    }
+  }
+
+  function trackInactivePointer(win: BrowserWindow, fail: (reason: string) => void): void {
     let previous: { x: number; y: number } | undefined
     let sentAt = 0
 
@@ -53,7 +64,7 @@ export function createDesktopWindows(options: DesktopWindowsOptions) {
         sendToWindow(win, IPC.event.presentationPointerPosition, point)
       } catch (error) {
         clearInterval(timer)
-        options.onFailure(`桌面指针读取失败：${error instanceof Error ? error.message : String(error)}`)
+        fail(`桌面指针读取失败：${error instanceof Error ? error.message : String(error)}`)
       }
     }
 
@@ -65,7 +76,11 @@ export function createDesktopWindows(options: DesktopWindowsOptions) {
     win.once('closed', () => clearInterval(timer))
   }
 
-  function makeWindow(display: Electron.Display, role: 'desktop' | 'desktop-background'): BrowserWindow {
+  function makeWindow(display: Electron.Display, role: DesktopWindowRole): BrowserWindow {
+    if (surfaces.has(role)) {
+      throw new Error('桌面表面已创建。')
+    }
+
     const primary = role !== 'desktop-background'
 
     const win = new BrowserWindow({
@@ -96,34 +111,31 @@ export function createDesktopWindows(options: DesktopWindowsOptions) {
     })
 
     // 初始化处理器失败时，恢复方也必须能找到并销毁已创建的原生窗口。
-    if (primary) {
-      interactive = win
-    } else {
-      backgrounds.add(win)
+    const surface: DesktopWindow = { win, bounds: { ...display.bounds }, inputGeneration: 0, blurGeneration: 0 }
+    surfaces.set(role, surface)
+
+    function fail(reason: string): void {
+      if (surfaces.get(role) === surface) {
+        surface.loading?.cancel(new Error(reason))
+        options.onFailure(reason)
+      }
     }
 
     options.lockZoom(win)
 
     win.setBounds(display.bounds)
-    displayBoundsByWindow.set(win, { ...display.bounds })
-
     win.setIgnoreMouseEvents(true, primary ? { forward: true } : undefined)
 
-    win.webContents.on('render-process-gone', (_event, details) =>
-      options.onFailure(`桌面渲染进程已退出：${details.reason}`)
-    )
-    win.on('unresponsive', () => options.onFailure('桌面暂时无响应，已恢复系统桌面。'))
+    win.webContents.on('render-process-gone', (_event, details) => fail(`桌面渲染进程已退出：${details.reason}`))
+    win.on('unresponsive', () => fail('桌面暂时无响应，已恢复系统桌面。'))
 
     if (primary) {
-      inputGenerations.set(win, 0)
-      blurGenerations.set(win, 0)
-
       if (process.platform === 'darwin') {
-        trackInactivePointer(win)
+        trackInactivePointer(win, fail)
       }
 
       const inputInteraction = (): void => {
-        inputGenerations.set(win, (inputGenerations.get(win) ?? 0) + 1)
+        surface.inputGeneration += 1
         options.onInteraction()
       }
 
@@ -138,7 +150,7 @@ export function createDesktopWindows(options: DesktopWindowsOptions) {
         }
       })
       win.on('blur', () => {
-        blurGenerations.set(win, (blurGenerations.get(win) ?? 0) + 1)
+        surface.blurGeneration += 1
       })
 
       // 桌面崩溃保持崩溃态直至 leave 销毁，不走共享 reload 恢复。
@@ -168,57 +180,61 @@ export function createDesktopWindows(options: DesktopWindowsOptions) {
     } else {
       win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
       win.webContents.on('will-navigate', event => event.preventDefault())
+      win.webContents.on('will-redirect', event => event.preventDefault())
     }
 
-    win.on('closed', () => options.onFailure('桌面窗口已关闭，已恢复系统桌面。'))
+    win.on('closed', () => fail('桌面窗口已关闭，已恢复系统桌面。'))
 
     return win
   }
 
   async function loadWindow(win: BrowserWindow, role: DesktopWindowRole): Promise<void> {
+    const surface = surfaces.get(role)
+
+    if (!surface || surface.win !== win || surface.loading || win.isDestroyed()) {
+      throw new Error('桌面表面无法加载。')
+    }
+
     let timer: ReturnType<typeof setTimeout> | undefined
 
-    const ready = new Promise<void>((resolve, reject) => {
-      readyWindows.set(win, { resolve, reject })
-      timer = setTimeout(() => reject(new Error('桌面界面准备超时。')), 15000)
-    })
-
     try {
-      await Promise.all([ready, win.loadURL(options.rendererUrlFor(role, options.seedTheme()))])
+      await new Promise<void>((resolve, reject) => {
+        const ready = new Promise<void>(acknowledge => {
+          surface.loading = { ready: acknowledge, cancel: reject }
+        })
+
+        timer = setTimeout(() => reject(new Error('桌面界面准备超时。')), 15_000)
+        void Promise.all([ready, win.loadURL(options.rendererUrlFor(role, options.seedTheme()))]).then(() => {
+          resolve()
+        }, reject)
+      })
     } finally {
       clearTimeout(timer)
-      readyWindows.delete(win)
+      surface.loading = undefined
     }
   }
 
   function invalidateReady(reason: string): void {
-    for (const waiting of readyWindows.values()) {
-      waiting.reject(new Error(reason))
+    for (const surface of surfaces.values()) {
+      surface.loading?.cancel(new Error(reason))
     }
   }
 
   function destroy(): void {
     invalidateReady('桌面窗口已释放。')
-    readyWindows.clear()
+    const owned = [...surfaces.values()].reverse()
+    surfaces.clear()
 
-    for (const win of backgrounds) {
+    for (const { win } of owned) {
       if (!win.isDestroyed()) {
         win.destroy()
       }
     }
-
-    backgrounds.clear()
-
-    if (interactive && !interactive.isDestroyed()) {
-      interactive.destroy()
-    }
-
-    interactive = null
   }
 
   // 桌面表面必须覆盖交互屏，否则底栏会错开原生托盘槽位。
   function enforceDisplayBounds(win: BrowserWindow): boolean {
-    const display = displayBoundsByWindow.get(win)
+    const display = findWindow(win)?.bounds
 
     if (!display || win.isDestroyed()) {
       return false
@@ -244,34 +260,37 @@ export function createDesktopWindows(options: DesktopWindowsOptions) {
   }
 
   function captureInteraction(sender: Pick<WebContents, 'id'>, requireFocusHistory = true): () => boolean {
-    const win = interactive
+    const surface = surfaces.get('desktop')
 
-    if (!win || !isSenderWindow(sender, win)) {
+    if (!surface || !isSenderWindow(sender, surface.win)) {
       return () => false
     }
 
-    const inputGeneration = inputGenerations.get(win)
-    const blurGeneration = blurGenerations.get(win)
+    const { blurGeneration, inputGeneration } = surface
 
     return () =>
-      interactive === win &&
-      isSenderWindow(sender, win) &&
-      inputGenerations.get(win) === inputGeneration &&
-      (!requireFocusHistory || blurGenerations.get(win) === blurGeneration)
+      surfaces.get('desktop') === surface &&
+      isSenderWindow(sender, surface.win) &&
+      surface.inputGeneration === inputGeneration &&
+      (!requireFocusHistory || surface.blurGeneration === blurGeneration)
   }
 
   return {
-    getInteractive: () => interactive,
-    getBackgrounds: () => backgrounds.values(),
-    getBounds: (win: BrowserWindow) => displayBoundsByWindow.get(win),
+    getInteractive: () => surfaces.get('desktop')?.win ?? null,
+    getBackground: () => surfaces.get('desktop-background')?.win ?? null,
+    getBounds: (win: BrowserWindow) => findWindow(win)?.bounds,
     enforceDisplayBounds,
-    isDesktopSender: (sender: Pick<WebContents, 'id'>) => isSenderWindow(sender, interactive),
+    isDesktopSender: (sender: Pick<WebContents, 'id'>) => isSenderWindow(sender, surfaces.get('desktop')?.win),
     captureInteraction,
-    getBackgroundWindow: (sender: Pick<WebContents, 'id'>) => [...backgrounds].find(win => isSenderWindow(sender, win)),
+    getBackgroundWindow: (sender: Pick<WebContents, 'id'>) => {
+      const win = surfaces.get('desktop-background')?.win
+
+      return isSenderWindow(sender, win) ? win : undefined
+    },
     createInteractive: (display: Electron.Display) => makeWindow(display, 'desktop'),
     createBackground: (display: Electron.Display) => makeWindow(display, 'desktop-background'),
     load: loadWindow,
-    reportReady: (win: BrowserWindow) => readyWindows.get(win)?.resolve(),
+    reportReady: (win: BrowserWindow) => findWindow(win)?.loading?.ready(),
     invalidateReady,
     destroy
   }

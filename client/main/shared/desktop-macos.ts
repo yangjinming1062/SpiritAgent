@@ -8,8 +8,12 @@ import type { RunningApplicationWindow } from './desktop-applications'
 export interface MacosApplicationInfo {
   path: string
   name: string
-  bundleId: string | null
   icon: string | null
+}
+
+interface MacosApplicationSource {
+  applications: Pick<MacosApplicationInfo, 'path' | 'name'>[]
+  error: string | null
 }
 
 export interface DesktopMacosNative {
@@ -23,7 +27,8 @@ export interface DesktopMacosNative {
   listWindows: (bounds: Electron.Rectangle) => Promise<RunningApplicationWindow[]>
   activateWindow: (id: string, bounds: Electron.Rectangle | null) => Promise<void>
   closeWindows: (ids: string[]) => Promise<void>
-  applicationInfo: (paths: string[], includeIcon?: boolean) => Promise<MacosApplicationInfo[]>
+  applicationInfo: (path: string, includeIcon?: boolean) => Promise<MacosApplicationInfo>
+  scanApplications: (directories: string[]) => Promise<MacosApplicationSource[]>
   accessibilityStatus: () => boolean
   requestAccessibility: () => void
   cancelOperations: () => void
@@ -46,6 +51,7 @@ function isNativeModule(value: unknown): value is DesktopMacosNative {
     'activateWindow',
     'closeWindows',
     'applicationInfo',
+    'scanApplications',
     'accessibilityStatus',
     'requestAccessibility',
     'cancelOperations',

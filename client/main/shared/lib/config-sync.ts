@@ -1,6 +1,7 @@
 import { type DesktopPrefsHydrated, normalizeUiTheme, type SpiritAgentUiTheme } from '@ipc/contracts'
 import { errorMessage } from '@runtime'
 
+import { ApiError } from '../../../../shared/errors'
 import { isRecord } from '../../../../shared/is-record'
 import type { BackendClientPort, BackendConnection } from '../backend-port'
 import { createSerialQueue } from '../utils'
@@ -16,6 +17,7 @@ export interface ConfigSyncDeps {
   createBackendClient: (options: { baseUrl: string }) => BackendClientPort
   ensureBackend: () => Promise<BackendConnection>
   getCurrentAccountId: () => string | null
+  getCurrentToken: () => string | null
   isRetryableError: (error: unknown) => boolean
   log: (chunk: string) => void
   onHydrated: (payload: DesktopPrefsHydrated) => void
@@ -32,12 +34,11 @@ export interface ConfigSync {
 
 interface AccountSync {
   accountId: string
-  acceptedServerVoices: Set<string>
+  acceptedServerVoices: Map<string, Promise<boolean>>
   backoffMs: number
   controller: AbortController
   needsHydration: boolean
   ready: boolean
-  serverMirrorTask: Promise<void>
   serverRevision: number
   task?: Promise<void>
   timer?: NodeJS.Timeout
@@ -121,46 +122,56 @@ export function createConfigSync(deps: ConfigSyncDeps): ConfigSync {
       const backend = backendClient(conn.baseUrl)
       const headers = { Authorization: `Bearer ${conn.token}` }
 
-      if (upload) {
-        await backend.invoke('config.put_config', { body: { config: upload.fields } }, { headers })
+      try {
+        if (upload) {
+          await backend.invoke('config.put_config', { body: { config: upload.fields } }, { headers })
 
-        try {
-          await upload.confirm()
-        } catch (error) {
-          deps.log(`[config-sync] saving upload confirmation failed: ${errorMessage(error)}`)
-          retry(scope)
-
-          return
-        }
-      } else {
-        const revision = scope.serverRevision
-        const currentRead = (): boolean => isCurrent(scope) && revision === scope.serverRevision
-        const res = await backend.invoke('config.get_config', {}, { headers, signal: scope.controller.signal })
-        const cloud = pickSyncedFields(res.config ?? {})
-
-        try {
-          await store.applyCloudMirror(scope.accountId, cloud, currentRead)
-        } catch (error) {
-          if (isCurrent(scope)) {
-            deps.log(`[config-sync] saving preferences mirror failed: ${errorMessage(error)}`)
+          try {
+            await upload.confirm()
+          } catch (error) {
+            deps.log(`[config-sync] saving upload confirmation failed: ${errorMessage(error)}`)
             retry(scope)
+
+            return
+          }
+        } else {
+          const revision = scope.serverRevision
+          const currentRead = (): boolean => isCurrent(scope) && revision === scope.serverRevision
+          const res = await backend.invoke('config.get_config', {}, { headers, signal: scope.controller.signal })
+          const cloud = pickSyncedFields(res.config ?? {})
+
+          try {
+            await store.applyCloudMirror(scope.accountId, cloud, currentRead)
+          } catch (error) {
+            if (isCurrent(scope)) {
+              deps.log(`[config-sync] saving preferences mirror failed: ${errorMessage(error)}`)
+              retry(scope)
+            }
+
+            return
           }
 
-          return
-        }
+          if (!currentRead()) {
+            continue
+          }
 
-        if (!currentRead()) {
+          scope.needsHydration = false
+          const voiceId = cloud['companion.voice_id']
+
+          if (typeof voiceId === 'string' && voiceId && !scope.acceptedServerVoices.has(voiceId)) {
+            scope.acceptedServerVoices.set(voiceId, Promise.resolve(true))
+          }
+
+          deps.onHydrated(buildPrefsHydratedFromConfig(store.read()))
+        }
+      } catch (error) {
+        const token = deps.getCurrentToken()
+
+        if (error instanceof ApiError && error.isLoginExpired && token && token !== conn.token && isCurrent(scope)) {
           continue
         }
 
-        scope.needsHydration = false
-        const voiceId = cloud['companion.voice_id']
-
-        if (typeof voiceId === 'string' && voiceId) {
-          scope.acceptedServerVoices.add(voiceId)
-        }
-
-        deps.onHydrated(buildPrefsHydratedFromConfig(store.read()))
+        throw error
       }
 
       scope.backoffMs = RETRY_BACKOFF_INITIAL_MS
@@ -206,36 +217,47 @@ export function createConfigSync(deps: ConfigSyncDeps): ConfigSync {
     const current = (): boolean => isCurrent(scope) && isCurrentAuth()
 
     // 候选引用不可变。用户之后改选的音色不能被重复事件覆盖。
-    if (scope.acceptedServerVoices.has(voiceId)) {
-      await scope.serverMirrorTask
+    const previous = scope.acceptedServerVoices.get(voiceId)
 
-      return current()
+    if (previous) {
+      return (await previous) && current()
     }
 
-    scope.acceptedServerVoices.add(voiceId)
     scope.serverRevision++
-    scope.serverMirrorTask = store.applyServerVoice(accountId, voiceId, current).catch(error => {
-      deps.log(`[config-sync] server voice persistence failed: ${errorMessage(error)}`)
-    })
-    await scope.serverMirrorTask
 
-    const companion = store.read().companion
+    const task = store.applyServerVoice(accountId, voiceId, current).then(
+      () => {
+        if (!current()) {
+          scope.acceptedServerVoices.delete(voiceId)
 
-    if (!current() || !isRecord(companion) || companion.voice_id !== voiceId) {
-      if (!current()) {
+          return false
+        }
+
+        const companion = store.read().companion
+
+        if (isRecord(companion) && companion.voice_id === voiceId) {
+          deps.onHydrated({ accountId, companion: { voice_id: voiceId } })
+        }
+
+        if (store.hasPendingSyncedField(accountId, 'companion.voice_id')) {
+          schedule(scope, FLUSH_DEBOUNCE_MS)
+        }
+
+        return true
+      },
+      error => {
         scope.acceptedServerVoices.delete(voiceId)
+        deps.log(`[config-sync] server voice persistence failed: ${errorMessage(error)}`)
+        scope.needsHydration = true
+        retry(scope)
+
+        return false
       }
+    )
 
-      return false
-    }
+    scope.acceptedServerVoices.set(voiceId, task)
 
-    deps.onHydrated({ accountId, companion: { voice_id: voiceId } })
-
-    if (store.hasPendingSyncedField(accountId, 'companion.voice_id')) {
-      schedule(scope, FLUSH_DEBOUNCE_MS)
-    }
-
-    return true
+    return task
   }
 
   function stopActive(): void {
@@ -261,12 +283,11 @@ export function createConfigSync(deps: ConfigSyncDeps): ConfigSync {
 
     const scope: AccountSync = {
       accountId,
-      acceptedServerVoices: new Set(),
+      acceptedServerVoices: new Map(),
       backoffMs: RETRY_BACKOFF_INITIAL_MS,
       controller: new AbortController(),
       needsHydration: true,
       ready: false,
-      serverMirrorTask: Promise.resolve(),
       serverRevision: 0
     }
 
@@ -284,7 +305,7 @@ export function createConfigSync(deps: ConfigSyncDeps): ConfigSync {
 
   return {
     applyServerVoice,
-    currentAccount: () => (active?.ready && isCurrent(active) ? active.accountId : null),
+    currentAccount: deps.getCurrentAccountId,
     onLocalChange: () => {
       if (active) {
         schedule(active, FLUSH_DEBOUNCE_MS)

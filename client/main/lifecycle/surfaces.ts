@@ -130,7 +130,7 @@ export function createSurfacesManager(options: SurfacesManagerOptions): Surfaces
 
     if (active) {
       // 隐藏或最小化中的窗口不接受迟到的接管请求，避免下次打开时停留在竖版。
-      if (layout.call || !win.isVisible()) {
+      if (layout.call || layout.minimizing || !isWindowShown(win)) {
         return
       }
 
@@ -183,6 +183,7 @@ export function createSurfacesManager(options: SurfacesManagerOptions): Surfaces
     const minimized = isOpen && (win.isMinimized() || !!layout?.minimizing)
 
     const rendered =
+      isOpen &&
       companionVisibility?.senderId === win?.webContents.id &&
       companionVisibility?.authSessionId === options.authIdentity() &&
       companionVisibility?.visible === true
@@ -253,9 +254,17 @@ export function createSurfacesManager(options: SurfacesManagerOptions): Surfaces
       setCallLayout(win, false)
       publish()
     })
-    // 渲染进程重载或崩溃时没有退出回报，窗口不能停留在竖版尺寸。
-    win.webContents.on('render-process-gone', () => setCallLayout(win, false))
-    win.webContents.on('did-start-loading', () => setCallLayout(win, false))
+
+    const resetRendererState = (): void => {
+      if (isCurrentWindow(layout)) {
+        companionVisibility = null
+        setCallLayout(win, false)
+        publish()
+      }
+    }
+
+    win.webContents.on('render-process-gone', resetRendererState)
+    win.webContents.on('did-start-loading', resetRendererState)
 
     const releaseExpandedLayout = (): void => {
       // 通话布局的进入/恢复本身就是一次 resize，不能让它清掉待恢复的最大化信息。
@@ -438,12 +447,15 @@ export function createSurfacesManager(options: SurfacesManagerOptions): Surfaces
       }
     }
 
-    // navigate/create 期间用户退出：窗口已销毁，不能再 show/focus。
-    if (win.isDestroyed()) {
+    if (!isCurrentWindow(surface)) {
       onWindowClosed(win)
       publish(forcePublish)
 
-      return
+      if (options.isQuitting()) {
+        return
+      }
+
+      throw new Error('主窗口已关闭，未能完成界面交接。')
     }
 
     if (win.isMinimized()) {

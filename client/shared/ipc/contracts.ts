@@ -8,9 +8,9 @@ import type {
 import type {
   AppNavigationTarget,
   DesktopAccount,
-  DesktopBackground,
   DesktopBackgroundPlayback,
   DesktopBackgroundRequest,
+  DesktopBackgroundUpdate,
   DesktopTrayLayout,
   DockCatalog,
   DockPreviewRequest,
@@ -59,9 +59,11 @@ export type {
   DesktopBackground,
   DesktopBackgroundPlayback,
   DesktopBackgroundRequest,
+  DesktopBackgroundState,
+  DesktopBackgroundTarget,
+  DesktopBackgroundUpdate,
   DesktopMediaBytes,
   DesktopMediaReference,
-  DesktopStageLayer,
   DesktopStageLayout,
   DesktopTrayLayout,
   DockCatalog,
@@ -365,7 +367,7 @@ export interface IpcEventContract {
   'spiritagent:dock:changed': [payload: DockState]
   'spiritagent:dock:preview-selected': [payload: DockPreviewSelection]
   'spiritagent:desktop:navigate': [payload: AppNavigationTarget]
-  'spiritagent:background:media': [payload: DesktopBackground]
+  'spiritagent:background:media': [payload: DesktopBackgroundUpdate]
   'spiritagent:presentation:background-playback': [payload: DesktopBackgroundPlayback]
 
   'spiritagent:voice-playback:changed': [payload: VoicePlaybackChanged]

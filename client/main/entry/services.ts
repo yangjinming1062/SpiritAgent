@@ -17,6 +17,7 @@ import {
 } from 'electron'
 
 import { IPC, type SpiritAgentUiTheme } from '@ipc/contracts'
+import { errorMessage } from '@runtime'
 
 import { CLIENT_LIMITS } from '../../shared/constants'
 import { createBackendClient, isRetryableBackendError } from '../backend/client'
@@ -58,7 +59,7 @@ import { createContextMenuHelpers } from '../lifecycle/window-context-menu-helpe
 import { createWindowHandlers } from '../lifecycle/window-handlers'
 import { createZoomPersistence } from '../lifecycle/zoom-persistence'
 import { createRunnerBridge } from '../runner/bridge'
-import { createRunnerProcess } from '../runner/process'
+import { createRunnerProcess, RUNNER_PROCESS_STOP_TIMEOUT_MS } from '../runner/process'
 import { createRunnerWsServer } from '../runner/rpc-ws'
 import { installedRunnerPython } from '../runner/venv'
 import { ASSET_FETCH_TIMEOUT_MS, DEFAULT_CSP_POLICY, DEV_CSP_POLICY } from '../security/hardening'
@@ -152,6 +153,7 @@ export function createEntryServices(): EntryServices {
     createBackendClient: ({ baseUrl }) => createBackendClient({ baseUrl, fetch: electronFetch }),
     ensureBackend: () => ensureBackend(),
     getCurrentAccountId: () => ensureBackendSession().getSession()?.accountId ?? null,
+    getCurrentToken: () => ensureBackendSession().getToken(),
     isRetryableError: isRetryableBackendError,
     log: rememberLog,
     onHydrated: payload => {
@@ -246,10 +248,14 @@ export function createEntryServices(): EntryServices {
 
   let runnerHost: ReturnType<typeof createRunnerHost>
   let gatewayRuntime: ReturnType<typeof createDesktopGateway> | undefined
+  let authActions: ReturnType<typeof registerAuthIpc> | undefined
 
   const authBroadcaster = createAuthBroadcaster({
     autoStartBridge: () => runnerHost.autoStart(),
-    onGatewayAuthChanged: () => gatewayRuntime?.authChanged(),
+    onAuthChanged: () => {
+      gatewayRuntime?.authChanged()
+      mediaIpc.authChanged()
+    },
     configSync,
     ensureBackendSession,
     log: rememberLog,
@@ -321,6 +327,11 @@ export function createEntryServices(): EntryServices {
     createSession: createBackendSession,
     fetchImpl: electronFetch,
     log: rememberLog,
+    onExpired: previous => {
+      void authActions?.publishExpiredSession(previous).catch(error => {
+        rememberLog(`[session] expiry cleanup failed: ${errorMessage(error)}`)
+      })
+    },
     onRestored: snapshot => authBroadcaster.onSessionRestored(snapshot),
     safeStorage,
     spiritagentHome,
@@ -409,10 +420,18 @@ export function createEntryServices(): EntryServices {
     stopAudioOutput: audioOutput.dispose,
     log: rememberLog,
     restoreDesktop: () => presentation?.dispose() ?? Promise.resolve(),
-    stopRunner: () => runnerHost.getBridge()?.stop({ reason: 'app-quit' }) ?? Promise.resolve()
+    runnerStopTimeoutMs: RUNNER_PROCESS_STOP_TIMEOUT_MS,
+    stopRunner: async () => {
+      const result = await runnerHost.getBridge()?.stop({ reason: 'app-quit' })
+
+      if (result?.ok === false) {
+        throw new Error(result.errors?.join(', ') || 'Runner did not stop')
+      }
+    }
   })
 
-  const start = async (authActions: ReturnType<typeof registerAuthIpc>): Promise<void> => {
+  const start = async (actions: ReturnType<typeof registerAuthIpc>): Promise<void> => {
+    authActions = actions
     await app.whenReady().then(async () => {
       if (appQuit.isQuitting()) {
         return
@@ -451,8 +470,8 @@ export function createEntryServices(): EntryServices {
         nativeImage,
         presentation: presentation ?? undefined,
         rememberLog,
-        removeAccount: authActions.removeAccount,
-        switchAccount: authActions.switchAccount,
+        removeAccount: actions.removeAccount,
+        switchAccount: actions.switchAccount,
         Tray,
         getIsQuitting: () => appQuit.isQuitting(),
         surfaces: surfaces ?? undefined

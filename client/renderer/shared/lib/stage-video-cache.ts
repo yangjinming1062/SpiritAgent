@@ -1,6 +1,7 @@
 import { backendApi } from '../platform/desktop'
 
 import { captureAuthScope } from './authed-api'
+import { createMediaObjectUrl } from './media-object-url'
 import { registerStorageClearHandler } from './storage'
 
 export interface StageVideoLease {
@@ -58,11 +59,7 @@ export async function acquireStageVideo(url: string): Promise<StageVideoLease> {
           throw new Error('Stage media is empty')
         }
 
-        created.url = URL.createObjectURL(
-          new Blob([new Uint8Array(bytes)], {
-            type: key.endsWith('.webm') ? 'video/webm' : 'video/mp4'
-          })
-        )
+        created.url = createMediaObjectUrl({ bytes, mime: key.endsWith('.webm') ? 'video/webm' : 'video/mp4' })
         liveObjectUrls.add(created.url)
 
         return created.url

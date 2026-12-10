@@ -48,7 +48,6 @@ struct WindowProjection {
   std::string title;
   bool minimized, onDisplay;
 };
-struct AppInfo { std::string path, name, bundleId; };
 
 extern std::atomic<uint64_t> generation;
 extern std::atomic<uint64_t> spaceRevision;
@@ -105,8 +104,6 @@ struct Job {
   std::vector<WindowProjection> windows;
   std::vector<std::shared_ptr<Window>> targets;
   std::vector<Application> applications;
-  std::vector<std::string> paths;
-  std::vector<AppInfo> information;
   __strong NSRunningApplication *caller = nil;
   __strong NSRunningApplication *targetApplication = nil;
   __strong NSArray<NSRunningApplication *> *allowedApplications = nil;
@@ -115,7 +112,6 @@ struct Job {
   bool move = false;
   bool mutating = false;
   bool serialAX = true;
-  bool includeIcon = false;
   bool spaceBound = true;
 
   void Current() const;
@@ -149,6 +145,7 @@ napi_value ListWindows(napi_env env, napi_callback_info info);
 napi_value ActivateWindow(napi_env env, napi_callback_info info);
 napi_value CloseWindows(napi_env env, napi_callback_info info);
 napi_value ApplicationInfo(napi_env env, napi_callback_info info);
+napi_value ScanApplications(napi_env env, napi_callback_info info);
 napi_value AccessibilityStatus(napi_env env, napi_callback_info info);
 napi_value RequestAccessibility(napi_env env, napi_callback_info info);
 napi_value Reset(napi_env env, napi_callback_info info);

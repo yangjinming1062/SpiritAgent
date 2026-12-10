@@ -64,49 +64,48 @@ export function visibleMessageRows(
   variant: ConversationVariant
 ): ChatMessageListItem[] {
   const groups = new Map<string, ChatMessageListItem[]>()
+  const candidates = new Set<string>()
+  const visible = []
 
-  if (variant === 'companion') {
-    for (const item of list) {
-      if (!item.backendMessageId || item.role !== 'assistant') {
-        continue
+  for (const item of list) {
+    const body = bodies[item.id]
+
+    if (variant === 'companion' && body?.replyMedia && body.replyMedia.status !== 'ready') {
+      if (item.backendMessageId && item.role === 'assistant') {
+        if (!groups.has(item.backendMessageId)) {
+          groups.set(item.backendMessageId, [])
+        }
+
+        candidates.add(item.id)
+        visible.push(item)
       }
-
-      const group = groups.get(item.backendMessageId)
-
-      if (group) {
-        group.push(item)
-      } else {
-        groups.set(item.backendMessageId, [item])
-      }
+    } else if (isMessageVisible(item, body, variant)) {
+      visible.push(item)
     }
   }
 
-  const statusRows = new Set<string>()
+  if (groups.size === 0) {
+    return visible
+  }
+
+  for (const item of list) {
+    if (item.backendMessageId && item.role === 'assistant') {
+      groups.get(item.backendMessageId)?.push(item)
+    }
+  }
 
   for (const group of groups.values()) {
     const media = group.map(item => bodies[item.id]?.replyMedia)
-
-    if (!media.some(Boolean)) {
-      continue
-    }
 
     const visibleContent = group.some(item => Boolean(bodies[item.id]?.text || bodies[item.id]?.replyLink))
     const summary = companionMediaSummary(media, visibleContent)
 
     if (summary) {
-      statusRows.add(group[summary.index].id)
+      candidates.delete(group[summary.index].id)
     }
   }
 
-  return list.filter(item => {
-    const body = bodies[item.id]
-
-    if (variant === 'companion' && body?.replyMedia && body.replyMedia.status !== 'ready') {
-      return statusRows.has(item.id)
-    }
-
-    return isMessageVisible(item, body, variant)
-  })
+  return visible.filter(item => !candidates.has(item.id))
 }
 
 // 仅可见行的身份或顺序变化才通知列表；token 和播放进度仍只刷新对应气泡。

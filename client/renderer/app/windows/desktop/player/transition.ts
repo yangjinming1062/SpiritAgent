@@ -1,7 +1,7 @@
-import type { DesktopBackground } from '@ipc/contracts'
+import type { DesktopBackgroundTarget } from '@ipc/contracts'
 
 export interface TransitionLayer {
-  capture: (element: HTMLVideoElement, media: DesktopBackground | null) => void
+  capture: (element: HTMLVideoElement, media: DesktopBackgroundTarget | null) => void
   fade: () => void
   reset: () => void
 }
@@ -9,24 +9,18 @@ export interface TransitionLayer {
 /** 换场遮罩：把上一帧画到画布再淡出，避免双层切换闪烁。 */
 export function createTransitionLayer(
   canvas: HTMLCanvasElement,
-  filterFor: (media: DesktopBackground | null) => string
+  filterFor: (media: DesktopBackgroundTarget | null) => string
 ): TransitionLayer {
-  let fadeTimer: ReturnType<typeof setTimeout> | null = null
   let fadeFrame: number | null = null
 
   const stop = (): void => {
-    if (fadeTimer) {
-      clearTimeout(fadeTimer)
-      fadeTimer = null
-    }
-
     if (fadeFrame !== null) {
       cancelAnimationFrame(fadeFrame)
       fadeFrame = null
     }
   }
 
-  const capture = (element: HTMLVideoElement, media: DesktopBackground | null): void => {
+  const capture = (element: HTMLVideoElement, media: DesktopBackgroundTarget | null): void => {
     const context = canvas.getContext('2d')
 
     if (!context) {
@@ -53,14 +47,12 @@ export function createTransitionLayer(
   }
 
   const fade = (): void => {
+    stop()
     fadeFrame = requestAnimationFrame(() => {
       fadeFrame = requestAnimationFrame(() => {
         fadeFrame = null
         canvas.style.transition = 'opacity 180ms ease'
         canvas.style.opacity = '0'
-        fadeTimer = setTimeout(() => {
-          fadeTimer = null
-        }, 180)
       })
     })
   }

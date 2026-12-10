@@ -132,16 +132,13 @@ export function loadVisualDetail(visualId: string, options: { fresh?: boolean } 
 
       throw error
     })
-
-  visualsState.detailRequest = { id: visualId, request }
-
-  void request
     .finally(() => {
       if (visualsState.detailRequest?.request === request) {
         visualsState.detailRequest = null
       }
     })
-    .catch(() => undefined)
+
+  visualsState.detailRequest = { id: visualId, request }
 
   return request
 }
@@ -328,7 +325,38 @@ export async function refreshVisualJobs(): Promise<void> {
 }
 
 export async function commandVisualJob(jobId: string, command: VisualJobCommand): Promise<void> {
-  await visualsApi.jobCommand(jobId, { command })
+  const scope = captureAuthScope()
+  let job: VisualJob
+
+  try {
+    job = await visualsApi.jobCommand(jobId, { command })
+  } catch (error) {
+    if (!scope?.() || !isUncertainMutationIpc(error)) {
+      throw error
+    }
+
+    // A lost command reply does not justify replaying a mutation against a newer job state.
+    job = await visualsApi.job(jobId).catch(cause => {
+      log.warn('visuals', 'Could not confirm visual job command', cause)
+
+      throw error
+    })
+
+    if (
+      !scope() ||
+      (command === 'cancel' && job.state !== 'cancelled') ||
+      (command === 'pause' && !job.commands.includes('resume')) ||
+      (command === 'resume' && !job.commands.includes('pause') && job.state !== 'succeeded')
+    ) {
+      throw error
+    }
+  }
+
+  if (!scope?.()) {
+    return
+  }
+
+  $visualsJobs.set([job, ...$visualsJobs.get().filter(current => current.id !== job.id)])
   await Promise.all([refreshVisuals(), refreshVisualJobs()])
 }
 

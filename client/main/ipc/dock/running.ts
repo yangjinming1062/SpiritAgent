@@ -5,7 +5,7 @@ import type { DockEntry } from '@ipc/contracts'
 import type { RunningApplicationsState, RunningApplicationWindow } from '../../shared/desktop-applications'
 import { isPackagedAppTarget } from '../windows-installed-apps'
 
-import { sameApplicationTarget } from './registry'
+import { executableAliasName, sameApplicationTarget } from './registry'
 
 export interface RunningDockApplication {
   id: string
@@ -34,6 +34,10 @@ export function createRunningRegistry() {
   let signature = ''
 
   function findTarget(identity: string): RunningDockApplication | undefined {
+    if (!executableAliasName(identity)) {
+      return running.get(identity)
+    }
+
     const applications = [...running.values()].filter(item => sameApplicationTarget(identity, item.key))
     const application = applications[0]
 
@@ -64,10 +68,44 @@ export function createRunningRegistry() {
     }
 
     const seen = new Set<string>()
+    let aliases: Map<string, RunningDockApplication[]> | undefined
+
+    function addAlias(application: RunningDockApplication): void {
+      const name = executableAliasName(application.key)
+
+      if (!aliases || !name) {
+        return
+      }
+
+      const bucket = aliases.get(name)
+
+      if (bucket) {
+        bucket.push(application)
+      } else {
+        aliases.set(name, [application])
+      }
+    }
+
+    function findAlias(identity: string): RunningDockApplication | undefined {
+      const name = executableAliasName(identity)
+
+      if (!name) {
+        return undefined
+      }
+
+      if (!aliases) {
+        aliases = new Map()
+
+        for (const application of running.values()) {
+          addAlias(application)
+        }
+      }
+
+      return aliases.get(name)?.find(application => sameApplicationTarget(identity, application.key))
+    }
 
     for (const window of next.windows) {
-      let application =
-        running.get(window.appId) ?? [...running.values()].find(item => sameApplicationTarget(window.appId, item.key))
+      let application = running.get(window.appId) ?? findAlias(window.appId)
 
       if (!application) {
         application = {
@@ -80,6 +118,7 @@ export function createRunningRegistry() {
           enriched: false
         }
         running.set(window.appId, application)
+        addAlias(application)
       }
 
       if (!seen.has(application.key)) {

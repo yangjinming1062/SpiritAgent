@@ -5,11 +5,11 @@ import { log } from '@/shared/lib/log'
 import { requestResource } from '@/shared/lib/resource-request'
 import { registerStorageClearHandler } from '@/shared/lib/storage'
 
-import type { LifePursuit, LifeState } from './types'
+import type { ApiSchemas } from '../../../../shared/api.generated'
 
 export const $lifeRevision = atom(0)
-export const $lifeState = atom<LifeState | null>(null)
-export const $lifeFocusedPursuit = atom<LifePursuit | null>(null)
+export const $lifeState = atom<ApiSchemas['LifeStatePublicView'] | null>(null)
+export const $lifeFocusedPursuit = atom<ApiSchemas['LifePursuitPublicView'] | null>(null)
 export const $lifeLoading = atom(false)
 export const $lifeError = atom(false)
 
@@ -18,10 +18,11 @@ let refreshRevision = -1
 let refreshRequest: Promise<void> | null = null
 
 export function handleLifeUpdated(): void {
+  refreshQueued ||= refreshRequest !== null
   $lifeRevision.set($lifeRevision.get() + 1)
 }
 
-export function refreshLife(): Promise<void> {
+export function refreshLife({ reconnected = false }: { reconnected?: boolean } = {}): Promise<void> {
   const scope = captureAuthScope()
 
   if (!scope) {
@@ -29,7 +30,7 @@ export function refreshLife(): Promise<void> {
   }
 
   if (refreshRequest) {
-    refreshQueued ||= refreshRevision !== $lifeRevision.get()
+    refreshQueued ||= reconnected || refreshRevision !== $lifeRevision.get()
 
     return refreshRequest
   }

@@ -1,10 +1,10 @@
 import type { GatewayEvent, RpcRequest } from '../../../../shared/gateway'
+import type { SessionMessage, SessionRuntimeInfo } from '../../../../shared/protocol'
 
 /** 会话历史磁盘快照；实时交付位置由主进程网关持有。 */
 export interface SessionHistorySnapshot {
-  info?: Record<string, unknown>
-  messages: unknown[]
-  writtenAt: number
+  info?: SessionRuntimeInfo
+  messages: SessionMessage[]
 }
 
 export type DesktopGatewayState = 'closed' | 'connecting' | 'error' | 'idle' | 'open'

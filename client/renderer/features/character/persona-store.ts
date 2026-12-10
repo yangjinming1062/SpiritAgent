@@ -1,6 +1,7 @@
 import { atom } from 'nanostores'
 
 import { captureAuthScope } from '@/shared/lib/authed-api'
+import { log } from '@/shared/lib/log'
 import { authedResource } from '@/shared/lib/resource-request'
 import { registerStorageClearHandler } from '@/shared/lib/storage'
 import type { PersonaResponse } from '@protocol'
@@ -10,11 +11,17 @@ import type { PersonaPayload } from './persona'
 export const $persona = atom<PersonaPayload | null>(null)
 export const $companionMood = atom<string | null>(null)
 let requestGeneration = 0
+let moodRevision = 0
+
+export function setCompanionMood(mood: string | null): void {
+  moodRevision++
+  $companionMood.set(mood?.trim() || null)
+}
 
 function resetPersona(): void {
   requestGeneration += 1
   $persona.set(null)
-  $companionMood.set(null)
+  setCompanionMood(null)
 }
 
 registerStorageClearHandler(resetPersona)
@@ -23,6 +30,8 @@ export function applyPersonaResponse(response: PersonaResponse): void {
   requestGeneration += 1
 
   if (!response.is_complete) {
+    $persona.set(null)
+
     return
   }
 
@@ -39,10 +48,9 @@ export function applyPersonaResponse(response: PersonaResponse): void {
     relationship: parsed.relationship,
     speaking_style: parsed.speaking_style ?? ''
   })
-  $companionMood.set(response.current_mood?.trim() || null)
 }
 
-export async function hydratePersona(opts: { silent?: boolean } = {}): Promise<{ ok: boolean; error?: unknown }> {
+export async function hydratePersona(): Promise<{ ok: boolean; error?: unknown }> {
   const isCurrent = captureAuthScope()
 
   if (!isCurrent) {
@@ -50,6 +58,7 @@ export async function hydratePersona(opts: { silent?: boolean } = {}): Promise<{
   }
 
   const generation = ++requestGeneration
+  const readMoodRevision = moodRevision
 
   const result = await authedResource('companion.get_persona')
 
@@ -62,9 +71,7 @@ export async function hydratePersona(opts: { silent?: boolean } = {}): Promise<{
       return { ok: false }
     }
 
-    if (!opts.silent) {
-      resetPersona()
-    }
+    log.warn('persona', 'Could not refresh persona', result.error)
 
     return { error: result.error, ok: false }
   }
@@ -74,6 +81,10 @@ export async function hydratePersona(opts: { silent?: boolean } = {}): Promise<{
   }
 
   applyPersonaResponse(result.value)
+
+  if (readMoodRevision === moodRevision) {
+    setCompanionMood(result.value.is_complete ? result.value.current_mood : null)
+  }
 
   return { ok: true }
 }

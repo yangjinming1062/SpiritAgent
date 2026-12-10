@@ -76,22 +76,26 @@ export function createRunnerHost(options: RunnerHostOptions): RunnerHost {
         appliedConfig = null
       }
 
-      const config = store.read()
+      const config = Object.fromEntries(
+        Object.entries(store.read()).filter(([key]) => !DESKTOP_CONFIG_SECTIONS.has(key))
+      )
 
       if (!isJsonValue(config)) {
         throw new Error('Runner config must contain JSON values')
       }
 
-      const nextConfig = JSON.stringify(
-        Object.fromEntries(Object.entries(config).filter(([key]) => !DESKTOP_CONFIG_SECTIONS.has(key)))
-      )
+      const nextConfig = JSON.stringify(config)
 
       if (nextConfig === appliedConfig) {
         return false
       }
 
       const generation = configGeneration
-      await server.call('config.replace', { config }, { timeoutMs: CLIENT_LIMITS.runnerConfigTimeoutMs })
+      const result = await server.call('config.replace', { config }, { timeoutMs: CLIENT_LIMITS.runnerConfigTimeoutMs })
+
+      if (result?.ok !== true) {
+        throw new Error('Runner did not confirm its configuration')
+      }
 
       if (generation === configGeneration) {
         appliedConfig = nextConfig
@@ -190,14 +194,29 @@ export function createRunnerHost(options: RunnerHostOptions): RunnerHost {
   }
 
   async function autoStop(): Promise<void> {
-    await stopCurrentSession({ reason: 'session-cleared' }).catch((error: unknown) => {
+    try {
+      const result = await stopCurrentSession({ reason: 'session-cleared' })
+
+      if (!result.ok) {
+        options.rememberLog(`[runner-bridge] auto-stop failed: ${result.errors?.join(', ') || 'Runner did not stop'}`)
+      }
+    } catch (error) {
       options.rememberLog(`[runner-bridge] auto-stop failed: ${errorMessage(error)}`)
-    })
+    }
   }
 
   async function restartForCurrentSession(): Promise<void> {
     try {
-      await stopCurrentSession({ reason: 'account-switch' })
+      const stopped = await stopCurrentSession({ reason: 'account-switch' })
+
+      if (!stopped.ok) {
+        options.rememberLog(
+          `[runner-bridge] account switch stop failed: ${stopped.errors?.join(', ') || 'Runner did not stop'}`
+        )
+
+        return
+      }
+
       const result = await startForCurrentSession()
 
       if (!result.ok && !result.noop) {

@@ -12,32 +12,11 @@ import type { DesktopApiOperationKey } from '@ipc/contracts'
 import type { ApiOperation } from '../../../../../../shared/api'
 import type { ApiSchemas } from '../../../../../../shared/api.generated'
 
-type SceneStatus = ApiSchemas['SceneStatus']
-type SceneImageSize = ApiSchemas['SceneImageDimensions']
-type SceneRegeneration = ApiSchemas['SceneRegenerationResponse']
-export interface SceneAsset {
-  id: string
-  title: string
-  description: string
-  requirements: string
-  prompt: string
-  reference_url: string | null
-  url: string
+export type SceneWire = ApiSchemas['SceneResponse']
+export interface SceneAsset extends SceneWire {
   /** 后端原始资产 URL，供受限媒体桥取字节；url 是解析后的可显示 src。 */
   assetUrl: string
-  thumbnailUrl: string
   imageLoadFailed: boolean
-  status: SceneStatus
-  stage: string
-  can_retry_generation: boolean
-  review_job_id?: string | null
-  source: string
-  origin: string
-  target_size: SceneImageSize | null
-  source_size: SceneImageSize | null
-  image_size: SceneImageSize | null
-  error: string | null
-  regeneration: SceneRegeneration | null
 }
 export type SceneCreationResult =
   | { kind: 'created'; sceneId: string }
@@ -50,8 +29,6 @@ export interface SceneMutationIssue {
   inspected: boolean
   pending: boolean
 }
-export type SceneWire = ApiSchemas['SceneResponse']
-
 export const $sceneLibrary = atom<SceneAsset[]>([])
 export const $sceneDetails = atom<Record<string, SceneAsset>>({})
 export const $sceneLibraryStatus = atom<'idle' | 'loading' | 'loaded' | 'error'>('idle')
@@ -64,10 +41,7 @@ export const $sceneQuery = atom('')
 export const PAGE_SIZE = 24
 export const detailCache = new Map<string, SceneAsset>()
 export const detailReads = new Map<string, number>()
-// 场景图 URL 的签名 query 会轮换，同路径即同内容（资产名带随机后缀）：按去 query 路径缓存解析结果，避免轮询期重复取整图。
-const MAX_SCENE_SRC_ENTRIES = 48
-const sceneSrcCache = new Map<string, string>()
-const sceneSrcRequests = new Map<string, Promise<string | null>>()
+const sceneSrcRequests = new Map<string, { reload: boolean; promise: Promise<string> }>()
 export const sceneIO = {
   cursors: [undefined] as (string | undefined)[],
   eventVersion: -1,
@@ -79,69 +53,65 @@ export const sceneIO = {
 }
 
 export function toScene(row: SceneWire, url: string, imageLoadFailed = false): SceneAsset {
-  return { ...row, assetUrl: row.url || '', url, thumbnailUrl: url, imageLoadFailed }
+  return { ...row, assetUrl: row.url || '', url, imageLoadFailed }
 }
 
-/** 把场景图片解析为可用 src；失败抛出，由调用方决定保留旧图还是占位。 */
-async function resolveSceneUrl(row: SceneWire, retryImage = false): Promise<string> {
-  const url = row.url || ''
+export function sceneImageKey(url: string): string {
+  return url.startsWith('/api/') ? url.split(/[?#]/, 1)[0] : url
+}
 
-  if (url && !url.startsWith('data:') && !url.startsWith('http:') && !url.startsWith('https:')) {
-    const key = url.split(/[?#]/)[0]
+/** 不变的内部资源路径复用已经解码的图，换图和重试仍等新图解码完成。 */
+export async function resolveScene(row: SceneWire, reload = false): Promise<SceneAsset> {
+  if (!row.url) {
+    return toScene(row, '')
+  }
 
-    if (retryImage) {
-      sceneSrcCache.delete(key)
+  const key = sceneImageKey(row.url)
+  const epoch = currentClearEpoch()
+  const existing = sceneSrcRequests.get(key)
+  const cached = detailCache.get(row.id)
+  const immutable = row.url.startsWith('/api/') || row.url.startsWith('data:')
+
+  try {
+    if (existing && (!reload || existing.reload)) {
+      return toScene(row, await existing.promise)
     }
 
-    const cached = sceneSrcCache.get(key)
-
-    if (cached) {
-      return cached
+    if (!reload && immutable && cached?.url && !cached.imageLoadFailed && sceneImageKey(cached.assetUrl) === key) {
+      return toScene(row, cached.url)
     }
 
-    const pending = sceneSrcRequests.get(key)
+    const promise = (async (): Promise<string> => {
+      const src = /^(?:https?:|data:)/.test(row.url)
+        ? row.url
+        : await backendApi().apiAsset({ url: row.url, preferCache: true, reload })
 
-    if (pending !== undefined && !retryImage) {
-      return (await pending) || url
-    }
-
-    const epoch = currentClearEpoch()
-
-    const request = (async (): Promise<string | null> => {
-      const dataUrl = await backendApi()?.apiAsset({ url, preferCache: !retryImage })
-
-      if (dataUrl && epoch === currentClearEpoch()) {
-        sceneSrcCache.set(key, dataUrl)
-        trimOldest(sceneSrcCache, MAX_SCENE_SRC_ENTRIES)
+      if (!src || epoch !== currentClearEpoch()) {
+        throw new Error('Scene image unavailable')
       }
 
-      return dataUrl || null
+      const image = new Image()
+      image.src = src
+      await image.decode()
+
+      return src
     })().finally(() => {
-      if (sceneSrcRequests.get(key) === request) {
+      if (sceneSrcRequests.get(key)?.promise === promise) {
         sceneSrcRequests.delete(key)
       }
     })
 
-    sceneSrcRequests.set(key, request)
+    sceneSrcRequests.set(key, { reload, promise })
 
-    return (await request) || url
-  }
-
-  return url
-}
-
-/** 单张图片加载失败只影响该场景：沿用已缓存的旧图，没有则留空显示占位。解码由调用方保证一次。 */
-export async function resolveScene(row: SceneWire, retryImage = false): Promise<SceneAsset> {
-  try {
-    const url = await resolveSceneUrl(row, retryImage)
-
-    await preload(url)
-
-    return toScene(row, url)
+    return toScene(row, await promise)
   } catch (error) {
-    log.warn('scene', 'Scene image could not be loaded:', error)
+    if (epoch === currentClearEpoch()) {
+      log.warn('scene', 'Scene image could not be loaded:', error)
 
-    return toScene(row, detailCache.get(row.id)?.url ?? '', true)
+      return toScene(row, detailCache.get(row.id)?.url ?? '', true)
+    }
+
+    return toScene(row, '', true)
   }
 }
 
@@ -167,16 +137,6 @@ export function cacheSceneDetails(entries: SceneAsset[], read: number): void {
   $sceneDetails.set(Object.fromEntries(detailCache))
 }
 
-async function preload(url: string): Promise<void> {
-  if (!url) {
-    return
-  }
-
-  const image = new Image()
-  image.src = url
-  await image.decode()
-}
-
 registerStorageClearHandler(() => {
   sceneIO.stateRequest++
   sceneIO.listRequest++
@@ -185,7 +145,6 @@ registerStorageClearHandler(() => {
   $sceneLibrary.set([])
   detailCache.clear()
   detailReads.clear()
-  sceneSrcCache.clear()
   sceneSrcRequests.clear()
   $sceneDetails.set({})
   $sceneLibraryStatus.set('idle')

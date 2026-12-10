@@ -103,12 +103,13 @@ export class RealtimeCallController {
       this.rejectReady = reject
     })
 
-    void ready.catch(() => {})
     this.handshakeTimer = setTimeout(() => this.fail('通话连接超时'), 15000)
 
     try {
-      await this.options.transport.connect()
-      await ready
+      await Promise.all([
+        Promise.resolve().then(() => (this.closed ? undefined : this.options.transport.connect())),
+        ready
+      ])
 
       if (this.closed) {
         return

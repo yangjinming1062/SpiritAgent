@@ -60,10 +60,6 @@ function normalizeAssetKey(rawUrl: string): string {
   }
 }
 
-function isAuthFailureStatus(status: number): boolean {
-  return status === 401 || status === 403
-}
-
 function parseMeta(raw: string, key: string, size: number): AssetMeta | null {
   const meta: unknown = JSON.parse(raw)
 
@@ -257,7 +253,7 @@ function createAccountAssetCache(cacheDir: string) {
       }
     }
 
-    // 网络、正文或落盘失败时使用最近一次成功写入的本地记录；未命中或已取消则抛给调用方。
+    // 网络或正文读取失败时可使用最近一次成功写入的本地记录。
     const serveStaleOrThrow = (err: unknown, label: string): CachedAsset => {
       cancellation.throwIfAborted()
 
@@ -296,10 +292,20 @@ function createAccountAssetCache(cacheDir: string) {
     }
 
     if (!res.ok) {
-      if (isAuthFailureStatus(res.status) || !localCached) {
+      if (res.status === 404 || res.status === 410) {
+        await fsp.rm(recordPath(key), { force: true }).catch(error => {
+          console.warn(`[asset-disk-cache] Could not remove deleted asset ${assetPath}:`, error)
+        })
+      }
+
+      if (!localCached || (res.status !== 429 && res.status < 500)) {
         throw await apiErrorFromResponse(res)
       }
 
+      await res.body?.cancel().catch(error => {
+        console.warn(`[asset-disk-cache] Could not release response for ${assetPath}:`, error)
+      })
+      cancellation.throwIfAborted()
       console.warn(
         `[asset-disk-cache] Remote returned status ${res.status} for ${assetPath}; using stale cache fallback`
       )
@@ -325,7 +331,7 @@ function createAccountAssetCache(cacheDir: string) {
       // 一次重命名发布头与正文，分块写入避免复制整段媒体。
       await atomicWriteFile(recordPath(key), [prefix, header, body], () => !cancellation.aborted)
     } catch (writeErr) {
-      return serveStaleOrThrow(writeErr, 'Write error')
+      console.warn(`[asset-disk-cache] Could not store new asset ${assetPath}:`, writeErr)
     }
 
     cancellation.throwIfAborted()

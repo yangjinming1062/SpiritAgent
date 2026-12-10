@@ -5,6 +5,8 @@ import { errorMessage } from '@runtime'
 import type { BackendSessionPort, SessionSnapshotPort } from '../shared/backend-port'
 import { buildClientContext } from '../shared/client-context'
 
+import type { BackendSessionOptions } from './session'
+
 export interface SessionRuntime {
   buildClientContext: () => ReturnType<typeof buildClientContext>
   ensureBackendSession: () => BackendSessionPort
@@ -14,14 +16,10 @@ export interface SessionRuntime {
 }
 
 export interface SessionRuntimeDeps {
-  createSession: (options: {
-    fetchImpl: (url: string, options?: RequestInit) => Promise<Response>
-    log: (chunk: string) => void
-    safeStorage: SafeStorage
-    userDataDir: string
-  }) => BackendSessionPort
-  fetchImpl: (url: string, options?: RequestInit) => Promise<Response>
+  createSession: (options: BackendSessionOptions) => BackendSessionPort
+  fetchImpl: BackendSessionOptions['fetchImpl']
   log: (chunk: string) => void
+  onExpired: (previous: SessionSnapshotPort) => void
   onRestored: (snapshot: null | SessionSnapshotPort) => void
   safeStorage: SafeStorage
   spiritagentHome: string
@@ -41,6 +39,7 @@ export function createSessionRuntime(deps: SessionRuntimeDeps): SessionRuntime {
     session = deps.createSession({
       fetchImpl: deps.fetchImpl,
       log: deps.log,
+      onExpired: deps.onExpired,
       safeStorage: deps.safeStorage,
       userDataDir: deps.userDataDir
     })

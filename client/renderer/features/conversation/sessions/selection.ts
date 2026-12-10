@@ -22,7 +22,6 @@ import {
 } from '../chat-store'
 import {
   loadLocalSessionHistory,
-  rememberFullHistory,
   requestSessionSnapshot,
   SessionHistoryChangedError,
   syncSessionHistory
@@ -135,7 +134,6 @@ function mountMainSnapshot(
 
   if (accepted) {
     void runtime.recoverUnconfirmedSubmission()
-    rememberFullHistory(res.session_id, res.messages, { info: res.info })
   }
 }
 

@@ -49,6 +49,7 @@ export interface ChatMessageBody {
 export interface ConversationHistorySync {
   revision: number
   historyRevision: number
+  replayReadId: number
   messages: ChatMessageListItem[]
   bodies: Record<string, ChatMessageBody>
 }

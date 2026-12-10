@@ -140,13 +140,19 @@ async function pushRunnerConfig(): Promise<void> {
 
 /** 本地编辑落盘后才发布镜像和待上传修改。 */
 function changeLocked<T>(change: (config: Record<string, unknown>) => T, pushRunner = true): Promise<T> {
-  return enqueue(async () => {
+  const accountId = cloudSync?.currentAccount() ?? null
+  const sameAccount = (): boolean => (cloudSync?.currentAccount() ?? null) === accountId
+
+  const saved = enqueue(async () => {
+    if (!sameAccount()) {
+      throw new Error('The account changed before settings were saved.')
+    }
+
     const next = structuredClone(config)
     const result = change(next)
-    const accountId = cloudSync?.currentAccount()
     let pending = pendingByAccount
 
-    if (accountId && mirrorAccountId() === accountId) {
+    if (accountId) {
       const previousFields = pickSyncedFields(config)
 
       const changed = Object.entries(pickSyncedFields(next)).filter(
@@ -154,6 +160,10 @@ function changeLocked<T>(change: (config: Record<string, unknown>) => T, pushRun
       )
 
       if (changed.length) {
+        if (mirrorAccountId() !== accountId) {
+          throw new Error('The account settings are still loading.')
+        }
+
         pending = withPending(accountId, {
           ...pendingByAccount.get(accountId),
           ...createPendingEdits(Object.fromEntries(changed))
@@ -167,11 +177,15 @@ function changeLocked<T>(change: (config: Record<string, unknown>) => T, pushRun
     config = next
     pendingByAccount = pending
 
-    if (shouldNotify) {
+    if (shouldNotify && sameAccount()) {
       cloudSync?.onLocalChange()
     }
 
-    if (pushRunner && (!accountId || cloudSync?.currentAccount() === accountId)) {
+    return result
+  })
+
+  return saved.then(async result => {
+    if (pushRunner && sameAccount() && (!accountId || mirrorAccountId() === accountId)) {
       await pushRunnerConfig()
     }
 
@@ -191,9 +205,9 @@ export async function applyCloudMirror(
   cloud: SyncedFields,
   isCurrent: () => boolean
 ): Promise<void> {
-  await enqueue(async () => {
+  const applied = await enqueue(async () => {
     if (!isCurrent() || mirrorAccountId() !== accountId) {
-      return
+      return false
     }
 
     const pending = pendingByAccount.get(accountId) ?? {}
@@ -210,19 +224,19 @@ export async function applyCloudMirror(
     const changed = !isDeepStrictEqual(config, next)
 
     if (changed || missing.length || mirrorNeedsWrite) {
+      const nextPending = withPending(accountId, queued)
+      await persist(next, nextPending)
       config = next
-      pendingByAccount = withPending(accountId, queued)
-      mirrorNeedsWrite = true
-
-      try {
-        await persist()
-      } finally {
-        if (changed && isCurrent()) {
-          await pushRunnerConfig()
-        }
-      }
+      pendingByAccount = nextPending
     }
+
+    return true
   })
+
+  // 已落盘的读取可能因服务端更新失效，后续水合仍须让 Runner 核对当前配置。
+  if (applied && isCurrent()) {
+    void pushRunnerConfig()
+  }
 }
 
 /** 云端已接受的音色替换旧的本地意图，正在上传的旧值返回后仍需补交新值。 */
@@ -238,6 +252,10 @@ export async function applyServerVoice(accountId: string, voiceId: string, isCur
     const previous = pickSyncedFields(config)[field]
 
     if (previous === voiceId && (!pendingEdit || pendingEdit.value === voiceId)) {
+      if (mirrorNeedsWrite) {
+        await persist()
+      }
+
       return
     }
 
@@ -250,13 +268,7 @@ export async function applyServerVoice(accountId: string, voiceId: string, isCur
       pendingByAccount = withPending(accountId, { ...pending, [field]: { value: voiceId } })
     }
 
-    try {
-      await persist()
-    } finally {
-      if (isCurrent()) {
-        await pushRunnerConfig()
-      }
-    }
+    await persist()
   })
 }
 
@@ -300,9 +312,7 @@ export async function patch(
     return { error: 'value must be JSON data', ok: false }
   }
 
-  await changeLocked(target => setIn(target, keyPath, value))
-
-  return { ok: true }
+  return mutate(target => setIn(target, keyPath, value))
 }
 
 /** fn 串行变更配置；fn 抛错或落盘失败时恢复原镜像并返回失败，与 `patch` 一致。`pushRunner: false` 时只落盘、不推送 Runner。 */

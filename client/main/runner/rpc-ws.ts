@@ -79,6 +79,8 @@ export function createRunnerWsServer(options: CreateRunnerWsServerOptions = {}):
   let transport: null | string = null
   let ipcPath: null | string = null
   let upgradeHandler: null | ((req: http.IncomingMessage, socket: Socket, head: Buffer) => void) = null
+  let starting: ReturnType<RunnerWsServer['start']> | undefined
+  let stopping: ReturnType<RunnerWsServer['stop']> | undefined
   let closed = false
 
   function emit(event: RunnerWsEvent): void {
@@ -93,13 +95,18 @@ export function createRunnerWsServer(options: CreateRunnerWsServerOptions = {}):
     }
   }
 
-  function sendToRunner(payload: unknown): boolean {
+  function sendToRunner(payload: unknown, onError?: (error: Error) => void): boolean {
     if (!activeWs || activeWs.readyState !== 1) {
       return false
     }
 
     try {
-      activeWs.send(JSON.stringify(payload))
+      activeWs.send(JSON.stringify(payload), error => {
+        if (error) {
+          log(`[runner-ws] send failed: ${errorMessage(error)}`)
+          onError?.(error)
+        }
+      })
 
       return true
     } catch (error: unknown) {
@@ -128,18 +135,28 @@ export function createRunnerWsServer(options: CreateRunnerWsServerOptions = {}):
     }
 
     const id = message.id
+    const hasId = typeof id === 'string' || (typeof id === 'number' && Number.isSafeInteger(id))
     const method = message.method
 
     // 对已发出调用的响应（有 id、无 method）
-    if (id !== undefined && id !== null && !method) {
+    if (hasId && !Object.hasOwn(message, 'method')) {
       const entry = pending.get(String(id))
 
       if (entry) {
         pending.delete(String(id))
         clearTimeout(entry.timer)
 
-        if (Object.prototype.hasOwnProperty.call(message, 'error')) {
-          const err = message.error || {}
+        const hasResult = Object.hasOwn(message, 'result')
+        const hasError = Object.hasOwn(message, 'error')
+        const err = message.error
+
+        if (
+          message.jsonrpc !== JSON_RPC_VERSION ||
+          hasResult === hasError ||
+          (hasError && (!err || !Number.isInteger(err.code) || typeof err.message !== 'string'))
+        ) {
+          entry.reject(new Error(`Invalid Runner RPC response for ${entry.method}.`))
+        } else if (err) {
           entry.reject(
             new RunnerRpcError(
               typeof err.message === 'string' ? err.message : `Runner error for ${entry.method}`,
@@ -158,7 +175,11 @@ export function createRunnerWsServer(options: CreateRunnerWsServerOptions = {}):
     }
 
     // 此端只接收响应和通知，入站请求按 JSON-RPC 返回 method not found。
-    if (id !== undefined && id !== null && method) {
+    if (message.jsonrpc !== JSON_RPC_VERSION || typeof method !== 'string' || !method) {
+      return
+    }
+
+    if (hasId) {
       sendToRunner({
         error: { code: -32601, message: `Unknown method: ${method}` },
         id,
@@ -169,23 +190,20 @@ export function createRunnerWsServer(options: CreateRunnerWsServerOptions = {}):
     }
 
     // 通知（无 id，有 method）
-    if (method) {
-      const params = message.params
+    const params = message.params
 
-      if (
-        method === 'runner.ready' &&
-        params &&
-        typeof params === 'object' &&
-        !Array.isArray(params) &&
-        Object.keys(params).length === 0
-      ) {
-        log('[runner-ws] runner.ready received')
-        emit({ type: 'runner_ready' })
-      } else {
-        log(`[runner-ws] rejected notification ${method}`)
-      }
-
-      return
+    if (
+      !Object.hasOwn(message, 'id') &&
+      method === 'runner.ready' &&
+      params &&
+      typeof params === 'object' &&
+      !Array.isArray(params) &&
+      Object.keys(params).length === 0
+    ) {
+      log('[runner-ws] runner.ready received')
+      emit({ type: 'runner_ready' })
+    } else {
+      log(`[runner-ws] rejected notification ${method}`)
     }
   }
 
@@ -217,13 +235,15 @@ export function createRunnerWsServer(options: CreateRunnerWsServerOptions = {}):
         reject(new Error(`Runner call '${method}' (id=${id}) timed out after ${effectiveTimeoutMs}ms.`))
       }, effectiveTimeoutMs)
 
-      pending.set(id, { method, reject, resolve: value => resolve(value as RunnerResponse<K>), timer })
+      const entry: PendingCall = { method, reject, resolve: value => resolve(value as RunnerResponse<K>), timer }
+      pending.set(id, entry)
 
-      const sent = sendToRunner({
-        id,
-        jsonrpc: JSON_RPC_VERSION,
-        method,
-        params
+      const sent = sendToRunner({ id, jsonrpc: JSON_RPC_VERSION, method, params }, error => {
+        if (pending.get(id) === entry) {
+          pending.delete(id)
+          clearTimeout(timer)
+          reject(error)
+        }
       })
 
       if (!sent) {
@@ -266,14 +286,22 @@ export function createRunnerWsServer(options: CreateRunnerWsServerOptions = {}):
     })
   }
 
-  async function start({ path: requestedPath }: { path?: string } = {}): Promise<{
-    path: null | string
-    transport: null | string
-  }> {
-    if (wss) {
-      return Promise.resolve({ path: ipcPath, transport })
+  function start({ path: requestedPath }: { path?: string } = {}): ReturnType<RunnerWsServer['start']> {
+    if (closed) {
+      return Promise.reject(new Error('Runner WS server is closed.'))
     }
 
+    if (!starting) {
+      starting = startListening(requestedPath).catch(error => {
+        starting = undefined
+        throw error
+      })
+    }
+
+    return starting
+  }
+
+  async function startListening(requestedPath: string | undefined) {
     if (!requestedPath || typeof requestedPath !== 'string') {
       throw new Error('start() requires the Desktop IPC path (named pipe or socket path).')
     }
@@ -290,13 +318,22 @@ export function createRunnerWsServer(options: CreateRunnerWsServerOptions = {}):
     } catch (error: unknown) {
       const err = error as { code?: string }
 
-      if (err?.code !== 'EADDRINUSE') {
+      if (closed || err?.code !== 'EADDRINUSE') {
         throw error
       }
 
       log(`[runner-ws] ${ipcPath} busy; retrying once in 200ms`)
       await sleep(200)
+
+      if (closed) {
+        throw new Error('Runner WS server was stopped before startup finished.')
+      }
+
       await listenOnce(ipcPath)
+    }
+
+    if (closed) {
+      throw new Error('Runner WS server was stopped before startup finished.')
     }
 
     log(`[runner-ws] listening on ${ipcPath}`)
@@ -321,7 +358,7 @@ export function createRunnerWsServer(options: CreateRunnerWsServerOptions = {}):
       server.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
         log(`[runner-ws] runner connected over ${transport} (${req?.url || '/'})`)
 
-        if (activeWs && activeWs.readyState === 1) {
+        if (activeWs) {
           log('[runner-ws] replacing existing connection')
 
           // 旧连接上的 pending 属于旧 socket；切换前终结，避免挂死到超时。
@@ -415,10 +452,19 @@ export function createRunnerWsServer(options: CreateRunnerWsServerOptions = {}):
     }
   }
 
-  function stop(): Promise<{ ok: boolean }> {
+  function stop(): ReturnType<RunnerWsServer['stop']> {
     closed = true
     rejectAllPending(new Error('Runner WS server stopped.'))
     activeWs = null
+
+    stopping ??= closeServer()
+
+    return stopping
+  }
+
+  async function closeServer(): ReturnType<RunnerWsServer['stop']> {
+    // 在 listen 的回调结算后关闭，否则 Node 会移除该回调，令启动等待永远无法完成。
+    await Promise.allSettled([starting])
 
     if (upgradeHandler) {
       httpServer.removeListener('upgrade', upgradeHandler)

@@ -20,6 +20,7 @@ import { readUserSelectedFile } from '../security/hardening'
 import type { BackendConnection } from '../shared/backend-port'
 import * as store from '../shared/lib/runner-config-store'
 import { dataUrlFromBuffer, parseDataUrl } from '../shared/mime'
+import { createSerialQueue } from '../shared/utils'
 
 import { registerApiResult } from './api-result'
 import { createBackendCaller, type GetCurrentAuth } from './connection'
@@ -31,63 +32,21 @@ const ATTACH_VIDEO_MAX_BYTES = 512 * 1024 * 1024
 const ATTACH_VIDEO_TIMEOUT_MS = 120_000
 const DEFAULT_TTS_LANGUAGE = 'zh'
 const MIN_TTS_INTERVAL_MS = 750
-const TTS_MAX_QUEUE_SIZE = 8
+const TTS_MAX_CLOUD_REQUESTS = 9
 const TTS_CACHE_MAX_ENTRIES = 100
 const TTS_CACHE_TTL_MS = 10 * 60 * 1000
 
-let ttsSeq = 0
-const ttsAudioCache: Map<string, { dataUrl: string; expiresAt: number; mimeType: string }> = new Map()
-const inflightTts = new Map<string, Promise<{ dataUrl: string; mimeType: string }>>()
-
-class BoundedTtsQueue {
-  private isProcessing = false
-  private lastCloudTtsTime = 0
-  private readonly queue: Array<() => Promise<void>> = []
-
-  enqueue<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.queue.length >= TTS_MAX_QUEUE_SIZE) {
-      throw new Error('TTS is busy: queue is full')
-    }
-
-    return new Promise<T>((resolve, reject) => {
-      this.queue.push(async () => {
-        try {
-          resolve(await fn())
-        } catch (error) {
-          reject(error)
-        }
-      })
-      void this.drain()
-    })
-  }
-
-  async throttleCloud(): Promise<void> {
-    const now = Date.now()
-    const waitMs = MIN_TTS_INTERVAL_MS - (now - this.lastCloudTtsTime)
-
-    if (waitMs > 0) {
-      await sleep(waitMs)
-    }
-
-    this.lastCloudTtsTime = Date.now()
-  }
-
-  private async drain(): Promise<void> {
-    if (this.isProcessing) {
-      return
-    }
-
-    this.isProcessing = true
-
-    try {
-      for (let task = this.queue.shift(); task; task = this.queue.shift()) {
-        await task()
-      }
-    } finally {
-      this.isProcessing = false
-    }
-  }
+interface TtsClip {
+  dataUrl: string
+  mimeType: string
+  persisted?: Promise<boolean>
 }
+
+type MediaUploadOperation = 'media.upload_chat_audio' | 'media.upload_chat_video' | 'media.upload_voice_reference'
+
+let ttsSeq = 0
+const ttsAudioCache = new Map<string, { clip: TtsClip; expiresAt: number }>()
+const inflightTts = new Map<string, Promise<TtsClip>>()
 
 function createAudioUploadForm(dataUrl: unknown, filename: string, invalidMessage: string): FormData {
   if (typeof dataUrl !== 'string' || dataUrl.length > Math.ceil((AUDIO_UPLOAD_MAX_BYTES * 4) / 3) + 256) {
@@ -148,12 +107,14 @@ async function ttsViaBackend({
   connection,
   invokeApi,
   language,
+  signal,
   text,
   voice
 }: {
   connection: BackendConnection
   invokeApi: BackendHttp['invoke']
   language?: string
+  signal: AbortSignal
   text: string
   voice?: string
 }): Promise<{ buffer: Buffer; mimeType: string; voiceOut?: string }> {
@@ -169,6 +130,7 @@ async function ttsViaBackend({
     },
     {
       timeoutMs: 0,
+      signal,
       onResponse: response => {
         mimeType = response.headers.get('content-type') || 'audio/mpeg'
         voiceOut = response.headers.get('x-voice-used') || undefined
@@ -177,13 +139,13 @@ async function ttsViaBackend({
   )
 
   return {
-    buffer: Buffer.from(bytes),
+    buffer: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength),
     mimeType,
     voiceOut
   }
 }
 
-function getCachedTts(key: string): null | { dataUrl: string; expiresAt: number; mimeType: string } {
+function getCachedTts(key: string): TtsClip | null {
   const entry = ttsAudioCache.get(key)
 
   if (!entry) {
@@ -199,10 +161,10 @@ function getCachedTts(key: string): null | { dataUrl: string; expiresAt: number;
   ttsAudioCache.delete(key)
   ttsAudioCache.set(key, entry)
 
-  return entry
+  return entry.clip
 }
 
-function setCachedTts(key: string, value: { dataUrl: string; mimeType: string }): void {
+function setCachedTts(key: string, clip: TtsClip): TtsClip {
   if (ttsAudioCache.size >= TTS_CACHE_MAX_ENTRIES) {
     const oldestKey = ttsAudioCache.keys().next().value
 
@@ -211,7 +173,9 @@ function setCachedTts(key: string, value: { dataUrl: string; mimeType: string })
     }
   }
 
-  ttsAudioCache.set(key, { ...value, expiresAt: Date.now() + TTS_CACHE_TTL_MS })
+  ttsAudioCache.set(key, { clip, expiresAt: Date.now() + TTS_CACHE_TTL_MS })
+
+  return clip
 }
 
 interface MediaIpcDeps {
@@ -234,31 +198,66 @@ export function registerMediaIpc({
   invokeApi,
   ipcMain,
   log = () => {}
-}: MediaIpcDeps): { clearAccountCache: (accountId: string) => Promise<void> } {
+}: MediaIpcDeps): {
+  authChanged: () => void
+  clearAccountCache: (accountId: string) => Promise<void>
+} {
   ipcMain.handle(IPC.invoke.mediaPrepareOutput, () => prepareAudioOutput())
   const diskCache = createTtsDiskCache({ spiritagentHome })
-  const ttsQueue = new BoundedTtsQueue()
+  const enqueueCloudTts = createSerialQueue()
   const callBackend = createBackendCaller({ ensureBackend, getCurrentAuth })
-  const cacheEpochs = new Map<string, number>()
+  let pendingCloudTts = 0
+  let lastCloudTts = -Infinity
+  let mediaSession: { accountId: string; controller: AbortController; sessionId: string } | undefined
 
-  const assertUploadAccount = (authSessionId: string): void => {
-    if (!authSessionId || getCurrentAuth()?.sessionId !== authSessionId) {
-      throw new Error('Attachment upload account changed')
+  const authChanged = (): void => {
+    if (mediaSession && mediaSession.sessionId !== getCurrentAuth()?.sessionId) {
+      mediaSession.controller.abort(new Error('Media account changed'))
+      mediaSession = undefined
     }
   }
 
-  const callUpload = async <T>(
+  function accountSignal(accountId: string | null, authSessionId: string | undefined): AbortSignal {
+    authChanged()
+
+    if (!accountId || !authSessionId || getCurrentAuth()?.sessionId !== authSessionId) {
+      throw new Error('Media authentication changed before dispatch')
+    }
+
+    mediaSession ??= { accountId, sessionId: authSessionId, controller: new AbortController() }
+
+    return mediaSession.controller.signal
+  }
+
+  const callUpload = async (
     sender: WebContents,
     authSessionId: string,
-    upload: (connection: BackendConnection) => Promise<T>
-  ): Promise<T> => {
-    const result = await callBackend(sender, connection => {
-      assertUploadAccount(authSessionId)
+    operation: MediaUploadOperation,
+    prepare: (assertCurrent: () => void) => FormData | Promise<FormData>
+  ) => {
+    const signal = accountSignal(getSelectedAccountId(), authSessionId)
 
-      return upload(connection)
+    const assertCurrent = (): void => {
+      authChanged()
+      signal.throwIfAborted()
+    }
+
+    const form = await prepare(assertCurrent)
+    assertCurrent()
+
+    const result = await callBackend(sender, connection => {
+      assertCurrent()
+
+      return invokeApi(
+        connection.baseUrl,
+        connection.token || undefined,
+        operation,
+        { body: form },
+        { signal, timeoutMs: ATTACH_VIDEO_TIMEOUT_MS }
+      )
     })
 
-    assertUploadAccount(authSessionId)
+    assertCurrent()
 
     return result
   }
@@ -268,26 +267,17 @@ export function registerMediaIpc({
     IPC.invoke.mediaAudioUpload,
     async (event, payload: AudioUploadPayload): Promise<AudioUploadResult> => {
       const authSessionId = payload.authSessionId
-      assertUploadAccount(authSessionId)
 
       if (!/^\d+$/.test(payload.sessionId)) {
         throw new Error('Invalid audio upload')
       }
 
-      const form = createAudioUploadForm(payload.dataUrl, payload.filename, 'Invalid audio upload')
-      form.append('session_id', payload.sessionId)
+      const parsed = await callUpload(event.sender, authSessionId, 'media.upload_chat_audio', () => {
+        const form = createAudioUploadForm(payload.dataUrl, payload.filename, 'Invalid audio upload')
+        form.append('session_id', payload.sessionId)
 
-      const parsed = await callUpload(event.sender, authSessionId, connection =>
-        invokeApi(
-          connection.baseUrl,
-          connection.token || undefined,
-          'media.upload_chat_audio',
-          {
-            body: form
-          },
-          { timeoutMs: ATTACH_VIDEO_TIMEOUT_MS }
-        )
-      )
+        return form
+      })
 
       if (!isAudioUploadResult(parsed)) {
         throw new Error('Backend audio upload returned invalid metadata')
@@ -302,24 +292,13 @@ export function registerMediaIpc({
     IPC.invoke.mediaVoiceSampleUpload,
     async (event, payload: VoiceSampleUploadPayload): Promise<VoiceSampleUploadResult> => {
       const authSessionId = payload.authSessionId
-      assertUploadAccount(authSessionId)
 
       if (typeof payload.filename !== 'string' || !payload.filename.trim()) {
         throw new Error('Invalid voice sample upload')
       }
 
-      const form = createAudioUploadForm(payload.dataUrl, payload.filename, 'Invalid voice sample upload')
-
-      const parsed = await callUpload(event.sender, authSessionId, connection =>
-        invokeApi(
-          connection.baseUrl,
-          connection.token || undefined,
-          'media.upload_voice_reference',
-          {
-            body: form
-          },
-          { timeoutMs: ATTACH_VIDEO_TIMEOUT_MS }
-        )
+      const parsed = await callUpload(event.sender, authSessionId, 'media.upload_voice_reference', () =>
+        createAudioUploadForm(payload.dataUrl, payload.filename, 'Invalid voice sample upload')
       )
 
       if (
@@ -360,14 +339,12 @@ export function registerMediaIpc({
       throw new Error('An authenticated account is required for TTS')
     }
 
-    const cacheEpoch = cacheEpochs.get(accountId) ?? 0
+    const signal = accountSignal(accountId, authSessionId)
 
     const assertTtsAccount = (): void => {
-      if (
-        getSelectedAccountId() !== accountId ||
-        getCurrentAuth()?.sessionId !== authSessionId ||
-        (cacheEpochs.get(accountId) ?? 0) !== cacheEpoch
-      ) {
+      signal.throwIfAborted()
+
+      if (getSelectedAccountId() !== accountId || getCurrentAuth()?.sessionId !== authSessionId) {
         throw new Error('TTS account changed')
       }
     }
@@ -394,10 +371,38 @@ export function registerMediaIpc({
     assertTtsAccount()
     const cached = getCachedTts(cacheKey)
 
+    const finish = async (clip: TtsClip) => {
+      assertTtsAccount()
+
+      if (persist && clip.mimeType === 'audio/mpeg') {
+        const save = (clip.persisted ??= diskCache.write({
+          accountId,
+          buffer: parseDataUrl(clip.dataUrl).data,
+          language,
+          mimeType: clip.mimeType,
+          text,
+          voice
+        }))
+
+        try {
+          await save
+        } catch (error) {
+          if (clip.persisted === save) {
+            clip.persisted = undefined
+            ttsLog('persist_failed', { error: errorMessage(error) })
+          }
+        }
+      }
+
+      assertTtsAccount()
+
+      return { dataUrl: clip.dataUrl, mimeType: clip.mimeType }
+    }
+
     if (cached) {
       ttsLog('done', { cached: true, ms: Date.now() - startedAt, route: 'memory' })
 
-      return { dataUrl: cached.dataUrl, mimeType: cached.mimeType }
+      return finish(cached)
     }
 
     const pending = inflightTts.get(pendingKey)
@@ -405,10 +410,7 @@ export function registerMediaIpc({
     if (pending) {
       ttsLog('join', { route: 'inflight' })
 
-      const value = await pending
-      assertTtsAccount()
-
-      return value
+      return finish(await pending)
     }
 
     const task = (async () => {
@@ -418,72 +420,61 @@ export function registerMediaIpc({
         assertTtsAccount()
 
         if (hit) {
-          const value = { dataUrl: dataUrlFromBuffer(hit, 'audio/mpeg'), mimeType: 'audio/mpeg' }
-          setCachedTts(cacheKey, value)
           ttsLog('done', { bytes: hit.length, cached: true, ms: Date.now() - startedAt, route: 'disk' })
 
-          return value
+          return setCachedTts(cacheKey, {
+            dataUrl: dataUrlFromBuffer(hit, 'audio/mpeg'),
+            mimeType: 'audio/mpeg',
+            persisted: Promise.resolve(true)
+          })
         }
       }
 
       // 云端间隔只约束真实出网请求；磁盘命中不占云端额度。
-      return ttsQueue.enqueue(async () => {
+      if (pendingCloudTts >= TTS_MAX_CLOUD_REQUESTS) {
+        throw new Error('TTS is busy: queue is full')
+      }
+
+      pendingCloudTts++
+
+      return enqueueCloudTts(async () => {
         assertTtsAccount()
-        await ttsQueue.throttleCloud()
-        assertTtsAccount()
+        const waitMs = MIN_TTS_INTERVAL_MS - (performance.now() - lastCloudTts)
+
+        if (waitMs > 0) {
+          await sleep(waitMs)
+          assertTtsAccount()
+        }
 
         const result = await callBackend(event.sender, connection => {
           assertTtsAccount()
+          lastCloudTts = performance.now()
 
-          return ttsViaBackend({ connection, invokeApi, language, text, voice })
+          return ttsViaBackend({ connection, invokeApi, language, signal, text, voice })
         })
 
         assertTtsAccount()
-
-        const value = { dataUrl: dataUrlFromBuffer(result.buffer, result.mimeType), mimeType: result.mimeType }
-        setCachedTts(cacheKey, value)
-        let persisted = false
-
-        if (persist) {
-          try {
-            persisted = await diskCache.write({
-              accountId,
-              buffer: result.buffer,
-              language,
-              mimeType: result.mimeType,
-              text,
-              voice
-            })
-
-            if (!persisted) {
-              ttsLog('persist_skipped', { mime: result.mimeType })
-            }
-          } catch (error) {
-            ttsLog('persist_failed', { error: errorMessage(error) })
-          }
-        }
 
         ttsLog('done', {
           mime: result.mimeType,
           ms: Date.now() - startedAt,
-          persisted,
           route: 'cloud',
           voice_out: result.voiceOut || null
         })
 
-        assertTtsAccount()
-
-        return value
+        return setCachedTts(cacheKey, {
+          dataUrl: dataUrlFromBuffer(result.buffer, result.mimeType),
+          mimeType: result.mimeType
+        })
+      }).finally(() => {
+        pendingCloudTts--
       })
     })()
 
     inflightTts.set(pendingKey, task)
 
     try {
-      const value = await task
-      assertTtsAccount()
-
-      return value
+      return await finish(await task)
     } finally {
       if (inflightTts.get(pendingKey) === task) {
         inflightTts.delete(pendingKey)
@@ -496,36 +487,34 @@ export function registerMediaIpc({
     IPC.invoke.mediaVideoUpload,
     async (event, payload: AttachmentVideoUploadPayload): Promise<AttachmentVideoUploadResult> => {
       const authSessionId = payload.authSessionId
-      assertUploadAccount(authSessionId)
 
-      if (typeof payload?.path !== 'string' || !payload.path || !/^\d+$/.test(payload.sessionId)) {
+      if (
+        typeof payload.path !== 'string' ||
+        !payload.path ||
+        typeof payload.sessionId !== 'string' ||
+        !/^\d{1,20}$/.test(payload.sessionId)
+      ) {
         throw new Error('Invalid video upload')
       }
 
-      const { data, resolvedPath } = await readUserSelectedFile(payload.path, {
-        maxBytes: ATTACH_VIDEO_MAX_BYTES,
-        purpose: 'Video attach'
+      const parsed = await callUpload(event.sender, authSessionId, 'media.upload_chat_video', async assertCurrent => {
+        const { data, resolvedPath } = await readUserSelectedFile(payload.path, {
+          maxBytes: ATTACH_VIDEO_MAX_BYTES,
+          purpose: 'Video attach'
+        })
+
+        assertCurrent()
+
+        if (!data.length) {
+          throw new Error('Video attach failed: the selected file is empty.')
+        }
+
+        const form = new FormData()
+        form.append('file', new Blob([data], { type: 'application/octet-stream' }), path.basename(resolvedPath))
+        form.append('session_id', payload.sessionId)
+
+        return form
       })
-
-      assertUploadAccount(authSessionId)
-
-      const form = new FormData()
-      const blob = new Blob([data], { type: 'application/octet-stream' })
-
-      form.append('file', blob, path.basename(resolvedPath))
-      form.append('session_id', payload.sessionId)
-
-      const parsed = await callUpload(event.sender, authSessionId, connection =>
-        invokeApi(
-          connection.baseUrl,
-          connection.token || undefined,
-          'media.upload_chat_video',
-          {
-            body: form
-          },
-          { timeoutMs: ATTACH_VIDEO_TIMEOUT_MS }
-        )
-      )
 
       if (typeof parsed?.url !== 'string' || !parsed.url) {
         throw new Error('Backend video upload returned no url')
@@ -536,8 +525,13 @@ export function registerMediaIpc({
   )
 
   return {
+    authChanged,
     clearAccountCache: async accountId => {
-      cacheEpochs.set(accountId, (cacheEpochs.get(accountId) ?? 0) + 1)
+      if (mediaSession?.accountId === accountId) {
+        mediaSession.controller.abort(new Error('Media account cleared'))
+        mediaSession = undefined
+      }
+
       const prefix = `[${JSON.stringify(accountId)},`
 
       for (const key of ttsAudioCache.keys()) {

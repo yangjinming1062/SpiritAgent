@@ -32,7 +32,7 @@ export function createConversationState(sessionId: string | null) {
 
   const $chatMessageList = atom<ChatMessageListItem[]>([])
 
-  const $chatMessageBodies = createChatMessageBodies()
+  const $chatMessageBodies = createChatMessageBodies($chatMessageList)
 
   const $lastAssistantStreaming = atom<boolean>(false)
 

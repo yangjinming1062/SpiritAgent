@@ -52,10 +52,5 @@ export {
   $visualsPresentation,
   $visualsPresentationError
 } from './state'
-export {
-  commandTargetsSurface,
-  type VisualActualSnapshot,
-  type VisualPlayCommand,
-  type VisualsPresentation
-} from './types'
+export { commandTargetsSurface, type VisualPlayCommand, type VisualsPresentation } from './types'
 export { visualsUiHandoff } from './ui-handoff'

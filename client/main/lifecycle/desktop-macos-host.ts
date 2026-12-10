@@ -1,6 +1,4 @@
 import { execFile } from 'node:child_process'
-import { realpath, stat } from 'node:fs/promises'
-import path from 'node:path'
 import { promisify } from 'node:util'
 
 import { app, BrowserWindow, screen } from 'electron'
@@ -8,6 +6,7 @@ import { app, BrowserWindow, screen } from 'electron'
 import type { RunningApplicationWindow } from '../shared/desktop-applications'
 import type { DesktopHost, DesktopHostOptions } from '../shared/desktop-host'
 import { desktopMacos, desktopMacosAvailability } from '../shared/desktop-macos'
+import { validateMacosApplicationTarget } from '../shared/macos-application-target'
 
 const runFile = promisify(execFile)
 
@@ -65,11 +64,13 @@ export function createMacosDesktopHost(options: DesktopHostOptions): DesktopHost
     }
   }
 
-  function refreshApplications(eligible: () => boolean): Promise<void> {
-    if (querying) {
-      return querying
-    }
+  function reportMissingAccessibility(): void {
+    querying = null
+    lastWindows = []
+    reportApplications([], '需要在系统设置的“隐私与安全性 → 辅助功能”中允许唤生，才能查看和操作运行窗口。')
+  }
 
+  function refreshApplications(eligible: () => boolean): Promise<void> {
     const epoch = generation
     const target = bounds
 
@@ -78,21 +79,38 @@ export function createMacosDesktopHost(options: DesktopHostOptions): DesktopHost
     }
 
     if (!accessibility().granted) {
-      lastWindows = []
-      reportApplications([], '需要在系统设置的“隐私与安全性 → 辅助功能”中允许唤生，才能查看和操作运行窗口。')
+      reportMissingAccessibility()
 
       return Promise.resolve()
     }
 
-    const task = desktopMacos()
-      .listWindows(target)
+    if (querying) {
+      return querying
+    }
+
+    // 发起方的交互资格只控制是否读取，窗口快照由当前宿主会话发布。
+    const canPublish = (): boolean => {
+      if (epoch !== generation || bounds !== target || querying !== task) {
+        return false
+      }
+
+      if (!accessibility().granted) {
+        reportMissingAccessibility()
+
+        return false
+      }
+
+      return true
+    }
+
+    const task = (async () => desktopMacos().listWindows(target))()
       .then(windows => {
-        if (epoch === generation && bounds === target && eligible()) {
+        if (canPublish()) {
           reportApplications(windows)
         }
       })
       .catch(error => {
-        if (epoch === generation && bounds === target && eligible()) {
+        if (canPublish()) {
           reportApplications(lastWindows, error instanceof Error ? error.message : String(error))
         }
       })
@@ -274,13 +292,7 @@ export function createMacosDesktopHost(options: DesktopHostOptions): DesktopHost
       const current = (): boolean =>
         epoch === generation && operation === interaction && bounds !== null && continuation()
 
-      const canonical = await realpath(target)
-
-      if (path.extname(canonical).toLowerCase() !== '.app' || !(await stat(canonical)).isDirectory()) {
-        throw new Error('请选择可用的 macOS 应用。')
-      }
-
-      await desktopMacos().applicationInfo([canonical])
+      const { path: canonical } = await validateMacosApplicationTarget(target)
 
       if (!current() || !eligible()) {
         throw new Error('桌面已改变，请重新启动程序。')

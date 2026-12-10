@@ -1,5 +1,6 @@
 import { atom } from 'nanostores'
 
+import { log } from '@/shared/lib/log'
 import { gatewayApi } from '@/shared/platform/desktop'
 
 export const $callAudioBusy = atom(false)
@@ -21,7 +22,11 @@ export function bindCallAudioFocus(): () => void {
         $callAudioBusy.set(busy)
       }
     })
-    .catch(() => {})
+    .catch(error => {
+      if (revision === 0) {
+        log.warn('voice-call', 'Could not read initial audio focus', error)
+      }
+    })
 
   return () => {
     revision++

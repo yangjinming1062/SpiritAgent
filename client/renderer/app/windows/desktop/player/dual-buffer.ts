@@ -1,16 +1,11 @@
 import { desktopMediaLayout } from '@client-shared/desktop-media-geometry'
-import type {
-  DesktopBackground,
-  DesktopBackgroundPlayback,
-  DesktopStageLayer,
-  DesktopStageLayout
-} from '@ipc/contracts'
+import type { DesktopBackgroundPlayback, DesktopBackgroundTarget, DesktopStageLayout } from '@ipc/contracts'
 
 import type { ReceiptLog } from './receipt'
 
 export interface VideoSlot {
   element: HTMLVideoElement
-  media: DesktopBackground | null
+  media: DesktopBackgroundTarget | null
   videoUrl: string | null
   posterUrl: string | null
   ready: boolean
@@ -19,13 +14,7 @@ export interface VideoSlot {
   timeout: ReturnType<typeof setTimeout> | null
   frameCallback: number | null
   generation: number
-}
-
-interface LayerElements {
-  actorContainer: HTMLDivElement
-  actorPoster: HTMLImageElement
-  scenePoster: HTMLImageElement
-  transition: HTMLCanvasElement
+  playAttempt: number
 }
 
 interface SlotHandlers {
@@ -58,21 +47,9 @@ export function createVideoSlots(elements: HTMLVideoElement[]): VideoSlot[] {
     terminal: false,
     timeout: null,
     frameCallback: null,
-    generation: 0
+    generation: 0,
+    playAttempt: 0
   }))
-}
-
-export function layerZIndex(layout: DesktopStageLayout, layer: DesktopStageLayer): string {
-  const index = layout.layerOrder.indexOf(layer)
-
-  return String(index >= 0 ? index + 1 : layout.layerOrder.length + 1)
-}
-
-export function applyLayerOrder(layout: DesktopStageLayout, elements: LayerElements): void {
-  elements.actorContainer.style.zIndex = layerZIndex(layout, 'actor')
-  elements.actorPoster.style.zIndex = layerZIndex(layout, 'actor')
-  elements.scenePoster.style.zIndex = layerZIndex(layout, 'scene')
-  elements.transition.style.zIndex = layerZIndex(layout, 'effects')
 }
 
 export function updateMediaLayout(
@@ -123,13 +100,20 @@ export function waitForFrame(slot: VideoSlot, isDisposed: () => boolean, ready: 
   }
 
   const generation = slot.generation
-  slot.frameCallback = slot.element.requestVideoFrameCallback(() => {
+
+  const frame = slot.element.requestVideoFrameCallback(() => {
+    if (slot.frameCallback !== frame) {
+      return
+    }
+
     slot.frameCallback = null
 
     if (slot.generation === generation && !isDisposed()) {
       ready()
     }
   })
+
+  slot.frameCallback = frame
 }
 
 export function resetSlot({

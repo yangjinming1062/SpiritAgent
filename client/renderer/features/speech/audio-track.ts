@@ -15,6 +15,7 @@ export interface AudioPlaybackOptions {
 }
 
 let currentDone: (() => void) | null = null
+let pendingFocus: AbortController | null = null
 let playGen = 0
 
 function classifyPlaybackError(mediaError: MediaError | null, cause?: unknown): AudioPlaybackFailure {
@@ -29,12 +30,13 @@ function classifyPlaybackError(mediaError: MediaError | null, cause?: unknown): 
 }
 
 export function stopAudio(): void {
-  playGen++
-
+  nextGen()
   currentDone?.()
 }
 
 export function nextGen(): number {
+  pendingFocus?.abort()
+
   return ++playGen
 }
 
@@ -49,15 +51,48 @@ export async function playDataUrl(dataUrl: string, options: AudioPlaybackOptions
 
   // 先登记请求，迟到的通话占用回包不能让已取消的播放接管音频。
   const gen = nextGen()
-  let callBusy = false
+  const focus = new AbortController()
+  const deadline = AbortSignal.timeout(3000)
+
+  const focusSignal = AbortSignal.any(
+    options.signal ? [focus.signal, deadline, options.signal] : [focus.signal, deadline]
+  )
+
+  pendingFocus = focus
+  let stopped!: () => void
+
+  const interrupted = new Promise<null>(resolve => {
+    stopped = () => resolve(null)
+    focusSignal.addEventListener('abort', stopped, { once: true })
+  })
+
+  let callBusy: boolean | null
 
   try {
-    callBusy = await gatewayApi().voiceBusy()
-  } catch {
-    callBusy = false
+    callBusy = await Promise.race([gatewayApi().voiceBusy(), interrupted])
+  } catch (error) {
+    if (!focusSignal.aborted) {
+      log.warn('audio-track', 'Could not confirm call audio focus', error)
+
+      return 'output-error'
+    }
+
+    callBusy = null
+  } finally {
+    focusSignal.removeEventListener('abort', stopped)
+
+    if (pendingFocus === focus) {
+      pendingFocus = null
+    }
   }
 
-  if (!isLatestGen(gen) || $callAudioBusy.get() || options.signal?.aborted || callBusy) {
+  if (callBusy === null && deadline.aborted && isLatestGen(gen) && !options.signal?.aborted) {
+    log.warn('audio-track', 'Call audio focus timed out')
+
+    return 'output-error'
+  }
+
+  if (!isLatestGen(gen) || $callAudioBusy.get() || options.signal?.aborted || callBusy !== false) {
     return 'interrupted'
   }
 
@@ -144,7 +179,7 @@ export async function playDataUrl(dataUrl: string, options: AudioPlaybackOptions
     if (audio.readyState >= 1) {
       resolve()
     }
-  }).then(() => clearTimeout(preparationTimer))
+  })
 
   preparationTimer = setTimeout(() => {
     log.warn('audio-track', 'Media metadata timed out')
@@ -164,7 +199,19 @@ export async function playDataUrl(dataUrl: string, options: AudioPlaybackOptions
         }
       })
 
-    await Promise.race([Promise.all([metadata, output]), playbackEnded])
+    await Promise.race([metadata, playbackEnded])
+
+    if (!alive()) {
+      return
+    }
+
+    clearTimeout(preparationTimer)
+    preparationTimer = setTimeout(() => {
+      log.warn('audio-track', 'Audio output did not start')
+      fireDone('output-error')
+    }, 30_000)
+
+    await Promise.race([output, playbackEnded])
 
     if (!alive()) {
       return
@@ -177,10 +224,6 @@ export async function playDataUrl(dataUrl: string, options: AudioPlaybackOptions
       audio.currentTime = position
     }
 
-    preparationTimer = setTimeout(() => {
-      log.warn('audio-track', 'Audio output did not start')
-      fireDone('output-error')
-    }, 30_000)
     await audio.play()
 
     if (alive()) {

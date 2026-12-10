@@ -15,7 +15,7 @@ import type {
 } from '../shared/backend-port'
 import { atomicWriteFile, createSerialQueue, safeReadJson } from '../shared/utils'
 
-import { createBackendClient, normalizeBaseUrl } from './client'
+import { createBackendClient, isRetryableBackendError, normalizeBaseUrl } from './client'
 
 const SESSION_FILENAME = 'agent-session.json'
 const REFRESH_LEAD_MS = 5 * 60 * 1000
@@ -97,6 +97,7 @@ export interface BackendSessionOptions {
   fetchImpl: HttpFetch
   log?: (chunk: string) => void
   now?: () => number
+  onExpired?: (previous: SessionSnapshotPort) => void
   safeStorage?: null | SafeStorageApi
   userDataDir: string
 }
@@ -347,26 +348,30 @@ export function createBackendSession(options: BackendSessionOptions): BackendSes
     const current = cached
     const time = now()
 
-    if (!current || current.tokenExpiresAt <= time) {
+    if (!current) {
       return
     }
 
     const ttl = current.tokenExpiresAt - time
-    const due = refreshAt ?? current.tokenExpiresAt - (ttl > REFRESH_LEAD_MS ? REFRESH_LEAD_MS : ttl / 2)
 
-    if (due >= current.tokenExpiresAt) {
-      return
-    }
+    const due = Math.min(
+      current.tokenExpiresAt,
+      refreshAt ?? current.tokenExpiresAt - (ttl > REFRESH_LEAD_MS ? REFRESH_LEAD_MS : ttl / 2)
+    )
 
     refreshTimer = setTimeout(
       () => {
         refreshTimer = null
 
-        if (cached !== current || now() >= current.tokenExpiresAt) {
+        if (cached !== current) {
           return
         }
 
-        if (now() < due) {
+        if (now() >= current.tokenExpiresAt) {
+          void expireCurrent(current).catch(error =>
+            log(`[session] expiring the session failed: ${errorMessage(error)}`)
+          )
+        } else if (now() < due) {
           scheduleRefresh(due, payload)
         } else {
           void refresh(payload).catch(error => log(`[session] proactive refresh failed: ${errorMessage(error)}`))
@@ -375,6 +380,21 @@ export function createBackendSession(options: BackendSessionOptions): BackendSes
       Math.min(Math.max(1, Math.ceil(due - time)), MAX_TIMER_DELAY_MS)
     )
     refreshTimer.unref?.()
+  }
+
+  function expireCurrent(current: ActiveSession): Promise<void> {
+    return enqueue(() => {
+      if (cached !== current) {
+        return
+      }
+
+      const previous = snapshot()
+      clearActive()
+
+      if (previous) {
+        options.onExpired?.(previous)
+      }
+    })
   }
 
   function retirePrevious(previous: null | ActiveSession, next: ActiveSession): void {
@@ -526,15 +546,14 @@ export function createBackendSession(options: BackendSessionOptions): BackendSes
 
       return snapshot()
     } catch (error) {
-      if (epoch === sessionEpoch && error instanceof ApiError) {
-        if (error.status === 429) {
-          scheduleRefresh(now() + Math.max(1000, error.retryAfterMs ?? REFRESH_RETRY_FALLBACK_MS), payload)
-        } else if (error.isLoginExpired) {
-          await enqueue(async () => {
-            if (epoch === sessionEpoch) {
-              clearActive()
-            }
-          })
+      if (epoch === sessionEpoch) {
+        if (now() >= current.tokenExpiresAt || (error instanceof ApiError && error.isLoginExpired)) {
+          await expireCurrent(current)
+        } else if (isRetryableBackendError(error) || (error instanceof ApiError && error.status === 429)) {
+          const retryAfter = error instanceof ApiError ? error.retryAfterMs : undefined
+          scheduleRefresh(now() + Math.max(1000, retryAfter ?? REFRESH_RETRY_FALLBACK_MS), payload)
+        } else {
+          scheduleRefresh(current.tokenExpiresAt)
         }
       }
 

@@ -1,9 +1,9 @@
-import { atom } from 'nanostores'
+import { atom, type WritableAtom } from 'nanostores'
 
-import type { ChatMessageBody } from './chat-runtime-types'
+import type { ChatMessageBody, ChatMessageListItem } from './chat-runtime-types'
 
 /** 正文按气泡 ID 更新。顺序和全局投影不订阅稳定流式正文。 */
-export function createChatMessageBodies() {
+export function createChatMessageBodies($list: WritableAtom<ChatMessageListItem[]>) {
   let bodies: Record<string, ChatMessageBody> = {}
   const listeners = new Map<string, Set<() => void>>()
   const $revision = atom(0)
@@ -29,16 +29,35 @@ export function createChatMessageBodies() {
     listeners.get(id)?.forEach(listener => listener())
   }
 
-  function set(next: Record<string, ChatMessageBody>): void {
+  // 行和正文同时变更时，列表通知已覆盖结构投影。先发布完整状态，再通知单行正文订阅。
+  function replaceRows(items: ChatMessageListItem[], next: Record<string, ChatMessageBody>): void {
     const previous = bodies
-    bodies = { ...next }
-    $revision.set($revision.get() + 1)
-    $structureRevision.set($structureRevision.get() + 1)
+    bodies = next
+    $list.set(items)
 
     for (const [id, subscriptions] of listeners) {
       if (previous[id] !== bodies[id]) {
         subscriptions.forEach(listener => listener())
       }
+    }
+  }
+
+  function patchRows(items: ChatMessageListItem[], added: Record<string, ChatMessageBody>, removed: Set<string>): void {
+    for (const id of removed) {
+      delete bodies[id]
+    }
+
+    Object.assign(bodies, added)
+    $list.set(items)
+
+    for (const id of removed) {
+      if (!Object.hasOwn(added, id)) {
+        listeners.get(id)?.forEach(listener => listener())
+      }
+    }
+
+    for (const id of Object.keys(added)) {
+      listeners.get(id)?.forEach(listener => listener())
     }
   }
 
@@ -69,7 +88,8 @@ export function createChatMessageBodies() {
     get: (): Readonly<Record<string, ChatMessageBody>> => bodies,
     read: (id: string): ChatMessageBody | undefined => bodies[id],
     snapshot: (): Record<string, ChatMessageBody> => ({ ...bodies }),
-    set,
+    replaceRows,
+    patchRows,
     setKey: (id: string, body: ChatMessageBody | undefined) => update(id, body, true),
     setStreamedBody: (id: string, body: ChatMessageBody) => update(id, body, false),
     listenKey

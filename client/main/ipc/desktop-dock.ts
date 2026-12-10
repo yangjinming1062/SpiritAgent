@@ -10,6 +10,7 @@ import { CLIENT_LIMITS } from '../../shared/constants'
 import type { ApplicationEligibility, RunningApplicationsState } from '../shared/desktop-applications'
 import type { DesktopJumpListTask, DesktopJumpListTaskReference } from '../shared/desktop-jump-list'
 import { desktopMacos } from '../shared/desktop-macos'
+import { isMacosApplicationTarget, validateMacosApplicationTarget } from '../shared/macos-application-target'
 import { createSerialQueue, sendToWindow } from '../shared/utils'
 
 import { type CatalogApplication, createDesktopAppCatalog } from './desktop-app-catalog'
@@ -27,7 +28,6 @@ import {
   validateFileTarget
 } from './dock/registry'
 import { createRunningRegistry, type RunningDockApplication, windowsFor } from './dock/running'
-import { isMacosApplicationTarget, validateMacosApplicationTarget } from './macos-application-target'
 import { type InstalledApplication, isPackagedAppTarget, isShellNamespaceTarget } from './windows-installed-apps'
 
 type DockProjection = Pick<DockEntry, 'icon' | 'status' | 'error'>
@@ -287,7 +287,7 @@ export function registerDesktopDock(options: {
   }
 
   function enrichRunning(): void {
-    if (metadataTask) {
+    if (metadataTask || running.state().status !== 'ready') {
       return
     }
 
@@ -299,6 +299,7 @@ export function registerDesktopDock(options: {
 
     runtimeCatalog ??= catalog.get().then(scan => scan.items)
     const scan = runtimeCatalog
+    let failed = false
 
     for (const application of pending) {
       application.enriched = true
@@ -353,7 +354,14 @@ export function registerDesktopDock(options: {
         }
       }
     })()
-      .catch(error => log.warn('[Dock] running application metadata failed:', error))
+      .catch(error => {
+        if (runtimeCatalog === scan) {
+          runtimeCatalog = null
+          failed = true
+        }
+
+        log.warn('[Dock] running application metadata failed:', error)
+      })
       .finally(() => {
         if (runtimeCatalog !== scan) {
           for (const application of pending) {
@@ -364,24 +372,23 @@ export function registerDesktopDock(options: {
         }
 
         metadataTask = null
-        enrichRunning()
+
+        if (!failed) {
+          enrichRunning()
+        }
       })
   }
 
   options.onRunningApplicationsChanged(next => {
-    if (!running.apply(next)) {
-      return
+    if (running.apply(next)) {
+      if (next.status === 'inactive' || next.status === 'loading') {
+        runtimeCatalog = null
+      }
+
+      publish()
     }
 
-    if (next.status === 'inactive' || next.status === 'loading') {
-      runtimeCatalog = null
-    }
-
-    publish()
-
-    if (next.status === 'ready') {
-      enrichRunning()
-    }
+    enrichRunning()
   })
 
   async function commit(next: SavedDockEntry[], refreshTarget?: string): Promise<DockState> {
@@ -496,8 +503,9 @@ export function registerDesktopDock(options: {
       }
 
       publish()
-      enrichRunning()
     }
+
+    enrichRunning()
 
     return catalogSnapshot(scan, entries)
   }
@@ -585,7 +593,11 @@ export function registerDesktopDock(options: {
   options.ipcMain.handle(IPC.invoke.dockGetState, event => {
     assertSender(event.sender)
 
-    return serial(snapshot)
+    return serial(() => {
+      enrichRunning()
+
+      return snapshot()
+    })
   })
   options.ipcMain.handle(IPC.invoke.dockCatalog, (event, force: unknown, expectedRevision: unknown) => {
     assertSender(event.sender)

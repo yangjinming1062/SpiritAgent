@@ -80,20 +80,6 @@ function getActionHandler(action: keyof DesktopShortcutsConfig): () => void {
 }
 
 function registerSingleShortcut(action: keyof DesktopShortcutsConfig, accelerator: string): void {
-  const previous = currentRegistered.get(action)
-
-  if (previous) {
-    try {
-      if (globalShortcut.isRegistered(previous)) {
-        globalShortcut.unregister(previous)
-      }
-    } catch (err) {
-      deps?.rememberLog?.(`[shortcuts] error unregistering "${previous}" for ${action}: ${errorMessage(err)}`)
-    }
-
-    currentRegistered.delete(action)
-  }
-
   const trimmed = accelerator.trim()
 
   if (!trimmed) {
@@ -127,6 +113,16 @@ function registerSingleShortcut(action: keyof DesktopShortcutsConfig, accelerato
 }
 
 function applyShortcuts(config: DesktopShortcutsConfig): DesktopShortcutsState {
+  // 先释放整组键位，确保互换两项时不会被本应用的旧绑定占用。
+  for (const [action, accelerator] of currentRegistered) {
+    try {
+      globalShortcut.unregister(accelerator)
+    } catch (err) {
+      deps?.rememberLog?.(`[shortcuts] error unregistering "${accelerator}" for ${action}: ${errorMessage(err)}`)
+    }
+  }
+
+  currentRegistered.clear()
   registerSingleShortcut('toggleVisibility', config.toggleVisibility)
   registerSingleShortcut('openMain', config.openMain)
 
@@ -170,10 +166,21 @@ export function registerShortcutsIpc(options: ShortcutsIpcDeps): void {
   ipcMain.handle(
     IPC.invoke.shortcutsSet,
     async (_event, payload: DesktopShortcutsSetPayload): Promise<DesktopShortcutsState> => {
-      const next = overlayShortcuts(payload?.shortcuts, readShortcutsConfig())
+      const accountId = store.mirrorAccountId()
 
-      await store.patch(['shortcuts'], next)
-      const state = applyShortcuts(next)
+      const result = await store.mutate(config => {
+        if (store.mirrorAccountId(config) !== accountId) {
+          throw new Error('快捷键保存期间账户已切换，请重新操作')
+        }
+
+        config.shortcuts = overlayShortcuts(payload?.shortcuts, overlayShortcuts(config.shortcuts, DEFAULT_SHORTCUTS))
+      })
+
+      if (!result.ok) {
+        throw new Error(result.error ?? '快捷键保存失败')
+      }
+
+      const state = applyShortcuts(readShortcutsConfig())
       broadcastShortcutsChanged(state)
 
       return state

@@ -8,7 +8,7 @@ interface HelperProcessOptions {
 }
 
 interface HelperHandlers {
-  message: (message: Record<string, unknown>) => void
+  message: (message: Record<string, unknown>, bytes: number) => void
   failure: (reason: string) => void
   close: (code: number | null, signal: NodeJS.Signals | null, stderr: string) => void
 }
@@ -47,6 +47,7 @@ export function createHelperProcesses({ helperPath, journalPath }: HelperProcess
     })
 
     let buffer = ''
+    let bufferBytes = 0
     let stderr = ''
     let failed = false
 
@@ -72,29 +73,37 @@ export function createHelperProcesses({ helperPath, journalPath }: HelperProcess
         return
       }
 
-      buffer += chunk
-
       try {
+        let start = 0
+
         for (;;) {
-          const newline = buffer.indexOf('\n')
+          const newline = chunk.indexOf('\n', start)
 
           if (newline < 0) {
             break
           }
 
-          const line = buffer.slice(0, newline)
-          buffer = buffer.slice(newline + 1)
+          const segment = chunk.slice(start, newline)
+          const bytes = bufferBytes + Buffer.byteLength(segment)
 
-          if (Buffer.byteLength(line) > 65_536) {
+          if (bytes > 65_536) {
             throw new Error('Desktop helper output line exceeds 64 KiB')
           }
 
-          handlers.message(parseMessage(line))
+          handlers.message(parseMessage(buffer + segment), bytes)
+          buffer = ''
+          bufferBytes = 0
+          start = newline + 1
         }
 
-        if (Buffer.byteLength(buffer) > 65_536) {
+        const remaining = chunk.slice(start)
+        bufferBytes += Buffer.byteLength(remaining)
+
+        if (bufferBytes > 65_536) {
           throw new Error('Desktop helper output line exceeds 64 KiB')
         }
+
+        buffer += remaining
       } catch (error) {
         fail(error instanceof Error ? error.message : String(error))
       }

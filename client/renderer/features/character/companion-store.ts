@@ -29,8 +29,7 @@ export const setCompanionLifecycle = lifecyclePersisted.set
 export const $spriteState = atom<SpriteStateName>('idle')
 const $previousState = atom<SpriteStateName>('idle')
 
-// 跨模块共享的水合去重缓存：同 key 的并发水合只跑一次。
-const inFlightHydrations = new Map<string, Promise<unknown>>()
+let companionHydration: Promise<void> | undefined
 
 // 打扰档位门控主动外发与主动推理（用户主动行为不被门控）：still 停止主动 LLM、normal 轻互动、autonomous 开放自主视觉表达。
 export type DisturbanceTier = 'still' | 'normal' | 'autonomous'
@@ -255,31 +254,26 @@ export function pushEffectiveDisturbanceTier(tier: DisturbanceTier): void {
   preferencesApi()?.prefs?.set({ key: 'companion.disturbance_tier', value: tier })
 }
 
-function runOnce(key: string, fn: () => Promise<unknown>): Promise<unknown> {
-  let task = inFlightHydrations.get(key)
+export function ensureCompanionHydrated(): Promise<void> {
+  if (!companionHydration) {
+    const task = Promise.allSettled([hydratePersona(), hydratePortrait()])
+      .then(results => {
+        for (const result of results) {
+          if (result.status === 'rejected') {
+            log.warn('companion-store', 'ensureCompanionHydrated failed', result.reason)
+          }
+        }
+      })
+      .finally(() => {
+        if (companionHydration === task) {
+          companionHydration = undefined
+        }
+      })
 
-  if (task === undefined) {
-    task = (async () => {
-      return await fn()
-    })().finally(() => {
-      if (inFlightHydrations.get(key) === task) {
-        inFlightHydrations.delete(key)
-      }
-    })
-    inFlightHydrations.set(key, task)
+    companionHydration = task
   }
 
-  return task
-}
-
-export async function ensureCompanionHydrated(): Promise<void> {
-  const tasks = [runOnce('persona', hydratePersona), runOnce('portrait', hydratePortrait)]
-
-  try {
-    await Promise.all(tasks)
-  } catch (err) {
-    log.warn('companion-store', 'ensureCompanionHydrated failed', err)
-  }
+  return companionHydration
 }
 
 // 清掉瞬态/活动计时器（登出后 orphan 计时器会写 $spriteState）；必须在文件末尾，闭包按引用捕获上述变量，提前声明会在 HMR 时撞 TDZ。
@@ -291,7 +285,7 @@ registerStorageClearHandler(() => {
     activityResetTimer = null
   }
 
-  inFlightHydrations.clear()
+  companionHydration = undefined
 
   activityCounter = 0
   $spriteState.set('idle')

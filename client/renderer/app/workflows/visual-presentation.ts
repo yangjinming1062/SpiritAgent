@@ -94,7 +94,6 @@ export function deriveFullPresentationTarget({
       transition: 'fade' as const,
       layout: {
         fit: DEFAULT_STAGE_LAYOUT.fit,
-        actor_position: DEFAULT_STAGE_LAYOUT.actorPosition,
         safe_area: DEFAULT_STAGE_LAYOUT.safeArea
       },
       inputImageHash: null
@@ -188,37 +187,25 @@ export function deriveVisualPresentationTarget(
     theme: input.theme,
     video: video ? { url: video } : null,
     poster: poster ? { url: poster } : null,
-    outfit: null,
-    outfitPose: false,
-    actor: null,
-    actorBaseKey: null,
     playId: target.playId ?? emptyPlay,
-    playTarget: 'background',
     layout: {
-      layerOrder: target.backgroundKind === 'cinematic' ? ['cinematic', 'effects'] : ['scene', 'effects'],
       fit: target.layout.fit,
-      actorPosition: target.layout.actor_position,
       safeArea: target.layout.safe_area
     },
     visualId: target.visualId,
     visualVersion: target.visualVersion,
     localSceneHash: target.localSceneHash,
     sceneHash: target.sceneHash,
-    actorVisualId: null,
-    actorVisualVersion: null,
     presentationEpoch: target.presentationEpoch,
     expiresAt: target.expiresAt,
     kind: target.kind,
-    actorKind: 'loop',
     continuity: target.inputImageHash ? 'base' : 'independent',
     transition: target.transition,
-    geometryMode: 'target',
     inputImageHash: target.inputImageHash,
     paused: target.pauseMotion,
     backgroundKind: target.backgroundKind,
     phaseMedia: target.phaseMedia,
     dayPhase: target.dayPhase,
-    sceneKey: video ?? poster,
     clear
   }
 }

@@ -6,6 +6,7 @@ import path from 'node:path'
 
 import { errorMessage, sleep } from '@runtime'
 
+import { isRecord } from '../../../shared/is-record'
 import type {
   RunnerMethod,
   RunnerRequest,
@@ -108,6 +109,7 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
   let subUnsubFns: Array<() => void> = []
   let endpointFilePath: null | string = null
   let starting: Promise<RunnerBridgeStatus> | null = null
+  let stopping: ReturnType<RunnerBridge['stop']> | undefined
 
   let state: RunnerBridgeState = {
     lastError: null,
@@ -184,24 +186,8 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
       transport: endpoint.transport
     })
 
-    try {
-      await atomicWriteFile(endpointFilePath, payload)
-
-      if (process.platform !== 'win32') {
-        try {
-          fs.chmodSync(endpointFilePath, 0o600)
-        } catch {
-          // 尽力而为；某些文件系统不支持 chmod
-        }
-      }
-
-      log(
-        `[runner-bridge] wrote endpoint file: transport=${endpoint.transport} path=${endpoint.path} pid=${process.pid}`
-      )
-    } catch (error: unknown) {
-      const msg = errorMessage(error)
-      log(`[runner-bridge] failed to write endpoint file: ${msg}`)
-    }
+    await atomicWriteFile(endpointFilePath, payload)
+    log(`[runner-bridge] wrote endpoint file: transport=${endpoint.transport} path=${endpoint.path} pid=${process.pid}`)
   }
 
   function cleanupEndpointFile(): void {
@@ -223,19 +209,50 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
     endpointFilePath = null
   }
 
-  async function rollback(reason: string): Promise<void> {
+  async function stopResources(reason: string): Promise<string[]> {
+    const server = wsServer
+    const runner = runnerProcess
+    const pid = runner?.getStatus().pid
+
+    const [socketResult, processResult] = await Promise.allSettled([
+      Promise.resolve().then(() => server?.stop()),
+      Promise.resolve().then(() => runner?.stop({ reason }))
+    ])
+
+    const errors: string[] = []
+
+    if (socketResult.status === 'rejected') {
+      errors.push(errorMessage(socketResult.reason))
+    } else if (socketResult.value?.ok === false) {
+      errors.push('Runner socket did not close.')
+    } else if (wsServer === server) {
+      wsServer = null
+    }
+
+    if (processResult.status === 'rejected') {
+      errors.push(errorMessage(processResult.reason))
+    } else if (processResult.value?.ok === false || runner?.getStatus().running) {
+      errors.push(`Runner process pid=${pid} is still alive after stop.`)
+    } else if (runnerProcess === runner) {
+      runnerProcess = null
+    }
+
+    return errors
+  }
+
+  async function rollback(reason: string): Promise<string[]> {
     toolsGeneration++
     handshakePending = false
-    detachSubs()
-    await Promise.allSettled([wsServer?.stop(), runnerProcess?.stop({ reason })])
-    cleanupEndpointFile()
-    wsServer = null
-    runnerProcess = null
     cachedTools = null
+    detachSubs()
+    const errors = await stopResources(reason)
+    cleanupEndpointFile()
+
+    return errors
   }
 
   function start(args: RunnerBridgeStartOptions = {}): Promise<RunnerBridgeStatus> {
-    if (starting || state.phase === 'starting' || state.phase === 'running' || state.phase === 'stopping') {
+    if (starting || stopping || state.phase === 'starting' || state.phase === 'running') {
       return Promise.reject(new Error('Runner bridge is already running.'))
     }
 
@@ -279,10 +296,14 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
     })
 
     // stopped / error 终态可能仍持有上一轮的 WS 服务、子进程与端点文件（断连后 Runner 会重连）；重建前先收尾，避免新旧服务争用同一管道路径。
-    await rollback('restart')
+    const errors = await rollback('restart')
 
     if (gen !== opGeneration) {
       throw new Error('Runner bridge start was superseded by stop.')
+    }
+
+    if (errors.length) {
+      throw fail('error', new Error(errors.join(', ')))
     }
 
     const processInstance = processFactory()
@@ -366,7 +387,9 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
 
     try {
       await wsInstance.start({ path: endpoint.path })
+      assertCurrentStart()
       log(`[runner-bridge] WS server listening on ${endpoint.transport} ${endpoint.path}`)
+      rollbackReason = 'endpoint-publish'
       await writeEndpointFile({ ...endpoint, token: authToken })
       assertCurrentStart()
 
@@ -396,9 +419,13 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
         throw error
       }
 
-      await rollback(rollbackReason)
+      const cleanupErrors = await rollback(rollbackReason)
 
       if (gen === opGeneration) {
+        if (cleanupErrors.length) {
+          throw fail('error', new Error(`${errorMessage(error)}. ${cleanupErrors.join(', ')}`, { cause: error }))
+        }
+
         if (state.phase === 'error' && state.lastError === errorMessage(error)) {
           throw error
         }
@@ -484,8 +511,23 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
         }
 
         const result = await server.call('tools.list', {}, { timeoutMs: 10_000 })
+        const tools = result?.tools
 
-        return isStale(server, generation) ? null : (result?.tools ?? [])
+        if (
+          !Array.isArray(tools) ||
+          tools.some(
+            tool =>
+              !tool ||
+              typeof tool.name !== 'string' ||
+              !tool.name ||
+              typeof tool.description !== 'string' ||
+              !isRecord(tool.parameters)
+          )
+        ) {
+          throw new Error('Runner returned an invalid tool list.')
+        }
+
+        return isStale(server, generation) ? null : tools
       } catch (error) {
         if (isStale(server, generation)) {
           return null
@@ -576,27 +618,25 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
     })
   }
 
-  async function stop({ reason }: { reason?: string } = {}): Promise<{
-    errors?: string[]
-    noop?: boolean
-    ok: boolean
-  }> {
+  function stop({ reason }: { reason?: string } = {}): ReturnType<RunnerBridge['stop']> {
+    if (stopping) {
+      return stopping
+    }
+
     if (state.phase === 'idle' || (state.phase === 'stopped' && !wsServer && !runnerProcess)) {
-      return { noop: true, ok: true }
+      return Promise.resolve({ noop: true, ok: true })
     }
 
-    // 已有 stop 在跑时复用同一次收尾，避免双 kill / 双 stopped。
-    if (state.phase === 'stopping') {
-      return new Promise(resolve => {
-        const off = onEvent(ev => {
-          if (ev.type === 'stopped') {
-            off()
-            resolve({ errors: ev.errors, ok: !(ev.errors && ev.errors.length > 0) })
-          }
-        })
+    stopping = Promise.resolve()
+      .then(() => finishStop(reason))
+      .finally(() => {
+        stopping = undefined
       })
-    }
 
+    return stopping
+  }
+
+  async function finishStop(reason?: string): ReturnType<RunnerBridge['stop']> {
     opGeneration++
     toolsGeneration++
     handshakePending = false
@@ -605,46 +645,16 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
     publish({ reason, type: 'stopping' })
     log(`[runner-bridge] stop reason=${reason || 'unspecified'}`)
 
-    const errors: string[] = []
-    const tasks: Promise<unknown>[] = []
-
-    if (wsServer) {
-      tasks.push(
-        wsServer.stop().catch(e => {
-          errors.push(errorMessage(e))
-        })
-      )
-    }
-
-    if (runnerProcess) {
-      const pid = runnerProcess.getStatus().pid
-
-      tasks.push(
-        runnerProcess.stop({ reason: reason || 'desktop-stop' }).then(
-          result => {
-            if (!result.ok) {
-              errors.push(`Runner process pid=${pid} is still alive after SIGKILL.`)
-            }
-          },
-          e => {
-            errors.push(errorMessage(e))
-          }
-        )
-      )
-    }
-
     // 旧启动可能仍在等待就绪或回滚；收尾前不得让新实例复用这些资源。
-    await Promise.all([...tasks, starting?.catch(() => {})])
+    const [errors] = await Promise.all([stopResources(reason || 'desktop-stop'), starting?.catch(() => {})])
 
     cleanupEndpointFile()
     detachSubs()
-    wsServer = null
-    runnerProcess = null
-    cachedTools = null
-    setState({ phase: 'stopped', stoppedAt: Date.now() })
+    const ok = errors.length === 0
+    setState({ phase: ok ? 'stopped' : 'error', lastError: ok ? null : errors.join(', '), stoppedAt: Date.now() })
     publish({ errors, reason, type: 'stopped' })
 
-    return { errors, ok: errors.length === 0 }
+    return { errors, ok }
   }
 
   async function dispatch<K extends RunnerMethod>(

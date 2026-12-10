@@ -3,7 +3,9 @@ import path from 'node:path'
 
 import type { SessionHistorySnapshot } from '@ipc/contracts'
 
-import { atomicWriteFile, isAccountId, isFiniteNumber } from '../shared/utils'
+import { isRecord } from '../../../shared/is-record'
+import { isResourceId } from '../../../shared/resource-id'
+import { atomicWriteFile, isAccountId } from '../shared/utils'
 
 import { createAccountQueue } from './account-queue'
 
@@ -19,26 +21,28 @@ export interface SessionHistoryDiskCacheOptions {
   spiritagentHome: string
 }
 
-function parseSnapshot(value: unknown): null | SessionHistorySnapshot {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return null
-  }
-
-  const input = value as Partial<SessionHistorySnapshot>
-
+function parseSnapshot(value: unknown): SessionHistorySnapshot {
   if (
-    !Array.isArray(input.messages) ||
-    !isFiniteNumber(input.writtenAt) ||
-    (input.info !== undefined && (!input.info || typeof input.info !== 'object' || Array.isArray(input.info)))
+    !isRecord(value) ||
+    (value.info !== undefined && (!isRecord(value.info) || !isRecord(value.info.settings))) ||
+    !Array.isArray(value.messages) ||
+    !value.messages.every(
+      message =>
+        isRecord(message) &&
+        isResourceId(message.id) &&
+        (message.content_type === 'text' ||
+          message.content_type === 'multimodal_v1' ||
+          (message.content_type === 'companion_reply' &&
+            Array.isArray(message.bubbles) &&
+            message.bubbles.every(isRecord)))
+    )
   ) {
-    return null
+    throw new Error('Invalid session history snapshot')
   }
 
-  return {
-    info: input.info,
-    messages: input.messages,
-    writtenAt: input.writtenAt
-  }
+  const { info, messages } = value as unknown as SessionHistorySnapshot
+
+  return { info, messages }
 }
 
 export function createSessionHistoryDiskCache({
@@ -56,7 +60,7 @@ export function createSessionHistoryDiskCache({
   }
 
   function isSafe(accountId: string, sessionId: string): boolean {
-    return isAccountId(accountId) && /^\d+$/.test(sessionId)
+    return isAccountId(accountId) && isResourceId(sessionId)
   }
 
   async function get(accountId: string, sessionId: string): Promise<null | SessionHistorySnapshot> {
@@ -70,22 +74,34 @@ export function createSessionHistoryDiskCache({
       await queue.clearing(accountId)
       const raw = await fsp.readFile(sessionPath(accountId, sessionId), 'utf8')
 
-      return isCurrent() ? parseSnapshot(JSON.parse(raw)) : null
-    } catch {
-      return null
+      if (!isCurrent()) {
+        return null
+      }
+
+      let decoded: unknown
+
+      try {
+        decoded = JSON.parse(raw)
+      } catch {
+        throw new Error('Malformed session history JSON')
+      }
+
+      return parseSnapshot(decoded)
+    } catch (error) {
+      if (isRecord(error) && error.code === 'ENOENT') {
+        return null
+      }
+
+      throw error
     }
   }
 
   async function save(accountId: string, sessionId: string, snapshot: SessionHistorySnapshot): Promise<void> {
     if (!isSafe(accountId, sessionId)) {
-      return
+      throw new Error('Invalid history cache identity')
     }
 
     const parsed = parseSnapshot(snapshot)
-
-    if (!parsed) {
-      return
-    }
 
     const file = sessionPath(accountId, sessionId)
 

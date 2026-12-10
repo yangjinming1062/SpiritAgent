@@ -3,20 +3,36 @@ import { requestResource } from '@/shared/lib/resource-request'
 import { currentClearEpoch, registerStorageClearHandler } from '@/shared/lib/storage'
 import { backendApi } from '@/shared/platform/desktop'
 import { $auth } from '@/shared/store/auth'
-import type { SessionHistorySnapshot } from '@ipc/contracts'
 import type { SessionMessage, SessionRuntimeInfo, SessionSnapshot } from '@protocol'
 
 const PERSIST_DEBOUNCE_MS = 800
 
-interface HistoryCacheState {
-  info?: SessionRuntimeInfo
-  messages: SessionMessage[]
+type HistoryEntry = { revision: number } & (
+  | {
+      kind: 'available'
+      info?: SessionRuntimeInfo
+      messages?: SessionMessage[]
+      replayReadId?: number
+      timer?: ReturnType<typeof setTimeout>
+    }
+  | { kind: 'invalidated'; info?: SessionRuntimeInfo }
+  | { kind: 'deleted' }
+)
+
+interface HistoryRequest {
+  sessionId: string
+  request: () => Promise<SessionSnapshot>
 }
 
-const memoryBySession = new Map<string, HistoryCacheState>()
-const persistTimers = new Map<string, ReturnType<typeof setTimeout>>()
-const invalidations = new Map<string, symbol>()
-const historyRevisions = new Map<string, number>()
+interface PendingHistorySync {
+  authSessionId: string
+  epoch: number
+  revision: number
+  promise: Promise<SessionSnapshot>
+}
+
+const entries = new Map<string, HistoryEntry>()
+const syncs = new Map<string, PendingHistorySync>()
 
 export class SessionHistoryChangedError extends Error {
   constructor() {
@@ -31,44 +47,29 @@ function currentAuthSessionId(): null | string {
   return auth.kind === 'authenticated' ? auth.snapshot.sessionId : null
 }
 
-function toSnapshot(state: HistoryCacheState): SessionHistorySnapshot {
-  return {
-    info: state.info as Record<string, unknown> | undefined,
-    messages: state.messages,
-    writtenAt: Date.now()
-  }
+function getEntry(sessionId: string): HistoryEntry {
+  const entry = entries.get(sessionId) ?? { kind: 'available', revision: 0 }
+  entries.set(sessionId, entry)
+
+  return entry
 }
 
-function cloneMessages(messages: unknown[]): SessionMessage[] {
-  return messages.map(m => ({ ...(m as SessionMessage) }))
+function readEntry(entry: HistoryEntry): { info?: SessionRuntimeInfo; messages: SessionMessage[] } | null {
+  return entry.kind === 'available' && entry.messages ? { info: entry.info, messages: [...entry.messages] } : null
 }
 
-function copyState(state: HistoryCacheState): HistoryCacheState {
-  return { ...state, messages: [...state.messages] }
-}
-
-function getMemoryHistory(sessionId: string): null | HistoryCacheState {
-  const state = memoryBySession.get(sessionId)
-
-  return state ? copyState(state) : null
-}
-
-export async function loadLocalSessionHistory(sessionId: string): Promise<null | HistoryCacheState> {
+export async function loadLocalSessionHistory(sessionId: string) {
   const authSessionId = currentAuthSessionId()
-  const epoch = currentClearEpoch()
 
   if (!authSessionId) {
     return null
   }
 
-  const memory = getMemoryHistory(sessionId)
+  const epoch = currentClearEpoch()
+  const entry = getEntry(sessionId)
 
-  if (memory) {
-    return memory
-  }
-
-  if (invalidations.has(sessionId)) {
-    return null
+  if (entry.kind !== 'available' || entry.messages) {
+    return readEntry(entry)
   }
 
   try {
@@ -78,171 +79,204 @@ export async function loadLocalSessionHistory(sessionId: string): Promise<null |
       return null
     }
 
-    const current = getMemoryHistory(sessionId)
+    const current = getEntry(sessionId)
 
-    if (current || invalidations.has(sessionId)) {
-      return current
+    if (current === entry && !entry.messages && snap) {
+      entry.info = snap.info
+      entry.messages = snap.messages
     }
 
-    if (!snap || !Array.isArray(snap.messages)) {
-      return null
-    }
-
-    const state: HistoryCacheState = {
-      info: snap.info as SessionRuntimeInfo | undefined,
-      messages: cloneMessages(snap.messages)
-    }
-
-    memoryBySession.set(sessionId, state)
-
-    return copyState(state)
-  } catch (err) {
-    log.warn('session-history', 'load local history failed:', err)
+    return readEntry(current)
+  } catch (error) {
+    log.warn('session-history', 'load local history failed:', error)
 
     return null
   }
 }
 
+function writeHistory(
+  sessionId: string,
+  messages: SessionMessage[],
+  { info, replayReadId }: { info?: SessionRuntimeInfo; replayReadId?: number } = {}
+): void {
+  const previous = getEntry(sessionId)
+
+  if (previous.kind === 'deleted') {
+    return
+  }
+
+  if (previous.kind === 'available') {
+    clearTimeout(previous.timer)
+  }
+
+  const snapshot = { info: info ?? previous.info, messages: [...messages] }
+  const revision = replayReadId === undefined ? previous.revision + 1 : previous.revision
+  const entry: HistoryEntry = { kind: 'available', revision, replayReadId, ...snapshot }
+  entries.set(sessionId, entry)
+
+  if (!currentAuthSessionId()) {
+    return
+  }
+
+  entry.timer = setTimeout(() => {
+    const authSessionId = currentAuthSessionId()
+
+    if (authSessionId && entries.get(sessionId) === entry) {
+      void backendApi()
+        .sessionHistory.save(sessionId, snapshot, authSessionId)
+        .catch(error => {
+          log.warn('session-history', 'persist failed:', error)
+        })
+    }
+  }, PERSIST_DEBOUNCE_MS)
+}
+
+export function rememberSessionSnapshot(snapshot: SessionSnapshot): void {
+  const pending = syncs.get(snapshot.session_id)
+
+  if (
+    pending &&
+    pending.authSessionId === currentAuthSessionId() &&
+    pending.epoch === currentClearEpoch() &&
+    pending.revision !== entries.get(snapshot.session_id)?.revision
+  ) {
+    return
+  }
+
+  writeHistory(snapshot.session_id, snapshot.messages, { info: snapshot.info, replayReadId: snapshot.snapshot_read_id })
+}
+
 export function rememberFullHistory(
   sessionId: string,
   messages: SessionMessage[],
-  opts?: {
-    info?: SessionRuntimeInfo
-  }
+  opts?: { info?: SessionRuntimeInfo }
 ): void {
-  const prev = memoryBySession.get(sessionId)
-
-  const next: HistoryCacheState = {
-    info: opts?.info ?? prev?.info,
-    messages: cloneMessages(messages)
+  // 迟到的业务事件可能早于语音、媒体失效或整段删除。只有重新读取服务端快照才能解除失效。
+  if (getEntry(sessionId).kind === 'available') {
+    writeHistory(sessionId, messages, opts)
   }
-
-  memoryBySession.set(sessionId, next)
-  historyRevisions.set(sessionId, (historyRevisions.get(sessionId) ?? 0) + 1)
-  schedulePersist(sessionId)
 }
 
-/** 会话快照请求：切换会话、历史同步与网关补查共用同一构造。 */
 export function requestSessionSnapshot(sessionId: string): Promise<SessionSnapshot> {
   return requestResource('sessions.snapshot', { path: { session_id: sessionId } })
 }
 
-export async function syncSessionHistory(params: {
-  sessionId: string
-  request: () => Promise<SessionSnapshot>
-}): Promise<SessionSnapshot> {
+export function syncSessionHistory(params: HistoryRequest): Promise<SessionSnapshot> {
   const epoch = currentClearEpoch()
   const authSessionId = currentAuthSessionId()
-  let invalidation = invalidations.get(params.sessionId)
-  let historyRevision = historyRevisions.get(params.sessionId)
-  let res = await params.request()
+  const entry = getEntry(params.sessionId)
 
-  // 每次返回先核对账户；语音或媒体更新撞上在途快照时，有界重取全量。
-  for (let retry = 0; ; retry++) {
-    if (epoch !== currentClearEpoch() || currentAuthSessionId() !== authSessionId) {
-      throw new SessionHistoryChangedError()
-    }
+  if (!authSessionId || entry.kind === 'deleted') {
+    return Promise.reject(new SessionHistoryChangedError())
+  }
 
-    if (
-      invalidations.get(params.sessionId) === invalidation &&
-      historyRevisions.get(params.sessionId) === historyRevision
-    ) {
+  // 同一窗口的重叠请求共用重试，否则后启动的请求可能接受网关共用的旧读取。
+  const pending = syncs.get(params.sessionId)
+
+  if (pending?.authSessionId === authSessionId && pending.epoch === epoch) {
+    return pending.promise
+  }
+
+  const sync: PendingHistorySync = {
+    authSessionId,
+    epoch,
+    revision: entry.revision,
+    promise: Promise.resolve()
+      .then(() => synchronizeHistory(params, sync))
+      .finally(() => {
+        if (syncs.get(params.sessionId) === sync) {
+          syncs.delete(params.sessionId)
+        }
+      })
+  }
+
+  syncs.set(params.sessionId, sync)
+
+  return sync.promise
+}
+
+async function synchronizeHistory(params: HistoryRequest, sync: PendingHistorySync): Promise<SessionSnapshot> {
+  const isCurrent = (): boolean => sync.epoch === currentClearEpoch() && currentAuthSessionId() === sync.authSessionId
+  let rejectedReadId = 0
+
+  for (let attempt = 0; attempt < 3 && isCurrent(); attempt++) {
+    const entry = getEntry(params.sessionId)
+
+    if (entry.kind === 'deleted') {
       break
     }
 
-    if (retry >= 2) {
-      throw new SessionHistoryChangedError()
+    sync.revision = entry.revision
+    const result = await params.request()
+
+    if (!isCurrent()) {
+      break
     }
 
-    invalidation = invalidations.get(params.sessionId)
-    historyRevision = historyRevisions.get(params.sessionId)
-    res = await params.request()
+    if (result.session_id !== params.sessionId) {
+      throw new Error('History snapshot belongs to a different session')
+    }
+
+    const current = entries.get(params.sessionId)
+    const readId = result.snapshot_read_id
+
+    // 网关先广播快照再返回同一次读取。期间发生业务更新或失效时仍须重取。
+    const appliedByReplay = readId !== undefined && current?.kind === 'available' && current.replayReadId === readId
+
+    const unchanged = entry === current || (appliedByReplay && current.revision === entry.revision)
+
+    if (unchanged && (readId === undefined || readId > rejectedReadId)) {
+      return result
+    }
+
+    // 网关可能合并重叠请求，重试只接受未被本次同步拒绝过的读取。
+    if (readId !== undefined) {
+      rejectedReadId = Math.max(rejectedReadId, readId)
+    }
   }
 
-  invalidations.delete(params.sessionId)
-
-  rememberFullHistory(params.sessionId, res.messages, { info: res.info })
-
-  return res
+  throw new SessionHistoryChangedError()
 }
 
-function cancelPersist(sessionId: string): void {
-  const timer = persistTimers.get(sessionId)
+function discardHistory(sessionId: string, kind: 'invalidated' | 'deleted'): void {
+  const previous = getEntry(sessionId)
 
-  if (timer) {
-    clearTimeout(timer)
-    persistTimers.delete(sessionId)
-  }
-}
-
-function schedulePersist(sessionId: string): void {
-  if (!currentAuthSessionId() || invalidations.has(sessionId)) {
+  if (previous.kind === 'deleted') {
     return
   }
 
-  cancelPersist(sessionId)
-  persistTimers.set(
-    sessionId,
-    setTimeout(() => {
-      persistTimers.delete(sessionId)
-      void persistNow(sessionId)
-    }, PERSIST_DEBOUNCE_MS)
-  )
-}
-
-async function persistNow(sessionId: string): Promise<void> {
-  const state = memoryBySession.get(sessionId)
-  const authSessionId = currentAuthSessionId()
-
-  if (!authSessionId || !state || invalidations.has(sessionId)) {
-    return
+  if (previous.kind === 'available') {
+    clearTimeout(previous.timer)
   }
 
-  try {
-    await backendApi().sessionHistory.save(sessionId, toSnapshot(state), authSessionId)
-  } catch (err) {
-    log.warn('session-history', 'persist failed:', err)
-  }
-}
-
-function clearSessionHistoryMemory(): void {
-  memoryBySession.clear()
-  invalidations.clear()
-  historyRevisions.clear()
-
-  for (const sessionId of persistTimers.keys()) {
-    cancelPersist(sessionId)
-  }
-}
-
-function removeSnapshot(sessionId: string, reason: string): void {
+  const revision = previous.revision + 1
+  entries.set(sessionId, kind === 'deleted' ? { kind, revision } : { kind, revision, info: previous.info })
   const authSessionId = currentAuthSessionId()
 
   if (authSessionId) {
     void backendApi()
       .sessionHistory.remove(sessionId, authSessionId)
-      .catch(err => {
-        log.warn('session-history', `remove ${reason} history failed:`, err)
+      .catch(error => {
+        log.warn('session-history', 'remove history failed:', error)
       })
   }
 }
 
-/** 旧消息发生原地更新：保留展示与增量基底，下次同步强制取回全量。 */
 export function invalidateSessionHistory(sessionId: string): void {
-  invalidations.set(sessionId, Symbol())
-  cancelPersist(sessionId)
-  removeSnapshot(sessionId, 'stale')
+  discardHistory(sessionId, 'invalidated')
 }
 
-/** 会话被删除后清掉内存与磁盘快照，避免已删对话内容留盘。 */
 export function forgetSessionHistory(sessionId: string): void {
-  memoryBySession.delete(sessionId)
-  historyRevisions.set(sessionId, (historyRevisions.get(sessionId) ?? 0) + 1)
-  cancelPersist(sessionId)
-  removeSnapshot(sessionId, 'deleted')
+  discardHistory(sessionId, 'deleted')
 }
 
 registerStorageClearHandler(() => {
-  // 换号只释放渲染层状态；磁盘快照由主进程在移除账户时删除。
-  clearSessionHistoryMemory()
+  for (const entry of entries.values()) {
+    if (entry.kind === 'available') {
+      clearTimeout(entry.timer)
+    }
+  }
+
+  entries.clear()
+  syncs.clear()
 })

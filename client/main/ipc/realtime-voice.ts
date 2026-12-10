@@ -77,8 +77,6 @@ export function registerVoiceCallIpc({
       reject = no
     })
 
-    // URL/token preparation can be cancelled too; attach rejection handling immediately.
-    void connected.catch(() => {})
     const started = Date.now()
 
     const call: OwnedCall = {
@@ -104,7 +102,7 @@ export function registerVoiceCallIpc({
     event.sender.once('destroyed', call.destroyed)
     broadcastToAllWindows(IPC.event.voiceEvent, { kind: 'busy', busy: true })
 
-    try {
+    async function openSocket(): Promise<void> {
       const url = await gateway.realtimeUrl(request.authSessionId, request.sessionId)
 
       if (active !== call || !gateway.matchesAuth(request.authSessionId)) {
@@ -154,7 +152,10 @@ export function registerVoiceCallIpc({
           data: typeof data === 'string' ? data : new Uint8Array(data)
         })
       })
-      await connected
+    }
+
+    try {
+      await Promise.all([openSocket(), connected])
     } catch (error) {
       if (active === call) {
         close(true)

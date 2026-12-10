@@ -55,23 +55,17 @@ export interface DesktopMediaReference {
   reload?: boolean
 }
 
-export type DesktopStageLayer = 'scene' | 'actor' | 'cinematic' | 'effects'
-
 export const DESKTOP_EMPTY_PLAY_PREFIX = 'render:empty:'
 
 export interface DesktopStageLayout {
   fit: 'contain' | 'cover'
-  actorPosition: [number, number]
   safeArea: [number, number, number, number]
-  layerOrder: DesktopStageLayer[]
 }
 
 /** 服务器未下发 layout 时的兜底；与后端 StageCompositionLayout 默认值一致。 */
 export const DEFAULT_STAGE_LAYOUT: DesktopStageLayout = {
   fit: 'contain',
-  actorPosition: [0.5, 1],
-  safeArea: [0, 0, 1, 1],
-  layerOrder: ['scene', 'actor', 'effects']
+  safeArea: [0, 0, 1, 1]
 }
 
 export interface DesktopMediaBytes {
@@ -83,28 +77,16 @@ export interface DesktopBackgroundRequest {
   authSessionId: string
   video: DesktopMediaReference | null
   poster: DesktopMediaReference | null
-  outfit: DesktopMediaReference | null
-  outfitPose: boolean
-  /** 分层主体；video 此时仅用于独立环境，完整影像不叠加主体。 */
-  actor: DesktopMediaReference | null
-  actorBaseKey: string | null
   layout: DesktopStageLayout
   playId: string | null
-  playTarget: 'background' | 'actor'
   /** 成品身份：稳定 ID + 成品版本 + 呈现代次，签名 URL 不参与识别。 */
   visualId: string | null
   visualVersion: number | null
-  /** 主体层成品身份；仅分层模式有值。 */
-  actorVisualId: string | null
-  actorVisualVersion: number | null
   presentationEpoch: number
   expiresAt: string | null
   kind: 'loop' | 'once'
-  /** 主体层的播放方式；短动作为 once，常驻为 loop。 */
-  actorKind: 'loop' | 'once'
   continuity: 'base' | 'independent'
   transition: 'natural' | 'fade'
-  geometryMode: 'target' | 'keep'
   inputImageHash: string | null
   theme: string
   paused: boolean
@@ -112,21 +94,25 @@ export interface DesktopBackgroundRequest {
   /** 背景已是按本地时段挑选的媒体版本；true 时壁纸不再叠加时段色调滤镜。 */
   phaseMedia: boolean
   dayPhase: 'night' | 'dawn' | 'day' | 'dusk' | null
-  sceneKey: string | null
   clear: boolean
 }
 
-export interface DesktopBackground extends Omit<
-  DesktopBackgroundRequest,
-  'authSessionId' | 'video' | 'poster' | 'outfit' | 'actor'
-> {
+export interface DesktopBackgroundTarget extends Omit<DesktopBackgroundRequest, 'authSessionId' | 'video' | 'poster'> {
   accountEpoch: number
   revision: number
+}
+
+export interface DesktopBackground extends DesktopBackgroundTarget {
   video: DesktopMediaBytes | null
   poster: DesktopMediaBytes | null
-  outfit: DesktopMediaBytes | null
-  actor: DesktopMediaBytes | null
 }
+
+export type DesktopBackgroundState = Pick<
+  DesktopBackgroundTarget,
+  'accountEpoch' | 'revision' | 'paused' | 'theme' | 'layout' | 'backgroundKind' | 'phaseMedia' | 'dayPhase'
+>
+
+export type DesktopBackgroundUpdate = DesktopBackground | DesktopBackgroundState
 
 export interface DesktopBackgroundPlayback {
   accountEpoch: number

@@ -57,7 +57,7 @@ export async function atomicWriteFile(
   let committed = false
 
   try {
-    await fs.promises.writeFile(tmpPath, content)
+    await fs.promises.writeFile(tmpPath, content, { flag: 'wx', mode: 0o600 })
 
     if (shouldCommit()) {
       await fs.promises.rename(tmpPath, targetPath)

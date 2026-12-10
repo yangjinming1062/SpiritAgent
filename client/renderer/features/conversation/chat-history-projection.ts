@@ -140,26 +140,41 @@ export function preserveLiveHistoryRows(
   playingId: string | null,
   revision: number
 ) {
-  const original = new Map(snapshot?.messages.map(item => [item.id, item]))
   const changed = (snapshot?.revision ?? 0) !== revision
 
-  const preserved = list.filter(
-    item =>
+  const original =
+    changed && snapshot && snapshot.messages !== list
+      ? new Map(snapshot.messages.map(item => [item.id, item]))
+      : undefined
+
+  const liveList = []
+  const liveIds = new Set<string>()
+
+  for (const item of list) {
+    if (
       item.id === playingId ||
       bodies[item.id]?.streaming ||
       historyRowMessageId(item) === undefined ||
       (item.backendMessageId !== undefined &&
         changed &&
-        (original.get(item.id) !== item || snapshot?.bodies[item.id] !== bodies[item.id]))
-  )
+        ((snapshot?.messages !== list && original?.get(item.id) !== item) ||
+          snapshot?.bodies[item.id] !== bodies[item.id]))
+    ) {
+      liveList.push(item)
 
-  const preservedIds = new Set(preserved.map(item => item.id))
-
-  const liveIds = new Set(
-    preserved.flatMap(item => (item.backendMessageId === undefined ? [] : [item.backendMessageId]))
-  )
+      if (item.backendMessageId !== undefined) {
+        liveIds.add(item.backendMessageId)
+      }
+    }
+  }
 
   // 拆泡属于同一后端消息，保留任一行时须保留其完整气泡组。
+  if (liveIds.size === 0) {
+    return { changed, liveList }
+  }
+
+  const preservedIds = new Set(liveList.map(item => item.id))
+
   return {
     changed,
     liveList: list.filter(

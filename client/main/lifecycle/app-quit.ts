@@ -4,7 +4,7 @@ import type { App } from 'electron'
 
 import { errorMessage } from '@runtime'
 
-const QUIT_CLEANUP_TIMEOUT_MS = 3000
+const QUIT_CLEANUP_SLACK_MS = 1000
 
 interface AppQuitDeps {
   app: Pick<App, 'exit' | 'on' | 'quit'>
@@ -17,6 +17,7 @@ interface AppQuitDeps {
   log: (chunk: string) => void
   /** 停止 Runner；没有 Runner 时立即完成。 */
   stopRunner: () => Promise<unknown>
+  runnerStopTimeoutMs: number
   restoreDesktop?: () => Promise<void>
 }
 
@@ -79,9 +80,13 @@ export function installAppQuit(deps: AppQuitDeps): AppQuit {
         deps.flushConfig().catch(error => {
           deps.log(`[config-sync] quit flush failed: ${errorMessage(error)}`)
         })
-      ]),
-      delay(QUIT_CLEANUP_TIMEOUT_MS, undefined, { ref: false })
-    ]).then(() => {
+      ]).then(() => true),
+      delay(deps.runnerStopTimeoutMs + QUIT_CLEANUP_SLACK_MS, false, { ref: false })
+    ]).then(finished => {
+      if (!finished) {
+        deps.log('[quit] cleanup timed out before all tasks settled')
+      }
+
       deps.flushLog()
       deps.app.exit(0)
     })

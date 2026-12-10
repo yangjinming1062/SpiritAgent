@@ -12,9 +12,10 @@ import {
 } from './chat-history-projection'
 import type { ChatMessageController } from './chat-message-controller'
 import type { ConversationState } from './chat-runtime-state'
-import type { ConversationHistorySync } from './chat-runtime-types'
+import type { ChatMessageListItem, ConversationHistorySync } from './chat-runtime-types'
 import type { ChatSubmissionController } from './chat-submission-controller'
 import { nextChatMessageId } from './conversation-state'
+import { rememberSessionSnapshot } from './session-history-cache'
 import { activeVoiceMessageId, conversationVoiceSink } from './voice-link'
 
 export function createChatHistoryController(
@@ -70,7 +71,6 @@ export function createChatHistoryController(
     }
 
     const original = $chatMessageList.get()
-    const bodies = $chatMessageBodies.get()
     const replacedIndex = original.findIndex(item => item.backendMessageId === replacedMessageId)
 
     if (
@@ -82,15 +82,19 @@ export function createChatHistoryController(
       return
     }
 
-    const keep = original.filter(
-      item => item.backendMessageId !== replacedMessageId && item.backendMessageId !== message.id
-    )
+    const removed = new Set<string>()
 
-    const projected = projectSessionMessages([message], {
-      splitUserBubbles: splitUserBubblesEnabled(),
-      nextMessageId: nextChatMessageId,
-      projectBubble: companionBubbleBody
+    const keep = original.filter(item => {
+      if (item.backendMessageId === replacedMessageId || item.backendMessageId === message.id) {
+        removed.add(item.id)
+
+        return false
+      }
+
+      return true
     })
+
+    const projected = projectHistory([message])
 
     const pendingIndex = keep.findIndex(item => item.role === 'user' && item.backendMessageId === undefined)
 
@@ -115,8 +119,11 @@ export function createChatHistoryController(
       $lastAssistantStreaming.set(false)
     }
 
-    $chatMessageBodies.set({ ...Object.fromEntries(keep.map(item => [item.id, bodies[item.id]])), ...projected.bodies })
-    $chatMessageList.set([...keep.slice(0, index), ...projected.items, ...keep.slice(index)])
+    $chatMessageBodies.patchRows(
+      [...keep.slice(0, index), ...projected.items, ...keep.slice(index)],
+      projected.bodies,
+      removed
+    )
   }
 
   // 用从后端加载的会话替换面板的聊天记录；其他窗口可能正在连发或等待提交确认，历史修订不能删掉未落库的输入。
@@ -134,78 +141,102 @@ export function createChatHistoryController(
           (state.submission.submittedBubbleIds.has(item.id) && item.backendMessageId === undefined)
       )
 
-    const previousBodies = $chatMessageBodies.get()
-
     $chatTurnInFlight.set(true)
-    hydrateChatMessages(messages, info)
-
-    for (const item of pendingRows) {
-      $chatMessageBodies.setKey(item.id, previousBodies[item.id])
-    }
-
-    $chatMessageList.set([...$chatMessageList.get(), ...pendingRows])
-  }
-
-  function hydrateChatMessages(messages: SessionMessage[], info?: SessionRuntimeInfo): void {
-    state.historyReplacementRevision++
-    lastSnapshotMessageId = undefined
-    replaceChatMessages(messages, info)
+    hydrateChatMessages(messages, info, pendingRows)
   }
 
   function mergeHistoryPage(incoming: SessionMessage[]): void {
     const list = $chatMessageList.get()
-    const seen = new Map<string, string | undefined>()
+    const missing = new Map<string, SessionMessage>()
 
-    for (const row of list) {
-      if (row.backendMessageId) {
-        seen.set(row.backendMessageId, row.inboxPosition)
-      }
-
-      for (const id of row.reasoningMessageIds ?? []) {
-        seen.set(id, undefined)
+    for (const message of incoming) {
+      if (isResourceId(message.id)) {
+        missing.set(message.id, message)
       }
     }
 
-    const page = projectHistory(
-      incoming.filter(message => {
-        const current = seen.get(message.id)
+    let hasReplacement = false
 
-        return (
-          !seen.has(message.id) ||
-          (message.inbox_position && (!current || compareResourceIds(message.inbox_position, current) > 0))
-        )
-      })
-    )
+    for (const row of list) {
+      if (!missing.size) {
+        return
+      }
+
+      const id = row.backendMessageId
+      const incomingRow = id && missing.get(id)
+
+      if (id && incomingRow) {
+        const position = incomingRow.inbox_position
+
+        if (!position || (row.inboxPosition && compareResourceIds(position, row.inboxPosition) <= 0)) {
+          missing.delete(id)
+        } else {
+          hasReplacement = true
+        }
+      }
+
+      if (row.reasoningMessageIds) {
+        for (const reasoningId of row.reasoningMessageIds) {
+          if (!missing.get(reasoningId)?.inbox_position) {
+            missing.delete(reasoningId)
+          }
+        }
+      }
+    }
+
+    const page = projectHistory([...missing.values()].sort((left, right) => compareResourceIds(left.id, right.id)))
 
     if (!page.items.length) {
       return
     }
 
-    const replaceIds = new Set(page.items.map(row => row.backendMessageId).filter(isResourceId))
-    const next = list.filter(row => !row.backendMessageId || !replaceIds.has(row.backendMessageId))
+    const removed = new Set<string>()
+    const firstId = list[0] && historyRowMessageId(list[0])
+    const last = page.items[page.items.length - 1]
+    const lastId = historyRowMessageId(last)
 
-    for (const item of page.items) {
-      const itemId = historyRowMessageId(item)
+    if (!hasReplacement && (!firstId || (lastId && compareResourceIds(lastId, firstId) < 0))) {
+      $chatMessageBodies.patchRows(page.items.concat(list), page.bodies, removed)
 
-      const index = next.findIndex(row => {
-        const rowId = historyRowMessageId(row)
-
-        return !rowId || (itemId && compareResourceIds(rowId, itemId) > 0)
-      })
-
-      next.splice(index < 0 ? next.length : index, 0, item)
+      return
     }
 
-    const bodies = { ...$chatMessageBodies.get(), ...page.bodies }
+    const replaceIds = new Set(page.items.map(row => row.backendMessageId))
+    const next = []
+    let pageIndex = 0
 
+    // 整页按 ID 并入，已经呈现的实时行保持相对顺序，未绑定的行留在新增历史之后。
     for (const row of list) {
       if (row.backendMessageId && replaceIds.has(row.backendMessageId)) {
-        delete bodies[row.id]
+        removed.add(row.id)
+
+        continue
       }
+
+      if (pageIndex < page.items.length) {
+        const rowId = historyRowMessageId(row)
+
+        while (pageIndex < page.items.length) {
+          const item = page.items[pageIndex]
+          const itemId = historyRowMessageId(item)
+
+          if (rowId && (!itemId || compareResourceIds(rowId, itemId) <= 0)) {
+            break
+          }
+
+          next.push(item)
+          pageIndex++
+        }
+      }
+
+      next.push(row)
     }
 
-    $chatMessageBodies.set(bodies)
-    $chatMessageList.set(next)
+    for (; pageIndex < page.items.length; pageIndex++) {
+      next.push(page.items[pageIndex])
+    }
+
+    $chatMessageBodies.patchRows(next, page.bodies, removed)
   }
 
   function setReplyQuote(id: string, quote?: MessageQuote | null): void {
@@ -233,8 +264,7 @@ export function createChatHistoryController(
 
   /** 投影结果一次性落库：消息列表、气泡体、上下文用量与水合标记。 */
   function commitHistory(projection: HistoryProjection, info?: SessionRuntimeInfo): void {
-    $chatMessageBodies.set(projection.bodies)
-    $chatMessageList.set(projection.items)
+    $chatMessageBodies.replaceRows(projection.items, projection.bodies)
     $lastAssistantStreaming.set(false)
 
     // 估算 Token 占用（~3 字符/Token）；分项清零避免切换会话残留，无 info 的本会话重水合沿用当前上下文上限。
@@ -244,21 +274,34 @@ export function createChatHistoryController(
     $historyHydrated.set(true)
   }
 
-  function replaceChatMessages(messages: SessionMessage[], info?: SessionRuntimeInfo, cancelVoice = true): void {
-    if (cancelVoice) {
-      conversationVoiceSink().cancel($chatSessionId.get())
-    }
+  function hydrateChatMessages(
+    messages: SessionMessage[],
+    info?: SessionRuntimeInfo,
+    pendingRows: ChatMessageListItem[] = []
+  ): void {
+    state.historyReplacementRevision++
+    lastSnapshotMessageId = undefined
+    conversationVoiceSink().cancel($chatSessionId.get())
 
     if (info) {
       hydrateSessionInfo(info)
     }
 
-    commitHistory(projectHistory(messages), info)
+    const projection = projectHistory(messages)
+    const previousBodies = $chatMessageBodies.get()
+
+    for (const row of pendingRows) {
+      projection.items.push(row)
+      projection.bodies[row.id] = previousBodies[row.id]
+    }
+
+    commitHistory(projection, info)
   }
 
   function applyRemoteSnapshot(snapshot: SessionSnapshot, historySync?: ConversationHistorySync): boolean {
     if (
       !isCurrent() ||
+      snapshot.session_id !== $chatSessionId.get() ||
       !Array.isArray(snapshot.messages) ||
       !snapshot.info ||
       !Number.isSafeInteger(snapshot.history_revision)
@@ -266,7 +309,14 @@ export function createChatHistoryController(
       return false
     }
 
-    if (snapshot.snapshot_read_id !== undefined && snapshot.snapshot_read_id <= lastSnapshotReadId) {
+    const readId = snapshot.snapshot_read_id
+
+    if (
+      snapshot.history_revision < state.serverHistoryRevision ||
+      (readId !== undefined
+        ? readId <= lastSnapshotReadId
+        : historySync !== undefined && historySync.replayReadId !== lastSnapshotReadId)
+    ) {
       return true
     }
 
@@ -334,14 +384,15 @@ export function createChatHistoryController(
       }
     }
 
-    snapshotVoiceTurns =
-      snapshot.snapshot_read_id !== undefined
-        ? {
-            activeRequestId: snapshot.active_turn?.request_id ?? null,
-            lastSubmission: last && { request_id: last.request_id, status: last.status }
-          }
-        : null
-    lastSnapshotReadId = snapshot.snapshot_read_id ?? lastSnapshotReadId
+    if (readId !== undefined) {
+      snapshotVoiceTurns = {
+        activeRequestId: snapshot.active_turn?.request_id ?? null,
+        lastSubmission: last && { request_id: last.request_id, status: last.status }
+      }
+      lastSnapshotReadId = readId
+    }
+
+    rememberSessionSnapshot(snapshot)
 
     return true
   }
@@ -383,20 +434,29 @@ export function createChatHistoryController(
       submission.pauseSubmissionRecovery()
     }
 
+    const removed = new Set<string>()
+
     const keep = $chatMessageList.get().filter(item => {
       const body = bodies[item.id]
 
-      return !(
+      const replaced =
         item.role === 'assistant' &&
         item.backendMessageId === undefined &&
         (body?.streaming ||
           body?.error === getStrings().chat.connectionInterrupted ||
           (body?.requestId && (body.requestId === previousRequestId || body.requestId === snapshot?.request_id)))
-      )
+
+      if (replaced) {
+        removed.add(item.id)
+      }
+
+      return !replaced
     })
 
-    $chatMessageList.set(keep)
-    $chatMessageBodies.set(Object.fromEntries(keep.map(item => [item.id, bodies[item.id]])))
+    if (removed.size) {
+      $chatMessageBodies.patchRows(keep, {}, removed)
+    }
+
     $lastAssistantStreaming.set(false)
     clearInflightReply()
     state.submission.activeRequestId = restoredRequestId
@@ -459,8 +519,7 @@ export function createChatHistoryController(
     $sessionCacheUsage.set(null)
     clearReplyState()
     conversationVoiceSink().cancel($chatSessionId.get())
-    $chatMessageList.set([])
-    $chatMessageBodies.set({})
+    $chatMessageBodies.replaceRows([], {})
     state.stores.$olderCursor.set(undefined)
     lastSnapshotMessageId = undefined
     $chatSessionPresetId.set(null)
@@ -475,6 +534,7 @@ export function createChatHistoryController(
   const captureHistorySync = (): ConversationHistorySync => ({
     revision: $runtimeRevision.get(),
     historyRevision: historyRevision(),
+    replayReadId: lastSnapshotReadId,
     messages: $chatMessageList.get(),
     bodies: $chatMessageBodies.snapshot()
   })
@@ -520,7 +580,7 @@ export function createChatHistoryController(
         return id && compareResourceIds(id, boundary) < 0
       })
 
-      projection.items.unshift(...earlier)
+      projection.items = earlier.concat(projection.items)
 
       for (const row of earlier) {
         projection.bodies[row.id] = liveBodies[row.id]

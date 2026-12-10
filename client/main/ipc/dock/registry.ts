@@ -3,8 +3,8 @@ import path from 'node:path'
 
 import { shell } from 'electron'
 
+import { isMacosApplicationTarget } from '../../shared/macos-application-target'
 import { atomicWriteFile, safeReadJson } from '../../shared/utils'
-import { isMacosApplicationTarget } from '../macos-application-target'
 import { isPackagedAppTarget, isShellNamespaceTarget } from '../windows-installed-apps'
 
 export interface SavedDockEntry {
@@ -48,13 +48,9 @@ export function sameApplicationTarget(first: string, second: string): boolean {
     return true
   }
 
-  if (
-    process.platform === 'darwin' ||
-    !path.isAbsolute(first) ||
-    !path.isAbsolute(second) ||
-    path.extname(first) !== '.exe' ||
-    path.basename(first) !== path.basename(second)
-  ) {
+  const name = executableAliasName(first)
+
+  if (!name || name !== executableAliasName(second)) {
     return false
   }
 
@@ -63,6 +59,12 @@ export function sameApplicationTarget(first: string, second: string): boolean {
   const secondDirectory = `${path.dirname(second)}${path.sep}`
 
   return firstDirectory.startsWith(secondDirectory) || secondDirectory.startsWith(firstDirectory)
+}
+
+export function executableAliasName(identity: string): string | undefined {
+  return process.platform !== 'darwin' && path.isAbsolute(identity) && path.extname(identity) === '.exe'
+    ? path.basename(identity)
+    : undefined
 }
 
 export function isSavedEntry(raw: unknown): raw is SavedDockEntry {

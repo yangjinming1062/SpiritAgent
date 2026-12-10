@@ -1,4 +1,3 @@
-import fs from 'node:fs'
 import path from 'node:path'
 
 import log from 'electron-log/main'
@@ -49,11 +48,6 @@ export async function writeStoredBackendUrl(
 
   try {
     await atomicWriteFile(target, JSON.stringify(existing, null, 2))
-
-    if (process.platform !== 'win32') {
-      // 尽力而为；某些文件系统不支持 chmod
-      await fs.promises.chmod(target, 0o600).catch(() => {})
-    }
 
     return true
   } catch (error) {

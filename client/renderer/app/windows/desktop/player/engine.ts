@@ -1,22 +1,21 @@
-import { createMediaObjectUrl } from '@/features/media'
 import { RENDERER_TIMINGS } from '@/shared/constants'
 import { $dayPhase, ambientPhaseFilter } from '@/shared/lib/day-phase'
+import { createMediaObjectUrl } from '@/shared/lib/media-object-url'
 import { backgroundMedia } from '@/shared/platform/desktop'
 import { DEFAULT_STAGE_LAYOUT, DESKTOP_EMPTY_PLAY_PREFIX } from '@ipc/contracts'
 import type {
   DesktopBackground,
   DesktopBackgroundPlayback,
-  DesktopStageLayer,
-  DesktopStageLayout
+  DesktopBackgroundState,
+  DesktopBackgroundTarget,
+  DesktopBackgroundUpdate,
+  DesktopMediaBytes
 } from '@ipc/contracts'
 
-import { createActorLayer } from './actor-layer'
 import {
   acknowledgeSlot,
-  applyLayerOrder,
   attachSlotListeners,
   createVideoSlots,
-  layerZIndex,
   resetSlot,
   updateMediaLayout,
   updateVideoLayout,
@@ -24,15 +23,10 @@ import {
   waitForFrame
 } from './dual-buffer'
 import { createReceiptLog } from './receipt'
-import { prepareStaticPoster } from './static-poster'
 import { createTransitionLayer } from './transition'
 
 const FALLBACK_BACKGROUND = 'radial-gradient(circle at center, var(--ui-fill-hover), var(--ui-app-bg) 72%)'
 const IMAGE_DISPLAY_MS = 5_000
-
-function isStaticTarget(media: DesktopBackground): boolean {
-  return media.playId?.startsWith('static:') === true
-}
 
 export interface DesktopPlayerElements {
   first: HTMLVideoElement
@@ -40,16 +34,19 @@ export interface DesktopPlayerElements {
   backdrop: HTMLDivElement
   poster: HTMLImageElement
   transitionFrame: HTMLCanvasElement
-  actorFirst: HTMLVideoElement
-  actorSecond: HTMLVideoElement
-  actorPoster: HTMLImageElement
-  actorRoot: HTMLDivElement
 }
 
 interface ImagePlayback {
   playId: string
   remainingMs: number
   running: { timer: ReturnType<typeof setTimeout>; endsAt: number } | null
+}
+
+interface PendingPoster {
+  media: DesktopBackgroundTarget
+  image: HTMLImageElement
+  url: string
+  timeout: ReturnType<typeof setTimeout>
 }
 
 /**
@@ -63,17 +60,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     throw new Error('Desktop background bridge is unavailable')
   }
 
-  const {
-    first,
-    second,
-    backdrop: fill,
-    poster: still,
-    transitionFrame: transitionCanvas,
-    actorFirst,
-    actorSecond,
-    actorPoster: actorStill,
-    actorRoot: actorContainer
-  } = elements
+  const { first, second, backdrop: fill, poster: still, transitionFrame: transitionCanvas } = elements
 
   const slots = createVideoSlots([first, second])
 
@@ -90,43 +77,19 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
   let fallbackPoster: string | null = null
   let fillPosterUrl: string | null = null
   let disposed = false
-  let imageGeneration = 0
-  let emptyTarget: DesktopBackground | null = null
-  let staticMedia: DesktopBackground | null = null
-  let waitingImage: DesktopBackground | null = null
+  let emptyTarget: DesktopBackgroundTarget | null = null
+  let pendingPoster: PendingPoster | null = null
+  let staticMedia: DesktopBackgroundTarget | null = null
+  let waitingImage: DesktopBackgroundTarget | null = null
   let imagePlayback: ImagePlayback | null = null
-  let actorLayout: DesktopStageLayout = DEFAULT_STAGE_LAYOUT
+  let layout = DEFAULT_STAGE_LAYOUT
 
   const receipts = createReceiptLog(bridge, () => disposed)
 
-  const filterFor = (media: DesktopBackground | null): string =>
+  const filterFor = (media: DesktopBackgroundTarget | null): string =>
     ambientPhaseFilter(media?.backgroundKind !== 'scene' || media.phaseMedia, media?.dayPhase ?? undefined)
 
   const transition = createTransitionLayer(transitionCanvas, filterFor)
-
-  const applyOrder = (layout: DesktopStageLayout): void =>
-    applyLayerOrder(layout, {
-      actorContainer,
-      actorPoster: actorStill,
-      scenePoster: still,
-      transition: transitionCanvas
-    })
-
-  const layerZ = (layer: DesktopStageLayer): string => layerZIndex(actorLayout, layer)
-
-  const actor = createActorLayer({
-    first: actorFirst,
-    second: actorSecond,
-    poster: actorStill,
-    container: actorContainer,
-    receipts,
-    isDisposed: () => disposed,
-    isPaused: () => paused,
-    applyLayerOrder: applyOrder,
-    onPresented: () => flushWaitingImage(),
-    onPosterReady: () => flushWaitingImage(),
-    onDiscardWaiting: () => discardWaitingImage()
-  })
 
   function setFill(url: string | null): void {
     fillPosterUrl = url
@@ -144,7 +107,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
   }
 
   function updatePosterLayout(): void {
-    updateMediaLayout(still, still.naturalWidth, still.naturalHeight, staticMedia?.layout ?? actorLayout)
+    updateMediaLayout(still, still.naturalWidth, still.naturalHeight, staticMedia?.layout ?? layout)
   }
 
   function showPoster(url: string | null): void {
@@ -166,7 +129,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
   }
 
   function acknowledgeImage(
-    media: DesktopBackground,
+    media: DesktopBackgroundTarget,
     status: DesktopBackgroundPlayback['status'],
     error?: string
   ): void {
@@ -174,14 +137,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
       return
     }
 
-    if (
-      status === 'started' &&
-      ((media.kind === 'once' && paused) ||
-        (!isStaticTarget(media) &&
-          (media.actor || (media.backgroundKind === 'scene' && media.outfit)) &&
-          !actor.isVisible() &&
-          !actor.hasPoster()))
-    ) {
+    if (status === 'started' && media.kind === 'once' && paused) {
       waitingImage = media
 
       return
@@ -212,7 +168,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
       }
     }
 
-    receipts.send(media, status, error, 'Image acknowledgment failed')
+    receipts.send(media, status, error)
   }
 
   function syncImagePlayback(): void {
@@ -258,9 +214,9 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     }
   }
 
-  async function confirmImageFrame(media: DesktopBackground): Promise<void> {
-    const displayed = (): DesktopBackground | null =>
-      !disposed && active === null && staticMedia?.playId === media.playId ? staticMedia : null
+  async function confirmImageFrame(media: DesktopBackgroundTarget): Promise<void> {
+    const displayed = (): DesktopBackgroundTarget | null =>
+      !disposed && active === null && sameRevision(staticMedia, media) ? staticMedia : null
 
     try {
       await still.decode()
@@ -280,15 +236,96 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     }
   }
 
-  function discardWaitingImage(): void {
-    const media = waitingImage
+  function sameRevision(current: DesktopBackgroundTarget | null, next: DesktopBackgroundState): boolean {
+    return current?.accountEpoch === next.accountEpoch && current.revision === next.revision
+  }
 
-    if (!media) {
+  function cancelPoster(status: 'failed' | 'interrupted' | null, error?: string): void {
+    const current = pendingPoster
+
+    if (!current) {
       return
     }
 
-    waitingImage = null
-    acknowledgeImage(media, 'failed', 'Actor layer removed before display')
+    pendingPoster = null
+    clearTimeout(current.timeout)
+    current.image.removeAttribute('src')
+    URL.revokeObjectURL(current.url)
+
+    if (status) {
+      acknowledgeImage(current.media, status, error)
+    }
+  }
+
+  function preparePoster(media: DesktopBackgroundTarget, poster: DesktopMediaBytes): void {
+    const url = createMediaObjectUrl(poster)
+    const image = new Image()
+
+    const next: PendingPoster = {
+      media,
+      image,
+      url,
+      timeout: setTimeout(
+        () => cancelPoster('failed', 'Image first frame timed out'),
+        RENDERER_TIMINGS.desktopBackgroundMediaTimeoutMs
+      )
+    }
+
+    pendingPoster = next
+    image.src = url
+
+    void image
+      .decode()
+      .then(() => {
+        if (pendingPoster !== next) {
+          return
+        }
+
+        const target = next.media
+
+        if (target.expiresAt && Date.parse(target.expiresAt) <= Date.now()) {
+          cancelPoster('failed', 'Image request expired before display')
+
+          return
+        }
+
+        if (active !== null) {
+          captureSlot(slots[active])
+        }
+
+        if (staticMedia) {
+          acknowledgeImage(staticMedia, 'interrupted')
+        }
+
+        for (const slot of slots) {
+          acknowledgeSlot(slot, 'interrupted', undefined, receipts)
+          reset(slot)
+        }
+
+        pendingPoster = null
+        clearTimeout(next.timeout)
+        active = retainedLoop = null
+        const previousPoster = fallbackPoster
+        fallbackPoster = url
+        staticMedia = target
+        showPoster(url)
+        transition.fade()
+
+        if (previousPoster) {
+          URL.revokeObjectURL(previousPoster)
+        }
+
+        if (target.playId) {
+          void confirmImageFrame(target)
+        }
+      })
+      .catch(error => {
+        if (pendingPoster === next) {
+          cancelPoster('failed', String(error))
+        } else if (fallbackPoster === url && sameRevision(staticMedia, next.media)) {
+          acknowledgeImage(next.media, 'failed', String(error))
+        }
+      })
   }
 
   function interruptDeferred(): void {
@@ -320,6 +357,8 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
   }
 
   function start(slot: VideoSlot): void {
+    const attempt = ++slot.playAttempt
+
     if (paused || !slot.ready || slot.terminal) {
       slot.element.pause()
 
@@ -335,7 +374,15 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     const generation = slot.generation
 
     void slot.element.play().catch(error => {
-      if (!paused && slot.generation === generation && slot.ready && !slot.terminal) {
+      if (
+        !paused &&
+        active !== null &&
+        slots[active] === slot &&
+        slot.generation === generation &&
+        slot.playAttempt === attempt &&
+        slot.ready &&
+        !slot.terminal
+      ) {
         failSlot(slot, String(error))
       }
     })
@@ -344,6 +391,17 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
   function failSlot(slot: VideoSlot, error: string): void {
     acknowledgeSlot(slot, 'failed', error, receipts)
     slot.terminal = true
+    const returnFailed = returningLoop !== null && slots[returningLoop] === slot
+
+    if (returnFailed) {
+      returningLoop = returningFrom = retainedLoop = null
+      notifyReturnFrame = false
+
+      if (slot.timeout) {
+        clearTimeout(slot.timeout)
+        slot.timeout = null
+      }
+    }
 
     if (active !== null && slots[active] === slot) {
       if (pending !== null) {
@@ -351,6 +409,10 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
       }
     } else {
       reset(slot)
+    }
+
+    if (returnFailed) {
+      receiveDeferred()
     }
   }
 
@@ -384,21 +446,13 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
 
     active = index
 
-    if (slot.media?.backgroundKind === 'cinematic') {
-      actor.reset()
-    } else {
-      actor.allow(Boolean(slot.media?.actor || slot.media?.outfit))
-    }
-
     slot.element.style.opacity = '1'
-    slot.element.style.zIndex = layerZ(slot.media?.backgroundKind ?? 'scene')
     still.style.opacity = '0'
     showPoster(slot.posterUrl)
 
     for (let i = 0; i < slots.length; i += 1) {
       if (i !== index) {
         slots[i].element.style.opacity = '0'
-        slots[i].element.style.zIndex = '0'
         slots[i].element.pause()
       }
     }
@@ -417,6 +471,11 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     returningLoop = null
     returningFrom = null
 
+    if (slot.timeout) {
+      clearTimeout(slot.timeout)
+      slot.timeout = null
+    }
+
     if (notifyReturnFrame) {
       acknowledgeSlot(slot, 'first-frame', undefined, receipts)
       notifyReturnFrame = false
@@ -429,6 +488,10 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
       reset(slots[previous])
     }
 
+    receiveDeferred()
+  }
+
+  function receiveDeferred(): void {
     const next = deferredMedia
     deferredMedia = null
 
@@ -438,19 +501,6 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
   }
 
   function restoreLoop(notifyFirstFrame = false): void {
-    if (retainedLoop === null && fallbackPoster && staticMedia) {
-      if (active !== null) {
-        captureSlot(slots[active])
-        reset(slots[active])
-      }
-
-      active = null
-      showPoster(fallbackPoster)
-      transition.fade()
-
-      return
-    }
-
     if (retainedLoop === null || !slots[retainedLoop].ready || slots[retainedLoop].terminal) {
       return
     }
@@ -467,6 +517,10 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
       finishReturn(index)
     } else {
       // 寻帧前登记首帧回调；seeked 触发时该帧可能已呈现，暂停状态不会再产生下一帧。
+      slot.timeout = setTimeout(
+        () => failSlot(slot, 'Playback could not return to the first frame'),
+        RENDERER_TIMINGS.desktopBackgroundMediaTimeoutMs
+      )
       waitForFrame(
         slot,
         () => disposed,
@@ -476,7 +530,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     }
   }
 
-  function sharesBase(loop: DesktopBackground | null, candidate: DesktopBackground): boolean {
+  function sharesBase(loop: DesktopBackgroundTarget | null, candidate: DesktopBackgroundTarget): boolean {
     return (
       loop?.kind === 'loop' &&
       loop.presentationEpoch === candidate.presentationEpoch &&
@@ -556,7 +610,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     }
 
     slot.ready = true
-    updateVideoLayout(slot, actorLayout)
+    updateVideoLayout(slot, layout)
     acknowledgeSlot(slot, 'first-frame', undefined, receipts)
 
     const previous = active === null ? null : slots[active].media
@@ -607,7 +661,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
           acknowledgeSlot(slot, 'started', undefined, receipts)
         }
       },
-      resize: () => updateVideoLayout(slot, actorLayout),
+      resize: () => updateVideoLayout(slot, layout),
       ended: () => {
         if (active !== index || !slot.element.ended) {
           return
@@ -634,7 +688,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
   )
 
   function clear(): void {
-    imageGeneration += 1
+    cancelPoster('interrupted')
     emptyTarget = null
 
     if (staticMedia) {
@@ -642,8 +696,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
       staticMedia = null
     }
 
-    actor.reset()
-    actorLayout = DEFAULT_STAGE_LAYOUT
+    layout = DEFAULT_STAGE_LAYOUT
     returningLoop = null
     returningFrom = null
     notifyReturnFrame = false
@@ -671,13 +724,63 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     showPoster(null)
   }
 
-  function receive(request: DesktopBackground): void {
-    const media: DesktopBackground =
-      request.playTarget === 'actor' ? { ...request, playId: null, kind: 'loop', expiresAt: null } : request
+  function applyState(state: DesktopBackgroundState): void {
+    const { theme } = state
+    const playbackChanged = state.paused !== paused
+    paused = state.paused
+    layout = state.layout
+    document.documentElement.dataset.theme = theme
+    document.documentElement.dataset.palette = theme.startsWith('night') ? 'night' : 'day'
+    syncImagePlayback()
 
-    if (media.accountEpoch < accountEpoch || (media.accountEpoch === accountEpoch && media.revision < revision)) {
+    if (playbackChanged && active !== null) {
+      start(slots[active])
+    }
+  }
+
+  function updateState(state: DesktopBackgroundState): void {
+    // A new renderer obtains the complete revision on readiness before applying amendments.
+    if (state.accountEpoch !== accountEpoch || state.revision !== revision) {
       return
     }
+
+    for (const slot of slots) {
+      if (slot.media && sameRevision(slot.media, state)) {
+        slot.media = { ...slot.media, ...state }
+        updateVideoLayout(slot, state.layout)
+      }
+    }
+
+    if (pendingPoster && sameRevision(pendingPoster.media, state)) {
+      pendingPoster.media = { ...pendingPoster.media, ...state }
+    }
+
+    if (staticMedia && sameRevision(staticMedia, state)) {
+      staticMedia = { ...staticMedia, ...state }
+      updatePosterLayout()
+    }
+
+    if (deferredMedia && sameRevision(deferredMedia, state)) {
+      deferredMedia = { ...deferredMedia, ...state }
+    }
+
+    applyState(state)
+    syncPhaseFilter()
+    flushWaitingImage()
+  }
+
+  function receive(update: DesktopBackgroundUpdate): void {
+    if (!('video' in update)) {
+      updateState(update)
+
+      return
+    }
+
+    if (update.accountEpoch < accountEpoch || (update.accountEpoch === accountEpoch && update.revision < revision)) {
+      return
+    }
+
+    const { video, poster, ...media } = update
 
     const sameEmpty =
       media.clear &&
@@ -691,32 +794,24 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     }
 
     revision = media.revision
-    actorLayout = media.layout
-    applyOrder(actorLayout)
-    const nextImageGeneration = ++imageGeneration
-    paused = media.paused
-    syncImagePlayback()
-    document.documentElement.dataset.theme = media.theme
-    document.documentElement.dataset.palette = media.theme.startsWith('night') ? 'night' : 'day'
+    applyState(media)
 
     if (media.clear) {
-      if (media.playId?.startsWith(DESKTOP_EMPTY_PLAY_PREFIX)) {
-        if (!sameEmpty) {
-          emptyTarget = media
-          requestAnimationFrame(() =>
-            requestAnimationFrame(() => {
-              if (!disposed && emptyTarget === media) {
-                receipts.send(media, 'completed')
-              }
-            })
-          )
+      if (!sameEmpty && media.playId) {
+        if (!media.playId.startsWith(DESKTOP_EMPTY_PLAY_PREFIX)) {
+          acknowledgeImage(media, 'failed', 'Stage media is unavailable')
+
+          return
         }
-      } else if (media.playId) {
-        requestAnimationFrame(() => {
-          if (!disposed && nextImageGeneration === imageGeneration) {
-            acknowledgeImage(media, 'failed', 'Stage media is unavailable')
-          }
-        })
+
+        emptyTarget = media
+        requestAnimationFrame(() =>
+          requestAnimationFrame(() => {
+            if (!disposed && emptyTarget === media) {
+              receipts.send(media, 'completed')
+            }
+          })
+        )
       }
 
       return
@@ -724,38 +819,29 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
 
     emptyTarget = null
 
-    // 环境层换图不打断主体；整片等首帧显示时再释放分层主体。
-    // 正式静态回执只在冻结的背景和造型一起解码、合成并显示后发出。
-    const layered = request.backgroundKind === 'scene' && !isStaticTarget(request)
-
-    if (layered) {
-      actor.receive(request)
-    }
-
-    for (const slot of slots) {
-      if (slot.media?.playId === media.playId && (media.playId !== null || slot.media.revision === media.revision)) {
-        slot.media = {
-          ...slot.media,
-          revision: media.revision,
-          geometryMode: media.geometryMode,
-          paused
-        }
-        slot.media.backgroundKind = media.backgroundKind
-        slot.media.phaseMedia = media.phaseMedia
-        slot.media.dayPhase = media.dayPhase
-        slot.element.style.zIndex = layerZ(slot.media.backgroundKind)
-        updateVideoLayout(slot, actorLayout)
-      }
-    }
-
-    syncPhaseFilter()
-
     const existing = slots.findIndex(
       slot =>
         slot.media &&
         slot.media.playId === media.playId &&
         (media.playId !== null || slot.media.revision === media.revision)
     )
+
+    if (existing !== -1) {
+      slots[existing].media = media
+      updateVideoLayout(slots[existing], layout)
+    }
+
+    syncPhaseFilter()
+
+    if (pendingPoster) {
+      if (sameRevision(pendingPoster.media, media)) {
+        pendingPoster.media = media
+
+        return
+      }
+
+      cancelPoster(pendingPoster.media.playId === media.playId ? null : 'interrupted')
+    }
 
     if (existing !== -1 || (media.playId && receipts.has(media.playId))) {
       if (existing !== -1 && active === null) {
@@ -774,7 +860,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
         interruptDeferred()
       }
 
-      deferredMedia = media
+      deferredMedia = update
 
       return
     }
@@ -790,11 +876,10 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
         slot.media.visualVersion === media.visualVersion &&
         slot.media.continuity === media.continuity &&
         slot.media.transition === media.transition &&
-        slot.media.geometryMode === media.geometryMode &&
         slot.media.inputImageHash === media.inputImageHash
     )
 
-    if (media.video && reusableLoop !== -1) {
+    if (video && reusableLoop !== -1) {
       if (pending !== null) {
         acknowledgeSlot(slots[pending], 'interrupted', undefined, receipts)
         reset(slots[pending])
@@ -819,110 +904,17 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
       return
     }
 
-    if (!media.video) {
-      if (!media.poster) {
-        if (media.actor || (media.backgroundKind === 'scene' && media.outfit)) {
-          if (staticMedia) {
-            acknowledgeImage(staticMedia, 'interrupted')
-          }
-
-          for (const slot of slots) {
-            reset(slot)
-          }
-
-          active = retainedLoop = pending = null
-          staticMedia = null
-
-          if (fallbackPoster) {
-            URL.revokeObjectURL(fallbackPoster)
-            fallbackPoster = null
-          }
-
-          still.style.opacity = '0'
-          setFill(null)
-          actor.allow(true)
-        }
-
-        return
-      }
-
-      if (
-        staticMedia?.playId === media.playId &&
-        staticMedia?.visualId === media.visualId &&
-        staticMedia?.visualVersion === media.visualVersion &&
-        staticMedia?.sceneKey === media.sceneKey
-      ) {
+    if (!video) {
+      if (!poster) {
+        acknowledgeImage(media, 'failed', 'Stage media is unavailable')
+      } else if (sameRevision(staticMedia, media)) {
         staticMedia = media
-        actor.allow(layered && Boolean(media.actor || media.outfit))
+        updatePosterLayout()
         syncPhaseFilter()
         flushWaitingImage()
-
-        return
+      } else {
+        preparePoster(media, poster)
       }
-
-      let preparedPoster: string | null = null
-      void prepareStaticPoster(media.poster, layered ? null : media.outfit)
-        .then(nextPoster => {
-          preparedPoster = nextPoster
-
-          if (disposed || nextImageGeneration !== imageGeneration) {
-            URL.revokeObjectURL(nextPoster)
-
-            return
-          }
-
-          if (media.expiresAt && Date.parse(media.expiresAt) <= Date.now()) {
-            acknowledgeImage(media, 'failed', 'Image request expired before display')
-            URL.revokeObjectURL(nextPoster)
-
-            return
-          }
-
-          if (active !== null) {
-            captureSlot(slots[active])
-          }
-
-          if (staticMedia) {
-            acknowledgeImage(staticMedia, 'interrupted')
-          }
-
-          for (const slot of slots) {
-            acknowledgeSlot(slot, 'interrupted', undefined, receipts)
-            reset(slot)
-          }
-
-          active = null
-          retainedLoop = null
-          const previousPoster = fallbackPoster
-          fallbackPoster = nextPoster
-          staticMedia = media
-
-          if (!layered) {
-            actor.reset()
-          } else {
-            actor.allow(Boolean(media.actor || media.outfit))
-          }
-
-          showPoster(nextPoster)
-          transition.fade()
-
-          if (media.playId) {
-            void confirmImageFrame(media)
-          }
-
-          if (previousPoster) {
-            requestAnimationFrame(() => URL.revokeObjectURL(previousPoster))
-          }
-        })
-        .catch(error => {
-          if (preparedPoster) {
-            URL.revokeObjectURL(preparedPoster)
-          }
-
-          if (!disposed && nextImageGeneration === imageGeneration) {
-            acknowledgeImage(media, 'failed', String(error))
-          }
-        })
 
       return
     }
@@ -948,7 +940,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
       restoreLoop()
 
       if (returningLoop !== null) {
-        deferredMedia = media
+        deferredMedia = update
 
         return
       }
@@ -963,8 +955,8 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
 
     reset(slot)
     slot.media = media
-    slot.videoUrl = createMediaObjectUrl(media.video)
-    slot.posterUrl = media.poster ? createMediaObjectUrl(media.poster) : null
+    slot.videoUrl = createMediaObjectUrl(video)
+    slot.posterUrl = poster ? createMediaObjectUrl(poster) : null
     slot.element.loop = media.kind === 'loop' && media.transition !== 'fade'
     slot.element.style.objectFit = 'contain'
     slot.element.src = slot.videoUrl
@@ -998,9 +990,8 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
   }
 
   const updateAllMediaLayouts = (): void => {
-    slots.forEach(slot => updateVideoLayout(slot, actorLayout))
+    slots.forEach(slot => updateVideoLayout(slot, layout))
     updatePosterLayout()
-    actor.layout()
   }
 
   const off = bridge.onMedia(receive)
@@ -1016,7 +1007,6 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     offPhase()
     clear()
     disposed = true
-    actor.dispose()
     listeners.forEach(remove => remove())
     window.removeEventListener('resize', updateAllMediaLayouts)
     still.removeEventListener('load', updatePosterLayout)

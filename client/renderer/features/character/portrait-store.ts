@@ -1,8 +1,9 @@
 import { atom } from 'nanostores'
 
-import { isClientErrorIpc } from '@/shared/lib/ipc-error'
+import { captureAuthScope } from '@/shared/lib/authed-api'
+import { isClientErrorIpc, isUncertainMutationIpc } from '@/shared/lib/ipc-error'
 import { log } from '@/shared/lib/log'
-import { requestResource } from '@/shared/lib/resource-request'
+import { authedResource, requestResource } from '@/shared/lib/resource-request'
 import {
   currentClearEpoch,
   definePersistedAtom,
@@ -70,6 +71,7 @@ export const $portraitSelectedIdx = atom<number>(0)
 
 let portraitRead = 0
 let historyRead = 0
+let selectionTail: Promise<unknown> = Promise.resolve()
 
 /** 并发远端查询只交付当前账户最近一次读取。 */
 function beginPortraitRead(): () => boolean {
@@ -80,6 +82,7 @@ function beginPortraitRead(): () => boolean {
 }
 
 registerStorageClearHandler(() => {
+  selectionTail = Promise.resolve()
   $portraitUrl.set(null)
   $activeAvatarId.set(null)
   $portraitHistory.set([])
@@ -101,8 +104,12 @@ function setActiveAvatar(id: string | null): void {
 
 function persistPortrait(next: PersistedPortrait): void {
   setActiveAvatar(next.avatarId)
-  portraitPersisted.reset()
-  portraitPersisted.set({ assetUrl: next.assetUrl, avatarId: next.avatarId })
+
+  if (next.assetUrl) {
+    portraitPersisted.replace(next)
+  } else {
+    portraitPersisted.reset()
+  }
 }
 
 // 头像落地：展示 URL、持久化身份与种子缓存一并更新；assetUrl 为空时种子缓存保持原路径。
@@ -189,20 +196,13 @@ export async function hydratePortrait(): Promise<void> {
       currentCached.avatarId === res.id &&
       portraitAssetIdentity(currentCached.assetUrl) === portraitAssetIdentity(res.asset_url)
 
-    if (sameIdentity) {
-      if (!$portraitUrl.get() && currentCached.assetUrl) {
-        await restorePortraitFromDisk(currentCached.assetUrl, current)
-      }
-
-      // 缓存身份与服务端一致但本地 active id 漂移：纠正 id 时同步作废旧形象种子。
-      if (current()) {
-        setActiveAvatar(res.id)
-      }
+    if (sameIdentity && $portraitUrl.get()) {
+      setActiveAvatar(res.id)
 
       return
     }
 
-    const newAvatar = await resolvePortraitUrl(res.asset_url)
+    const newAvatar = await resolvePortraitUrl(res.asset_url, { preferCache: sameIdentity })
 
     if (!current()) {
       return
@@ -272,36 +272,68 @@ export async function hydratePortraitHistory(): Promise<void> {
   }
 }
 
-export async function selectAvatar(avatarId: string): Promise<boolean> {
-  const epoch = currentClearEpoch()
+export function selectAvatar(avatarId: string): Promise<boolean> {
+  const isCurrent = captureAuthScope()
 
-  try {
-    await requestResource('companion.put_avatar_select', { path: { avatar_id: avatarId } })
+  if (!isCurrent) {
+    return Promise.resolve(false)
+  }
 
-    if (currentClearEpoch() !== epoch) {
+  // 服务端确认身份是写操作。同窗依选择顺序提交，每次用对应回包的原图地址。
+  const selection = selectionTail.then(async (): Promise<boolean> => {
+    if (!isCurrent()) {
       return false
     }
 
-    portraitRead++
-    $activeAvatarId.set(avatarId)
-    clearAvatarSeeds(avatarId)
+    let selected
+
+    try {
+      selected = await requestResource('companion.put_avatar_select', { path: { avatar_id: avatarId } })
+    } catch (error) {
+      if (!isCurrent()) {
+        return false
+      }
+
+      if (!isUncertainMutationIpc(error)) {
+        throw error
+      }
+
+      const recovered = await authedResource('companion.get_avatar')
+
+      if (!recovered.ok || recovered.value?.id !== avatarId) {
+        throw error
+      }
+
+      selected = recovered.value
+    }
+
+    if (selected.id !== avatarId) {
+      throw new Error('Avatar selection returned a different identity')
+    }
 
     const target = $portraitHistory.get().find(entry => entry.avatarId === avatarId)
+    const sameAsset = portraitAssetIdentity(target?.assetUrl) === portraitAssetIdentity(selected.asset_url)
+    const preview = (sameAsset && target?.portraitUrl) || (await resolvePortraitUrl(selected.asset_url))
 
-    if (target?.portraitUrl) {
-      commitPortrait(target.portraitUrl, target.assetUrl || portraitPersisted.get().assetUrl || undefined, avatarId)
+    if (!isCurrent()) {
+      return false
+    }
+
+    if (preview) {
+      commitPortrait(preview, selected.asset_url, avatarId)
+    } else {
+      $portraitUrl.set(null)
+      persistPortrait({ assetUrl: selected.asset_url, avatarId })
     }
 
     void hydrateAvatarSeeds()
 
     return true
-  } catch (error) {
-    if (!isClientErrorIpc(error)) {
-      log.warn('portrait', 'selectAvatar failed', error)
-    }
+  })
 
-    return false
-  }
+  selectionTail = selection.catch(() => {})
+
+  return selection
 }
 
 export function pushPortraitEntry(entry: PortraitEntry): void {

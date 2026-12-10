@@ -1,4 +1,4 @@
-import type { DesktopBackground, DesktopBackgroundPlayback } from '@ipc/contracts'
+import type { DesktopBackgroundPlayback, DesktopBackgroundTarget } from '@ipc/contracts'
 
 interface Acknowledger {
   acknowledge(payload: {
@@ -13,24 +13,14 @@ interface Acknowledger {
 export interface ReceiptLog {
   clear: () => void
   has(playId: string): boolean
-  send: (
-    media: DesktopBackground,
-    status: DesktopBackgroundPlayback['status'],
-    error?: string,
-    failureLabel?: string
-  ) => void
+  send: (media: DesktopBackgroundTarget, status: DesktopBackgroundPlayback['status'], error?: string) => void
 }
 
 /** 播放回执账本：同一 playId 只结算一次，保留最近 64 条防止无限增长。 */
 export function createReceiptLog(acknowledger: Acknowledger, isDisposed: () => boolean): ReceiptLog {
   const settled = new Set<string>()
 
-  const send: ReceiptLog['send'] = (
-    media,
-    status,
-    error,
-    failureLabel = 'Desktop background acknowledgment failed'
-  ) => {
+  const send: ReceiptLog['send'] = (media, status, error) => {
     if (!media.playId || isDisposed()) {
       return
     }
@@ -53,9 +43,9 @@ export function createReceiptLog(acknowledger: Acknowledger, isDisposed: () => b
         revision: media.revision,
         playId: media.playId,
         status,
-        ...(error ? { error } : {})
+        ...(error ? { error: error.slice(0, 2000) } : {})
       })
-      .catch(failure => console.warn(failureLabel, failure))
+      .catch(failure => console.warn('Desktop background acknowledgment failed', failure))
   }
 
   return { clear: () => settled.clear(), has: playId => settled.has(playId), send }

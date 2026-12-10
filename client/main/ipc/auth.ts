@@ -10,7 +10,7 @@ import { broadcastToAllWindows, createSerialQueue } from '../shared/utils'
 
 interface AuthBroadcasterDeps {
   autoStartBridge: () => void
-  onGatewayAuthChanged?: () => void
+  onAuthChanged: () => void
   configSync: { handleAuthUserChanged: (accountId: null | string) => Promise<void> }
   ensureBackendSession: () => BackendSessionPort
   log: (message: string) => void
@@ -32,7 +32,7 @@ export function createAuthBroadcaster(deps: AuthBroadcasterDeps): AuthBroadcaste
   }
 
   async function broadcastAuthChanged(snapshot: null | SessionSnapshotPort, removedAccountId?: string): Promise<void> {
-    deps.onGatewayAuthChanged?.()
+    deps.onAuthChanged()
     deps.rebuildTrayMenu()
 
     const live = snapshot?.hasToken ? snapshot : null
@@ -115,15 +115,19 @@ export function registerAuthIpc({
 }): {
   removeAccount: (accountId: string, isLive?: () => boolean) => Promise<void>
   switchAccount: (accountId: string) => Promise<null | SessionSnapshotPort>
+  publishExpiredSession: (previous: SessionSnapshotPort) => Promise<void>
 } {
   const enqueueAction = createSerialQueue()
+  let pendingExpiry: SessionSnapshotPort | null = null
 
   async function publishChange(
     previous: null | SessionSnapshotPort,
     next: null | SessionSnapshotPort,
     options: { removedAccountId?: string; selectedAccountId?: null | string } = {}
   ): Promise<void> {
-    const previousAccountId = previous?.accountId ?? options.selectedAccountId ?? null
+    const expiry = pendingExpiry
+    const retired = previous ?? expiry
+    const previousAccountId = retired?.accountId ?? options.selectedAccountId ?? null
     const changed = previousAccountId !== (next?.accountId ?? null)
 
     if (next?.baseUrl && !(await writeStoredBackendUrl(deps.spiritagentHome, next.baseUrl))) {
@@ -144,12 +148,20 @@ export function registerAuthIpc({
       }
     }
 
+    if (next && deps.ensureBackendSession().getSession()?.sessionId !== next.sessionId) {
+      return
+    }
+
     if (!next) {
       await deps.autoStopBridge()
-    } else if (changed && previous) {
+    } else if (retired && retired.sessionId !== next.sessionId) {
       await deps.restartBridge()
     } else {
       deps.autoStartBridge()
+    }
+
+    if (pendingExpiry === expiry) {
+      pendingExpiry = null
     }
   }
 
@@ -216,22 +228,12 @@ export function registerAuthIpc({
   ipcMain.handle(IPC.invoke.authRefresh, () =>
     enqueueAction(async () => {
       const session = deps.ensureBackendSession()
-      const previous = session.getSession()
       const built = deps.buildClientContext()
+      const next = await session.refresh({ clientContext: built.client_context || null })
+      deps.resetBackendCache()
+      await deps.broadcastAuthChanged(next)
 
-      try {
-        const next = await session.refresh({ clientContext: built.client_context || null })
-        deps.resetBackendCache()
-        await deps.broadcastAuthChanged(next)
-
-        return next
-      } catch (error) {
-        if (previous && !session.getSession()) {
-          await publishChange(previous, null)
-        }
-
-        throw error
-      }
+      return next
     })
   )
 
@@ -255,7 +257,20 @@ export function registerAuthIpc({
 
   ipcMain.handle(IPC.invoke.authGetSession, () => deps.getSessionAfterRestore())
 
-  return { removeAccount, switchAccount }
+  return {
+    removeAccount,
+    switchAccount,
+    publishExpiredSession: previous => {
+      // 凭据已被清掉，先保留原会话供先入队的换号操作完成 Runner 交接。
+      pendingExpiry = previous
+
+      return enqueueAction(async () => {
+        if (pendingExpiry === previous && !deps.ensureBackendSession().getSession()) {
+          await publishChange(previous, null)
+        }
+      })
+    }
+  }
 }
 
 interface DesktopAccountIpcDeps {

@@ -2,10 +2,11 @@ import type React from 'react'
 import { useEffect, useState } from 'react'
 
 import { RefreshCw, Sparkles } from '@/shared/lib/icons'
+import { failureText } from '@/shared/lib/ipc-error'
 import { preferencesApi } from '@/shared/platform/desktop'
 import { notifyError } from '@/shared/store/notifications'
 import { useStrings } from '@/shared/strings'
-import { BTN_SUBTLE, HINT_TEXT, SettingCard, SettingsSectionIntro, ShortcutRecorder } from '@/ui'
+import { BTN_SUBTLE, ErrorBanner, HINT_TEXT, SettingCard, SettingsSectionIntro, ShortcutRecorder } from '@/ui'
 import { DEFAULT_SHORTCUTS, type DesktopShortcutsConfig, type DesktopShortcutsState } from '@ipc/contracts'
 
 const INITIAL_STATE: DesktopShortcutsState = {
@@ -29,39 +30,48 @@ export function ShortcutsPage(): React.JSX.Element {
   const dict = useStrings()
   const t = dict.settings.shortcuts
   const [state, setState] = useState<DesktopShortcutsState>(INITIAL_STATE)
-  const [loading, setLoading] = useState(true)
+  const [ready, setReady] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
     let active = true
+    let receivedChange = false
+    const { shortcuts } = preferencesApi()
 
-    void preferencesApi()
-      .shortcuts.get()
-      .then(res => {
-        if (active) {
-          setState(res)
-        }
-      })
-      .finally(() => {
-        if (active) {
-          setLoading(false)
-        }
-      })
-
-    const off = preferencesApi().shortcuts.onChanged(next => {
+    const off = shortcuts.onChanged(next => {
       if (active) {
+        receivedChange = true
         setState(next)
+        setReady(true)
+        setLoadError(null)
       }
     })
+
+    void shortcuts.get().then(
+      current => {
+        if (active && !receivedChange) {
+          setState(current)
+          setReady(true)
+          setLoadError(null)
+        }
+      },
+      error => {
+        if (active && !receivedChange) {
+          setLoadError(failureText(error, t.registerFailed))
+        }
+      }
+    )
 
     return () => {
       active = false
       off()
     }
-  }, [])
+  }, [attempt, t.registerFailed])
 
   const apply = async (shortcuts: Partial<DesktopShortcutsConfig>): Promise<void> => {
     try {
-      setState(await preferencesApi().shortcuts.set({ shortcuts }))
+      await preferencesApi().shortcuts.set({ shortcuts })
     } catch (err) {
       notifyError(err, t.registerFailed)
     }
@@ -72,6 +82,16 @@ export function ShortcutsPage(): React.JSX.Element {
   return (
     <div className="space-y-5">
       <SettingsSectionIntro hint={t.intro} title={t.heading} />
+      {loadError && (
+        <ErrorBanner
+          message={loadError}
+          onRetry={() => {
+            setLoadError(null)
+            setAttempt(value => value + 1)
+          }}
+          retryLabel={dict.common.retry}
+        />
+      )}
       <SettingCard>
         {SHORTCUT_ROWS.map(({ descKey, id, labelKey }) => (
           <div className="flex flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between" key={id}>
@@ -81,7 +101,7 @@ export function ShortcutsPage(): React.JSX.Element {
             </div>
             <ShortcutRecorder
               defaultValue={DEFAULT_SHORTCUTS[id]}
-              disabled={loading}
+              disabled={!ready}
               error={state.status[id]?.error}
               onChange={val => void apply({ [id]: val })}
               registered={state.status[id]?.registered}
@@ -100,7 +120,7 @@ export function ShortcutsPage(): React.JSX.Element {
         {!isAllDefault && (
           <button
             className={BTN_SUBTLE}
-            disabled={loading}
+            disabled={!ready}
             onClick={() => void apply({ ...DEFAULT_SHORTCUTS })}
             type="button"
           >

@@ -5,6 +5,8 @@ import { EventEmitter } from 'node:events'
 import { errorMessage } from '@runtime'
 
 const STOP_GRACE_MS = 4_000
+const STOP_FORCE_WAIT_MS = 500
+export const RUNNER_PROCESS_STOP_TIMEOUT_MS = STOP_GRACE_MS + STOP_FORCE_WAIT_MS
 
 export interface RunnerProcessState {
   args: null | string[]
@@ -97,6 +99,7 @@ export function createRunnerProcess(options: CreateRunnerProcessOptions = {}): R
   }
 
   let child: ChildProcess | null = null
+  let stopping: ReturnType<RunnerProcess['stop']> | undefined
 
   function emit(event: RunnerProcessEvent): void {
     emitter.emit('event', event)
@@ -208,25 +211,34 @@ export function createRunnerProcess(options: CreateRunnerProcessOptions = {}): R
       startedAt: Date.now()
     })
 
-    handle.stdout?.on('data', chunk => emit({ data: chunk.toString(), type: 'stdout' }))
-    handle.stderr?.on('data', chunk => {
-      const text = chunk.toString()
+    handle.stdout?.setEncoding('utf8').on('data', (text: string) => emit({ data: text, type: 'stdout' }))
+    handle.stderr?.setEncoding('utf8').on('data', (text: string) => {
       log(`[runner] stderr: ${text.trim()}`)
       emit({ data: text, type: 'stderr' })
     })
     handle.on('error', (error: Error) => {
       log(`[runner] error event: ${error.message}`)
+
+      if (child !== handle) {
+        return
+      }
+
       setState({ lastError: error.message })
       emit({ error, type: 'error' })
 
-      // Node 不保证 error 后再发 exit；spawn 级失败须解除 running 门闩，否则 start 永久卡死。
-      if (handle.exitCode == null && handle.signalCode == null) {
+      // spawn 失败可能没有 exit。对已启动进程的 kill 错误仍须保留进程所有权。
+      if (!handle.pid) {
         setState({ exitCode: null, exitSignal: null, running: false })
         child = null
       }
     })
     handle.on('exit', (code, signal) => {
       log(`[runner] exit code=${code} signal=${signal}`)
+
+      if (child !== handle) {
+        return
+      }
+
       setState({ exitCode: code, exitSignal: signal, running: false })
       child = null
       emit({ code, signal, type: 'exit' })
@@ -237,12 +249,11 @@ export function createRunnerProcess(options: CreateRunnerProcessOptions = {}): R
     return getStatus()
   }
 
-  function stop({ reason }: { reason?: string } = {}): Promise<{
-    code?: null | number
-    noop?: boolean
-    ok: boolean
-    signal?: null | string
-  }> {
+  function stop({ reason }: { reason?: string } = {}): ReturnType<RunnerProcess['stop']> {
+    if (stopping) {
+      return stopping
+    }
+
     const target = child
 
     if (!state.running || !target) {
@@ -251,7 +262,7 @@ export function createRunnerProcess(options: CreateRunnerProcessOptions = {}): R
 
     log(`[runner] stop reason=${reason || 'unspecified'}`)
 
-    return new Promise(resolve => {
+    const task = new Promise<Awaited<ReturnType<RunnerProcess['stop']>>>(resolve => {
       let forceKillTimer: NodeJS.Timeout | undefined
       let forceSettleTimer: NodeJS.Timeout | undefined
 
@@ -260,15 +271,7 @@ export function createRunnerProcess(options: CreateRunnerProcessOptions = {}): R
         clearTimeout(forceKillTimer)
         clearTimeout(forceSettleTimer)
         target.removeListener('exit', onExit)
-
-        // 超时兜底也允许再次 start：门闩与 stop 终态对齐，避免 restart 卡死。
-        if (state.running && target.exitCode == null && target.signalCode == null) {
-          setState({ running: false })
-
-          if (child === target) {
-            child = null
-          }
-        }
+        target.removeListener('error', onSpawnError)
 
         // Windows 的 taskkill /F 以退出码 1 结束进程，退出码不代表 stop 失败。
         resolve({ code, ok: fromExit, signal })
@@ -276,8 +279,18 @@ export function createRunnerProcess(options: CreateRunnerProcessOptions = {}): R
 
       const onExit = (code: null | number, signal: null | string) => finalize(code, signal, true)
 
+      const onSpawnError = () => {
+        if (!target.pid) {
+          finalize(null, null, true)
+        }
+      }
+
       target.once('exit', onExit)
-      requestGracefulKill(target, STOP_GRACE_MS)
+      target.once('error', onSpawnError)
+
+      if (target.pid) {
+        requestGracefulKill(target, STOP_GRACE_MS)
+      }
 
       forceKillTimer = setTimeout(() => {
         log(`[runner] grace expired; force-killing pid=${target.pid}`)
@@ -290,11 +303,17 @@ export function createRunnerProcess(options: CreateRunnerProcessOptions = {}): R
             log(`[runner] pid=${target.pid} still alive after SIGKILL; reporting failure`)
             finalize(null, 'SIGKILL', false)
           }
-        }, 500)
+        }, STOP_FORCE_WAIT_MS)
 
         forceSettleTimer.unref()
       }, STOP_GRACE_MS)
     })
+
+    stopping = task.finally(() => {
+      stopping = undefined
+    })
+
+    return stopping
   }
 
   function onEvent(callback: (event: RunnerProcessEvent) => void): () => void {

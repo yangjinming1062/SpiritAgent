@@ -192,7 +192,7 @@ export function PersonaPage(): React.ReactElement {
           return
         }
 
-        const refreshed = await hydratePersona({ silent: true })
+        const refreshed = await hydratePersona()
 
         if (!isCurrent()) {
           return

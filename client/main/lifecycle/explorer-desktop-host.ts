@@ -35,12 +35,13 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null
   const serialize = createSerialQueue()
   let failureReported = false
+  let applicationsRevision = 0
 
   let applicationBatch: {
-    revision: number
     parts: number
     nextPart: number
     bytes: number
+    ids: Set<string>
     state: RunningApplicationsState
   } | null = null
 
@@ -57,13 +58,13 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
     waitForExit: processes.waitForExit
   })
 
-  function applicationsMessage(message: Record<string, unknown>): void {
+  function applicationsMessage(message: Record<string, unknown>, bytes: number): void {
     const { revision, parts, part, windows, status, error } = message
 
     if (
       typeof revision !== 'number' ||
       !Number.isSafeInteger(revision) ||
-      revision < 1 ||
+      revision !== applicationsRevision + 1 ||
       typeof parts !== 'number' ||
       !Number.isSafeInteger(parts) ||
       parts < 1 ||
@@ -73,22 +74,30 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
       part < 0 ||
       part >= parts ||
       (status !== 'ready' && status !== 'unavailable') ||
-      (error !== null && typeof error !== 'string') ||
-      !Array.isArray(windows) ||
-      !windows.every(isRunningWindow)
+      (status === 'ready' ? error !== null : typeof error !== 'string' || !error) ||
+      !Array.isArray(windows)
     ) {
       throw new Error('Desktop helper returned an invalid application snapshot')
     }
 
     if (part === 0) {
-      applicationBatch = { revision, parts, nextPart: 0, bytes: 0, state: { status, error, windows: [] } }
+      if (applicationBatch) {
+        throw new Error('Desktop helper application snapshot is incomplete')
+      }
+
+      applicationBatch = {
+        parts,
+        nextPart: 0,
+        bytes: 0,
+        ids: new Set(),
+        state: { status, error: typeof error === 'string' ? error : null, windows: [] }
+      }
     }
 
     const batch = applicationBatch
 
     if (
       !batch ||
-      batch.revision !== revision ||
       batch.parts !== parts ||
       batch.nextPart !== part ||
       batch.state.status !== status ||
@@ -97,16 +106,29 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
       throw new Error('Desktop helper application snapshot is incomplete')
     }
 
-    batch.bytes += Buffer.byteLength(JSON.stringify(message))
+    batch.bytes += bytes
 
     if (batch.bytes > 2 * 1024 * 1024) {
       throw new Error('Desktop helper application snapshot exceeds 2 MiB')
     }
 
-    batch.state.windows.push(...windows)
+    for (const window of windows as unknown[]) {
+      if (!isRunningWindow(window)) {
+        throw new Error('Desktop helper returned an invalid application window')
+      }
+
+      if (batch.ids.has(window.id)) {
+        throw new Error('Desktop helper application snapshot contains duplicate windows')
+      }
+
+      batch.ids.add(window.id)
+      batch.state.windows.push(window)
+    }
+
     batch.nextPart += 1
 
     if (batch.nextPart === parts) {
+      applicationsRevision = revision
       applicationBatch = null
       options.onApplicationsChanged?.(batch.state)
     }
@@ -223,7 +245,7 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
         failure: fail,
         close: (code, signal, stderr) =>
           fail(`Desktop helper exited (${code ?? signal ?? 'unknown'})${stderr ? `: ${stderr}` : ''}`),
-        message: message => {
+        message: (message, bytes) => {
           if (currentGeneration !== generation) {
             return
           }
@@ -256,7 +278,7 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
               options.onWarning?.(message.reason)
             }
           } else if (message.event === 'applications') {
-            applicationsMessage(message)
+            applicationsMessage(message, bytes)
           } else if (message.event === 'external_focus') {
             activation.message(message)
           } else if (message.event === 'dock_preview_selected') {
@@ -297,6 +319,11 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
             message.id > 0 &&
             typeof message.ok === 'boolean'
           ) {
+            // 命令回执与窗口分片由宿主的同一线程按序写入。
+            if (applicationBatch) {
+              throw new Error('Desktop helper application snapshot is incomplete')
+            }
+
             const waiting = pending.get(message.id)
 
             if (!waiting) {
@@ -601,6 +628,7 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
 
         state = 'starting'
         failureReported = false
+        applicationsRevision = 0
         applicationBatch = null
 
         const cancel = (): void => {

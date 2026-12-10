@@ -4,7 +4,16 @@ import { log } from '@/shared/lib/log'
 import { authedResource } from '@/shared/lib/resource-request'
 import { getStrings } from '@/shared/strings'
 
-import { cacheSceneDetails, detailCache, detailReads, resolveScene, type SceneAsset, sceneIO, toScene } from './state'
+import {
+  cacheSceneDetails,
+  detailCache,
+  detailReads,
+  resolveScene,
+  type SceneAsset,
+  sceneImageKey,
+  sceneIO,
+  toScene
+} from './state'
 
 export async function fetchSceneDetail(
   sceneId: string,
@@ -47,7 +56,7 @@ export async function fetchSceneDetail(
   const row = result.value
   const cached = detailCache.get(sceneId)
   const deferMedia = media === 'defer'
-  const sameImage = row.url.split(/[?#]/)[0] === cached?.assetUrl.split(/[?#]/)[0]
+  const sameImage = cached && sceneImageKey(row.url) === sceneImageKey(cached.assetUrl)
 
   const scene = deferMedia
     ? toScene(row, row.url && sameImage ? (cached?.url ?? '') : '', Boolean(sameImage && cached?.imageLoadFailed))

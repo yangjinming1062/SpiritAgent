@@ -7,7 +7,7 @@ import { createRoot } from 'react-dom/client'
 
 import { ProxyGatewayPump } from '@/app/runtime/proxy-runtime'
 import { useAccountLifecycle } from '@/app/workflows/account-lifecycle'
-import { hydratePersona, hydratePortrait } from '@/features/character'
+import { ensureCompanionHydrated } from '@/features/character'
 import { initGlassBudgetGuard } from '@/shared/lib/apply-no-blur'
 import { createGatewayView } from '@/shared/lib/gateway-view'
 import { CaptureWindowIdContext, useWindowMouseCapture } from '@/shared/lib/interactive-regions'
@@ -33,14 +33,11 @@ function SurfaceAuthBootstrap(): null {
       return
     }
 
-    void hydratePersona()
-    void hydratePortrait()
-
     const onFocus = (): void => {
-      void hydratePersona({ silent: true })
-      void hydratePortrait()
+      void ensureCompanionHydrated()
     }
 
+    onFocus()
     window.addEventListener('focus', onFocus)
 
     return () => {

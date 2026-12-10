@@ -22,7 +22,7 @@ Electron 桌面应用。[主进程](main/README.md)持有凭据、连接、窗�
 
 | 副本 | 入口与约束 |
 |---|---|
-| 资产字节 | [磁盘缓存](main/ipc/asset-disk-cache.ts)按账户隔离，去签名路径作键，资产字节和元数据一起发布。删除账户前收敛其在途读写 |
+| 资产字节 | [磁盘缓存](main/ipc/asset-disk-cache.ts)按账户隔离，去签名路径作键，资产字节和元数据一起发布。临时网络故障可沿用本地副本，服务端确认删除时清除该副本。删除账户前收敛其在途读写 |
 | 会话历史 | [主进程快照](main/ipc/session-history-disk-cache.ts)、[渲染层历史](renderer/features/conversation/session-history-cache.ts)。缓存水位与连接重放游标各自维护，事件无法重放时读取完整基线 |
 | 收听与断点 | [播放状态](main/ipc/voice-playback-store.ts)独立持久化。历史失效后保留，删除账户时清理 |
 | 桌面背景 | [主进程字节](main/lifecycle/desktop-background-runtime.ts)、[渲染层播放器](renderer/app/windows/desktop/player/engine.ts)分别释放读取和播放资源，换号或退出桌面时清理 |

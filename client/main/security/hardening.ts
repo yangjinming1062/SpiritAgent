@@ -114,15 +114,14 @@ function resolveRequestedFilePath(filePath: string, purpose = 'File read'): stri
 }
 
 interface ResolveReadableFileOptions {
-  maxBytes?: null | number
-  purpose?: string
+  maxBytes: number
+  purpose: string
 }
 
-export async function resolveReadableFileForIpc(
+async function resolveReadableFileForIpc(
   filePath: string,
-  options: ResolveReadableFileOptions = {}
-): Promise<{ resolvedPath: string; stat: fs.Stats }> {
-  const purpose = String(options.purpose || 'File read')
+  { maxBytes, purpose }: ResolveReadableFileOptions
+): Promise<{ realPath: string; resolvedPath: string; stat: fs.Stats }> {
   const resolvedPath = resolveRequestedFilePath(filePath, purpose)
 
   const blockReason = sensitiveFileBlockReason(resolvedPath)
@@ -164,29 +163,60 @@ export async function resolveReadableFileForIpc(
     }
   }
 
-  const { maxBytes } = options
-
-  if (typeof maxBytes === 'number' && maxBytes > 0 && stat.size > maxBytes) {
+  if (stat.size > maxBytes) {
     throw new Error(`${purpose} failed: file is too large (${stat.size} bytes; limit ${maxBytes} bytes).`)
   }
 
-  try {
-    await fs.promises.access(resolvedPath, fs.constants.R_OK)
-  } catch {
-    throw new Error(`${purpose} failed: file is not readable.`)
-  }
-
-  return { resolvedPath, stat }
+  return { realPath, resolvedPath, stat }
 }
 
-/** 读取渲染层经选择器或拖拽登记过的文件：先核对白名单，再做敏感路径、类型、大小与可读性校验。 */
+/** 读取经选择器或拖拽登记的文件，校验打开后的描述符并按已核准大小读取。 */
 export async function readUserSelectedFile(
   filePath: string,
-  options: { maxBytes: number; purpose: string }
+  options: ResolveReadableFileOptions
 ): Promise<{ data: Buffer; resolvedPath: string }> {
   assertUserSelectedPath(filePath, options.purpose)
+  const { realPath, resolvedPath, stat } = await resolveReadableFileForIpc(filePath, options)
 
-  const { resolvedPath } = await resolveReadableFileForIpc(filePath, options)
+  const file = await fs.promises.open(
+    realPath,
+    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0)
+  )
 
-  return { data: await fs.promises.readFile(resolvedPath), resolvedPath }
+  try {
+    const opened = await file.stat()
+
+    if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size !== stat.size) {
+      throw new Error(`${options.purpose} failed: the selected file changed. Select it again.`)
+    }
+
+    const { size } = opened
+    const data = Buffer.allocUnsafe(size)
+    let offset = 0
+
+    while (offset < size) {
+      const { bytesRead } = await file.read(data, offset, size - offset, offset)
+
+      if (!bytesRead) {
+        break
+      }
+
+      offset += bytesRead
+    }
+
+    const finished = await file.stat()
+
+    if (
+      offset !== size ||
+      finished.size !== size ||
+      finished.mtimeMs !== opened.mtimeMs ||
+      finished.ctimeMs !== opened.ctimeMs
+    ) {
+      throw new Error(`${options.purpose} failed: the selected file changed. Select it again.`)
+    }
+
+    return { data, resolvedPath }
+  } finally {
+    await file.close()
+  }
 }

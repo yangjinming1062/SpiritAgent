@@ -10,6 +10,7 @@ napi_value Initialize(napi_env env, napi_value exports) {
       {"activateWindow", nullptr, ActivateWindow, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"closeWindows", nullptr, CloseWindows, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"applicationInfo", nullptr, ApplicationInfo, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"scanApplications", nullptr, ScanApplications, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"accessibilityStatus", nullptr, AccessibilityStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"requestAccessibility", nullptr, RequestAccessibility, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"reset", nullptr, Reset, nullptr, nullptr, nullptr, napi_default, nullptr},

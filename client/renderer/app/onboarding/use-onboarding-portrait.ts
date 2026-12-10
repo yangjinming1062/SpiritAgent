@@ -14,14 +14,13 @@ import {
   hydratePortraitHistory,
   pickAvatarImage,
   type PickedImage,
-  type PortraitEntry,
   pushPortraitEntry,
   refreshAvatarSeeds,
   selectAvatar,
   selectPortraitEntry
 } from '@/features/character'
 import { loadCreationDraftImage, saveCreationDraftImage } from '@/shared/lib/creation-draft-image'
-import { backendDetailMessage, ipcErrorStatus } from '@/shared/lib/ipc-error'
+import { backendDetailMessage, failureText, ipcErrorStatus } from '@/shared/lib/ipc-error'
 import { log } from '@/shared/lib/log'
 import { authedResource, requestResource } from '@/shared/lib/resource-request'
 import { getStrings } from '@/shared/strings'
@@ -51,7 +50,9 @@ export function useOnboardingPortrait({ begin, imageSealed, setHint, setPhase, e
   const portraitSelectedIdx = useStore($portraitSelectedIdx)
   const [portraitDirectAdopt, setPortraitDirectAdopt] = useState(false)
   const [sealingPortrait, setSealingPortrait] = useState(false)
+  const [selectingPortrait, setSelectingPortrait] = useState(false)
   const sealingRef = useRef(false)
+  const historySelection = useRef<symbol | null>(null)
   const uploadBaseline = useRef<string | null>(null)
   const [portraitUrl, setPortraitUrl] = useState<string | null>(null)
   const [portraitPreviewId, setPortraitPreviewId] = useState<string | null>(null)
@@ -112,7 +113,7 @@ export function useOnboardingPortrait({ begin, imageSealed, setHint, setPhase, e
     regenerate: regenerateAvatarPortrait,
     edit: editAvatarPortrait,
     reload: reloadAvatarPortrait,
-    busy: avatarBusy,
+    busy: generatingPortrait,
     resultUnknown: portraitResultUnknown,
     previewUnavailable: portraitPreviewUnavailable
   } = useRegeneratePortrait({
@@ -138,27 +139,43 @@ export function useOnboardingPortrait({ begin, imageSealed, setHint, setPhase, e
 
   const onSelectHistoryEntry = useCallback(
     (idx: number) => {
-      const entry: PortraitEntry | undefined = portraitHistory[idx]
+      const avatarId = portraitHistory[idx]?.avatarId
 
-      if (!entry) {
+      if (!avatarId) {
         return
       }
 
-      selectPortraitEntry(idx)
+      const token = Symbol()
+      const mounted = begin()
+      const isCurrent = (): boolean => mounted() && historySelection.current === token
+      historySelection.current = token
+      setSelectingPortrait(true)
+      setPortraitPanelHint(null)
 
-      if (entry.portraitUrl) {
-        setPortraitUrl(entry.portraitUrl)
-        setPortraitPreviewId(entry.avatarId)
-        $portraitUrl.set(entry.portraitUrl)
-      }
-
-      // 点选画廊时须同步当前 avatar 行，否则选中会悄悄回退到最后一行，画面跳回已拒绝的脸。
-      if (entry.avatarId != null) {
-        $activeAvatarId.set(entry.avatarId)
-        void selectAvatar(entry.avatarId)
-      }
+      void selectAvatar(avatarId)
+        .then(accepted => {
+          if (accepted && isCurrent() && !$portraitUrl.get()) {
+            setPortraitPanelHint(getStrings().creation.previewFailed)
+          }
+        })
+        .catch(error => {
+          if (isCurrent()) {
+            setPortraitPanelHint(failureText(error, getStrings().creation.previewFailed))
+          }
+        })
+        .finally(() => {
+          if (isCurrent()) {
+            const activeId = $activeAvatarId.get()
+            const preview = $portraitUrl.get()
+            selectPortraitEntry($portraitHistory.get().findIndex(entry => entry.avatarId === activeId))
+            setPortraitUrl(preview)
+            setPortraitPreviewId(preview ? activeId : null)
+            historySelection.current = null
+            setSelectingPortrait(false)
+          }
+        })
     },
-    [portraitHistory]
+    [begin, portraitHistory]
   )
 
   const pickImage = async (title: string, onPicked: (image: PickedImage) => void): Promise<void> => {
@@ -261,7 +278,7 @@ export function useOnboardingPortrait({ begin, imageSealed, setHint, setPhase, e
 
   // 确认头像并进入全身阶段；失败落到确认步骤展示原因，可原地重试。
   const sealPortrait = async (expectedAvatarId: string | null = portraitPreviewId): Promise<void> => {
-    if (sealingRef.current || expectedAvatarId === null) {
+    if (sealingRef.current || historySelection.current !== null || expectedAvatarId === null) {
       return
     }
 
@@ -410,7 +427,7 @@ export function useOnboardingPortrait({ begin, imageSealed, setHint, setPhase, e
     presentationRef,
     setPresentationRef,
     updateRefImage,
-    avatarBusy,
+    avatarBusy: generatingPortrait || selectingPortrait,
     portraitResultUnknown,
     portraitPreviewUnavailable,
     startAiHatching,
