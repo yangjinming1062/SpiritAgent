@@ -78,6 +78,7 @@ class ReviewedImageInput(BaseModel):
     reference_image: str
     secondary_reference_image: str | None = None
     environment_reference_image: str | None = None
+    composition_reference_image: str | None = Field(default=None, exclude_if=lambda value: value is None)
     image_edit: bool = False
     identity_reference: str
     identity_secondary_reference: str | None = None
@@ -89,6 +90,10 @@ class ReviewedImageInput(BaseModel):
     max_image_bytes: int = Field(default=REMOTE_ASSET_DOWNLOAD_MAX_BYTES, gt=0)
     size_enforced: bool = False
     prefer_transparent_background: bool = False
+
+    @property
+    def context_reference_image(self) -> str | None:
+        return self.composition_reference_image or self.environment_reference_image
 
 
 class SceneImageInput(BaseModel):
@@ -114,6 +119,7 @@ _REFERENCE_FIELDS: dict[type, tuple[tuple[str, str], ...]] = {
         ("reference_image", "ref"),
         ("secondary_reference_image", "ref2"),
         ("environment_reference_image", "environment"),
+        ("composition_reference_image", "composition"),
         ("identity_reference", "identity"),
         ("identity_secondary_reference", "identity2"),
         ("portrait_reference", "portrait"),
@@ -545,9 +551,9 @@ async def plan_image_providers(
             has_reference=bool(inputs.reference_image),
             image_edit=bool(reviewed and reviewed.image_edit),
             multiple_references=bool(
-                reviewed and (reviewed.secondary_reference_image or reviewed.environment_reference_image)
+                reviewed and (reviewed.secondary_reference_image or reviewed.context_reference_image)
             ),
-            environment_reference=reviewed is None or bool(reviewed.environment_reference_image),
+            environment_reference=reviewed is None or bool(reviewed.context_reference_image),
             prompt_chars=len(inputs.prompt),
         )
     if plan.error or not plan.providers:
@@ -616,6 +622,7 @@ async def generate_reviewed_images(
     n: int = 1,
     secondary_reference_image: str | None = None,
     environment_reference_image: str | None = None,
+    composition_reference_image: str | None = None,
     image_edit: bool = False,
     identity_secondary_reference: str | None = None,
     portrait_reference: str | None = None,
@@ -650,6 +657,7 @@ async def generate_reviewed_images(
             target_size = (target_width, target_height)
         if image_edit and (
             environment_reference_image
+            or composition_reference_image
             or (secondary_reference_image and secondary_reference_image != portrait_reference)
         ):
             raise ImageGenerationError("图像编辑不支持附加参考图，请改用重新生成")
@@ -672,6 +680,7 @@ async def generate_reviewed_images(
             reference_image=reference_image,
             secondary_reference_image=secondary_reference_image,
             environment_reference_image=environment_reference_image,
+            composition_reference_image=composition_reference_image,
             image_edit=image_edit,
             identity_reference=identity_reference,
             identity_secondary_reference=identity_secondary_reference,
@@ -863,6 +872,9 @@ async def _run_image_chain(
     )
     environment_uri = (
         await _materialize(inputs.environment_reference_image) if isinstance(inputs, ReviewedImageInput) else None
+    )
+    composition_uri = (
+        await _materialize(inputs.composition_reference_image) if isinstance(inputs, ReviewedImageInput) else None
     )
     review_environment_uri = (
         await _materialize(inputs.review_environment_reference_image or inputs.environment_reference_image)
@@ -1193,6 +1205,7 @@ async def _run_image_chain(
                     reference_image=reference_uri,
                     secondary_reference_image=secondary_uri if isinstance(inputs, ReviewedImageInput) else None,
                     environment_reference_image=environment_uri,
+                    composition_reference_image=composition_uri,
                     image_edit=inputs.image_edit if isinstance(inputs, ReviewedImageInput) else False,
                     provider_config=config,
                     noise_seeds=tuple(state.local_seed(index, slot) for slot in slots)

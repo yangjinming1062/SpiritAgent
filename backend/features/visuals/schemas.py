@@ -9,6 +9,7 @@ import hashlib
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
+from infrastructure.ai.providers.base import VideoReferenceMetadata
 from infrastructure.api_ids import ResourceId
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from runtime.presentation import PlayableSurface
@@ -196,6 +197,12 @@ class VisualFrameRef(BaseModel):
     content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
+class VisualStudioReference(VisualFrameRef):
+    """用户选中的原件；视频记录供供应商匹配的实际媒体规格。"""
+
+    video: VideoReferenceMetadata | None = None
+
+
 class VisualUpgradeImageRef(VisualFrameRef):
     """升级时使用的原图文件及其当时的成品身份。"""
 
@@ -292,6 +299,7 @@ class CinematicSource(_CharacterMediaSource):
     action: ActionMaterialRef
     opening_frame: ActorOpeningFrame | None = Field(default=None, exclude_if=lambda value: value is None)
     delivery_first_frame: VisualFrameRef | None = Field(default=None, exclude_if=lambda value: value is None)
+    studio_reference: VisualStudioReference | None = Field(default=None, exclude_if=lambda value: value is None)
     media_semantics: MediaSemantics | None = None
     plan: VisualCreationPlan | None = None
     requirements: str = ""
@@ -544,6 +552,12 @@ def source_clip_kind(source: ActorClipSource | CinematicSource | SceneMediaSourc
 def video_generation_kind(source: ActorClipSource | CinematicSource | SceneMediaSource) -> ActionClipKind:
     """原位升级保留静图可持续展示的用途，点播仍可按原动作只播一轮。"""
     return "loop" if source.image_upgrade else source_clip_kind(source)
+
+
+def studio_video_metadata(source: VisualSource) -> VideoReferenceMetadata | None:
+    if isinstance(source, CinematicSource) and source.studio_reference is not None:
+        return source.studio_reference.video
+    return None
 
 
 def carries_character(source: VisualSource) -> bool:
@@ -1341,18 +1355,39 @@ class ActionMediaListResponse(BaseModel):
 
 VisualIntent = Literal["photo", "video", "motion", "scenery"]
 VisualNextStep = Literal["create_action", "create_outfit", "create_scene"]
+VISUAL_REFERENCE_ID_PATTERN = r"^ref_[A-Za-z0-9_-]{11}\.(?:png|jpg|webp|mp4|mov)$"
+VisualReferenceId = Annotated[str, Field(pattern=VISUAL_REFERENCE_ID_PATTERN)]
+
+
+class VisualReferenceUpload(BaseModel):
+    id: VisualReferenceId
+    media_kind: VisualMediaKind
+    preview_url: str
+
+
+class VisualCreationOptions(BaseModel):
+    reference_video: bool
 
 
 class VisualInterpretRequest(BaseModel):
-    """用户用一句日常描述表达想看到的画面；场景动态由环境详情发起。"""
+    """用户用描述、参考素材或两者表达想要的画面。"""
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    description: str = Field(min_length=1, max_length=1000)
+    description: str = Field(default="", max_length=1000)
     intent: VisualIntent
+    reference_id: VisualReferenceId | None = None
     # scenery 必须指定环境；其余意向忽略。
     scene_id: ResourceId | None = None
     day_phase: DayPhase | None = None
+
+    @model_validator(mode="after")
+    def require_input(self) -> "VisualInterpretRequest":
+        if self.reference_id is not None and self.intent not in {"photo", "video"}:
+            raise ValueError("参考素材用于完整场景影像")
+        if not self.description and self.reference_id is None:
+            raise ValueError("请输入描述或添加参考素材")
+        return self
 
 
 class VisualPlanDraft(BaseModel):
@@ -1367,6 +1402,7 @@ class VisualPlanDraft(BaseModel):
     action_id: ResourceId | None = None
     day_phase: DayPhase | None = None
     requirements: str = Field(default="", max_length=2000)
+    reference_id: VisualReferenceId | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class VisualMaterialView(BaseModel):

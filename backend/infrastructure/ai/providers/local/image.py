@@ -609,7 +609,7 @@ class LocalImageGenProvider(ImageGenProvider):
         prompt = _wrap_rgba(req.prompt) if req.background == "transparent" else req.prompt
 
         references = [
-            ref for ref in (req.reference_image, req.secondary_reference_image, req.environment_reference_image) if ref
+            ref for ref in (req.reference_image, req.secondary_reference_image, req.context_reference_image) if ref
         ]
         uploaded = await upload_references(self._client, references)
         image_names = [uploaded[ref] for ref in references]
@@ -621,11 +621,13 @@ class LocalImageGenProvider(ImageGenProvider):
             and req.reference_image
             and req.secondary_reference_image
             and not req.image_edit
+            and not req.composition_reference_image
             and req.background is None
             else None
         )
+        pose_goal = None if req.composition_reference_image else req.pose_goal
         plan_pose = bool(
-            (composition_goal or req.pose_goal) and image_names and not req.image_edit and req.background is None
+            (composition_goal or pose_goal) and image_names and not req.image_edit and req.background is None
         ) and await supports_nodes(self._client, *POSE_PLANNING_NODES)
         assets: list[ImageAsset] = []
         for i in range(count):
@@ -639,9 +641,11 @@ class LocalImageGenProvider(ImageGenProvider):
                 unet_name=unet_name,
                 clip_name=clip_name,
                 vae_name=vae_name,
-                recompose_pose=req.recompose_pose and bool(req.secondary_reference_image),
+                recompose_pose=req.recompose_pose
+                and bool(req.secondary_reference_image)
+                and not req.composition_reference_image,
                 composition_goal=composition_goal,
-                pose_goal=req.pose_goal,
+                pose_goal=pose_goal,
                 plan_pose=plan_pose,
                 independent_layout=req.independent_layout,
             )

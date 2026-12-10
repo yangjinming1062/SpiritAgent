@@ -258,6 +258,8 @@ def visual_reference_basis(source: dict) -> str:
     }
     if opening_frame := source.get("opening_frame"):
         value["opening_frame"] = opening_frame["content_hash"]
+    if studio_reference := source.get("studio_reference"):
+        value["studio_reference"] = studio_reference["content_hash"]
     if image_upgrade := source.get("image_upgrade"):
         value["image_upgrade"] = image_upgrade
         value["video_feedback"] = source.get("video_feedback", "")

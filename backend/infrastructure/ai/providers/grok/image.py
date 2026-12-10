@@ -46,12 +46,14 @@ class GrokImageGenProvider(ImageGenProvider):
             )
         elif req.reference_image:
             payload["image"] = {"url": req.reference_image, "type": "image_url"}
-        if req.environment_reference_image:
+        if context_image := req.context_reference_image:
             images = payload.get("images") or [{"url": req.reference_image, "type": "image_url"}]
-            images.append({"url": req.environment_reference_image, "type": "image_url"})
+            images.append({"url": context_image, "type": "image_url"})
             payload.pop("image", None)
             payload["images"] = images
-            payload["prompt"] = "参考图按图1、图2、图3的顺序提供，最后一张只提供环境与光线。\n\n" + req.prompt
+            duty = "，最后一张只提供环境与光线" if req.environment_reference_image else ""
+            labels = "、".join(f"图{index}" for index in range(1, len(images) + 1))
+            payload["prompt"] = f"参考图按{labels}的顺序提供{duty}。\n\n" + req.prompt
         if req.aspect_ratio:
             payload["aspect_ratio"] = req.aspect_ratio
 

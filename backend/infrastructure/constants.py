@@ -35,6 +35,7 @@ ATTACHMENT_TYPE_AUDIO: str = "audio"
 ATTACHMENT_DATA_URL_MAX_CHARS: int = 12 * 1024 * 1024
 ATTACHMENT_VIDEO_EXTENSIONS: frozenset[str] = frozenset({".mp4", ".mov"})  # 供应商仅接受 mp4/mov。
 ATTACHMENT_VIDEO_MAX_BYTES: int = 50 * 1024 * 1024  # 本地模式（无 public_base_url）内联上限。
+VISUAL_REFERENCE_VIDEO_MAX_BYTES: int = 40 * 1024 * 1024  # Base64 后给请求中的画面参考留出空间。
 VIDEO_INLINE_MAX_PER_REQUEST: int = 2  # 更早回合视频降级 [video] 占位。
 TTS_MAX_TEXT_CHARS: int = 4_000  # OpenAI TTS 硬限 4096，留安全余量。
 STT_MAX_AUDIO_BYTES: int = 24 * 1024 * 1024  # 云端 25 MB；客户端卡 24 MB 避 413。

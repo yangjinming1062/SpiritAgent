@@ -1,4 +1,5 @@
 import type { ApiSchemas } from './api.generated'
+import { isRecord } from './is-record'
 
 export const VISUAL_LIBRARY_SECTIONS = ['complete', 'sprite'] as const
 export type VisualLibrarySection = (typeof VISUAL_LIBRARY_SECTIONS)[number]
@@ -9,6 +10,48 @@ export const VISUAL_CREATION_INTENTS = {
 } as const satisfies Record<VisualLibrarySection, readonly string[]>
 
 export type VisualCreationIntent = (typeof VISUAL_CREATION_INTENTS)[VisualLibrarySection][number]
+
+export const VISUAL_DESCRIPTION_MAX_LENGTH = 1000
+
+export function visualRefinementMaxLength(description: string): number {
+  const baseLength = description.trim().length
+  // composeDescribedInput inserts a newline between the description and a nonempty refinement.
+  return Math.max(0, VISUAL_DESCRIPTION_MAX_LENGTH - (baseLength ? baseLength + 1 : 0))
+}
+
+type ReferenceMediaKind = ApiSchemas['VisualReferenceUpload']['media_kind']
+
+export type VisualReferenceSelection = ApiSchemas['VisualReferenceUpload'] & { name: string }
+
+export const VISUAL_REFERENCE_MAX_MIB: Record<ReferenceMediaKind, number> = { image: 20, video: 40 }
+
+const REFERENCE_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+const REFERENCE_VIDEO_TYPES = ['video/mp4', 'video/quicktime']
+
+export function visualReferenceAccept(video: boolean): string {
+  return [
+    ...REFERENCE_IMAGE_TYPES,
+    '.png,.jpg,.jpeg,.webp,.gif',
+    ...(video ? [...REFERENCE_VIDEO_TYPES, '.mp4,.mov'] : [])
+  ].join(',')
+}
+
+export function visualReferenceKind(file: File, video: boolean): ReferenceMediaKind | null {
+  if (REFERENCE_IMAGE_TYPES.includes(file.type) || /\.(png|jpe?g|webp|gif)$/i.test(file.name)) {
+    return 'image'
+  }
+  return video && (REFERENCE_VIDEO_TYPES.includes(file.type) || /\.(mp4|mov)$/i.test(file.name)) ? 'video' : null
+}
+
+export function isVisualReferenceSelection(value: unknown): value is VisualReferenceSelection {
+  return (
+    isRecord(value) &&
+    typeof value.id === 'string' &&
+    (value.media_kind === 'image' || value.media_kind === 'video') &&
+    typeof value.preview_url === 'string' &&
+    typeof value.name === 'string'
+  )
+}
 
 /** 草稿引用的素材已失效：客户端据此作废预览并让用户重新整理，而不是原样重试。 */
 const STALE_DRAFT_CODES = ['material_not_ready', 'material_missing', 'material_mismatch'] as const

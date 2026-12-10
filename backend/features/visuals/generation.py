@@ -17,7 +17,7 @@ from infrastructure.ai.error_classifier import FailoverReason, LlmCallBlockedErr
 from infrastructure.ai.llm_client import build_provider, resolve_provider_chain, resolve_vision_chain
 from infrastructure.ai.model_discovery import configured_model_ready
 from infrastructure.ai.prompt_engineer import VisualReasoningError, vision_chat_json
-from infrastructure.ai.providers.base import ProviderConfig, VideoGenProvider, VideoGenRequest
+from infrastructure.ai.providers.base import ProviderConfig, VideoGenProvider, VideoGenRequest, VideoReferenceMetadata
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.assets.asset_store import (
     build_data_uri,
@@ -176,6 +176,7 @@ from .geometry import (
     visual_aspect_ratio,
 )
 from .image_upgrade import preserves_image_usage, read_upgrade_image, upgrade_motion_context, upgrade_reference_uri
+from .import_media import image_frame
 from .life import RECOVERY_PENDING, RECOVERY_WAITING, RESUME_WAITING, restart_visual_steps, settle_visual_steps
 from .models import VisualJob
 from .naming import schedule_visual_catalog
@@ -196,6 +197,7 @@ from .prompts import (
     VISUAL_POSE_IMAGE_TEMPLATE,
     VISUAL_POSE_VARIANT_TEMPLATE,
     VISUAL_SPECIALIST_REVIEW_CONTEXT,
+    VISUAL_USER_IMAGE_DIRECTION,
     VISUAL_VIDEO_IDENTITY_REVIEW,
     VISUAL_VIDEO_REVIEW,
 )
@@ -232,9 +234,16 @@ from .schemas import (
     VisualMotionReplan,
     VisualSnapshot,
     VisualSourceMetadata,
+    studio_video_metadata,
     video_generation_kind,
 )
 from .stage_preparation import active_preparation_job, preparation_input_revision
+from .studio_reference import (
+    VisualReferenceMissing,
+    ready_reference_video_providers,
+    reference_video_issue,
+    studio_reference_file,
+)
 from .video_planning import (
     VisualVideoPlan,
     freeze_visual_video_plans,
@@ -439,7 +448,14 @@ def _freeze_video_chain(
     return chain
 
 
-async def restart_video_generation(db: AsyncSession, user_id: int, clip_kind: str, progress: VisualJobProgress) -> None:
+async def restart_video_generation(
+    db: AsyncSession,
+    user_id: int,
+    clip_kind: str,
+    progress: VisualJobProgress,
+    *,
+    reference_video: VideoReferenceMetadata | None = None,
+) -> None:
     """为已确认结束的尝试重新冻结一轮供应商。"""
     replan = progress.motion_replan
     minimum = replan.minimum_duration_seconds if isinstance(replan, VisualMotionDurationReplan) else None
@@ -451,6 +467,7 @@ async def restart_video_generation(db: AsyncSession, user_id: int, clip_kind: st
         aspect_ratio=progress.aspect_ratio,
         target_width=progress.target_width,
         target_height=progress.target_height,
+        reference_video=reference_video,
     )
     progress.generation_id = uuid4().hex
     if minimum is not None:
@@ -725,18 +742,26 @@ async def resolve_visual_video_plan(
     aspect_ratio: str,
     target_width: int,
     target_height: int,
+    reference_video: VideoReferenceMetadata | None = None,
 ) -> tuple[int, list[FrozenMediaProvider]]:
-    needs_last_frame = clip_kind == "loop"
+    needs_last_frame = clip_kind == "loop" and reference_video is None
     chain = await resolve_provider_chain(db, user_id, "video_gen", task=AiTaskKey.visuals)
     if not chain:
         raise VisualCapabilityError("请先配置视频制作模型")
     if not await resolve_vision_chain(db, user_id, task=AiTaskKey.visuals):
         raise VisualCapabilityError("请先配置视觉模型")
 
+    providers = (
+        await ready_reference_video_providers(chain)
+        if reference_video is not None
+        else [build_provider(config, VideoGenProvider) for config in chain]
+    )
     plans: list[VisualVideoPlan] = []
-    for config in chain:
-        provider = build_provider(config, VideoGenProvider)
-        if not provider.supports_first_frame or (needs_last_frame and not provider.supports_loop_frames):
+    for provider in providers:
+        if reference_video is not None:
+            if reference_video_issue(provider, reference_video):
+                continue
+        elif not provider.supports_first_frame or (needs_last_frame and not provider.supports_loop_frames):
             continue
         ratio = _provider_ratio(provider, aspect_ratio)
         if ratio is None:
@@ -754,8 +779,9 @@ async def resolve_visual_video_plan(
                     delivery_ratio=aspect_ratio,
                     target_width=target_width,
                     target_height=target_height,
-                    first_frame=True,
+                    first_frame=reference_video is None,
                     last_frame=needs_last_frame,
+                    reference_video=reference_video is not None,
                 )
             )
         }
@@ -764,6 +790,8 @@ async def resolve_visual_video_plan(
     result = freeze_visual_video_plans(plans)
     if result is not None:
         return result
+    if reference_video is not None:
+        raise VisualCapabilityError("没有可用模型能用这个参考视频制作所需的画幅和时长，请更换参考素材或模型")
     raise VisualCapabilityError(
         f"当前视频模型均不支持 {aspect_ratio} 画幅及所需时长、首帧条件；请选择支持该画幅的模型，循环动作还需支持首尾帧"
     )
@@ -837,10 +865,18 @@ async def _prepare_pose(
     state = ImageChainState.model_validate_json(progress.image_chain_json or "{}")
     identity, identity_outfit = snapshot.primary_reference_path, snapshot.outfit.path
     environment = snapshot.scene.path if snapshot.kind == "cinematic" else None
+    reference = snapshot.studio_reference if isinstance(snapshot, CinematicSource) else None
+    image_reference = reference if reference is not None and reference.video is None else None
+    composition = image_reference.path if image_reference is not None else None
     progress.frame_width, progress.frame_height = progress.target_width, progress.target_height
     progress.aspect_ratio = _delivery_aspect(progress)
     # 主体起始图重画仍直接读取原始身份与造型，避免在派生图上逐轮丢失面部细节。
-    editing = bool(previous) and snapshot.kind != "actor"
+    editing = bool(previous) and snapshot.kind != "actor" and (not composition or progress.repair_portrait)
+    if image_reference is not None and not editing:
+        try:
+            await asyncio.to_thread(studio_reference_file, image_reference)
+        except VisualReferenceMissing as exc:
+            raise VisualCreationError(str(exc), "evidence_invalid") from exc
     opening_brief = opening_requirements(job, progress, for_review=False)
     review_goal = opening_requirements(job, progress)
     if editing:
@@ -902,8 +938,11 @@ async def _prepare_pose(
                 aspect_ratio=progress.aspect_ratio,
             )
         else:
+            references = portrait_source_roles(separate_body=False, include_scene=not composition)
+            if composition:
+                references += f"现场资料：{snapshot.scene.description}。" + VISUAL_USER_IMAGE_DIRECTION
             prompt = VISUAL_POSE_IMAGE_TEMPLATE.format(
-                references=portrait_source_roles(separate_body=False, include_scene=True),
+                references=references,
                 pose=opening_brief,
                 aspect_ratio=progress.aspect_ratio,
                 moment=(
@@ -924,6 +963,7 @@ async def _prepare_pose(
         or state.inputs.portrait_reference != snapshot.portrait_path
         or state.inputs.review_goal != review_goal
         or state.inputs.review_environment_reference_image != environment
+        or state.inputs.composition_reference_image != (composition if not editing else None)
         or state.inputs.identity_reference_mode != snapshot.identity_reference_mode
     ):
         raise VisualCreationError("原任务的参考或制作要求已变化，候选已保留", "evidence_invalid")
@@ -964,7 +1004,8 @@ async def _prepare_pose(
             storage_directory=directory,
             reference_image=primary_image,
             secondary_reference_image=secondary_image,
-            environment_reference_image=environment if not editing else None,
+            environment_reference_image=environment if not editing and not composition else None,
+            composition_reference_image=composition if not editing else None,
             review_environment_reference_image=environment,
             identity_reference=identity,
             identity_secondary_reference=identity_outfit,
@@ -2209,7 +2250,12 @@ async def _evaluate_scene_candidate(user_id: int, job: VisualJob, progress: Visu
 
 
 async def initialize_visual_video_chain(
-    db: AsyncSession, user_id: int, clip_kind: str, progress: VisualJobProgress
+    db: AsyncSession,
+    user_id: int,
+    clip_kind: str,
+    progress: VisualJobProgress,
+    *,
+    reference_video: VideoReferenceMetadata | None = None,
 ) -> MediaChainState:
     seconds, providers = await resolve_visual_video_plan(
         db,
@@ -2219,17 +2265,25 @@ async def initialize_visual_video_chain(
         aspect_ratio=progress.aspect_ratio,
         target_width=progress.target_width,
         target_height=progress.target_height,
+        reference_video=reference_video,
     )
     return _freeze_video_chain(progress, seconds, providers)
 
 
 async def _ensure_video_chain(
-    user_id: int, job_id: int, clip_kind: str, progress: VisualJobProgress
+    user_id: int,
+    job_id: int,
+    clip_kind: str,
+    progress: VisualJobProgress,
+    *,
+    reference_video: VideoReferenceMetadata | None = None,
 ) -> MediaChainState:
     chain = MediaChainState.model_validate_json(progress.video_chain_json or "{}")
     if not chain.providers:
         async with SESSION_LOCAL() as db:
-            chain = await initialize_visual_video_chain(db, user_id, clip_kind, progress)
+            chain = await initialize_visual_video_chain(
+                db, user_id, clip_kind, progress, reference_video=reference_video
+            )
         await _save_progress(user_id, job_id, progress, stage="video")
     return chain
 
@@ -2515,8 +2569,9 @@ async def _build_video_request(
         return None
     provider = build_provider(config, VideoGenProvider)
     frozen_ratio = frozen.video_aspect_ratio
-    if frozen_ratio is None:
-        raise VisualStateError("视频制作任务缺少冻结画幅，请重新制作")
+    resolution = frozen.video_resolution
+    if frozen_ratio is None or resolution is None:
+        raise VisualStateError("视频制作任务缺少冻结尺寸，请重新制作")
     if _provider_ratio(provider, progress.aspect_ratio) is None or (
         not provider.supports_adaptive_aspect_ratio and frozen_ratio not in provider.aspect_ratios
     ):
@@ -2532,6 +2587,37 @@ async def _build_video_request(
         and hashlib.sha256(raw_frame).hexdigest() != snapshot.source.image_upgrade.content_hash
     ):
         raise VisualCreationError("原图文件已变化，本次升级已结束", "activity_unsupported")
+    prompt = video_generation_prompt(
+        snapshot.source, progress, aspect_ratio=frozen_ratio, feedback=job.feedback, video_feedback=job.video_feedback
+    )
+    source = snapshot.source
+    if isinstance(source, CinematicSource) and (reference := source.studio_reference) and reference.video is not None:
+        if issue := reference_video_issue(provider, reference.video):
+            await _skip_video_attempt(user_id, job.id, progress, chain, index, issue)
+            return None
+        try:
+            await asyncio.to_thread(studio_reference_file, reference)
+        except VisualReferenceMissing as exc:
+            raise VisualCreationError(str(exc), "evidence_invalid") from exc
+        # 原首帧在参考素材模式下作为构图与身份参考。供应商在该模式下不接受首尾帧参数。
+        guide = await asyncio.to_thread(image_frame, raw_frame)
+        guide_path = await save_image_chain_input_asset_async(
+            guide,
+            user_id=user_id,
+            generation_id=chain.generation_id,
+            label="video_guide",
+            ext="png",
+            directory=directory,
+        )
+        await freeze_face_refinement(chain, index, config)
+        return VideoGenRequest(
+            prompt=prompt,
+            duration=progress.duration_seconds,
+            resolution=resolution,
+            reference_images=(guide_path,),
+            reference_videos=(reference.path,),
+            aspect_ratio=frozen_ratio,
+        )
     normalized, frame_width, frame_height = await asyncio.to_thread(
         prepare_rgb_frame, raw_frame, None, provider.first_frame_size_range
     )
@@ -2547,17 +2633,10 @@ async def _build_video_request(
             directory=directory,
         )
     )
-    resolution = frozen.video_resolution
     if snapshot.kind in {"actor", "cinematic"}:
         await freeze_face_refinement(chain, index, config)
     return VideoGenRequest(
-        prompt=video_generation_prompt(
-            snapshot.source,
-            progress,
-            aspect_ratio=frozen_ratio,
-            feedback=job.feedback,
-            video_feedback=job.video_feedback,
-        ),
+        prompt=prompt,
         duration=progress.duration_seconds,
         resolution=resolution,
         first_frame_image=pose,
@@ -2669,7 +2748,9 @@ async def _prepare_visual_inputs(
         if job.target_kind == "video":
             if snapshot.source.kind == "actor":
                 await asyncio.to_thread(require_matting_model)
-            await _ensure_video_chain(user_id, job_id, clip_kind, progress)
+            await _ensure_video_chain(
+                user_id, job_id, clip_kind, progress, reference_video=studio_video_metadata(snapshot.source)
+            )
         if snapshot.source.image_upgrade is not None:
             await asyncio.to_thread(read_upgrade_image, snapshot.source.image_upgrade)
             if isinstance(snapshot.source, CinematicSource):
@@ -2747,6 +2828,7 @@ async def _prepare_video_motion(
                             aspect_ratio=progress.aspect_ratio,
                             target_width=progress.target_width,
                             target_height=progress.target_height,
+                            reference_video=studio_video_metadata(snapshot.source),
                         )
                 except VisualStateError as planning_error:
                     raise VisualCreationError(str(planning_error), "activity_unsupported") from planning_error
@@ -3168,7 +3250,13 @@ async def _claim_visual_recovery(db: AsyncSession, job: VisualJob, progress: Vis
     if progress.failure_reason in _CORRECTION_FAILURES:
         correction = plan_visual_correction(job, progress)
         if correction == "video":
-            await restart_video_generation(db, job.user_id, video_generation_kind(snapshot.source), progress)
+            await restart_video_generation(
+                db,
+                job.user_id,
+                video_generation_kind(snapshot.source),
+                progress,
+                reference_video=studio_video_metadata(snapshot.source),
+            )
             old_stage = "video"
         elif correction == "opening":
             progress.generation_id = uuid4().hex
@@ -3199,7 +3287,13 @@ async def _claim_visual_recovery(db: AsyncSession, job: VisualJob, progress: Vis
         ):
             chain = MediaChainState.model_validate_json(progress.video_chain_json)
             if chain.stop_reason or chain.next_index >= chain.attempt_count:
-                await restart_video_generation(db, job.user_id, video_generation_kind(snapshot.source), progress)
+                await restart_video_generation(
+                    db,
+                    job.user_id,
+                    video_generation_kind(snapshot.source),
+                    progress,
+                    reference_video=studio_video_metadata(snapshot.source),
+                )
                 old_stage = "video"
         for field in ("image_chain_json", "reference_alignment_chain_json"):
             if not (raw := getattr(progress, field)):

@@ -102,6 +102,7 @@ from .schemas import (
     VisualUpgradeImageRef,
     carries_character,
     carries_scene,
+    studio_video_metadata,
     video_generation_kind,
     visual_snapshot_hash,
 )
@@ -275,7 +276,13 @@ async def _creation_media_kind(
         return kind
     if kind == "video":
         try:
-            await initialize_visual_video_chain(db, user_id, snapshot.source.action.clip_kind, progress)
+            await initialize_visual_video_chain(
+                db,
+                user_id,
+                snapshot.source.action.clip_kind,
+                progress,
+                reference_video=studio_video_metadata(snapshot.source),
+            )
         except VisualCapabilityError:
             if requested is not None:
                 raise

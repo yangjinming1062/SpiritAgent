@@ -94,7 +94,7 @@ export function Creation({
             <IconVideo aria-hidden="true" size={24} stroke={1.7} />
             <span>
               <strong>制作影像</strong>
-              <small>描述想要的照片或视频</small>
+              <small>用描述或参考素材制作照片和视频</small>
             </span>
             <IconChevronRight aria-hidden="true" size={18} />
           </button>

@@ -48,10 +48,17 @@ def nearest_visual_video_resolution(
     target_height: int,
     first_frame: bool = False,
     last_frame: bool = False,
+    reference_video: bool = False,
 ) -> str | None:
     ratio = Fraction(delivery_ratio.replace(":", "/"))
     choices: list[tuple[tuple[float, int, float], str]] = []
-    for resolution in provider.available_resolutions(duration=duration, first_frame=first_frame, last_frame=last_frame):
+    for resolution in provider.available_resolutions(
+        duration=duration,
+        first_frame=first_frame,
+        last_frame=last_frame,
+        reference_images=reference_video,
+        reference_videos=reference_video,
+    ):
         width, height = provider.resolution_size(resolution, native_ratio)
         try:
             left, top, right, bottom = centered_crop_box(width, height, ratio.numerator, ratio.denominator, alignment=2)

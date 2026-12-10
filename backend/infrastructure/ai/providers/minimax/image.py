@@ -154,7 +154,7 @@ class MiniMaxImageGenProvider(ImageGenProvider):
         n = max(1, min(_MAX_IMAGES, int(req.n or 1)))
         references = [
             value
-            for value in (req.reference_image, req.secondary_reference_image, req.environment_reference_image)
+            for value in (req.reference_image, req.secondary_reference_image, req.context_reference_image)
             if value
         ]
         prompt = req.prompt

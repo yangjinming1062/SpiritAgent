@@ -33,6 +33,7 @@ from .prompts import (
     DESKTOP_LOOP_MOTION,
     VISUAL_CREATION_PLAN,
     VISUAL_OPENING_REPAIR,
+    VISUAL_USER_IMAGE_DIRECTION,
 )
 from .repository import VisualStateError, visual_snapshot
 from .schemas import (
@@ -45,6 +46,7 @@ from .schemas import (
     VisualJobProgress,
     video_generation_kind,
 )
+from .studio_reference import VisualReferenceMissing, studio_planning_images
 
 
 class VisualCreationError(VisualStateError):
@@ -121,10 +123,20 @@ async def _planning_references(
         if not image:
             raise VisualStateError("活动参考画面无法读取，请重新准备素材")
         portrait = await asyncio.to_thread(read_visual_reference, snapshot.portrait_path, snapshot.portrait_hash)
-        return (image, portrait), "图 1 提供实际画面、造型和空间，图 2 提供主体原有的面容或固有辨识特征。"
-    return await read_character_references(snapshot, include_scene=True), portrait_source_roles(
-        separate_body=snapshot.identity_reference_role == "fullbody", include_scene=snapshot.kind == "cinematic"
-    )
+        images = (image, portrait)
+        roles = "图 1 提供实际画面、造型和空间，图 2 提供主体原有的面容或固有辨识特征。"
+    else:
+        images = await read_character_references(snapshot, include_scene=True)
+        roles = portrait_source_roles(
+            separate_body=snapshot.identity_reference_role == "fullbody", include_scene=snapshot.kind == "cinematic"
+        )
+    if isinstance(snapshot, CinematicSource) and (reference := snapshot.studio_reference) and reference.video is None:
+        try:
+            images += await asyncio.to_thread(studio_planning_images, reference)
+        except VisualReferenceMissing as exc:
+            raise VisualCreationError(str(exc), "evidence_invalid") from exc
+        roles += VISUAL_USER_IMAGE_DIRECTION
+    return images, roles
 
 
 async def ensure_creation_plan(

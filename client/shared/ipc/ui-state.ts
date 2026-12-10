@@ -8,8 +8,15 @@ import type {
   PersonaEditableField
 } from '../../../shared/protocol'
 import { isResourceId } from '../../../shared/resource-id'
-import { VISUAL_CREATION_INTENTS, VISUAL_LIBRARY_SECTIONS } from '../../../shared/visuals'
-import type { MotionPlanInputs, VisualCreationIntent, VisualLibrarySection } from '../../../shared/visuals'
+import {
+  isVisualReferenceSelection,
+  type MotionPlanInputs,
+  VISUAL_CREATION_INTENTS,
+  VISUAL_LIBRARY_SECTIONS,
+  type VisualCreationIntent,
+  type VisualLibrarySection,
+  type VisualReferenceSelection
+} from '../../../shared/visuals'
 
 export interface DiaryUiSnapshot {
   search: ArchiveSearchState
@@ -121,6 +128,7 @@ export interface StudioUiSnapshot {
   description: string
   preview: Record<string, unknown> | null
   refinement: string
+  reference?: VisualReferenceSelection | null
   submissionUncertain?: boolean
 }
 
@@ -147,6 +155,7 @@ export function isStudioUiSnapshot(value: unknown): value is StudioUiSnapshot {
     (value.intent === 'photo' || value.intent === 'video' || value.intent === 'motion') &&
     typeof value.description === 'string' &&
     typeof value.refinement === 'string' &&
+    (value.reference == null || isVisualReferenceSelection(value.reference)) &&
     (value.submissionUncertain === undefined || typeof value.submissionUncertain === 'boolean') &&
     (value.preview === null || isRecord(value.preview))
   )

@@ -239,6 +239,7 @@ async def generate_images(
     reference_image: str | None = None,
     secondary_reference_image: str | None = None,
     environment_reference_image: str | None = None,
+    composition_reference_image: str | None = None,
     persist_user_assets: bool = False,
     storage_directory: str | None = None,
     image_edit: bool = False,
@@ -260,10 +261,13 @@ async def generate_images(
         if not storage_directory:
             raise ValueError("persisted image requires a storage directory")
         persist_directory = storage_directory
-    if image_edit and environment_reference_image:
+    if composition_reference_image and environment_reference_image:
+        raise ImageGenerationError("同一次图片生成只接受一张构图参考图")
+    context_image = composition_reference_image or environment_reference_image
+    if image_edit and context_image:
         raise ImageGenerationError("图像编辑的环境须来自底图", internal="image_edit with environment reference")
     try:
-        if (secondary_reference_image or environment_reference_image) and not reference_image:
+        if (secondary_reference_image or context_image) and not reference_image:
             raise ImageGenerationError("第二参考图需要同时提供身份参考图")
 
         def _provider_prompt(provider_name: str) -> str:
@@ -302,8 +306,8 @@ async def generate_images(
                     task=task,
                     has_reference=bool(reference_image),
                     image_edit=image_edit,
-                    multiple_references=bool(secondary_reference_image or environment_reference_image),
-                    environment_reference=bool(environment_reference_image),
+                    multiple_references=bool(secondary_reference_image or context_image),
+                    environment_reference=bool(context_image),
                     prompt_chars=len(prompt),
                 )
                 chain, err = resolved.providers, resolved.error
@@ -350,6 +354,7 @@ async def generate_images(
                     reference_image=reference_image,
                     secondary_reference_image=secondary_reference_image,
                     environment_reference_image=environment_reference_image,
+                    composition_reference_image=composition_reference_image,
                     image_edit=image_edit,
                     response_format="b64" if persist_user_assets else "url",
                     background="transparent" if request_background == "transparent" else None,

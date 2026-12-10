@@ -206,6 +206,7 @@ class ImageGenRequest:
     reference_image: str | None = None
     secondary_reference_image: str | None = None  # 仅 supports_multiple_reference_images 的供应商消费
     environment_reference_image: str | None = None
+    composition_reference_image: str | None = None
     image_edit: bool = False  # True 以 reference_image 为底图增量编辑（画布贴近参考图）；False 参考图仅作身份条件，画布服从 size/aspect_ratio
     response_format: Literal["b64", "url"] = "b64"
     background: Literal["transparent"] | None = (
@@ -218,6 +219,10 @@ class ImageGenRequest:
     composition_goal: str | None = None  # 有头像与当前全身造型时，按目标先安排活动再恢复身份细节
     pose_goal: str | None = None  # 本次出镜活动，供本地模型安排人物、关注对象与机位
     independent_layout: bool = False  # 首次日常出镜用按活动画出的新构图作为身份还原的画布
+
+    @property
+    def context_reference_image(self) -> str | None:
+        return self.composition_reference_image or self.environment_reference_image
 
 
 @dataclass(frozen=True)
@@ -330,6 +335,9 @@ class VideoGenProvider(BaseProvider):
             self.max_reference_videos is None or count <= self.max_reference_videos
         )
 
+    async def reference_video_ready(self) -> bool:
+        return self.supports_reference_videos
+
     def native_resolution(self, resolution: str) -> str | None:
         """把输入档位映射为供应商原生档位，用于提交及模式上限检查。"""
         return next((value for value in self.resolutions or () if value.lower() == resolution.lower()), None)
@@ -367,7 +375,8 @@ class VideoGenProvider(BaseProvider):
         return max(1, round(width * scale)), max(1, round(height * scale))
 
     def validate_reference_video(self, metadata: VideoReferenceMetadata) -> None:
-        raise ProviderError(f"{self.provider_name} does not support reference videos", status_code=400)
+        if not self.supports_reference_videos:
+            raise ProviderError(f"{self.provider_name} does not support reference videos", status_code=400)
 
     def _reject_reference_media(
         self,

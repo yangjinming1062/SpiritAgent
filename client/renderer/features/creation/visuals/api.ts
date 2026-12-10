@@ -36,6 +36,13 @@ export const visualsApi = {
     requestResource('companion_visuals.analyze_visual', { path: { visual_id: visualId }, body }),
   interpret: (body: ApiSchemas['VisualInterpretRequest']): Promise<ApiSchemas['VisualInterpretation']> =>
     requestResource('companion_visuals.interpret_visual', { body }),
+  creationOptions: (): Promise<ApiSchemas['VisualCreationOptions']> =>
+    requestResource('companion_visuals.visual_creation_options'),
+  uploadReference: (
+    data: Uint8Array,
+    mediaKind: ApiSchemas['VisualReferenceUpload']['media_kind']
+  ): Promise<ApiSchemas['VisualReferenceUpload']> =>
+    requestResource('companion_visuals.upload_visual_reference', { body: data, query: { media_kind: mediaKind } }),
   /** 统一创建入口：同一份草稿复用同一个 request_id，重试不会产生第二个工作项。 */
   create: (draft: Record<string, unknown>): Promise<VisualJob> =>
     submitCreation(draft, request_id =>

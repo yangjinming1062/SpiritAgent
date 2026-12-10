@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from infrastructure.assets.paths import parse_companion_asset_path, valid_asset_relative_path
 from infrastructure.assets.write_protection import (
@@ -133,8 +133,8 @@ class ImagePixelLimitError(ValueError):
     """Pillow 拒绝解码的超大图片。"""
 
 
-def validate_image_bytes(data: bytes) -> tuple[bytes, str]:
-    """按实际字节校验用户图片并返回其真实 MIME，不采信客户端声明；限制体积并完整解码，拒绝截断或损坏文件。"""
+def validate_image_bytes(data: bytes, *, max_edge: int | None = None) -> tuple[bytes, str]:
+    """按实际字节校验并完整解码；指定尺寸上限时输出按显示方向缩放的 PNG。"""
     if not data or len(data) > REMOTE_ASSET_DOWNLOAD_MAX_BYTES:
         raise ValueError("image size exceeds limit")
     try:
@@ -146,10 +146,14 @@ def validate_image_bytes(data: bytes) -> tuple[bytes, str]:
         if mime is None:
             raise UnsupportedImageFormatError("unsupported image format")
         image.load()
-        if image.format in {"GIF", "MPO"} or getattr(image, "is_animated", False):
+        if max_edge is not None or image.format in {"GIF", "MPO"} or getattr(image, "is_animated", False):
             image.seek(0)
             output = io.BytesIO()
-            image.convert("RGBA").save(output, format="PNG")
+            if max_edge is not None:
+                ImageOps.exif_transpose(image, in_place=True)
+                image.thumbnail((max_edge, max_edge))
+            with image.convert("RGBA") as rgba:
+                rgba.save(output, format="PNG")
             normalized = output.getvalue()
             if len(normalized) > REMOTE_ASSET_DOWNLOAD_MAX_BYTES:
                 raise ValueError("normalized image size exceeds limit")

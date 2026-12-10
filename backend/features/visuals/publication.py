@@ -94,6 +94,8 @@ def _roles(asset: VisualAsset, snapshot: VisualSnapshot) -> dict[str, str]:
         paths["first_frame"] = asset.delivery_first_frame.path
     if source.kind in ("scene", "cinematic"):
         paths["scene"] = source.scene.path
+    if source.kind == "cinematic" and source.studio_reference is not None:
+        paths["studio_reference"] = source.studio_reference.path
     if source.kind == "analysis":
         paths |= {
             "identity": source.identity_path,

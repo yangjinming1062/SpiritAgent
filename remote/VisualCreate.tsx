@@ -1,6 +1,6 @@
-import { IconArrowLeft } from '@tabler/icons-react'
+import { IconArrowLeft, IconPhotoPlus } from '@tabler/icons-react'
 import type { ReactElement } from 'react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import type { VisualDetail, VisualInterpretation, VisualJob } from '@protocol'
 
@@ -11,8 +11,14 @@ import {
   isRequestConflictError,
   isStaleDraftError,
   VISUAL_CREATION_INTENTS,
+  VISUAL_DESCRIPTION_MAX_LENGTH,
+  VISUAL_REFERENCE_MAX_MIB,
   type VisualCreationIntent,
-  type VisualLibrarySection
+  type VisualLibrarySection,
+  visualReferenceAccept,
+  visualReferenceKind,
+  type VisualReferenceSelection,
+  visualRefinementMaxLength
 } from '../shared/visuals'
 
 import { ApiError, type RemoteApi } from './api'
@@ -29,6 +35,7 @@ interface Studio {
   preview: VisualInterpretation | null
   refinement: string
   requestId: string | null
+  reference?: VisualReferenceSelection | null
   title: string
   uploadDescription: string
 }
@@ -81,9 +88,36 @@ export function VisualCreate({
   const [studio, setStudio] = usePageState<Studio>(`visuals.${section}.studio`, initialStudio(section))
   const [file, setFile] = usePageState<File | null>('visuals.complete.uploadFile', null, false)
   const [previewUrl, setPreviewUrl] = useState('')
+  const [referenceVideo, setReferenceVideo] = useState<boolean | null>(null)
+  const [referenceUploading, setReferenceUploading] = useState(false)
+  const [failedReferencePreview, setFailedReferencePreview] = useState<string | null>(null)
+  const referenceInput = useRef<HTMLInputElement>(null)
   const { run, busy, error } = useTask()
+  const reference = mode === 'create' ? studio.reference : null
+  const videoMode = mode === 'create' && studio.intent === 'video'
+  const acceptsVideo = videoMode && referenceVideo === true
   const title = mode === 'sprite' ? '制作精灵视频' : mode === 'upload' ? '上传照片或视频' : '制作影像'
   usePageScroll(`visuals.editor.${mode}`, true)
+
+  useEffect(() => {
+    if (!videoMode) {
+      return
+    }
+    const controller = new AbortController()
+    void api.invoke('companion_visuals.visual_creation_options', {}, { signal: controller.signal }).then(
+      result => {
+        if (!controller.signal.aborted) {
+          setReferenceVideo(result.reference_video)
+        }
+      },
+      () => {
+        if (!controller.signal.aborted) {
+          setReferenceVideo(null)
+        }
+      }
+    )
+    return () => controller.abort()
+  }, [api, videoMode])
 
   useEffect(() => {
     if (mode !== 'upload' || !file) {
@@ -102,20 +136,27 @@ export function VisualCreate({
 
   const describe = async (): Promise<void> => {
     const description = composeDescribedInput(studio.description, studio.refinement)
-    if (!description) {
+    if (!description && !reference) {
       return
+    }
+
+    if (description.length > VISUAL_DESCRIPTION_MAX_LENGTH) {
+      throw new Error(`描述和补充合计最多 ${VISUAL_DESCRIPTION_MAX_LENGTH} 字，请缩短后再试。`)
     }
 
     const accept = interpretation.begin()
     try {
       const result: VisualInterpretation = await api.invoke('companion_visuals.interpret_visual', {
-        body: { description, intent: studio.intent }
+        body: { description, intent: studio.intent, reference_id: reference?.id }
       })
       if (alive() && accept()) {
         patch({ description, preview: result, refinement: '', requestId: null })
       }
     } catch (failure) {
       if (alive() && accept()) {
+        if (failure instanceof ApiError && failure.code === 'reference_missing') {
+          patch({ reference: null, preview: null, description, refinement: '' })
+        }
         throw failure
       }
     }
@@ -135,7 +176,9 @@ export function VisualCreate({
       job = await api.invoke('companion_visuals.create_visual', { body: { request_id, draft: plan.draft } })
     } catch (failure) {
       if (alive() && failure instanceof ApiError) {
-        if (isStaleDraftError(failure.code) || isRequestConflictError(failure.code)) {
+        if (failure.code === 'reference_missing') {
+          patch({ reference: null, preview: null, requestId: null })
+        } else if (isStaleDraftError(failure.code) || isRequestConflictError(failure.code)) {
           patch({ preview: null, requestId: null })
         } else if (failure.status !== null && failure.status >= 400 && failure.status < 500 && failure.status !== 408) {
           patch({ requestId: null })
@@ -150,9 +193,39 @@ export function VisualCreate({
         intent: VISUAL_CREATION_INTENTS[section][0],
         preview: null,
         refinement: '',
+        reference: null,
         requestId: null
       })
       onDone({ kind: 'job', job })
+    }
+  }
+
+  const uploadReference = async (picked: File): Promise<void> => {
+    const mediaKind = visualReferenceKind(picked, acceptsVideo)
+    if (!mediaKind) {
+      throw new Error('请选择当前作品类型支持的文件')
+    }
+    const maxMiB = VISUAL_REFERENCE_MAX_MIB[mediaKind]
+    if (picked.size === 0 || picked.size > maxMiB * 1024 ** 2) {
+      throw new Error(`请选择有内容且不超过 ${maxMiB} MB 的参考素材`)
+    }
+    setReferenceUploading(true)
+    try {
+      const bytes = new Uint8Array(await picked.arrayBuffer())
+      if (!alive()) {
+        return
+      }
+      const uploaded = await api.invoke('companion_visuals.upload_visual_reference', {
+        body: bytes,
+        query: { media_kind: mediaKind }
+      })
+      if (alive()) {
+        patch({ reference: { ...uploaded, name: picked.name } })
+      }
+    } finally {
+      if (alive()) {
+        setReferenceUploading(false)
+      }
     }
   }
 
@@ -180,7 +253,40 @@ export function VisualCreate({
 
   const plan = studio.preview
   const pendingReceipt = Boolean(studio.requestId && plan?.draft)
+  const canConfirm = Boolean(plan?.draft && (pendingReceipt || !studio.refinement.trim()))
+  const canDescribe = Boolean(studio.description.trim() || studio.refinement.trim() || reference)
+  const refinementMaxLength = visualRefinementMaxLength(studio.description)
   const step = plan?.next_step ? NEXT_STEP[plan.next_step] : null
+  const referenceSummary = reference && (
+    <div className="visual-reference-summary">
+      {failedReferencePreview === reference.id ? (
+        <p className="muted" role="status">
+          素材暂时无法预览
+        </p>
+      ) : reference.media_kind === 'video' ? (
+        <video
+          aria-label={reference.name}
+          controls
+          key={reference.id}
+          onError={() => setFailedReferencePreview(reference.id)}
+          playsInline
+          preload="metadata"
+          src={reference.preview_url}
+        />
+      ) : (
+        <img
+          alt={reference.name}
+          key={reference.id}
+          onError={() => setFailedReferencePreview(reference.id)}
+          src={reference.preview_url}
+        />
+      )}
+      <div>
+        <span className="muted">{reference.media_kind === 'video' ? '参考视频' : '参考图'}</span>
+        <p>{reference.name}</p>
+      </div>
+    </div>
+  )
 
   return (
     <>
@@ -247,7 +353,7 @@ export function VisualCreate({
           className="card visual-editor"
           onSubmit={event => {
             event.preventDefault()
-            void run(plan?.draft ? confirm : describe)
+            void run(canConfirm ? confirm : describe)
           }}
         >
           {!plan ? (
@@ -261,7 +367,12 @@ export function VisualCreate({
                         checked={studio.intent === intent}
                         disabled={busy}
                         name="visual-intent"
-                        onChange={() => patch({ intent })}
+                        onChange={() =>
+                          patch({
+                            intent,
+                            reference: intent === 'photo' && reference?.media_kind === 'video' ? null : reference
+                          })
+                        }
                         type="radio"
                       />
                       {INTENTS[intent]}
@@ -272,9 +383,10 @@ export function VisualCreate({
                 <p className="muted">为浮动精灵制作一段透明动作。</p>
               )}
               <label>
-                描述你想要的画面
+                {mode === 'create' ? '描述你想要的画面（可选）' : '描述你想要的画面'}
                 <textarea
                   disabled={busy}
+                  maxLength={VISUAL_DESCRIPTION_MAX_LENGTH}
                   onChange={event => patch({ description: event.target.value })}
                   placeholder={
                     mode === 'sprite' ? '例如：轻轻抬头，朝你挥挥手' : '例如：穿着舒适的家居服，在窗边安静地读书'
@@ -283,6 +395,43 @@ export function VisualCreate({
                   value={studio.description}
                 />
               </label>
+              {mode === 'create' && (
+                <div className="visual-reference-picker">
+                  {referenceSummary}
+                  <div className="button-row">
+                    <button disabled={busy} onClick={() => referenceInput.current?.click()} type="button">
+                      <IconPhotoPlus aria-hidden="true" size={18} />
+                      {reference ? '更换素材' : acceptsVideo ? '添加参考图或视频' : '添加参考图'}
+                    </button>
+                    {reference && (
+                      <button disabled={busy} onClick={() => patch({ reference: null })} type="button">
+                        移除素材
+                      </button>
+                    )}
+                  </div>
+                  <p className="muted">
+                    {acceptsVideo
+                      ? '可以只用素材，也可以补充文字。参考视频需为 2–15 秒的 MP4 或 MOV。'
+                      : videoMode && referenceVideo === false
+                        ? '当前无法使用参考视频。文字和参考图可单独使用，也可以一起用。'
+                        : '文字和参考图可单独使用，也可以一起用。'}
+                  </p>
+                  <input
+                    accept={visualReferenceAccept(acceptsVideo)}
+                    hidden
+                    onChange={event => {
+                      const picked = event.currentTarget.files?.[0]
+                      event.currentTarget.value = ''
+                      if (picked) {
+                        void run(() => uploadReference(picked))
+                      }
+                    }}
+                    ref={referenceInput}
+                    type="file"
+                  />
+                  {referenceUploading && <p role="status">正在上传素材…</p>}
+                </div>
+              )}
             </>
           ) : (
             <div aria-live="polite">
@@ -328,15 +477,17 @@ export function VisualCreate({
                   ) : null}
                 </>
               )}
+              {referenceSummary}
               {pendingReceipt ? (
                 !busy && <Notice>上次提交的结果尚未确认。可以核对同一次制作。</Notice>
               ) : (
                 <label>
                   还需要补充什么
                   <input
-                    disabled={busy}
+                    disabled={busy || (refinementMaxLength === 0 && !studio.refinement)}
+                    maxLength={refinementMaxLength}
                     onChange={event => patch({ refinement: event.target.value })}
-                    placeholder="例如：光线再柔和一些"
+                    placeholder={refinementMaxLength ? '例如：光线再柔和一些' : '描述已达上限，可返回修改'}
                     value={studio.refinement}
                   />
                 </label>
@@ -345,24 +496,32 @@ export function VisualCreate({
           )}
           {error ? <Notice error={error} /> : null}
           <div className="button-row">
-            <button className="primary" disabled={busy || (!plan && !studio.description.trim())} type="submit">
-              {busy
-                ? plan?.draft
+            <button className="primary" disabled={busy || (!canConfirm && !canDescribe)} type="submit">
+              {busy && !referenceUploading
+                ? canConfirm
                   ? '正在提交…'
                   : '准备制作计划…'
                 : pendingReceipt
                   ? '核对制作结果'
-                  : plan?.draft
+                  : canConfirm
                     ? '开始制作'
-                    : '查看制作计划'}
+                    : plan
+                      ? '更新制作计划'
+                      : '查看制作计划'}
             </button>
             {plan && !pendingReceipt ? (
               <button
                 disabled={busy}
-                onClick={() => (studio.refinement.trim() ? void run(describe) : patch({ preview: null }))}
+                onClick={() =>
+                  patch({
+                    preview: null,
+                    description: composeDescribedInput(studio.description, studio.refinement),
+                    refinement: ''
+                  })
+                }
                 type="button"
               >
-                {studio.refinement.trim() ? '更新制作计划' : '修改描述'}
+                {mode === 'create' ? '修改描述和素材' : '修改描述'}
               </button>
             ) : null}
           </div>

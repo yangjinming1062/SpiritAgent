@@ -19,8 +19,11 @@ from infrastructure.ai.providers.base import (
     VideoJobStatus,
 )
 from infrastructure.ai.providers.http import ProviderResultUnknownError
+from infrastructure.assets.asset_store import build_data_uri, normalize_asset_reference, resolve_asset_reference
 from infrastructure.assets.image_references import materialize_image_references, owned_image_path
+from infrastructure.assets.paths import parse_companion_asset_path
 from infrastructure.async_io import settle_task
+from infrastructure.constants import VISUAL_REFERENCE_VIDEO_MAX_BYTES
 from infrastructure.database import ENGINE, SESSION_LOCAL
 from infrastructure.hashing import sha256_hex
 from infrastructure.logger import get_logger
@@ -157,9 +160,11 @@ async def enqueue_video_attempt(
         raise VideoQueueStoppedError("视频服务配置已变更，请重新发起制作")
     paths = {key: owned_image_path(value, owner.user_id) for key, value in _image_references(request).items()}
     request = _with_image_references(request, paths)
+    videos = tuple(_owned_video_path(value, owner.user_id) for value in request.reference_videos)
+    request = replace(request, reference_videos=videos)
     lane_id = await _lane_id(config)
     async with SESSION_LOCAL() as db:
-        await bind_job_assets(db, owner.user_id, owner.job_id, set(paths.values()), "input")
+        await bind_job_assets(db, owner.user_id, owner.job_id, set(paths.values()).union(videos), "input")
         await db.execute(
             insert(ProviderAttempt)
             .values(
@@ -231,6 +236,25 @@ def _with_image_references(request: VideoGenRequest, references: dict[str, str])
         if request.observed_hold_images
         else None,
     )
+
+
+def _owned_video_path(reference: str, user_id: int) -> str:
+    path = normalize_asset_reference(reference)
+    parsed = parse_companion_asset_path(path)
+    if parsed is None or parsed[0] != user_id:
+        raise ValueError("参考视频必须属于当前账户")
+    return path
+
+
+def _video_reference_uri(reference: str, user_id: int) -> str:
+    resolved = resolve_asset_reference(_owned_video_path(reference, user_id))
+    if resolved is None or resolved[1] not in {"video/mp4", "video/quicktime"}:
+        raise ValueError("参考视频无法读取")
+    with resolved[0].open("rb") as handle:
+        data = handle.read(VISUAL_REFERENCE_VIDEO_MAX_BYTES + 1)
+    if not 0 < len(data) <= VISUAL_REFERENCE_VIDEO_MAX_BYTES:
+        raise ValueError("参考视频超过大小限制或文件为空")
+    return build_data_uri(data, resolved[1])
 
 
 def _queue_info(row: ProviderAttempt, lane: ProviderLane) -> VideoQueueInfo | None:
@@ -802,17 +826,22 @@ async def _run_lane(lane_id: int) -> None:
             request = _with_image_references(
                 request, await materialize_image_references(_image_references(request), user_id=row.user_id)
             )
+            if request.reference_videos:
+                videos = await asyncio.gather(
+                    *(asyncio.to_thread(_video_reference_uri, path, row.user_id) for path in request.reference_videos)
+                )
+                request = replace(request, reference_videos=tuple(videos))
         except (OSError, ValueError):
             await _change(
                 row.token,
                 expected=("claimed",),
                 state="failed",
                 error_reason="format_error",
-                error_message="视频参考图片无法读取，请重新准备素材",
+                error_message="视频参考素材无法读取，请重新准备素材",
                 request_json=None,
             )
             return
-        # 读取参考图期间业务输入仍可变更，准备就绪后再核对这次付费提交。
+        # 读取参考素材期间业务输入仍可变更，准备就绪后再核对这次付费提交。
         current, _lane = await _read(row.token)
         if current.state != "claimed":
             return

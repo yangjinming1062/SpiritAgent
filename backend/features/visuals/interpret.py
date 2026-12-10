@@ -2,6 +2,7 @@
 
 from typing import Any, Literal
 
+from infrastructure.ai.models import ModelModality
 from infrastructure.ai.prompt_engineer import call_llm_json
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.ai.user_config import load_user_llm_config
@@ -21,7 +22,9 @@ from .schemas import (
     VisualMaterialView,
     VisualNextStep,
     VisualPlanDraft,
+    VisualStudioReference,
 )
+from .studio_reference import studio_reference_id
 
 _DAY_PHASES = ("dawn", "day", "dusk", "night")
 
@@ -31,6 +34,7 @@ _LABELS: dict[str, dict[str, str]] = {
         "scene": "环境",
         "action": "动作",
         "output": "产物",
+        "requirements": "制作要求",
         "image": "图片",
         "video": "视频",
         "phase": "时段",
@@ -40,12 +44,14 @@ _LABELS: dict[str, dict[str, str]] = {
         "no_scene": "还没有合适的环境，先创建一个环境再试。",
         "mismatch": "没有找到与描述匹配的素材，换一种说法或先补充素材。",
         "unavailable": "整理描述所需的模型服务尚未配置，请联系管理员。",
+        "missing_direction": "未能整理出参考素材的具体制作要求，请重试或补充想要借鉴的内容。",
     },
     "en": {
         "outfit": "Outfit",
         "scene": "Environment",
         "action": "Action",
         "output": "Result",
+        "requirements": "Direction",
         "image": "Image",
         "video": "Video",
         "phase": "Light",
@@ -55,6 +61,7 @@ _LABELS: dict[str, dict[str, str]] = {
         "no_scene": "No fitting environment yet. Create one first.",
         "mismatch": "Nothing in the library matches that description yet.",
         "unavailable": "The model service needed to interpret descriptions is not configured.",
+        "missing_direction": "The plan did not capture directions from the reference. Try again or describe what to use.",
     },
 }
 
@@ -62,7 +69,7 @@ _LABELS: dict[str, dict[str, str]] = {
 class _ComposeOutput(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    feasible: bool
+    feasible: bool = Field(strict=True)
     reason: str = Field(default="", max_length=300)
     outfit_id: str | None = None
     scene_id: str | None = None
@@ -99,6 +106,9 @@ def _details(
     )
     if draft.day_phase:
         items.append(DescribedDetail(label=labels["phase"], value=labels["phases"][draft.day_phase]))
+    if draft.reference_id and draft.requirements:
+        preview = draft.requirements if len(draft.requirements) <= 600 else draft.requirements[:599] + "…"
+        items.append(DescribedDetail(label=labels["requirements"], value=preview))
     return items
 
 
@@ -111,6 +121,8 @@ async def interpret_visual_description(
     catalog_truncated: bool = False,
     scene_id: int | None = None,
     day_phase: DayPhase | None = None,
+    reference: VisualStudioReference | None = None,
+    reference_images: tuple[str, ...] = (),
 ) -> VisualInterpretation:
     """整理描述并只在给定目录内选素材；目录由调用方按账户读取。"""
 
@@ -126,7 +138,11 @@ async def interpret_visual_description(
     if intent == "scenery" and fixed_scene is None:
         return _infeasible(labels["no_scene"], "create_scene")
 
-    config = await load_user_llm_config(user_id, AiTaskKey.visuals)
+    config = await load_user_llm_config(
+        user_id,
+        AiTaskKey.visuals,
+        required_modalities=frozenset({ModelModality.text, ModelModality.image}) if reference_images else None,
+    )
     if not config.is_configured:
         raise ValueError(labels["unavailable"])
 
@@ -139,15 +155,21 @@ async def interpret_visual_description(
         "catalog": catalog,
         "catalog_truncated": catalog_truncated,
     }
+    if reference is not None:
+        payload["reference_media"] = "image" if reference.video is None else "video_frames_in_order"
     required_groups = () if intent == "scenery" else ("outfits", "actions")
     if intent in {"photo", "video"} and fixed_scene is None:
         required_groups += ("scenes",)
-    preferred = await preferred_materials(
-        "visual_materials", description, {group: catalog[group] for group in required_groups if group in catalog}
+    preferred = (
+        {}
+        if reference_images
+        else await preferred_materials(
+            "visual_materials", description, {group: catalog[group] for group in required_groups if group in catalog}
+        )
     )
 
     async def compose(request: dict[str, Any]) -> _ComposeOutput:
-        return await call_llm_json(
+        output = await call_llm_json(
             config,
             VISUAL_COMPOSE_TEXTS.get(language, VISUAL_COMPOSE_TEXTS["zh"]),
             request,
@@ -155,7 +177,12 @@ async def interpret_visual_description(
             schema_name="visual_compose",
             parse_output=_ComposeOutput.model_validate,
             repair_prompt=VISUAL_COMPOSE_REPAIR,
+            reference_images=reference_images,
+            preserve_choices=("feasible",),
         )
+        if reference is not None and output.feasible and not output.requirements:
+            raise ValueError(labels["missing_direction"])
+        return output
 
     if preferred:
         selected_catalog = {
@@ -245,6 +272,7 @@ async def interpret_visual_description(
         scene_id=int(scene["id"]),
         action_id=int(action["id"]),
         requirements=output.requirements,
+        reference_id=studio_reference_id(reference),
     )
     return VisualInterpretation(
         feasible=True,

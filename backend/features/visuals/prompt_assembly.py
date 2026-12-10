@@ -9,8 +9,16 @@ from .prompts import (
     VISUAL_VIDEO_LOOP,
     VISUAL_VIDEO_MOTION_TEMPLATE,
     VISUAL_VIDEO_ONCE,
+    VISUAL_VIDEO_REFERENCE_FRAMING,
 )
-from .schemas import ActorClipSource, CinematicSource, SceneMediaSource, VisualJobProgress, video_generation_kind
+from .schemas import (
+    ActorClipSource,
+    CinematicSource,
+    SceneMediaSource,
+    VisualJobProgress,
+    studio_video_metadata,
+    video_generation_kind,
+)
 
 _PERFORMANCE_EFFECTS = {
     "idle": "适合持续停留的安静陪伴画面",
@@ -69,6 +77,7 @@ def video_generation_prompt(
             motion=motion, constraints="".join("\n" + line for line in constraints), **common
         )
     required_props = progress.creation_plan.required_props if progress.creation_plan else None
+    uses_reference_video = studio_video_metadata(source) is not None
     props = "使用首帧已有的物品，保持这些物品与角色的真实接触，不引入额外物品。"
     if source.kind == "actor" and required_props == []:
         props = "角色使用自身动作完成活动，首帧中空着的手保持空着，原有穿戴和随身物品随角色自然运动。"
@@ -81,6 +90,8 @@ def video_generation_prompt(
             framing = ACTOR_VIDEO_LOOP_FRAMING if clip_kind == "loop" else ACTOR_VIDEO_REACTION_FRAMING
     else:
         framing = CINEMATIC_VIDEO_FRAMING
+        if uses_reference_video:
+            framing = VISUAL_VIDEO_REFERENCE_FRAMING + framing
         if source.opening_frame is not None:
             framing += " 从已安睡的实拍首帧自然起身，保持视角、构图、场景、光线和身体支撑连续。"
     if required_props:
@@ -91,6 +102,7 @@ def video_generation_prompt(
         motion=progress.motion_prompt,
         background=ACTOR_VIDEO_BACKGROUND if source.kind == "actor" else "",
         framing=framing,
+        opening="时长 " if uses_reference_video else "从首帧开始，",
         props=props,
         constraints="".join("\n" + line for line in constraints),
         **common,

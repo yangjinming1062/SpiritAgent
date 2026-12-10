@@ -6,7 +6,7 @@
 
 | 修改任务 | 代码入口 |
 |---|---|
-| 受理、重做和素材整理 | [service.py](service.py)、[interpret.py](interpret.py)、[material_selection.py](material_selection.py) |
+| 受理、重做和素材整理 | [service.py](service.py)、[interpret.py](interpret.py)、[material_selection.py](material_selection.py)、[studio_reference.py](studio_reference.py) |
 | 生成、发布和播放素材 | [generation.py](generation.py)、[publication.py](publication.py)、[actor_asset.py](actor_asset.py) |
 | 原件分析、导入队列与跨域采纳 | [imports.py](imports.py)、[import_jobs.py](import_jobs.py)、[导入工作流](../../workflows/visual_imports.py) |
 | 播出资格、舞台选择与静态目标 | [eligibility.py](eligibility.py)、[stage_selection.py](stage_selection.py)、[static_presentation.py](static_presentation.py) |

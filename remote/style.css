@@ -1679,6 +1679,40 @@ dd {
 .visual-editor .upload-preview {
   margin-top: var(--sp-3);
 }
+.visual-reference-picker {
+  display: grid;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+}
+.visual-reference-picker .button-row,
+.visual-reference-picker p,
+.visual-reference-summary p {
+  margin: 0;
+}
+.visual-reference-summary {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  overflow-wrap: anywhere;
+}
+.visual-reference-summary img,
+.visual-reference-summary video {
+  flex: none;
+  max-width: 55%;
+  border-radius: var(--radius-md);
+}
+.visual-reference-summary img {
+  width: 64px;
+  aspect-ratio: 1;
+  object-fit: cover;
+}
+.visual-reference-summary video {
+  width: 160px;
+  aspect-ratio: 16 / 9;
+  background: var(--surface-sunken);
+}
 .visual-editor-options {
   margin-top: var(--sp-4);
 }

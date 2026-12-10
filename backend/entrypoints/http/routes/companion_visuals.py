@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal
 
-from fastapi import Body, Path, Query
+from fastapi import Body, Path, Query, Request
 from features.visuals import queries as _visual_queries
 from features.visuals import use_cases as _visuals
 from features.visuals.imports import import_visual
@@ -16,6 +16,7 @@ from features.visuals.schemas import (
     VisualClaimRequest,
     VisualClaimResponse,
     VisualCreateRequest,
+    VisualCreationOptions,
     VisualDetailView,
     VisualImageUpgradeRequest,
     VisualInterpretation,
@@ -24,6 +25,7 @@ from features.visuals.schemas import (
     VisualJobListResponse,
     VisualJobView,
     VisualListResponse,
+    VisualMediaKind,
     VisualPlanDraft,
     VisualPlayCommand,
     VisualPreferencesRequest,
@@ -31,12 +33,15 @@ from features.visuals.schemas import (
     VisualPresentationResponse,
     VisualReceiptRequest,
     VisualReceiptResponse,
+    VisualReferenceUpload,
     VisualRegenerateRequest,
 )
 from features.visuals.service import VisualRequestConflictError
 from features.visuals.service import delete_visual as delete_visual_item
 from features.visuals.static_presentation import record_static_receipt
+from features.visuals.studio_reference import VisualReferenceMissing, reference_video_providers, upload_studio_reference
 from infrastructure.api_ids import ResourceId
+from infrastructure.config import SETTINGS
 from infrastructure.constants import POSTGRES_INT8_MAX
 from infrastructure.http_contracts import operation_policy
 from infrastructure.request_errors import RequestError
@@ -44,6 +49,7 @@ from workflows.visual_imports import control_import_analysis, schedule_import_an
 from workflows.visuals_companion import VisualDraftError, create_visual_from_draft, interpret_visual_reference
 
 from entrypoints.http.auth import CurrentUser
+from entrypoints.http.rate_limit import limit_account_operation
 from entrypoints.http.routing import get_router
 
 router = get_router(prefix="/api/companion/visuals", tag="companion-visuals", remote=True)
@@ -178,12 +184,35 @@ async def restore_presentation(user: CurrentUser) -> VisualPlayCommand | None:
 
 @router.post("/interpret", response_model=VisualInterpretation, openapi_extra=operation_policy(wait_for_model=True))
 async def interpret_visual(user: CurrentUser, body: VisualInterpretRequest) -> VisualInterpretation:
-    """把用户的一句描述整理成制作计划；只产出草稿，不扣额度也不受理制作。"""
+    """按描述与参考素材整理制作计划。"""
 
     try:
-        return await interpret_visual_reference(user.id, body.description, body.intent, body.scene_id, body.day_phase)
-    except ValueError as exc:
+        return await interpret_visual_reference(
+            user.id, body.description, body.intent, body.scene_id, body.day_phase, reference_id=body.reference_id
+        )
+    except VisualReferenceMissing as exc:
+        raise RequestError(status_code=409, code="reference_missing", message=str(exc)) from exc
+    except (ValueError, VisualError) as exc:
         raise RequestError(status_code=409, message=str(exc)) from exc
+
+
+@router.get("/creation-options", response_model=VisualCreationOptions)
+async def visual_creation_options(user: CurrentUser) -> VisualCreationOptions:
+    return VisualCreationOptions(reference_video=bool(await reference_video_providers(user.id)))
+
+
+@router.post("/references", response_model=VisualReferenceUpload, openapi_extra=operation_policy(upload="video"))
+async def upload_visual_reference(
+    request: Request,
+    user: CurrentUser,
+    data: Annotated[bytes, Body(media_type="application/octet-stream")],
+    media_kind: VisualMediaKind,
+) -> VisualReferenceUpload:
+    limit_account_operation(request, user.id, SETTINGS.media_video_rate_limit_per_minute)
+    try:
+        return await upload_studio_reference(user.id, data, media_kind)
+    except VisualError as exc:
+        raise RequestError(status_code=400, message=str(exc)) from exc
 
 
 @router.post("", response_model=VisualJobView, status_code=202)
@@ -195,6 +224,8 @@ async def create_visual(user: CurrentUser, body: VisualCreateRequest) -> VisualJ
         return await create_visual_from_draft(user.id, body.request_id, draft)
     except VisualDraftError as exc:
         raise RequestError(status_code=409, code=exc.code, message=str(exc)) from exc
+    except VisualReferenceMissing as exc:
+        raise RequestError(status_code=409, code="reference_missing", message=str(exc)) from exc
     except VisualRequestConflictError as exc:
         raise RequestError(status_code=409, code="request_conflict", message=str(exc)) from exc
     except (ValueError, VisualError) as exc:

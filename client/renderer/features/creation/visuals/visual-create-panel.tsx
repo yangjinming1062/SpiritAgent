@@ -1,6 +1,6 @@
 import { useStore } from '@nanostores/react'
 import type React from 'react'
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { $appNavigationRevision, openCreation } from '@/app/navigation/app-navigation'
 import { MediaPreview } from '@/features/media'
@@ -23,7 +23,15 @@ import type { PageFocus } from '@ipc/contracts'
 import type { VisualDetail, VisualInterpretation, VisualJob } from '@protocol'
 
 import { composeDescribedInput } from '../../../../../shared/described-input'
-import { isStaleDraftError, VISUAL_CREATION_INTENTS } from '../../../../../shared/visuals'
+import {
+  isStaleDraftError,
+  VISUAL_CREATION_INTENTS,
+  VISUAL_DESCRIPTION_MAX_LENGTH,
+  VISUAL_REFERENCE_MAX_MIB,
+  visualReferenceAccept,
+  visualReferenceKind,
+  visualRefinementMaxLength
+} from '../../../../../shared/visuals'
 
 import { visualsApi } from './api'
 import { $visualsUi, beginStudioInterpretation, captureStudioDraft, updateStudio } from './visuals-state'
@@ -71,21 +79,50 @@ export function VisualCreatePanel({
   const section = editor === 'sprite' ? 'sprite' : 'complete'
   const studio = sections[section].studio
   const uploadMode = editor === 'upload'
+  const reference = editor === 'create' ? studio.reference : null
+  const videoMode = editor === 'create' && studio.intent === 'video'
   const heading = uploadMode ? v.composer.upload : section === 'sprite' ? v.composer.createSprite : v.composer.create
 
   const preview = studio.preview as VisualInterpretation | null
-  const [busy, setBusy] = useState<'interpret' | 'create' | 'upload' | null>(null)
+  const [busy, setBusy] = useState<'interpret' | 'create' | 'upload' | 'reference' | null>(null)
+  const [referenceVideo, setReferenceVideo] = useState<boolean | null>(null)
   const [error, setError] = useState('')
   const [file, setFile] = useState<File | null>(null)
   const [dragOver, setDragOver] = useState(false)
   const pickedFile = useRef<File | null>(null)
   const fileInput = useRef<HTMLInputElement>(null)
+  const referenceInput = useRef<HTMLInputElement>(null)
   const headingRef = useRef<HTMLHeadingElement>(null)
   const begin = useAsyncGuard()
+  const acceptsVideo = videoMode && referenceVideo === true
 
   useLayoutEffect(() => {
     headingRef.current?.focus({ preventScroll: true })
   }, [])
+
+  useEffect(() => {
+    if (!videoMode) {
+      return
+    }
+
+    let current = true
+    void visualsApi.creationOptions().then(
+      result => {
+        if (current) {
+          setReferenceVideo(result.reference_video)
+        }
+      },
+      () => {
+        if (current) {
+          setReferenceVideo(null)
+        }
+      }
+    )
+
+    return () => {
+      current = false
+    }
+  }, [videoMode])
 
   const patch = (next: Partial<typeof studio>): void => {
     updateStudio(section, next)
@@ -109,7 +146,13 @@ export function VisualCreatePanel({
   const interpret = async (): Promise<void> => {
     const description = composeDescribedInput(studio.description, studio.refinement)
 
-    if (!description || busy) {
+    if ((!description && !reference) || busy) {
+      return
+    }
+
+    if (description.length > VISUAL_DESCRIPTION_MAX_LENGTH) {
+      setError(t.descriptionLimit(VISUAL_DESCRIPTION_MAX_LENGTH))
+
       return
     }
 
@@ -125,7 +168,7 @@ export function VisualCreatePanel({
     setError('')
 
     try {
-      const result = await visualsApi.interpret({ description, intent: studio.intent })
+      const result = await visualsApi.interpret({ description, intent: studio.intent, reference_id: reference?.id })
 
       if (!request.currentView() || !accept()) {
         return
@@ -135,6 +178,10 @@ export function VisualCreatePanel({
     } catch (failure) {
       // 过期失败不替换当前提示，也不清草稿。
       if (request.currentView() && accept()) {
+        if (ipcErrorCode(failure) === 'reference_missing') {
+          updateStudio(section, { reference: null, preview: null, description, refinement: '' })
+        }
+
         setError(failureText(failure, t.interpretFailed))
       }
     } finally {
@@ -170,6 +217,7 @@ export function VisualCreatePanel({
         preview: null,
         description: '',
         refinement: '',
+        reference: null,
         intent: VISUAL_CREATION_INTENTS[section][0],
         submissionUncertain: false
       })
@@ -184,7 +232,15 @@ export function VisualCreatePanel({
 
       const visible = request.currentView()
 
-      if (isStaleDraftError(ipcErrorCode(failure))) {
+      const code = ipcErrorCode(failure)
+
+      if (code === 'reference_missing') {
+        updateStudio(section, { reference: null, preview: null, submissionUncertain: false })
+
+        if (visible) {
+          setError(failureText(failure, t.invalidated))
+        }
+      } else if (isStaleDraftError(code)) {
         updateStudio(section, { preview: null, submissionUncertain: false })
 
         if (visible) {
@@ -197,6 +253,58 @@ export function VisualCreatePanel({
         if (visible) {
           setError(uncertain ? t.submissionUncertain : failureText(failure, t.createFailed))
         }
+      }
+    } finally {
+      if (request.live()) {
+        setBusy(null)
+      }
+    }
+  }
+
+  const uploadReference = async (file: File): Promise<void> => {
+    if (busy) {
+      return
+    }
+
+    const mediaKind = visualReferenceKind(file, acceptsVideo)
+
+    if (!mediaKind) {
+      setError(v.composer.unsupportedFile)
+
+      return
+    }
+
+    const maxMiB = VISUAL_REFERENCE_MAX_MIB[mediaKind]
+
+    if (file.size === 0 || file.size > maxMiB * 1024 ** 2) {
+      setError(t.referenceSize(maxMiB))
+
+      return
+    }
+
+    const request = beginRequest()
+
+    if (!request) {
+      return
+    }
+
+    const current = () => request.currentView() && request.currentDraft()
+    setBusy('reference')
+    setError('')
+
+    try {
+      const data = new Uint8Array(await file.arrayBuffer())
+
+      if (current()) {
+        const uploaded = await visualsApi.uploadReference(data, mediaKind)
+
+        if (current()) {
+          patch({ reference: { ...uploaded, name: file.name } })
+        }
+      }
+    } catch (failure) {
+      if (current()) {
+        setError(failureText(failure, t.referenceFailed))
       }
     } finally {
       if (request.live()) {
@@ -301,6 +409,48 @@ export function VisualCreatePanel({
 
   const next = step()
   const canStart = Boolean(preview?.draft && !studio.refinement.trim())
+  const refinementMaxLength = visualRefinementMaxLength(studio.description)
+
+  const referenceSummary = reference && (
+    <div className="flex min-w-0 items-center gap-3">
+      <MediaPreview key={reference.id} type={reference.media_kind} url={reference.preview_url}>
+        {state => {
+          if (state.failed) {
+            return (
+              <p className="text-xs text-muted" role="status">
+                {t.referencePreviewFailed}
+              </p>
+            )
+          }
+
+          return state.status === 'ready' && state.src ? (
+            reference.media_kind === 'video' ? (
+              <video
+                aria-label={reference.name}
+                className="aspect-video w-36 shrink-0 rounded-lg bg-fill-faint"
+                controls
+                onError={state.onError}
+                playsInline
+                preload="metadata"
+                src={state.src}
+              />
+            ) : (
+              <img
+                alt={reference.name}
+                className="size-14 shrink-0 rounded-lg object-cover"
+                onError={state.onError}
+                src={state.src}
+              />
+            )
+          ) : null
+        }}
+      </MediaPreview>
+      <div className="min-w-0 text-xs">
+        <p className="text-muted">{reference.media_kind === 'video' ? t.referenceVideo : t.referenceImage}</p>
+        <p className="break-words text-strong">{reference.name}</p>
+      </div>
+    </div>
+  )
 
   return (
     <div className="mx-auto max-w-xl space-y-5">
@@ -325,7 +475,13 @@ export function VisualCreatePanel({
               {section === 'complete' && (
                 <CapsuleTabs
                   ariaLabel={t.intentLabel}
-                  onChange={value => patch({ intent: value })}
+                  disabled={busy === 'reference'}
+                  onChange={value =>
+                    patch({
+                      intent: value,
+                      reference: value === 'photo' && reference?.media_kind === 'video' ? null : reference
+                    })
+                  }
                   options={VISUAL_CREATION_INTENTS.complete.map(value => ({
                     value,
                     label: t.intents[value]
@@ -337,18 +493,74 @@ export function VisualCreatePanel({
               )}
               <p className="text-[11px] leading-relaxed text-muted">{t.intents[`${studio.intent}Hint`]}</p>
               <label className="block">
-                <span className={FIELD_LABEL}>{t.descriptionLabel}</span>
+                <span className={FIELD_LABEL}>
+                  {editor === 'create' ? t.optionalDescriptionLabel : t.descriptionLabel}
+                </span>
                 <textarea
                   className={cn(INPUT_CLASS, 'min-h-24')}
+                  disabled={busy === 'reference'}
+                  maxLength={VISUAL_DESCRIPTION_MAX_LENGTH}
                   onChange={event => patch({ description: event.currentTarget.value })}
                   placeholder={section === 'sprite' ? v.composer.spritePlaceholder : t.descriptionPlaceholder}
                   value={studio.description}
                 />
               </label>
+              {editor === 'create' && (
+                <div className="space-y-2 rounded-xl border border-line-hairline bg-fill-faint/40 p-3">
+                  {referenceSummary}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      className={BTN_SUBTLE}
+                      disabled={busy !== null}
+                      onClick={() => referenceInput.current?.click()}
+                      type="button"
+                    >
+                      <ImagePlus aria-hidden="true" className="size-4" />
+                      {reference ? t.replaceReference : acceptsVideo ? t.addMediaReference : t.addImageReference}
+                    </button>
+                    {reference && (
+                      <button
+                        className={BTN_GHOST}
+                        disabled={busy !== null}
+                        onClick={() => patch({ reference: null })}
+                        type="button"
+                      >
+                        {t.removeReference}
+                      </button>
+                    )}
+                    {busy === 'reference' && (
+                      <span className="text-xs text-muted" role="status">
+                        {t.referenceUploading}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-muted">
+                    {acceptsVideo
+                      ? t.videoReferenceHint
+                      : videoMode && referenceVideo === false
+                        ? t.imageOnlyReferenceHint
+                        : t.referenceHint}
+                  </p>
+                  <input
+                    accept={visualReferenceAccept(acceptsVideo)}
+                    hidden
+                    onChange={event => {
+                      const picked = event.currentTarget.files?.[0]
+                      event.currentTarget.value = ''
+
+                      if (picked) {
+                        void uploadReference(picked)
+                      }
+                    }}
+                    ref={referenceInput}
+                    type="file"
+                  />
+                </div>
+              )}
               <div className="flex flex-wrap gap-2">
                 <button
                   className={BTN_PRIMARY}
-                  disabled={busy !== null || !studio.description.trim()}
+                  disabled={busy !== null || (!studio.description.trim() && !reference)}
                   onClick={() => void interpret()}
                   type="button"
                 >
@@ -387,10 +599,17 @@ export function VisualCreatePanel({
                 <button
                   className={BTN_GHOST}
                   disabled={busy !== null}
-                  onClick={() => patch({ preview: null, submissionUncertain: false })}
+                  onClick={() =>
+                    patch({
+                      preview: null,
+                      description: composeDescribedInput(studio.description, studio.refinement),
+                      refinement: '',
+                      submissionUncertain: false
+                    })
+                  }
                   type="button"
                 >
-                  {t.editDescription}
+                  {editor === 'create' ? t.editInputs : t.editDescription}
                 </button>
               </div>
               {preview.feasible ? (
@@ -443,13 +662,15 @@ export function VisualCreatePanel({
                   )}
                 </div>
               )}
+              {referenceSummary}
               <label className="block">
                 <span className={FIELD_LABEL}>{t.refineLabel}</span>
                 <input
                   className={INPUT_CLASS}
-                  disabled={busy === 'create'}
+                  disabled={busy === 'create' || (refinementMaxLength === 0 && !studio.refinement)}
+                  maxLength={refinementMaxLength}
                   onChange={event => patch({ refinement: event.currentTarget.value })}
-                  placeholder={t.refinePlaceholder}
+                  placeholder={refinementMaxLength ? t.refinePlaceholder : t.refineFull}
                   value={studio.refinement}
                 />
               </label>

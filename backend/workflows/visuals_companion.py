@@ -57,9 +57,12 @@ from features.visuals.schemas import (
     VisualMediaKind,
     VisualPlanDraft,
     VisualSnapshot,
+    VisualStudioReference,
 )
+from features.visuals.studio_reference import load_studio_reference, studio_planning_images, studio_reference_id
 from infrastructure.assets.asset_store import client_asset_url, compute_file_sha256, resolve_asset_reference
 from infrastructure.assets.write_protection import user_asset_lock
+from infrastructure.async_io import run_blocking
 from infrastructure.database import SESSION_LOCAL
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -88,6 +91,7 @@ async def load_visual_snapshot(
     requirements: str = "",
     target_width: int | None = None,
     target_height: int | None = None,
+    studio_reference: VisualStudioReference | None = None,
 ) -> VisualSnapshot:
     """冻结一次制作的输入：actor 绑定身份、造型与动作；cinematic 另含环境。
 
@@ -150,6 +154,7 @@ async def load_visual_snapshot(
     else:
         source = CinematicSource(
             kind="cinematic",
+            studio_reference=studio_reference,
             scene=SceneMediaRef(
                 scene_id=scene.id,
                 title=scene.title,
@@ -363,6 +368,7 @@ async def generate_character_visual_reference(
     video_feedback: str = "",
     target_width: int | None = None,
     target_height: int | None = None,
+    reference_id: str | None = None,
 ) -> VisualJobView:
     """用户组合制作；请求重放沿原任务，不重新读取可变素材，新请求先复核引用素材。"""
 
@@ -378,6 +384,7 @@ async def generate_character_visual_reference(
                 or source.outfit.material_id != outfit_id
                 or source.action.action_id != action_id
                 or (source.kind == "cinematic" and source.scene.scene_id != scene_id)
+                or studio_reference_id(source.studio_reference if source.kind == "cinematic" else None) != reference_id
                 or (source.requirements, source.feedback, source.video_feedback)
                 != (requirements, feedback, video_feedback)
             ):
@@ -385,6 +392,11 @@ async def generate_character_visual_reference(
             return job
         await _require_materials(
             user_id, outfit_id=outfit_id, scene_id=scene_id if asset_kind == "cinematic" else None, action_id=action_id
+        )
+        reference = (
+            await run_blocking(load_studio_reference, user_id, reference_id, allow_video=media_kind == "video")
+            if reference_id is not None
+            else None
         )
         async with SESSION_LOCAL() as db:
             combo = await load_visual_snapshot(
@@ -397,6 +409,7 @@ async def generate_character_visual_reference(
                 requirements=requirements,
                 target_width=target_width or (1024 if asset_kind == "actor" else DEFAULT_TARGET[0]),
                 target_height=target_height or (1024 if asset_kind == "actor" else DEFAULT_TARGET[1]),
+                studio_reference=reference,
             )
             await db.commit()
         return await visuals_service.create_visual_job(
@@ -568,9 +581,16 @@ async def interpret_visual_reference(
     intent: VisualIntent,
     scene_id: int | None = None,
     day_phase: DayPhase | None = None,
+    *,
+    reference_id: str | None = None,
 ) -> VisualInterpretation:
     """按描述筛选候选素材后整理；整理本身不写库、不受理制作。"""
 
+    reference = None
+    reference_images: tuple[str, ...] = ()
+    if reference_id is not None:
+        reference = await run_blocking(load_studio_reference, user_id, reference_id, allow_video=intent == "video")
+        reference_images = await run_blocking(studio_planning_images, reference)
     async with SESSION_LOCAL() as db:
         catalog, truncated = await _load_visual_candidates(db, user_id, description)
         if scene_id is not None:
@@ -587,6 +607,8 @@ async def interpret_visual_reference(
         catalog_truncated=truncated,
         scene_id=scene_id,
         day_phase=day_phase,
+        reference=reference,
+        reference_images=reference_images,
     )
 
 
@@ -631,6 +653,8 @@ async def _require_materials(
 async def create_visual_from_draft(user_id: int, request_id: str, draft: VisualPlanDraft) -> VisualJobView:
     """统一创建入口：按资产类型分派到既有制作用例，重放请求先找回原任务。"""
 
+    if draft.reference_id is not None and draft.asset_kind != "cinematic":
+        raise VisualDraftError("material_mismatch", "参考素材用于完整场景影像")
     if draft.asset_kind == "actor":
         if draft.outfit_id is None or draft.action_id is None:
             raise VisualDraftError("material_mismatch", "透明主体动画需要造型与动作")
@@ -668,6 +692,7 @@ async def create_visual_from_draft(user_id: int, request_id: str, draft: VisualP
         action_id=draft.action_id,
         media_kind=draft.media_kind,
         requirements=draft.requirements,
+        reference_id=draft.reference_id,
     )
 
 

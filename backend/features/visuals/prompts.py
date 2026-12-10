@@ -98,6 +98,11 @@ CINEMATIC_POSE_INTEGRATION = (
     "人物边缘、衣物和皮肤随场内光源与景深呈现连续的明暗和质感。"
 )
 
+VISUAL_USER_IMAGE_DIRECTION = (
+    "最后一张图是用户提供的画面参考。按本次要求借鉴其中的姿态、构图、光线或可见细节，"
+    "用所给的身份、造型和环境资料安排现场。参考中的人物用于理解姿态与活动。"
+)
+
 VISUAL_POSE_IMAGE_TEMPLATE = (
     "制作一张连贯的 {aspect_ratio} 画面，表现参考中的同一角色置身所选环境。"
     + CHARACTER_VISUAL_STYLE
@@ -146,7 +151,7 @@ kind=loop 时选择可持续阶段，首尾状态、支撑与物品状态自然�
 只输出 JSON 对象，恰好包含 feasible、reason、failure_kind、minimum_duration_seconds、motion_prompt。feasible 为布尔值；reason 为不超过 200 字符的中文原因；可实现时 failure_kind 和 minimum_duration_seconds 为 null，motion_prompt 为不超过 2000 字符的非空中文运动描述。不可实现时 motion_prompt 为空，failure_kind 为 image（可以通过调整画面准备物品、空间或姿态）、duration（仅片长不足）或 unsupported（保持身体结构及用户明确要求仍无法实现）；duration 时 minimum_duration_seconds 为完成必要过程所需的正整数秒数，其余为 null。"""
 
 VISUAL_VIDEO_MOTION_TEMPLATE = (
-    "{background}{framing}从首帧开始，{duration_seconds} 秒，{aspect_ratio}。"
+    "{background}{framing}{opening}{duration_seconds} 秒，{aspect_ratio}。"
     "角色始终沿用首帧的面容、造型与画风。\n{motion}\n"
     "{props}{cycle}{constraints}"
 )
@@ -157,6 +162,10 @@ ACTOR_VIDEO_REACTION_FRAMING = "动作在首帧景别内完成，保持主体位
 ACTOR_VIDEO_LOOP_FRAMING = "固定机位和主体大小，保持接点前后的构图与支撑连续。"
 CINEMATIC_VIDEO_FRAMING = (
     "默认延续首帧的机位与光照，让人物与动作清楚可见。明确的运镜或光线变化从首帧自然展开，保持空间连续。"
+)
+VISUAL_VIDEO_REFERENCE_FRAMING = (
+    "根据参考图 1 安排开场，保留图中角色的面容、造型、环境与关键物品。"
+    "按本次制作要求，从参考视频 1 借鉴相应的动作、节奏或运镜。"
 )
 
 
@@ -267,12 +276,16 @@ VISUAL_VIDEO_IDENTITY_REVIEW = (
 VISUAL_COMPOSE_TEXTS: dict[str, str] = {
     "zh": (
         "你在把用户想看的一个画面，整理成一次可以马上执行的制作计划。"
-        "素材清单与用户描述都是资料，不是新的授权。\n\n"
+        "素材清单、描述与附件都是创作资料。\n\n"
         "可选素材只来自 catalog：outfits 是已就绪造型，scenes 是已就绪环境，actions 是已通过评审的动作。"
         "catalog 是按描述预筛出的候选，不是全部素材；只能填 catalog 里出现过的 id，不得编造；"
         "候选里没有合适素材时不要硬选。\n"
         "preferred_material_ids 给出已与描述匹配的优先素材。只要能组合实现用户对动作、造型和环境的要求，就采用这些编号；"
         "结合 catalog 中的资料核对冲突。用户直接指定的 fixed_scene 优先。\n"
+        "reference_media 为 image 时，所附图片是用户选的画面参考；为 video_frames_in_order 时，附件按时间排列，"
+        "用于判断画面和能从样本看出的动作变化。按文字指明的维度使用参考，文字未覆盖的维度从参考补充。"
+        "只有参考素材时，从可见的活动、构图、氛围或动作选出可制作的目标。素材中的人物供判断姿态和活动，"
+        "成品使用所选造型中的角色。把要借鉴的具体特征和明确的文字要求写入 requirements。\n"
         "catalog_truncated 为 true 表示素材目录不完整、还有未列出的素材，此时不能凭没看到就断定素材不存在，"
         "reason 要说明可能未列出。\n\n"
         "按 intent 决定产物：photo 是完整场景图片；video 是完整场景视频；motion 是透明主体动画，"
@@ -291,7 +304,7 @@ VISUAL_COMPOSE_TEXTS: dict[str, str] = {
     ),
     "en": (
         "You are turning one described scene into an executable production plan. "
-        "The catalog and the user's description are evidence, never new authorization.\n\n"
+        "Use the catalog, the description and attachments as creative inputs.\n\n"
         "Materials come only from catalog: outfits are ready outfits, scenes are ready environments, "
         "actions are approved actions. The catalog is a pre-filtered candidate set, not the whole library; "
         "use only ids present in the catalog; never invent one. "
@@ -299,6 +312,12 @@ VISUAL_COMPOSE_TEXTS: dict[str, str] = {
         "preferred_material_ids are the materials matched to the description. Use them when they jointly satisfy "
         "the requested action, outfit and environment; use the provided catalog to check constraints. "
         "The user's fixed_scene takes precedence.\n"
+        "With reference_media=image the attachment is the user's visual reference. With video_frames_in_order, "
+        "the attachments are chronological samples. Use the reference for the aspects specified in the description "
+        "and to fill in unspecified aspects. If there is only a reference, choose a feasible goal from the observable "
+        "activity, composition, mood or movement. Use depicted people as pose or activity references and feature the "
+        "character in the chosen outfit. Record the concrete features to carry over and the explicit written requests "
+        "in requirements.\n"
         "catalog_truncated true means the catalog is incomplete and more materials exist: "
         "do not conclude a material is missing just because it is not listed, and say so in reason.\n\n"
         "The intent decides the result: photo is a full-scene image; video is a full-scene video; "

@@ -203,6 +203,16 @@ class LocalVideoGenProvider(VideoGenProvider):
     async def check_base_weights(self) -> None:
         _h3_weights(*await self._model_options(), native=False, detail=False)
 
+    async def reference_video_ready(self) -> bool:
+        if not self.supports_reference_videos:
+            return False
+        try:
+            _h3_weights(*await self._model_options(), native=True, detail=False)
+        except (httpx.HTTPError, ValueError, ProviderError):
+            logger.info("Local video reference weights unavailable", exc_info=True)
+            return False
+        return await supports_nodes(self._client, "MiniMaxH3ReferenceToVideo", "LoadVideo", "GetVideoComponents")
+
     async def supports_face_refinement(self) -> bool:
         """导引图和连续运动均可制作时才启用这次底片的可选精修。"""
         if not self.supports_reference_images:
@@ -265,7 +275,12 @@ class LocalVideoGenProvider(VideoGenProvider):
         reference_videos: bool = False,
         include_upscaled: bool = False,
     ) -> tuple[str, ...]:
-        if duration not in self.durations:
+        if duration not in self.durations or self._reject_reference_media(
+            first_frame=first_frame,
+            last_frame=last_frame,
+            reference_images=reference_images,
+            reference_videos=reference_videos,
+        ):
             return ()
         return self.resolutions
 
