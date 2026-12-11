@@ -1,8 +1,10 @@
 use super::*;
-use std::sync::Mutex;
+use std::cell::RefCell;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 
-static EVENTS: Mutex<Vec<(u32, usize)>> = Mutex::new(Vec::new());
+thread_local! {
+    static EVENTS: RefCell<Vec<(u32, usize)>> = const { RefCell::new(Vec::new()) };
+}
 
 unsafe extern "system" fn window_event(
     _: HWINEVENTHOOK,
@@ -33,7 +35,7 @@ unsafe extern "system" fn window_event(
     {
         return;
     }
-    if let Ok(mut queue) = EVENTS.lock() {
+    EVENTS.with_borrow_mut(|queue| {
         let item = (event, hwnd as usize);
         if queue.len() >= 512 {
             queue.clear();
@@ -44,7 +46,7 @@ unsafe extern "system" fn window_event(
         if queue.last() != Some(&item) {
             queue.push(item);
         }
-    }
+    });
 }
 
 pub(super) struct WinEvents(Vec<HWINEVENTHOOK>);
@@ -77,10 +79,7 @@ impl WinEvents {
     }
 
     pub(super) fn drain(&self) -> Vec<(u32, usize)> {
-        EVENTS
-            .lock()
-            .map(|mut queue| std::mem::take(&mut *queue))
-            .unwrap_or_default()
+        EVENTS.with_borrow_mut(std::mem::take)
     }
 }
 
@@ -91,8 +90,6 @@ impl Drop for WinEvents {
                 UnhookWinEvent(*hook);
             }
         }
-        if let Ok(mut queue) = EVENTS.lock() {
-            queue.clear();
-        }
+        EVENTS.with_borrow_mut(Vec::clear);
     }
 }

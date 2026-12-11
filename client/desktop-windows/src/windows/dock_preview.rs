@@ -606,7 +606,7 @@ impl DockPreview {
 impl Drop for DockPreview {
     fn drop(&mut self) {
         self.view.borrow_mut().thumbnails.clear();
-        unsafe { DestroyWindow(self.window) };
+        destroy_host_window(self.window);
     }
 }
 
@@ -635,16 +635,18 @@ unsafe extern "system" fn window_proc(
         x: (lparam as i16) as i32,
         y: ((lparam >> 16) as i16) as i32,
     };
-    match message {
-        WM_PAINT => {
-            if let Ok(view) = view.try_borrow() {
-                view.paint(window);
-            } else {
-                return unsafe { DefWindowProcW(window, message, wparam, lparam) };
-            }
+    if message == WM_PAINT {
+        if let Ok(view) = view.try_borrow() {
+            view.paint(window);
+            return 0;
         }
+        return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+    }
+    let Ok(mut state) = view.try_borrow_mut() else {
+        return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+    };
+    match message {
         WM_MOUSEMOVE => {
-            let mut state = view.borrow_mut();
             let hit = state.hit(point);
             if state.hovered != hit {
                 state.hovered = hit;
@@ -652,7 +654,6 @@ unsafe extern "system" fn window_proc(
             }
         }
         WM_LBUTTONDOWN => {
-            let mut state = view.borrow_mut();
             state.action = None;
             state.pressed = if unmodified_click(wparam) {
                 state.hit(point)
@@ -661,18 +662,17 @@ unsafe extern "system" fn window_proc(
             };
         }
         WM_LBUTTONUP => {
-            let mut state = view.borrow_mut();
             let pressed = state.pressed.take();
             if pressed.is_some() && pressed == state.hit(point) && unmodified_click(wparam) {
                 state.action = pressed;
             }
         }
-        WM_CANCELMODE | WM_CAPTURECHANGED => view.borrow_mut().pressed = None,
+        WM_CANCELMODE | WM_CAPTURECHANGED => state.pressed = None,
         WM_MOUSEWHEEL => {
             let next = ((wparam >> 16) as i16) < 0;
-            view.borrow_mut().action = Some(Hit::Page(next));
+            state.action = Some(Hit::Page(next));
         }
-        WM_CLOSE | WM_DPICHANGED | WM_DISPLAYCHANGE => view.borrow_mut().invalidated = true,
+        WM_CLOSE | WM_DPICHANGED | WM_DISPLAYCHANGE => state.invalidated = true,
         _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }
     0

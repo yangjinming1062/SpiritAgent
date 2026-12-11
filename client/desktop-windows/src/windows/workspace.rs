@@ -4,7 +4,7 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
+    HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
 };
 
 mod appbar;
@@ -12,7 +12,7 @@ pub(super) use appbar::RestoreAppBar;
 use appbar::AppBar;
 
 mod relocation;
-pub(super) use relocation::{FocusOutcome, FocusRequest, FocusReservation, WindowRelocation, WindowRestoration};
+pub(super) use relocation::{FocusOutcome, FocusReservation, NativeTask, WindowRelocation, WindowRestoration};
 use relocation::{NativeStep, Operations, RelocationPlan, WindowConstraint};
 
 pub(super) type WindowDispatch<T> = Result<Option<T>>;
@@ -113,38 +113,20 @@ fn monitor_dpi(monitor: HMONITOR) -> Result<u32> {
     Ok(dpi)
 }
 
-unsafe extern "system" fn collect_monitor(
-    monitor: HMONITOR,
-    _: HDC,
-    _: *mut RECT,
-    data: LPARAM,
-) -> i32 {
-    unsafe {
-        (&mut *(data as *mut Vec<HMONITOR>)).push(monitor);
-    }
-    1
+fn on_device(info: &MONITORINFOEXW, expected: &str) -> bool {
+    info.szDevice.iter().copied().take_while(|&unit| unit != 0).eq(expected.encode_utf16())
 }
 
-fn find_monitor(name: &str) -> Result<Option<MONITORINFOEXW>> {
-    let mut monitors = Vec::new();
-    if unsafe {
-        EnumDisplayMonitors(
-            null_mut(),
-            null(),
-            Some(collect_monitor),
-            &mut monitors as *mut Vec<HMONITOR> as LPARAM,
-        )
-    } == 0
-    {
-        return Err(failure("enumerate desktop monitors"));
+fn current_monitor(display: Bounds, device: &str) -> Result<(HMONITOR, MONITORINFOEXW)> {
+    let monitor = unsafe { MonitorFromRect(&rect(display), MONITOR_DEFAULTTONULL) };
+    if monitor.is_null() {
+        return Err("桌面屏幕已断开，请重新选择屏幕。".into());
     }
-    for monitor in monitors {
-        let value = info(monitor)?;
-        if device(&value) == name {
-            return Ok(Some(value));
-        }
+    let current = info(monitor)?;
+    if !on_device(&current, device) || bounds(current.monitorInfo.rcMonitor) != display {
+        return Err("桌面屏幕或几何已改变，请重新选择屏幕。".into());
     }
-    Ok(None)
+    Ok((monitor, current))
 }
 
 impl MonitorSnapshot {
@@ -208,28 +190,30 @@ pub(super) struct Workspace {
     moving: HashSet<usize>,
     pending: HashMap<usize, WindowConstraint>,
     refused: HashSet<usize>,
-    deferred: HashSet<usize>,
+    deferred: HashMap<usize, Instant>,
     operations: Operations,
 }
 
 impl Workspace {
     pub(super) fn is_primary(&self) -> Result<bool> {
-        Ok(info(self.monitor()?)?.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0)
+        Ok(self.live_monitor()?.1.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0)
+    }
+
+    fn live_monitor(&self) -> Result<(HMONITOR, MONITORINFOEXW)> {
+        current_monitor(self.display.monitor, &self.display.device)
     }
 
     pub(super) fn monitor(&self) -> Result<HMONITOR> {
-        let rectangle = rect(self.display.monitor);
-        let monitor = unsafe { MonitorFromRect(&rectangle, MONITOR_DEFAULTTONULL) };
-        if monitor.is_null() || device(&info(monitor)?) != self.display.device {
-            return Err("桌面屏幕已断开，请重新选择屏幕。".into());
-        }
-        Ok(monitor)
+        self.live_monitor().map(|(monitor, _)| monitor)
+    }
+
+    pub(super) fn display_bounds(&self) -> Bounds {
+        self.display.monitor
     }
 
     pub(super) fn on_display(&self, window: HWND) -> bool {
         // MonitorFromWindow 对最小化窗口使用最小化前的矩形。
-        info(unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) })
-            .is_ok_and(|value| device(&value) == self.display.device)
+        self.monitor().is_ok_and(|monitor| unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) } == monitor)
     }
 
     pub(super) fn placed(&self, window: HWND) -> bool {
@@ -435,7 +419,7 @@ impl Workspace {
             moving: HashSet::new(),
             pending: HashMap::new(),
             refused: HashSet::new(),
-            deferred: HashSet::new(),
+            deferred: HashMap::new(),
             operations: Operations::default(),
         })
     }
@@ -460,8 +444,12 @@ impl Workspace {
         self.moving.contains(&(window as usize))
     }
 
-    pub(super) fn bind_restoration(&self, handle: HANDLE) -> Result<()> {
-        self.operations.bind_restoration(handle)
+    pub(super) fn bind_restoration(&mut self, event: Arc<Event>) {
+        self.operations.restoring = Some(event);
+    }
+
+    pub(super) fn restoration_event(&self) -> Result<Arc<Event>> {
+        self.operations.restoring.clone().ok_or_else(|| "desktop restoration event is missing".into())
     }
 
     pub(super) fn reserve_focus(&self, target: &Identity) -> WindowDispatch<FocusReservation> {
@@ -481,10 +469,7 @@ impl Workspace {
     }
 
     fn ensure_work_area(&mut self) -> Result<()> {
-        let current = find_monitor(&self.display.device)?.ok_or("desktop monitor was removed")?;
-        if bounds(current.monitorInfo.rcMonitor) != self.display.monitor {
-            return Err("desktop monitor geometry changed".into());
-        }
+        let (_, current) = self.live_monitor()?;
         if !self.enabled {
             self.target = bounds(current.monitorInfo.rcWork);
             return Ok(());
@@ -497,28 +482,7 @@ impl Workspace {
         Ok(())
     }
 
-    pub(super) fn fullscreen(&self, window: HWND) -> bool {
-        if window.is_null()
-            || window_pid(window) == self.parent_pid
-            || system_popup(window)
-            || unsafe { GetAncestor(window, GA_ROOT) } != window
-            // Explorer 桌面同样铺满屏幕，焦点切回桌面不能触发全屏避让。
-            || window == unsafe { GetShellWindow() }
-            || ["Progman", "WorkerW"].contains(&class_name(window).as_str())
-            || unsafe { IsWindowVisible(window) == 0 || IsIconic(window) != 0 }
-            || !uncloaked(window)
-        {
-            return false;
-        }
-        let Ok(value) = info(unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) }) else {
-            return false;
-        };
-        if device(&value) != self.display.device {
-            return false;
-        }
-        let Ok(area) = visible_bounds(window) else {
-            return false;
-        };
+    fn covers_display(&self, window: HWND, area: Bounds) -> bool {
         let monitor = self.display.monitor;
         (unsafe { GetWindowLongPtrW(window, GWL_STYLE) as u32 & WS_CAPTION == 0 })
             && area.x <= monitor.x + 2
@@ -527,39 +491,36 @@ impl Workspace {
             && area.y + area.height >= monitor.y + monitor.height - 2
     }
 
+    pub(super) fn fullscreen(&self, window: HWND) -> bool {
+        if window.is_null()
+            || unsafe {
+                GetWindowLongPtrW(window, GWL_STYLE) as u32 & WS_CAPTION != 0
+                    || GetAncestor(window, GA_ROOT) != window
+                    || IsWindowVisible(window) == 0 || IsIconic(window) != 0
+                    || window == GetShellWindow()
+            }
+            || window_pid(window) == self.parent_pid
+            || ["Progman", "WorkerW"].contains(&class_name(window).as_str())
+            || !self.on_display(window)
+        {
+            return false;
+        }
+        visible_bounds(window).is_ok_and(|area| self.covers_display(window, area))
+            && uncloaked(window) && !system_popup(window)
+    }
+
     fn eligible(&self, window: HWND) -> bool {
         if unsafe {
-            IsWindow(window) == 0
-                || IsWindowVisible(window) == 0
-                || IsIconic(window) != 0
-                || GetAncestor(window, GA_ROOT) != window
-        } || window_pid(window) == self.parent_pid
-            || system_popup(window)
-            || !uncloaked(window)
-            || self.fullscreen(window)
-        {
+            IsWindowVisible(window) == 0 || IsIconic(window) != 0 || GetAncestor(window, GA_ROOT) != window
+                || GetWindowLongPtrW(window, GWL_STYLE) as u32 & WS_CHILD != 0
+                || GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0
+        } || window_pid(window) == self.parent_pid {
             return false;
         }
-        let style = unsafe { GetWindowLongPtrW(window, GWL_STYLE) } as u32;
-        let ex = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32;
-        if style & WS_CHILD != 0
-            || ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0
-            || [
-                "Progman",
-                "WorkerW",
-                "Shell_TrayWnd",
-                "Shell_SecondaryTrayWnd",
-                "#32768",
-                "tooltips_class32",
-                "IME",
-                "MSCTFIME UI",
-            ]
-            .contains(&class_name(window).as_str())
-        {
-            return false;
-        }
-        info(unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) })
-            .is_ok_and(|value| device(&value) == self.display.device)
+        self.on_display(window)
+            && !["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "#32768",
+                 "tooltips_class32", "IME", "MSCTFIME UI"].contains(&class_name(window).as_str())
+            && !system_popup(window) && uncloaked(window)
     }
 
     fn warn(&mut self, handle: usize, reason: String) {
@@ -571,9 +532,18 @@ impl Workspace {
         }
     }
 
+    fn defer(&mut self, handle: usize, deadline: Instant) {
+        if Instant::now() >= deadline {
+            self.warn(handle, "等待窗口位置处理名额超时。".into());
+        } else {
+            self.deferred.insert(handle, deadline);
+        }
+    }
+
     fn constrain(&mut self, window: HWND) {
         let handle = window as usize;
-        self.deferred.remove(&handle);
+        let deadline = self.deferred.remove(&handle)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(2));
         if !self.enabled
             || self.moving.contains(&handle)
             || self.refused.contains(&handle)
@@ -585,11 +555,11 @@ impl Workspace {
         let (Ok(visual), Ok(outer)) = (visible_bounds(window), rectangle(window)) else {
             return;
         };
-        if contains(self.target, visual) {
+        if contains(self.target, visual) || self.covers_display(window, visual) {
             return;
         }
         if self.operations.active(window) {
-            self.deferred.insert(handle);
+            self.defer(handle, deadline);
             return;
         }
         let width = visual.width.min(self.target.width);
@@ -607,11 +577,11 @@ impl Workspace {
                 width: width + outer.width - visual.width,
                 height: height + outer.height - visual.height,
             })])? else { return Ok(None); };
-            Ok(Some(WindowConstraint { identity, task }))
+            Ok(Some(WindowConstraint { identity, task, deadline: Instant::now() + Duration::from_secs(2) }))
         });
         match result {
             Ok(Some(pending)) => { self.pending.insert(handle, pending); },
-            Ok(None) => { self.deferred.insert(handle); },
+            Ok(None) => self.defer(handle, deadline),
             Err(error) => self.warn(handle, error),
         }
     }
@@ -643,7 +613,7 @@ impl Workspace {
                     self.moving.remove(&handle);
                     changed.insert(handle);
                 }
-                EVENT_OBJECT_DESTROY => {
+                EVENT_OBJECT_CREATE | EVENT_OBJECT_DESTROY => {
                     self.moving.remove(&handle);
                     self.cancel_window_operations(handle as HWND);
                     self.refused.remove(&handle);
@@ -662,13 +632,16 @@ impl Workspace {
             if pending.task.cancelled() || !pending.identity.valid() {
                 continue;
             }
-            match pending.task.poll(&self.operations) {
+            match pending.task.poll() {
                 Ok(true) if self.placed(pending.identity.window()) => {},
+                Ok(_) if Instant::now() >= pending.deadline => {
+                    self.warn(handle, "窗口未在规定时间内进入工作区。".into());
+                }
                 Ok(_) => { self.pending.insert(handle, pending); },
                 Err(error) => self.warn(handle, error),
             }
         }
-        changed.extend(self.deferred.drain());
+        changed.extend(self.deferred.keys().copied());
         for handle in changed {
             self.constrain(handle as HWND);
         }

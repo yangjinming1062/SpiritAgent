@@ -151,54 +151,30 @@ impl DesktopLayers {
         false
     }
 
-    pub(super) fn order(&self, windows: &[RestoreWindow]) -> Result<bool> {
-        if !self.valid() {
-            return Err("Explorer icon or wallpaper layer changed before ordering".into());
+    pub(super) fn order(&self, saved: &RestoreWindow) -> Result<bool> {
+        let window = saved.identity.window();
+        if !saved.identity.valid() || unsafe { GetAncestor(window, GA_PARENT) } != self.background_parent().window() {
+            return Err("desktop background left its wallpaper layer".into());
         }
-        let mut previous = if self.layered { self.view.window() } else { HWND_TOP };
-        let mut changed = false;
-        for saved in windows.iter().filter(|saved| saved.role == WindowRole::Background) {
-            let window = saved.identity.window();
-            if !saved.identity.valid()
-                || unsafe { GetParent(window) } != self.background_parent().window()
-            {
-                return Err("desktop background left its wallpaper layer".into());
-            }
-            if changed || unsafe { GetWindow(window, GW_HWNDPREV) } != previous {
-                if unsafe {
-                    SetWindowPos(
-                        window,
-                        previous,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
-                    )
-                } == 0
-                {
-                    return Err(failure("order desktop wallpaper below icons"));
-                }
-                changed = true;
-            }
-            previous = window;
+        let previous = if self.layered { self.view.window() } else { HWND_TOP };
+        if unsafe { GetWindow(window, GW_HWNDPREV) } == previous {
+            return Ok(false);
         }
-        Ok(changed)
+        if unsafe {
+            SetWindowPos(window, previous, 0, 0, 0, 0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS)
+        } == 0 {
+            return Err(failure("order desktop wallpaper below icons"));
+        }
+        Ok(true)
     }
 
-    pub(super) fn verify(&self, windows: &[RestoreWindow], target: Bounds) -> Result<()> {
-        let saved = windows
-            .iter()
-            .find(|saved| saved.role == WindowRole::Background)
-            .ok_or("desktop background is missing")?;
+    pub(super) fn verify(&self, saved: &RestoreWindow, target: Bounds) -> Result<()> {
         let window = saved.identity.window();
-        if !self.valid()
-            || !saved.identity.valid()
-            || unsafe { GetParent(window) } != self.background_parent().window()
-            || !rectangle(window)?.within_tolerance(target, 2)
+        if !rectangle(window)?.within_tolerance(target, 2)
             || unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT == 0 }
         {
-            return Err("desktop wallpaper geometry, layer or mouse passthrough changed".into());
+            return Err("desktop wallpaper geometry or mouse passthrough changed".into());
         }
         let mut client: RECT = unsafe { zeroed() };
         if unsafe { GetClientRect(window, &mut client) } == 0

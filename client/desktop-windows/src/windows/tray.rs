@@ -150,11 +150,12 @@ impl Probe {
     fn poll(&mut self) -> Result<Option<ProbeResult>> {
         match self.receiver.try_recv() {
             Ok(result) => {
+                let geometry = result?;
                 let status = self.child.try_wait().map_err(|error| error.to_string())?;
                 if status.is_some_and(|status| !status.success()) {
                     return Err("system tray query process failed".into());
                 }
-                result.map(Some)
+                Ok(Some(geometry))
             }
             Err(TryRecvError::Disconnected) => Err("system tray query disconnected".into()),
             Err(TryRecvError::Empty) if self.started.elapsed() >= PROBE_TIMEOUT => {
@@ -272,11 +273,14 @@ impl Tray {
                 if !result.identity.same_window(identity) {
                     return Err("system tray query identity changed".into());
                 }
-                if result.stable
+                if result.stable && result.taskbar.valid()
                     && result.taskbar.width == taskbar.width
                     && result.taskbar.height == taskbar.height
                 {
                     self.raw = result.bounds.map(|bounds| -> Result<TrayGeometry> {
+                        for item in &result.items {
+                            validate(*item, result.taskbar)?;
+                        }
                         let mut geometry = TrayGeometry { bounds, items: result.items };
                         geometry.translate(result.taskbar, taskbar);
                         validate(geometry.bounds, taskbar)?;
@@ -351,90 +355,87 @@ impl Tray {
     }
 
     pub(super) fn apply(&mut self, journal: &Journal, style: Option<&TrayStyle>) -> Result<()> {
-        let mut visible = Vec::new();
-        if let Some(original) = journal.tray_placements.first() {
-            if !original.identity.valid() || !is_explorer(original.identity.pid) {
-                return Err("system tray placement owner changed".into());
-            }
-            let window = original.identity.window();
-            let before = rectangle(window)?;
-            let layout = self.layout.filter(|_| !self.suspended);
-            if layout.is_some() && style.is_none() {
-                return Err("native system tray position synchronization is missing".into());
-            }
-            // Explorer 重建时等待异步 guard 就绪，不能先露出尚未保护的位置。
-            let layout = layout.filter(|_| style.is_some_and(TrayStyle::placement_ready));
-            if let (Some(layout), Some(native)) = (layout, &mut self.raw) {
-                let target = Bounds {
-                    x: layout.bounds.x - (native.bounds.x - before.x),
-                    y: layout.bounds.y + (layout.bounds.height - native.bounds.height) / 2 - (native.bounds.y - before.y),
-                    width: before.width,
-                    height: before.height,
-                };
-                if !target.valid() {
-                    return Err("native system tray placement exceeds coordinate budget".into());
-                }
-                let style = style.ok_or("native system tray position synchronization is missing")?;
-                style.set_placement(Some(target))?;
-                let topmost = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST != 0;
-                if before != target || !topmost {
-                    if self.last_position == Some(target) && before != target {
-                        self.corrections.retain(|started| started.elapsed() < PROBE_TIMEOUT);
-                        self.corrections.push(Instant::now());
-                        if self.corrections.len() > 8 {
-                            return Err("Windows repeatedly reset the inline system tray placement".into());
-                        }
-                    }
-                    // Explorer 的 WM_WINDOWPOSCHANGING 会把任务栏同步拉回屏幕边缘。
-                    if unsafe { SetWindowPos(window, HWND_TOPMOST, target.x, target.y, target.width, target.height,
-                        SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
-                    ) } == 0 {
-                        return Err(failure("position inline native system tray"));
-                    }
-                    if !rectangle(window)?.within_tolerance(target, 2) {
-                        return Err("Windows rejected inline system tray placement".into());
-                    }
-                }
-                self.last_position = Some(target);
-                let after = rectangle(window)?;
-                native.translate(before, after);
-                self.last_taskbar = Some(after);
-                visible.extend(native.areas().iter().filter_map(|item| tray_placement::intersection(*item, layout.clip)));
-                if unsafe { IsWindowVisible(window) } == 0 {
-                    visibility(&original.identity, true)?;
-                }
-            } else {
-                if let Some(style) = style {
-                    style.set_placement(None)?;
-                }
-                // 先收起区域，再恢复 Shell 几何，避免切换时短暂露出完整任务栏。
-                if let Some(saved) = journal.regions.iter().find(|saved| saved.identity.same_window(&original.identity)) {
-                    saved.clip(&[])?;
-                }
-                original.restore()?;
-                let after = rectangle(window)?;
-                if let Some(geometry) = &mut self.raw {
-                    geometry.translate(before, after);
-                }
-                self.last_taskbar = Some(after);
-                self.last_position = None;
-                self.corrections.clear();
-            }
+        let Some(original) = journal.tray_placements.first() else {
+            self.state = None;
+            return Ok(());
+        };
+        if !original.identity.valid() || !is_explorer(original.identity.pid) {
+            return Err("system tray placement owner changed".into());
         }
-        for saved in &journal.regions {
-            if journal.shell.iter().any(|identity| identity.same_window(&saved.identity)) {
-                saved.clip(&visible)?;
-            }
+        let region = journal.regions.iter().find(|saved| saved.identity.same_window(&original.identity))
+            .ok_or("native system tray has no recoverable region")?;
+        let window = original.identity.window();
+        let before = rectangle(window)?;
+        let mut layout = self.layout.filter(|_| !self.suspended);
+        if layout.is_some() {
+            let style = style.ok_or("native system tray position synchronization is missing")?;
+            // Explorer 重建时等待新的定位约束就绪。
+            layout = layout.filter(|_| style.placement_ready());
         }
+        let visible = if let (Some(layout), Some(native), Some(style)) = (layout, &mut self.raw, style) {
+            let target = Bounds {
+                x: layout.bounds.x - (native.bounds.x - before.x),
+                y: layout.bounds.y + (layout.bounds.height - native.bounds.height) / 2 - (native.bounds.y - before.y),
+                ..before
+            };
+            if !target.valid() {
+                return Err("native system tray placement exceeds coordinate budget".into());
+            }
+            style.set_placement(Some(target))?;
+            let topmost = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST != 0;
+            let mut after = before;
+            if before != target || !topmost {
+                if self.last_position == Some(target) && before != target {
+                    self.corrections.retain(|started| started.elapsed() < PROBE_TIMEOUT);
+                    self.corrections.push(Instant::now());
+                    if self.corrections.len() > 8 {
+                        return Err("Windows repeatedly reset the inline system tray placement".into());
+                    }
+                }
+                if unsafe { SetWindowPos(window, HWND_TOPMOST, target.x, target.y, target.width, target.height,
+                    SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING) } == 0
+                {
+                    return Err(failure("position inline native system tray"));
+                }
+                after = rectangle(window)?;
+                if !after.within_tolerance(target, 2) {
+                    return Err("Windows rejected inline system tray placement".into());
+                }
+            }
+            self.last_position = Some(target);
+            self.last_taskbar = Some(after);
+            native.translate(before, after);
+            let visible: Vec<_> = native.areas().iter()
+                .filter_map(|item| tray_placement::intersection(*item, layout.clip)).collect();
+            region.clip(&visible)?;
+            if unsafe { IsWindowVisible(window) } == 0 {
+                visibility(&original.identity, true)?;
+            }
+            !visible.is_empty()
+        } else {
+            if let Some(style) = style {
+                style.set_placement(None)?;
+            }
+            region.clip(&[])?;
+            original.restore()?;
+            let after = rectangle(window)?;
+            if let Some(geometry) = &mut self.raw {
+                geometry.translate(before, after);
+            }
+            self.last_taskbar = Some(after);
+            self.last_position = None;
+            self.corrections.clear();
+            false
+        };
         if let Some(state) = &mut self.state {
-            state.visible = !visible.is_empty();
+            state.visible = visible;
         }
         Ok(())
     }
 }
 
 fn validate(bounds: Bounds, taskbar: Bounds) -> Result<Bounds> {
-    if !bounds.valid()
+    if !bounds.valid() || !taskbar.valid()
         || bounds.x < taskbar.x - 2
         || bounds.y < taskbar.y - 2
         || bounds.x + bounds.width > taskbar.x + taskbar.width + 2

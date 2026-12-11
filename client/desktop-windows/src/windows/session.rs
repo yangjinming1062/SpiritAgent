@@ -1,7 +1,4 @@
 use super::dock_preview::DockPreview;
-use super::geometry::{monitor_bounds, rectangle};
-use super::identity::{Identity, actual_parent};
-use super::journal::{Journal, JournalPhase, RestoringSignal, require_session};
 use super::*;
 
 pub(crate) struct Session {
@@ -10,7 +7,6 @@ pub(crate) struct Session {
     pub(crate) guardian: Child,
     pub(crate) path: PathBuf,
     pub(crate) last_heartbeat: Instant,
-    pub(crate) lease_number: u64,
     pub(crate) foreground: Option<(bool, bool, bool)>,
     pub(crate) overlay_geometry_pending: Option<Instant>,
     pub(crate) child_order_pending: Option<Instant>,
@@ -21,7 +17,7 @@ pub(crate) struct Session {
     pub(crate) takeover: bool,
     pub(crate) last_shell_scan: Instant,
     pub(crate) stopped: bool,
-    pub(crate) restoring: RestoringSignal,
+    pub(crate) signals: SessionSignals,
     pub(crate) tray: Tray,
     pub(crate) last_tray: Option<tray::SystemTray>,
     pub(crate) tray_style: Option<TrayStyle>,
@@ -29,6 +25,7 @@ pub(crate) struct Session {
     startup: Option<Startup>,
     dock_preview: Option<DockPreview>,
     dock_selection: Option<DockSelection>,
+    jump_list: Option<jump_lists::PendingRead>,
 }
 
 struct Startup {
@@ -51,6 +48,16 @@ struct DockSelection {
     foreground: HWND,
     expires: Instant,
     sent: bool,
+}
+
+fn parse_hwnd(handle: &str) -> Result<HWND> {
+    if handle.len() > 16 || !handle.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("invalid desktop window handle".into());
+    }
+    match usize::from_str_radix(handle, 16) {
+        Ok(value) if value != 0 => Ok(value as HWND),
+        _ => Err("invalid desktop window handle".into()),
+    }
 }
 
 fn external_input_released() -> bool {
@@ -77,6 +84,30 @@ impl Drop for InputAttachment {
     }
 }
 
+fn wait_for_guardian(guardian: &mut Child) -> Result<()> {
+    let output = guardian.stdout.take().ok_or("guardian stdout unavailable")?;
+    let (sender, receiver) = channel();
+    thread::spawn(move || {
+        let mut line = String::new();
+        let result = BufReader::new(output).take(65_537).read_line(&mut line)
+            .map_err(|error| format!("read desktop guardian readiness: {error}"))
+            .and_then(|size| {
+                if size == 0 || size > 65_536 {
+                    return Err("invalid desktop guardian readiness length".into());
+                }
+                serde_json::from_str::<serde_json::Value>(&line).map_err(|error| error.to_string())
+            });
+        let _ = sender.send(result);
+    });
+    let ready = receiver.recv_timeout(Duration::from_secs(5))
+        .map_err(|error| format!("desktop guardian readiness: {error}"))??;
+    if ready.get("event").and_then(serde_json::Value::as_str) == Some("guardian_ready") {
+        return Ok(());
+    }
+    Err(ready.get("reason").and_then(serde_json::Value::as_str)
+        .unwrap_or("invalid desktop guardian readiness event").to_owned())
+}
+
 impl Session {
     pub(crate) fn prepare(
         path: &Path,
@@ -85,84 +116,50 @@ impl Session {
         palette: Palette,
         specs: &[WindowSpec],
         work_area: Bounds,
+        deadline: Instant,
     ) -> Result<Self> {
         if actual_parent()? != parent_pid {
             return Err("desktop windows must belong to the helper's real parent process".into());
         }
-        let events = WinEvents::start()?;
-        if specs.len() != 2 {
-            return Err("desktop requires one background and one overlay".into());
-        }
-        if specs
-            .iter()
-            .filter(|w| w.role == WindowRole::Overlay)
-            .count()
-            != 1
-            || specs
-                .iter()
-                .filter(|w| w.role == WindowRole::Background)
-                .count()
-                != 1
-        {
-            return Err("desktop requires one background and one overlay".into());
-        }
-        let overlay = specs
-            .iter()
-            .find(|spec| spec.role == WindowRole::Overlay)
-            .ok_or("desktop overlay is missing")?;
-        if specs.iter().any(|spec| spec.bounds != overlay.bounds) {
+        let [first, second] = specs else { return Err("desktop requires one background and one overlay".into()); };
+        let (background, overlay) = match (first.role, second.role) {
+            (WindowRole::Background, WindowRole::Overlay) => (first, second),
+            (WindowRole::Overlay, WindowRole::Background) => (second, first),
+            _ => return Err("desktop requires one background and one overlay".into()),
+        };
+        if background.bounds != overlay.bounds {
             return Err("desktop windows must share the interaction display".into());
         }
-        if !overlay.bounds.valid() {
-            return Err("desktop physical bounds are out of range".into());
-        }
-        let target = monitor_bounds(overlay.bounds)?;
-        let workspace = Workspace::prepare(work_area, overlay.bounds, parent_pid, takeover)?;
+        let mut workspace = Workspace::prepare(work_area, overlay.bounds, parent_pid, takeover)?;
+        let target = workspace.display_bounds();
         if read_journal(path)?.is_some() {
             return Err("an unrecovered desktop journal exists".into());
         }
-        let parent = process(parent_pid)?;
+        let parent_created = created(process(parent_pid)?.0)?;
         let host_pid = unsafe { GetCurrentProcessId() };
-        let host = process(host_pid)?;
-        let mut windows = Vec::new();
-        for spec in specs {
-            if spec.handle.len() > 16
-                || spec.handle.is_empty()
-                || !spec.handle.bytes().all(|byte| byte.is_ascii_hexdigit())
-            {
-                return Err("invalid desktop window handle".into());
-            }
-            let value =
-                u64::from_str_radix(&spec.handle, 16).map_err(|_| "invalid desktop handle")?;
-            if value == 0
-                || value > usize::MAX as u64
-                || windows
-                    .iter()
-                    .any(|entry: &RestoreWindow| entry.identity.handle == value)
-            {
-                return Err("invalid or duplicate desktop window handle".into());
-            }
-            let window = value as usize as HWND;
+        let host_created = created(unsafe { GetCurrentProcess() })?;
+        let capture = |spec: &WindowSpec| -> Result<RestoreWindow> {
+            let window = parse_hwnd(&spec.handle)?;
             let identity = Identity::capture(window)?;
-            if identity.pid != parent_pid || identity.created != created(parent.0)? {
+            if identity.pid != parent_pid || identity.created != parent_created {
                 return Err("desktop window does not belong to Electron main".into());
             }
             if !unsafe { GetParent(window) }.is_null() {
                 return Err("desktop attachment requires an independent top-level window".into());
             }
-            let non_rude = spec.role.is_top_level().then(|| {
+            let non_rude = (spec.role == WindowRole::Overlay).then(|| {
                 (unsafe { GetPropW(window, wide(NON_RUDE_PROPERTY).as_ptr()) }) as usize as u64
             });
-            windows.push(RestoreWindow {
-                identity,
-                parent: 0,
+            Ok(RestoreWindow {
+                identity, parent: 0,
                 style: unsafe { GetWindowLongPtrW(window, GWL_STYLE) } as i64,
                 ex_style: unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as i64,
                 bounds: rectangle(window)?,
-                role: spec.role,
-                non_rude,
-            });
-        }
+                role: spec.role, non_rude,
+            })
+        };
+        let windows = [capture(background)?, capture(overlay)?];
+        let events = WinEvents::start()?;
         worker()?;
         let mut journal = Journal {
             phase: JournalPhase::Prepared,
@@ -174,9 +171,9 @@ impl Session {
                     .as_nanos()
             ),
             parent_pid,
-            parent_created: created(parent.0)?,
+            parent_created,
             host_pid,
-            host_created: created(host.0)?,
+            host_created,
             shell: Vec::new(),
             windows,
             appbar: workspace.appbar_restore(),
@@ -194,19 +191,16 @@ impl Session {
         let mut tray_style = TrayStyle::prepare(&journal, palette)?;
         let requires_taskbar = takeover && (tray_style.is_some() || workspace.is_primary()?);
         journal.tray_style = tray_style.as_ref().map(TrayStyle::record);
-        let restoring = RestoringSignal::new(&journal)?;
-        workspace.bind_restoration(restoring.handle.0)?;
+        let signals = SessionSignals::new(&journal)?;
+        workspace.bind_restoration(Arc::clone(&signals.restoring));
+        let executable = std::env::current_exe().map_err(|error| error.to_string())?;
         if let Some(directory) = path.parent() {
             fs::create_dir_all(directory)
                 .map_err(|error| format!("create desktop journal directory: {error}"))?;
         }
+        require_deadline(deadline)?;
         journal.save(path)?;
-        atomic_write(
-            &sidecar(path, ".lease"),
-            format!("{}:0", journal.session).as_bytes(),
-        )?;
-        let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-        let mut guardian = match ProcessCommand::new(executable)
+        let mut guardian = ProcessCommand::new(executable)
             .args(["guardian", "--journal"])
             .arg(path)
             .args(["--session", &journal.session])
@@ -215,95 +209,45 @@ impl Session {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-        {
-            Ok(child) => child,
-            Err(error) => {
+            .map_err(|error| {
                 let reason = format!("start desktop guardian: {error}");
-                return Err(match restore(path, Some(&journal.session)) {
-                    Ok(_) => reason,
+                match restore_session(path, &journal, &signals, true, None) {
+                    Ok(()) => reason,
                     Err(rollback) => format!("{reason}; restoration: {rollback}"),
-                });
+                }
+            })?;
+        let prepared = (|| {
+            wait_for_guardian(&mut guardian)?;
+            let _lock = MutexGuard::restoration()?;
+            signals.check()?;
+            workspace.monitor()?;
+            require_deadline(deadline)?;
+            journal.phase = JournalPhase::Styling;
+            journal.save(path)?;
+            require_deadline(deadline)?;
+            if let Some(style) = &mut tray_style {
+                style.begin(false)?;
+            }
+            Applications::new(&journal.session, parent_pid)
+        })();
+        let applications = match prepared {
+            Ok(applications) => applications,
+            Err(mut reason) => {
+                match restore_session(path, &journal, &signals, true, None) {
+                    Ok(()) => {
+                        if let Err(error) = retire_guardian(&mut guardian) {
+                            reason = format!("{reason}; guardian cleanup: {error}");
+                        }
+                    }
+                    Err(error) => reason = format!("{reason}; restoration: {error}"),
+                }
+                return Err(reason);
             }
         };
-        let output = guardian
-            .stdout
-            .take()
-            .ok_or("guardian stdout unavailable")?;
-        let (sender, receiver) = channel();
-        thread::spawn(move || {
-            let mut line = String::new();
-            if BufReader::new(output)
-                .take(65_537)
-                .read_line(&mut line)
-                .is_err()
-                || line.len() > 65_536
-            {
-                line.clear();
-            }
-            let _ = sender.send(line);
-        });
-        let ready = receiver
-            .recv_timeout(Duration::from_secs(5))
-            .ok()
-            .and_then(|line| serde_json::from_str::<serde_json::Value>(&line).ok());
-        if ready
-            .as_ref()
-            .and_then(|value| value.get("event"))
-            .and_then(|value| value.as_str())
-            != Some("guardian_ready")
-        {
-            let reason = ready
-                .and_then(|value| {
-                    value
-                        .get("reason")
-                        .and_then(|value| value.as_str())
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| "desktop guardian did not become ready".into());
-            let prepared = match read_journal(path) {
-                Ok(None) => true,
-                Ok(Some(saved)) => {
-                    saved.session == journal.session
-                        && matches!(saved.phase, JournalPhase::Prepared)
-                }
-                Err(_) => false,
-            };
-            let restored = restore(path, Some(&journal.session));
-            return Err(finish_failed_start(
-                reason,
-                restored,
-                &mut guardian,
-                prepared,
-            ));
-        }
-        // 挂载和紧急恢复共享锁，防止恢复后又隐藏系统界面。
         let startup = Startup {
             phase: StartupPhase::Discovering,
             deadline: tray_style::discovery_deadline(),
             requires_taskbar,
-        };
-        let prepared: Result<()> = (|| {
-            let _transaction = MutexGuard::restoration()?;
-            require_session(path, &journal.session, &restoring)?;
-            workspace.monitor()?;
-            monitor_bounds(target)?;
-            journal.phase = JournalPhase::Styling;
-            journal.save(path)?;
-            if let Some(style) = &mut tray_style {
-                style.begin(false)?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = prepared {
-            let restored = restore(path, Some(&journal.session));
-            return Err(finish_failed_start(error, restored, &mut guardian, false));
-        }
-        let applications = match Applications::new(&journal.session, parent_pid) {
-            Ok(applications) => applications,
-            Err(error) => {
-                let restored = restore(path, Some(&journal.session));
-                return Err(finish_failed_start(error, restored, &mut guardian, false));
-            }
         };
         let last_tray = tray.state;
         Ok(Self {
@@ -312,7 +256,6 @@ impl Session {
             guardian,
             path: path.into(),
             last_heartbeat: Instant::now(),
-            lease_number: 0,
             foreground: None,
             overlay_geometry_pending: None,
             child_order_pending: None,
@@ -323,7 +266,7 @@ impl Session {
             takeover,
             last_shell_scan: Instant::now(),
             stopped: false,
-            restoring,
+            signals,
             tray,
             last_tray,
             tray_style,
@@ -331,6 +274,7 @@ impl Session {
             startup: Some(startup),
             dock_preview: None,
             dock_selection: None,
+            jump_list: None,
         })
     }
 
@@ -344,21 +288,20 @@ impl Session {
             .is_some_and(|start| start.phase == StartupPhase::AwaitingCommit)
     }
 
-    pub(crate) fn request_commit(&mut self, palette: Palette) -> Result<()> {
-        let start = self
-            .startup
-            .as_mut()
-            .filter(|start| start.phase == StartupPhase::AwaitingCommit)
-            .ok_or("桌面宿主尚未完成准备。")?;
-        start.deadline = tray_style::discovery_deadline();
-        let _lock = MutexGuard::restoration()?;
-        require_session(&self.path, &self.journal.session, &self.restoring)?;
-        self.palette = palette;
+    pub(crate) fn request_commit(&mut self, palette: Palette, deadline: Instant) -> Result<()> {
+        if !self.awaiting_commit() {
+            return Err("桌面宿主尚未完成准备。".into());
+        }
+        let _lock = self.transaction()?;
+        require_deadline(deadline)?;
         self.refresh_shell()?;
+        require_deadline(deadline)?;
+        self.palette = palette;
         if let Some(style) = &self.tray_style {
             style.set_palette(palette);
         }
         let start = self.startup.as_mut().ok_or("desktop is already active")?;
+        start.deadline = tray_style::discovery_deadline().min(deadline);
         start.phase = StartupPhase::Committing;
         Ok(())
     }
@@ -384,8 +327,7 @@ impl Session {
         if self.takeover
             && (rebinding || self.last_shell_scan.elapsed() >= Duration::from_millis(250))
         {
-            let _lock = MutexGuard::restoration()?;
-            require_session(&self.path, &self.journal.session, &self.restoring)?;
+            let _lock = self.transaction()?;
             self.refresh_shell()?;
             return Ok(());
         }
@@ -406,8 +348,7 @@ impl Session {
             }
             return Ok(());
         }
-        let _lock = MutexGuard::restoration()?;
-        require_session(&self.path, &self.journal.session, &self.restoring)?;
+        let _lock = self.transaction()?;
         self.require_display()?;
         if self.takeover {
             let shell = shell_windows(self.journal.desktop_bounds)?;
@@ -464,19 +405,14 @@ impl Session {
         if !layers.icons.visible || !layers.background_parent().visible {
             return Err("Explorer desktop layer is not visible".into());
         }
-        for saved in &self.journal.windows {
-            if saved.role.is_top_level() {
-                set_top_level(saved, self.journal.desktop_bounds, false)?;
-            } else {
-                attach(saved, &layers, self.journal.desktop_bounds)?;
-            }
-        }
+        attach_background(self.journal.background(), &layers, self.journal.desktop_bounds)?;
+        attach_overlay(self.journal.overlay(), self.journal.desktop_bounds)?;
         if self.takeover {
             self.tray.refresh(&self.journal)?;
             self.tray.apply(&self.journal, self.tray_style.as_ref())?;
             self.workspace.activate()?;
         }
-        layers.order(&self.journal.windows)?;
+        layers.order(self.journal.background())?;
         if self
             .tray_style
             .as_ref()
@@ -484,8 +420,6 @@ impl Session {
         {
             return Err("接管期间系统托盘状态已变化。".into());
         }
-        self.journal.phase = JournalPhase::Active;
-        self.journal.save(&self.path)?;
         self.layers = Some(layers);
         self.startup = None;
         emit(json!({ "event": "system_tray", "tray": self.tray.state }));
@@ -493,9 +427,9 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) fn set_palette(&mut self, palette: Palette) -> Result<()> {
-        let _transaction = MutexGuard::restoration()?;
-        require_session(&self.path, &self.journal.session, &self.restoring)?;
+    pub(crate) fn set_palette(&mut self, palette: Palette, deadline: Instant) -> Result<()> {
+        let _transaction = self.transaction()?;
+        require_deadline(deadline)?;
         self.palette = palette;
         if let Some(style) = &mut self.tray_style {
             style.heartbeat(palette)?;
@@ -503,41 +437,33 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) fn set_tray_layout(&mut self, layout: Option<TrayLayout>) -> Result<()> {
-        let _transaction = MutexGuard::restoration()?;
-        require_session(&self.path, &self.journal.session, &self.restoring)?;
+    pub(crate) fn set_tray_layout(&mut self, layout: Option<TrayLayout>, deadline: Instant) -> Result<()> {
+        let _transaction = self.transaction()?;
         if !self.takeover {
             return if layout.is_none() { Ok(()) } else { Err("native system tray is not enabled".into()) };
         }
+        require_deadline(deadline)?;
         self.tray.set_layout(layout, self.journal.desktop_bounds)?;
         self.tray.apply(&self.journal, self.tray_style.as_ref())?;
         self.publish_tray();
         Ok(())
     }
 
-    fn overlay(&self) -> Option<&Identity> {
-        self.journal
-            .windows
-            .iter()
-            .find(|saved| saved.role == WindowRole::Overlay)
-            .map(|saved| &saved.identity)
-    }
-
-    pub(crate) fn set_dock_preview(&mut self, layout: Option<DockPreviewLayout>) -> Result<()> {
+    pub(crate) fn set_dock_preview(&mut self, layout: Option<DockPreviewLayout>, deadline: Instant) -> Result<()> {
         let mut previous = self.dock_preview.take();
         self.dock_selection = None;
         let Some(layout) = layout else { return Ok(()); };
-        require_session(&self.path, &self.journal.session, &self.restoring)?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| error.to_string())?;
-        if !self.takeover
-            || now.as_millis() >= u128::from(layout.expires_at)
-            || self.workspace.fullscreen(foreground_window())
-        {
+        self.signals.check()?;
+        let now = Instant::now();
+        let Ok(remaining) = crate::until(layout.expires_at) else { return Ok(()); };
+        let hover_until = now + remaining;
+        if !self.takeover || self.workspace.fullscreen(foreground_window()) {
             return Ok(());
         }
-        let Some(overlay) = self.overlay().filter(|identity| identity.valid()) else { return Ok(()); };
+        let overlay = &self.journal.overlay().identity;
+        if !overlay.valid() {
+            return Err("桌面交互层已改变，无法显示窗口预览。".into());
+        }
         let dpi = unsafe { GetDpiForWindow(overlay.window()) };
         if dpi == 0 || unsafe { IsWindowVisible(overlay.window()) == 0 || IsIconic(overlay.window()) != 0 } {
             return Ok(());
@@ -554,6 +480,10 @@ impl Session {
         {
             return Err("Dock preview anchor is outside the current display rail".into());
         }
+        require_deadline(deadline)?;
+        if Instant::now() >= hover_until {
+            return Ok(());
+        }
         if previous.as_mut().is_some_and(|preview| preview.renew(&layout, work)) {
             self.dock_preview = previous;
             return Ok(());
@@ -561,7 +491,11 @@ impl Session {
         drop(previous);
 
         let sources = self.applications.preview_sources(&layout.window_ids, &self.workspace);
-        self.dock_preview = DockPreview::show(layout, work, dpi, self.palette, sources)?;
+        require_deadline(deadline)?;
+        if Instant::now() < hover_until {
+            self.signals.check()?;
+            self.dock_preview = DockPreview::show(layout, work, dpi, self.palette, sources)?;
+        }
         Ok(())
     }
 
@@ -615,10 +549,13 @@ impl Session {
             && applications::activation_target(source_window)
                 .is_ok_and(|target| target.is_some_and(|target| owned_by(foreground, target)));
         let Ok(_transaction) = MutexGuard::restoration() else { return; };
-        if require_session(&self.path, &self.journal.session, &self.restoring).is_err() {
+        if self.signals.check().is_err() {
             return;
         }
-        let Some(overlay) = self.overlay().filter(|identity| identity.valid()).cloned() else { return; };
+        let overlay = self.journal.overlay().identity.clone();
+        if !overlay.valid() {
+            return;
+        }
         let window = overlay.window();
         if !source.identity.valid()
             || !self.workspace.on_display(source_window)
@@ -630,7 +567,7 @@ impl Session {
         {
             return;
         }
-        self.applications.cancel_interaction();
+        self.cancel_interaction();
         if target_already_foreground {
             return;
         }
@@ -657,35 +594,41 @@ impl Session {
     }
 
     pub(crate) fn heartbeat(&mut self) -> Result<()> {
-        let _transaction = MutexGuard::restoration()?;
-        require_session(&self.path, &self.journal.session, &self.restoring)?;
-        self.lease_number += 1;
-        atomic_write(
-            &sidecar(&self.path, ".lease"),
-            format!("{}:{}", self.journal.session, self.lease_number).as_bytes(),
-        )?;
+        self.signals.check()?;
+        self.signals.heartbeat.set()?;
         self.last_heartbeat = Instant::now();
         Ok(())
     }
 
+    pub(super) fn transaction(&self) -> Result<MutexGuard> {
+        let lock = MutexGuard::restoration()?;
+        self.signals.check()?;
+        Ok(lock)
+    }
+
     pub(crate) fn refresh_applications(&mut self, force: bool) -> Result<()> {
         let events = self.events.drain();
-        let shell_changed = events.iter().any(|(event, handle)| {
+        let shell_changed = self.takeover && events.iter().any(|(event, handle)| {
             *event == 0
                 || self.journal.shell.iter().any(|identity| identity.handle == *handle as u64)
                 || ["TrayNotifyWnd", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"]
                     .contains(&class_name(*handle as HWND).as_str())
         });
         {
-            let _transaction = MutexGuard::restoration()?;
-            require_session(&self.path, &self.journal.session, &self.restoring)?;
+            let _transaction = self.transaction()?;
             self.require_display()?;
-            if self.takeover && shell_changed {
+            let reattach = !self.layers.as_ref().is_some_and(DesktopLayers::valid);
+            if reattach {
+                let replacement = DesktopLayers::discover(self.takeover)?;
+                attach_background(self.journal.background(), &replacement, self.journal.desktop_bounds)?;
+                self.layers = Some(replacement);
+            }
+            if shell_changed || reattach {
                 self.refresh_shell()?;
             }
             let layers = self.layers.as_ref().ok_or("desktop layers are not mounted")?;
-            let changed = layers.order(&self.journal.windows)?;
-            let verification = layers.verify(&self.journal.windows, self.journal.desktop_bounds);
+            let changed = layers.order(self.journal.background())?;
+            let verification = layers.verify(self.journal.background(), self.journal.desktop_bounds);
             if changed || verification.is_err() {
                 if self
                     .child_order_pending
@@ -706,8 +649,8 @@ impl Session {
                 emit(json!({ "event": "work_area", "work_area": area }));
                 self.last_work_area = Some(area);
             }
-            self.applications.poll(&events, force, &self.workspace);
         }
+        self.applications.poll(&events, force, &self.workspace)?;
         if let Some(preview) = &self.dock_preview {
             let sources = self.applications.preview_sources(&preview.window_ids, &self.workspace);
             if preview.work != self.workspace.current() || !preview.update(sources, self.palette) {
@@ -718,15 +661,13 @@ impl Session {
     }
 
     pub(crate) fn require_display(&self) -> Result<()> {
-        self.workspace.monitor()?;
-        monitor_bounds(self.journal.desktop_bounds)?;
-        Ok(())
+        self.workspace.monitor().map(|_| ())
     }
 
-    pub(crate) fn activate_external(&mut self, window_id: &str, allow_remote: bool, preview_id: Option<u64>) -> Result<String> {
+    pub(crate) fn activate_external(&mut self, window_id: &str, allow_remote: bool, preview_id: Option<u64>, deadline: Instant) -> Result<String> {
         self.refresh_applications(false)?;
-        let _transaction = MutexGuard::restoration()?;
-        require_session(&self.path, &self.journal.session, &self.restoring)?;
+        let _transaction = self.transaction()?;
+        require_deadline(deadline)?;
         let selection = self.dock_selection.take();
         self.require_external_interaction()?;
         if let Some(preview_id) = preview_id {
@@ -738,45 +679,56 @@ impl Session {
                 return Err("窗口预览已失效，请重新选择窗口。".into());
             }
         }
-        self.applications.activate(window_id, allow_remote, preview_id.is_some(), &self.workspace)
+        self.applications.activate(window_id, allow_remote, &self.workspace, deadline)
     }
 
-    pub(crate) fn close_external(&mut self, window_ids: &[String]) -> Result<()> {
+    pub(crate) fn close_external(&mut self, window_ids: &[String], deadline: Instant) -> Result<()> {
         self.refresh_applications(false)?;
-        let _transaction = MutexGuard::restoration()?;
-        require_session(&self.path, &self.journal.session, &self.restoring)?;
+        let _transaction = self.transaction()?;
         self.require_external_interaction()?;
-        self.applications.close_windows(window_ids, &self.workspace)
+        self.applications.close_windows(window_ids, &self.workspace, deadline)
     }
 
-    pub(crate) fn get_jump_list_tasks(&self, target: &str) -> Result<jump_lists::JumpListRead> {
-        require_session(&self.path, &self.journal.session, &self.restoring)?;
-        let read = jump_lists::read_tasks(target, &self.journal.session);
-        require_session(&self.path, &self.journal.session, &self.restoring)?;
-        Ok(read)
-    }
-
-    pub(crate) fn activate_jump_list_task(
-        &mut self,
-        target: &str,
-        task_id: &str,
-        source_name: &str,
-        expires_at: u64,
+    pub(crate) fn read_jump_list(
+        &mut self, id: u32, deadline: Instant, request: jump_lists::TaskRequest, wake: &Arc<Event>,
     ) -> Result<()> {
-        require_session(&self.path, &self.journal.session, &self.restoring)?;
-        let task = jump_lists::read_task(target, &self.journal.session, task_id, source_name)?;
-        let _transaction = MutexGuard::restoration()?;
-        require_session(&self.path, &self.journal.session, &self.restoring)?;
-        self.require_external_interaction()?;
-        if SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| error.to_string())?
-            .as_millis()
-            >= u128::from(expires_at)
-        {
-            return Err("Jump List 任务请求已超时，请重新打开菜单。".into());
+        self.signals.check()?;
+        if self.jump_list.is_some() {
+            return Err("另一个 Jump List 请求仍在读取，请稍后再试。".into());
         }
-        self.applications.launch_jump_list(&task, target, &self.workspace)
+        // Leave time to return a timeout receipt before the client loses this request.
+        let deadline = deadline.checked_sub(Duration::from_millis(300)).unwrap_or(deadline);
+        if Instant::now() >= deadline {
+            return Err("Jump List 请求已过期。".into());
+        }
+        self.jump_list = Some(jump_lists::PendingRead::start(id, deadline,
+            self.journal.session.clone(), request, Arc::clone(wake))?);
+        Ok(())
+    }
+
+    pub(crate) fn poll_jump_list(&mut self) {
+        let Some(job) = self.jump_list.as_mut() else { return; };
+        let result = job.poll();
+        if job.finished {
+            self.jump_list = None;
+        }
+        let Some((id, deadline, result)) = result else { return; };
+        let result = result.and_then(|read| {
+            self.signals.check()?;
+            match read {
+                jump_lists::TaskResponse::List(read) => {
+                    command::warn_jump_list(&read.diagnostics);
+                    Ok(json!({ "tasks": read.tasks }))
+                }
+                jump_lists::TaskResponse::Execute(target, task) => {
+                    let _transaction = self.transaction()?;
+                    self.require_external_interaction()?;
+                    self.applications.launch_jump_list(&task, &target, &self.workspace, deadline)?;
+                    Ok(serde_json::Value::Null)
+                }
+            }
+        });
+        reply(id, result);
     }
 
     pub(crate) fn launch_external(
@@ -784,15 +736,15 @@ impl Session {
         target: &str,
         app_id: &str,
         source_window_ids: Option<&[String]>,
+        deadline: Instant,
     ) -> Result<()> {
         self.refresh_applications(source_window_ids.is_some())?;
-        let _transaction = MutexGuard::restoration()?;
-        require_session(&self.path, &self.journal.session, &self.restoring)?;
+        let _transaction = self.transaction()?;
         self.require_external_interaction()?;
         if let Some(ids) = source_window_ids {
             self.applications.require_local_launch_source(ids, &self.workspace)?;
         }
-        self.applications.launch_external(target, app_id, &self.workspace)
+        self.applications.launch_external(target, app_id, &self.workspace, deadline)
     }
 
     pub(crate) fn shared_desktop_foreground(&self, foreground: HWND) -> bool {
@@ -839,23 +791,14 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) fn focus(&self, handle: &str) -> Result<()> {
-        if handle.is_empty()
-            || handle.len() > 16
-            || !handle.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
-            return Err("invalid desktop focus handle".into());
+    pub(crate) fn focus(&self, handle: &str, deadline: Instant) -> Result<()> {
+        let window = parse_hwnd(handle)?;
+        let saved = self.journal.overlay();
+        if saved.identity.window() != window {
+            return Err("desktop focus target is not registered in this session".into());
         }
-        let value = u64::from_str_radix(handle, 16).map_err(|_| "invalid desktop focus handle")?;
-        let saved = self
-            .journal
-            .windows
-            .iter()
-            .find(|saved| saved.role == WindowRole::Overlay && saved.identity.handle == value)
-            .ok_or("desktop focus target is not registered in this session")?;
-        let window = saved.identity.window();
         let validate = || -> Result<()> {
-            require_session(&self.path, &self.journal.session, &self.restoring)?;
+            self.signals.check()?;
             if !self.takeover
                 || !saved.identity.valid()
                 || !self.layers.as_ref().is_some_and(DesktopLayers::valid)
@@ -877,6 +820,7 @@ impl Session {
         };
         let _transaction = MutexGuard::restoration()?;
         validate()?;
+        require_deadline(deadline)?;
         if unsafe {
             SetWindowPos(
                 window,
@@ -892,15 +836,18 @@ impl Session {
             return Err(failure("bring desktop interface forward"));
         }
         let foreground = unsafe { GetForegroundWindow() };
-        let foreground_thread = unsafe { GetWindowThreadProcessId(foreground, null_mut()) };
-        let mut info: GUITHREADINFO = unsafe { zeroed() };
-        info.cbSize = size_of::<GUITHREADINFO>() as u32;
-        if unsafe { GetGUIThreadInfo(foreground_thread, &mut info) } == 0 {
-            return Err(failure("desktop focus query"));
-        }
-        if (info.hwndFocus == window || unsafe { IsChild(window, info.hwndFocus) } != 0)
-            && foreground == window
-        {
+        let has_focus = || -> Result<bool> {
+            if foreground_window() != window {
+                return Ok(false);
+            }
+            let thread = unsafe { GetWindowThreadProcessId(window, null_mut()) };
+            let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+            if unsafe { GetGUIThreadInfo(thread, &mut info) } == 0 {
+                return Err(failure("verify desktop input focus"));
+            }
+            Ok(info.hwndFocus == window || unsafe { IsChild(window, info.hwndFocus) } != 0)
+        };
+        if foreground == window && has_focus()? {
             return Ok(());
         }
         let keys_up = || -> Result<()> {
@@ -928,6 +875,7 @@ impl Session {
         let focused = (|| {
             validate()?;
             keys_up()?;
+            require_deadline(deadline)?;
             unsafe {
                 SetLastError(0);
                 if SetForegroundWindow(window) == 0 {
@@ -944,25 +892,19 @@ impl Session {
         drop(attached);
         focused?;
         validate()?;
-        if unsafe { GetForegroundWindow() } != window {
-            return Err("desktop interface did not become foreground".into());
-        }
-        let active_thread = unsafe { GetWindowThreadProcessId(GetForegroundWindow(), null_mut()) };
-        if unsafe { GetGUIThreadInfo(active_thread, &mut info) } == 0 {
-            return Err(failure("desktop focus verification"));
-        }
-        if info.hwndFocus != window && unsafe { IsChild(window, info.hwndFocus) } == 0 {
-            return Err("desktop input focus was lost after detaching helper thread".into());
+        if !has_focus()? {
+            return Err("desktop input focus did not settle after detaching helper thread".into());
         }
         Ok(())
     }
 
     pub(crate) fn poll(&mut self) -> Result<()> {
-        if self.restoring.requested()? {
-            return Err("desktop restoration has started".into());
-        }
-        if !self.path.exists() {
-            return Err("desktop restored by guardian or emergency shortcut".into());
+        self.signals.check()?;
+        if !fs::metadata(&self.path)
+            .map_err(|error| format!("read live desktop journal: {error}"))?
+            .is_file()
+        {
+            return Err("desktop journal is no longer a regular file".into());
         }
         if self.last_heartbeat.elapsed() > LEASE_DURATION {
             return Err("desktop main process heartbeat expired".into());
@@ -985,93 +927,50 @@ impl Session {
         }
         self.require_display()?;
         if self.preparing() { return self.poll_startup(); }
-        if !self.layers.as_ref().is_some_and(DesktopLayers::valid) {
-            let _transaction = MutexGuard::restoration()?;
-            require_session(&self.path, &self.journal.session, &self.restoring)?;
-            let replacement = DesktopLayers::discover(self.takeover)?;
-            for saved in &self.journal.windows {
-                if !saved.role.is_top_level() {
-                    attach(saved, &replacement, self.journal.desktop_bounds)?;
-                }
-            }
-            self.refresh_shell()?;
-            self.layers = Some(replacement);
-        }
         self.refresh_applications(false)?;
         if self.takeover && self.last_shell_scan.elapsed() >= Duration::from_secs(1) {
-            let _transaction = MutexGuard::restoration()?;
-            require_session(&self.path, &self.journal.session, &self.restoring)?;
+            let _transaction = self.transaction()?;
             self.refresh_shell()?;
         }
         let foreground = unsafe { GetForegroundWindow() };
+        let background = self.journal.background().identity.window();
+        let overlay = self.journal.overlay().identity.window();
         let desktop_active = (self.takeover && self.shared_desktop_foreground(foreground))
-            || self.journal.windows.iter().any(|saved| {
-                saved.role != WindowRole::Overlay
-                    && (foreground == saved.identity.window()
-                        || unsafe { IsChild(saved.identity.window(), foreground) } != 0)
-            });
-        let active = self.journal.windows.iter().any(|saved| {
-            saved.role == WindowRole::Overlay
-                && (foreground == saved.identity.window()
-                    || unsafe { GetAncestor(foreground, GA_ROOTOWNER) } == saved.identity.window())
-        });
+            || foreground == background || unsafe { IsChild(background, foreground) } != 0;
+        let active = foreground == overlay || unsafe { GetAncestor(foreground, GA_ROOTOWNER) } == overlay;
         let fullscreen = self.workspace.fullscreen(foreground);
         if self.takeover && self.tray.suspend(fullscreen) {
-            let _transaction = MutexGuard::restoration()?;
-            require_session(&self.path, &self.journal.session, &self.restoring)?;
+            let _transaction = self.transaction()?;
             self.tray.apply(&self.journal, self.tray_style.as_ref())?;
             self.publish_tray();
         }
         let stage_available = !fullscreen && (desktop_active || active);
         let state = (active && !fullscreen, stage_available, fullscreen);
         // 显示与位置消息会交错；跨轮复验异步校正的结果，沿用显示器的两像素 DPI 容差。
-        let mut overlays_changed = self.foreground.map(|value| value.2) != Some(fullscreen);
         let target = self.journal.desktop_bounds;
-        let pending = &mut self.overlay_geometry_pending;
-        for saved in &self.journal.windows {
-            if !saved.role.is_top_level() {
-                continue;
-            }
-            overlays_changed |=
-                (unsafe { IsWindowVisible(saved.identity.window()) } != 0) == fullscreen;
-            if fullscreen || unsafe { IsIconic(saved.identity.window()) } != 0 {
-                *pending = None;
-                continue;
-            }
-            let actual = rectangle(saved.identity.window())?;
+        let saved = self.journal.overlay();
+        let visible = unsafe { IsWindowVisible(overlay) } != 0;
+        let mut reposition = self.foreground.map(|value| value.2) != Some(fullscreen);
+        if fullscreen || unsafe { IsIconic(overlay) } != 0 {
+            self.overlay_geometry_pending = None;
+        } else {
+            let actual = rectangle(overlay)?;
             if actual.within_tolerance(target, 2) {
-                *pending = None;
+                self.overlay_geometry_pending = None;
             } else {
-                if pending.get_or_insert_with(Instant::now).elapsed() >= OVERLAY_GEOMETRY_TIMEOUT {
-                    return Err(format!(
-                        "desktop overlay geometry did not settle: actual {actual:?}, expected {target:?}"
-                    ));
+                if self.overlay_geometry_pending.get_or_insert_with(Instant::now).elapsed() >= OVERLAY_GEOMETRY_TIMEOUT {
+                    return Err(format!("desktop overlay geometry did not settle: actual {actual:?}, expected {target:?}"));
                 }
-                overlays_changed = true;
+                reposition = true;
             }
         }
-        if overlays_changed {
-            let _transaction = MutexGuard::restoration()?;
-            require_session(&self.path, &self.journal.session, &self.restoring)?;
-            for saved in &self.journal.windows {
-                if saved.role.is_top_level() {
-                    visibility(&saved.identity, !fullscreen)?;
-                    if !fullscreen
-                        && unsafe {
-                            SetWindowPos(
-                                saved.identity.window(),
-                                null_mut(),
-                                target.x,
-                                target.y,
-                                target.width,
-                                target.height,
-                                SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
-                            )
-                        } == 0
-                    {
-                        return Err(failure("restore desktop overlay geometry"));
-                    }
-                }
+        if visible == fullscreen || reposition {
+            let _transaction = self.transaction()?;
+            visibility(&saved.identity, !fullscreen)?;
+            if !fullscreen && unsafe { SetWindowPos(overlay, null_mut(), target.x, target.y,
+                target.width, target.height, SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS) } == 0
+            {
+                return Err(failure("restore desktop overlay geometry"));
             }
         }
         if self.foreground != Some(state) {
@@ -1090,6 +989,15 @@ impl Session {
         self.clear_dock_preview();
         self.applications.cancel_operations();
         self.workspace.cancel_operations();
+        self.jump_list = None;
+    }
+
+    pub(crate) fn cancel_interaction(&mut self) {
+        self.applications.cancel_interaction();
+        self.clear_dock_preview();
+        if let Some(id) = self.jump_list.as_mut().and_then(jump_lists::PendingRead::cancel_execution) {
+            reply(id, Err("Jump List 启动请求已取消。".into()));
+        }
     }
 
     pub(crate) fn stop(&mut self) -> Result<()> {
@@ -1097,7 +1005,7 @@ impl Session {
             return Ok(());
         }
         self.cancel_operations();
-        restore(&self.path, Some(&self.journal.session))?;
+        restore_session(&self.path, &self.journal, &self.signals, true, None)?;
         retire_guardian(&mut self.guardian)?;
         self.stopped = true;
         Ok(())
@@ -1191,6 +1099,8 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.stop();
+        if let Err(error) = self.stop() {
+            log_restoration_diagnostic(&self.path, &error);
+        }
     }
 }

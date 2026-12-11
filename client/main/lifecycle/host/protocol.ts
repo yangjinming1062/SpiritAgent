@@ -1,12 +1,13 @@
 import type { RunningApplicationWindow } from '../../shared/desktop-applications'
 import type { DesktopHostWindow } from '../../shared/desktop-host'
 
-const MAX_HOST_COMMAND_BYTES = 65_536
+export const MAX_HOST_CONTROL_BYTES = 65_536
+export const MAX_HOST_SNAPSHOT_BYTES = 2 * 1024 * 1024
 
-export function encodeHostCommand(command: Record<string, unknown>, id: number): string | null {
-  const line = `${JSON.stringify({ ...command, id })}\n`
+export function encodeHostCommand(body: Record<string, unknown>, id: number, deadlineMs: number): string | null {
+  const line = `${JSON.stringify({ id, deadline_ms: deadlineMs, body })}\n`
 
-  return Buffer.byteLength(line) <= MAX_HOST_COMMAND_BYTES ? line : null
+  return Buffer.byteLength(line) <= MAX_HOST_CONTROL_BYTES ? line : null
 }
 
 export interface PendingRequest {

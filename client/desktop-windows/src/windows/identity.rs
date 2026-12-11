@@ -25,12 +25,22 @@ pub(crate) fn created(handle: HANDLE) -> Result<u64> {
 }
 
 pub(crate) fn process_image(handle: HANDLE) -> Result<String> {
-    let mut buffer = [0u16; 32_768];
+    fn read(handle: HANDLE, buffer: &mut [u16]) -> Result<String> {
+        let mut length = buffer.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut length) } == 0 {
+            return Err(failure("QueryFullProcessImageNameW"));
+        }
+        Ok(String::from_utf16_lossy(&buffer[..length as usize]))
+    }
+    let mut buffer = [0u16; MAX_PATH as usize];
     let mut length = buffer.len() as u32;
-    if unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut length) } == 0 {
+    if unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut length) } != 0 {
+        return Ok(String::from_utf16_lossy(&buffer[..length as usize]));
+    }
+    if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
         return Err(failure("QueryFullProcessImageNameW"));
     }
-    Ok(String::from_utf16_lossy(&buffer[..length as usize]))
+    read(handle, &mut vec![0; 32_768])
 }
 
 pub(crate) fn parent(pid: u32) -> Result<u32> {
@@ -101,10 +111,13 @@ pub fn allow_foreground(parent_pid: u32, host_pid: u32) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn class_name(window: HWND) -> String {
-    let mut buffer = [0u16; 256];
+pub(crate) fn class_units(window: HWND, buffer: &mut [u16; 256]) -> &[u16] {
     let length = unsafe { GetClassNameW(window, buffer.as_mut_ptr(), buffer.len() as i32) };
-    String::from_utf16_lossy(&buffer[..length.max(0) as usize])
+    &buffer[..length.max(0) as usize]
+}
+
+pub(crate) fn class_name(window: HWND) -> String {
+    String::from_utf16_lossy(class_units(window, &mut [0; 256]))
 }
 
 pub(crate) fn window_pid(window: HWND) -> u32 {
@@ -155,25 +168,30 @@ pub(crate) fn is_explorer(pid: u32) -> bool {
     process_named(pid, &["explorer.exe"])
 }
 
+pub(crate) fn has_class(class: &[u16], names: &[&str]) -> bool {
+    names.iter().any(|name| class.iter().copied().eq(name.encode_utf16()))
+}
+
+pub(crate) const SHELL_POPUPS: &[&str] = &[
+    "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland",
+    "XamlExplorerHostIslandWindow", "ControlCenterWindow",
+];
+
+const SHELL_PROCESSES: &[&str] = &[
+    "ShellExperienceHost.exe", "ShellHost.exe", "StartMenuExperienceHost.exe",
+    "TextInputHost.exe", "SearchHost.exe", "LockApp.exe",
+];
+
+pub(crate) fn shell_process_image(path: &str) -> bool {
+    path.rsplit(['\\', '/']).next().is_some_and(|name| {
+        SHELL_PROCESSES.iter().any(|expected| name.eq_ignore_ascii_case(expected))
+    })
+}
+
 pub(crate) fn system_popup(window: HWND) -> bool {
-    if [
-        "NotifyIconOverflowWindow",
-        "TopLevelWindowForOverflowXamlIsland",
-        "XamlExplorerHostIslandWindow",
-        "ControlCenterWindow",
-    ]
-    .contains(&class_name(window).as_str())
-    {
-        return true;
-    }
-    process_named(window_pid(window), &[
-        "ShellExperienceHost.exe",
-        "ShellHost.exe",
-        "StartMenuExperienceHost.exe",
-        "TextInputHost.exe",
-        "SearchHost.exe",
-        "LockApp.exe",
-    ])
+    has_class(class_units(window, &mut [0; 256]), SHELL_POPUPS)
+        || process(window_pid(window)).and_then(|owner| process_image(owner.0))
+            .is_ok_and(|path| shell_process_image(&path))
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -198,12 +216,16 @@ impl Identity {
         if unsafe { IsWindow(window) } == 0 {
             return Err("invalid window handle".into());
         }
+        let class = class_name(window);
+        if class.is_empty() {
+            return Err(failure("read window class"));
+        }
         let pid = window_pid(window);
         Ok(Self {
             handle: window as usize as u64,
             pid,
             created: created(process(pid)?.0)?,
-            class: class_name(window),
+            class,
             visible: unsafe { IsWindowVisible(window) } != 0,
         })
     }
@@ -212,11 +234,19 @@ impl Identity {
         self.handle as usize as HWND
     }
 
+    pub(crate) fn matches_class(&self, class: &[u16]) -> bool {
+        !class.is_empty()
+            && (class.iter().copied().eq(self.class.encode_utf16())
+                || (self.class.contains(char::REPLACEMENT_CHARACTER)
+                    && self.class.chars().eq(char::decode_utf16(class.iter().copied())
+                        .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER)))))
+    }
+
     pub(crate) fn valid(&self) -> bool {
         let window = self.window();
         (unsafe { IsWindow(window) }) != 0
             && window_pid(window) == self.pid
-            && class_name(window) == self.class
+            && self.matches_class(class_units(window, &mut [0; 256]))
             && process(self.pid)
                 .and_then(|owner| created(owner.0))
                 .is_ok_and(|birth| birth == self.created)

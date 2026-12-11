@@ -3,13 +3,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::mem::{size_of, zeroed};
-use std::os::windows::process::CommandExt;
+use std::os::windows::{
+    io::{AsRawHandle, FromRawHandle, OwnedHandle as KernelHandle},
+    process::CommandExt,
+};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::ptr::{null, null_mut};
-use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::{Arc, mpsc::{TryRecvError, channel}};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::*;
@@ -61,9 +64,7 @@ pub(crate) use identity::{
     process, process_image, system_popup, window_pid,
 };
 pub(crate) use journal::{
-    Journal, JournalPhase, RestoreWindow, RestoringSignal, atomic_write, read_journal, read_lease, read_state,
-    require_session,
-    sidecar, stop_matching_host,
+    Journal, JournalPhase, RestoreWindow, SessionSignals, atomic_write, read_journal, read_state, sidecar,
 };
 use session::Session;
 pub use geometry::display_bounds;
@@ -90,7 +91,45 @@ pub(crate) fn failure(operation: &str) -> String {
     format!("{operation}: Windows error {}", unsafe { GetLastError() })
 }
 
+fn require_deadline(deadline: Instant) -> Result<()> {
+    if Instant::now() >= deadline {
+        return Err("桌面请求已过期。".into());
+    }
+    Ok(())
+}
+
 pub(crate) struct OwnedHandle(HANDLE);
+
+pub(crate) struct Event(KernelHandle);
+
+impl Event {
+    fn new(name: Option<&[u16]>, manual_reset: bool) -> Result<Self> {
+        let handle = unsafe { CreateEventW(null(), manual_reset.into(), 0, name.map_or(null(), <[u16]>::as_ptr)) };
+        if handle.is_null() {
+            return Err(failure("CreateEventW"));
+        }
+        Ok(Self(unsafe { KernelHandle::from_raw_handle(handle) }))
+    }
+
+    pub(crate) fn set(&self) -> Result<()> {
+        if unsafe { SetEvent(self.raw()) } == 0 {
+            return Err(failure("SetEvent"));
+        }
+        Ok(())
+    }
+
+    fn signalled(&self) -> Result<bool> {
+        match unsafe { WaitForSingleObject(self.raw(), 0) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(failure("read desktop event")),
+        }
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0.as_raw_handle()
+    }
+}
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
@@ -254,6 +293,14 @@ pub(crate) fn visibility(window: &Identity, visible: bool) -> Result<()> {
     Err("window visibility update timed out".into())
 }
 
+fn destroy_host_window(window: HWND) {
+    if unsafe { IsWindow(window) != 0 && DestroyWindow(window) == 0 && IsWindow(window) != 0 } {
+        // The WndProc still points at Rust-owned state. Exit before releasing that state.
+        emit(json!({ "event": "failure", "reason": failure("destroy desktop helper window") }));
+        std::process::exit(1);
+    }
+}
+
 pub(crate) fn set_long(window: HWND, index: i32, value: isize) -> Result<()> {
     unsafe {
         SetLastError(0);
@@ -330,7 +377,7 @@ pub(crate) fn move_window(window: HWND, parent: HWND, bounds: Bounds) -> Result<
     Ok(())
 }
 
-pub(in crate::windows) fn attach(saved: &RestoreWindow, layers: &DesktopLayers, bounds: Bounds) -> Result<()> {
+fn attach_background(saved: &RestoreWindow, layers: &DesktopLayers, bounds: Bounds) -> Result<()> {
     if !saved.identity.valid() || !layers.valid() {
         return Err("desktop attachment window identity changed".into());
     }
@@ -347,7 +394,7 @@ pub(in crate::windows) fn attach(saved: &RestoreWindow, layers: &DesktopLayers, 
         );
     }
     let style = (saved.style as u32
-        & !(WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX))
+        & !(WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPSIBLINGS))
         | WS_CHILD;
     set_long(window, GWL_STYLE, style as isize)?;
     set_long(
@@ -362,15 +409,6 @@ pub(in crate::windows) fn attach(saved: &RestoreWindow, layers: &DesktopLayers, 
         return Err(failure("enable wallpaper composition below desktop icons"));
     }
     set_parent(window, layer)?;
-    if saved.role == WindowRole::Background {
-        // 图标视图覆盖整屏，壁纸表面不能按这个透明兄弟窗口裁空。
-        let attached_style = unsafe { GetWindowLongPtrW(window, GWL_STYLE) } as u32;
-        set_long(
-            window,
-            GWL_STYLE,
-            (attached_style & !WS_CLIPSIBLINGS) as isize,
-        )?;
-    }
     if unsafe { AreDpiAwarenessContextsEqual(original_dpi, GetWindowDpiAwarenessContext(window)) }
         == 0
     {
@@ -431,7 +469,7 @@ pub(in crate::windows) fn attach(saved: &RestoreWindow, layers: &DesktopLayers, 
     Ok(())
 }
 
-pub(crate) fn set_top_level(saved: &RestoreWindow, bounds: Bounds, topmost: bool) -> Result<()> {
+fn attach_overlay(saved: &RestoreWindow, bounds: Bounds) -> Result<()> {
     if !saved.identity.valid() {
         return Err("desktop window identity changed".into());
     }
@@ -456,11 +494,7 @@ pub(crate) fn set_top_level(saved: &RestoreWindow, bounds: Bounds, topmost: bool
     if unsafe {
         SetWindowPos(
             window,
-            if topmost {
-                HWND_TOPMOST
-            } else {
-                HWND_NOTOPMOST
-            },
+            HWND_NOTOPMOST,
             bounds.x,
             bounds.y,
             bounds.width,
@@ -474,18 +508,7 @@ pub(crate) fn set_top_level(saved: &RestoreWindow, bounds: Bounds, topmost: bool
     Ok(())
 }
 
-pub(crate) fn restore(path: &Path, expected_session: Option<&str>) -> Result<bool> {
-    let _lock = MutexGuard::restoration()?;
-    restore_locked(path, expected_session)
-}
-
-pub(crate) fn restore_locked(path: &Path, expected_session: Option<&str>) -> Result<bool> {
-    let Some(journal) = read_journal(path)? else {
-        return Ok(false);
-    };
-    if expected_session.is_some_and(|session| session != journal.session) {
-        return Err("restoration session changed".into());
-    }
+fn restore_record(path: &Path, journal: &Journal) -> Result<()> {
     let mut failures = Vec::new();
     if !matches!(journal.phase, JournalPhase::Prepared) {
         if let Some(style) = &journal.tray_style {
@@ -494,7 +517,7 @@ pub(crate) fn restore_locked(path: &Path, expected_session: Option<&str>) -> Res
             }
         }
     }
-    if matches!(journal.phase, JournalPhase::Attaching | JournalPhase::Active) {
+    if matches!(journal.phase, JournalPhase::Attaching) {
         if let Some(appbar) = &journal.appbar {
             if let Err(error) = appbar.restore() {
                 failures.push(error);
@@ -588,51 +611,64 @@ pub(crate) fn restore_locked(path: &Path, expected_session: Option<&str>) -> Res
     if !failures.is_empty() {
         return Err(failures.join("; "));
     }
-    match fs::remove_file(sidecar(path, ".lease")) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("remove desktop lease: {error}")),
-    }
-    fs::remove_file(path).map_err(|error| format!("remove restored journal: {error}"))?;
-    Ok(true)
+    Ok(())
 }
 
-pub(crate) fn restore_interrupted(
+fn finish_restoration(path: &Path, signals: &SessionSignals) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("remove restored journal: {error}")),
+    }
+    signals.finished.set()
+}
+
+pub(crate) fn restore_session(
     path: &Path,
-    session: &str,
-    reason: &str,
-    restoring: &RestoringSignal,
-) -> Result<bool> {
+    expected: &Journal,
+    signals: &SessionSignals,
+    live_host: bool,
+    reason: Option<&str>,
+) -> Result<()> {
     let _lock = MutexGuard::restoration()?;
-    let Some(journal) = read_journal(path)? else {
-        return Ok(false);
-    };
-    if journal.session != session || !restoring.matches(&journal) {
-        return Err("interruption session changed".into());
+    if signals.finished.signalled()? {
+        return Ok(());
     }
-    // 信号与接管写操作共享锁；恢复失败保留 journal 时，host 也不能再次隐藏系统界面。
-    let requested = restoring.request();
-    let marker = sidecar(path, ".interrupted");
-    let recording = match requested {
-        Ok(true) if unsafe { GetCurrentProcessId() } == journal.host_pid => Ok(()),
-        _ => atomic_write(&marker, reason.as_bytes()),
-    };
-    // 信号失败时 guardian 只停止身份仍匹配的自有 parent host，随后仍优先恢复系统。
-    let stop_error = if requested.is_err() {
-        stop_matching_host(&journal).err()
-    } else {
-        None
-    };
-    for error in requested
-        .err()
-        .into_iter()
-        .chain(recording.err())
-        .chain(stop_error)
-    {
-        log_restoration_diagnostic(path, &format!("interruption marker write failed: {error}"));
+    let first_request = !signals.restoring.signalled()?;
+    signals.restoring.set()?;
+    let journal = read_journal(path);
+    if matches!(&journal, Ok(Some(saved)) if !saved.same_session(expected)) {
+        return Err("restoration session changed".into());
     }
-    // 标记失败也必须恢复系统界面。
-    restore_locked(path, Some(session))
+    if let Some(reason) = reason.filter(|_| first_request) {
+        if let Err(error) = atomic_write(&sidecar(path, ".interrupted"), reason.as_bytes()) {
+            log_restoration_diagnostic(path, &format!("interruption marker: {error}"));
+        }
+    }
+
+    let on_disk = match journal {
+        Ok(Some(saved)) => Some(saved),
+        Ok(None) if live_host => {
+            log_restoration_diagnostic(path, "desktop journal is missing; restoring from the live host record");
+            None
+        }
+        Err(error) if live_host => {
+            log_restoration_diagnostic(path, &format!("{error}; restoring from the live host record"));
+            None
+        }
+        Ok(None) => return Err("desktop journal is missing before restoration".into()),
+        Err(error) => return Err(error),
+    };
+    let record = if live_host { expected } else { on_disk.as_ref().ok_or("desktop journal is missing")? };
+    if let Err(error) = restore_record(path, record) {
+        if live_host && on_disk.is_none() {
+            if let Err(save_error) = record.save(path) {
+                return Err(format!("{error}; save restoration record: {save_error}"));
+            }
+        }
+        return Err(error);
+    }
+    finish_restoration(path, signals)
 }
 
 fn log_restoration_diagnostic(path: &Path, error: &str) {
@@ -652,54 +688,19 @@ fn log_restoration_diagnostic(path: &Path, error: &str) {
     let _ = std::io::stderr().write_all(diagnostic.as_bytes());
 }
 
-pub(crate) fn finish_failed_start(
-    reason: String,
-    restored: Result<bool>,
-    guardian: &mut Child,
-    prepared: bool,
-) -> String {
-    let mut reason = reason;
-    if restored.is_ok() || prepared {
-        if let Err(error) = retire_guardian(guardian) {
-            reason = format!("{reason}; guardian cleanup: {error}");
-        }
-    }
-    match restored {
-        Ok(_) => reason,
-        Err(rollback) => format!("{reason}; restoration: {rollback}"),
-    }
-}
-
 pub(crate) fn retire_guardian(guardian: &mut Child) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_millis(250);
-    while guardian
-        .try_wait()
-        .map_err(|error| error.to_string())?
-        .is_none()
-        && Instant::now() < deadline
-    {
-        thread::sleep(Duration::from_millis(25));
+    match unsafe { WaitForSingleObject(guardian.as_raw_handle(), 250) } {
+        WAIT_OBJECT_0 => return Ok(()),
+        WAIT_TIMEOUT => {}
+        _ => return Err(failure("wait for desktop guardian")),
     }
-    if guardian
-        .try_wait()
-        .map_err(|error| error.to_string())?
-        .is_some()
-    {
-        return Ok(());
-    }
-    guardian
-        .kill()
-        .map_err(|error| format!("stop guardian: {error}"))?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while guardian
-        .try_wait()
-        .map_err(|error| error.to_string())?
-        .is_none()
-    {
-        if Instant::now() >= deadline {
-            return Err("guardian exit timed out".into());
+    if let Err(error) = guardian.kill() {
+        if guardian.try_wait().map_err(|error| error.to_string())?.is_none() {
+            return Err(format!("stop desktop guardian: {error}"));
         }
-        thread::sleep(Duration::from_millis(25));
+    }
+    if unsafe { WaitForSingleObject(guardian.as_raw_handle(), 2_000) } != WAIT_OBJECT_0 {
+        return Err("guardian exit timed out".into());
     }
     Ok(())
 }
@@ -709,8 +710,15 @@ pub fn recover(path: &Path) -> Result<()> {
         return Err(failure("SetProcessDpiAwarenessContext"));
     }
     let _host = MutexGuard::exclusive("Local\\SpiritAgentDesktopHost")?;
-    let restored = restore(path, None)?;
-    emit(json!({ "event": "recovered", "restored": restored }));
+    let _lock = MutexGuard::restoration()?;
+    let journal = read_journal(path)?;
+    if let Some(journal) = &journal {
+        let signals = SessionSignals::new(journal)?;
+        signals.restoring.set()?;
+        restore_record(path, journal)?;
+        finish_restoration(path, &signals)?;
+    }
+    emit(json!({ "event": "recovered", "restored": journal.is_some() }));
     Ok(())
 }
 
@@ -719,78 +727,133 @@ pub fn host(path: &Path) -> Result<()> {
         return Err(failure("SetProcessDpiAwarenessContext"));
     }
     let _lock = MutexGuard::exclusive("Local\\SpiritAgentDesktopHost")?;
-    let receiver = commands();
+    let ready = Arc::new(Event::new(None, false)?);
+    let receiver = commands(Arc::clone(&ready));
     let mut session: Option<Session> = None;
-    let mut last_poll = Instant::now();
-    let mut starting = None;
+    let mut next_poll = Instant::now();
+    let mut next_preview = next_poll;
+    let mut starting = None::<(u32, Instant)>;
     emit(json!({ "event": "host_ready" }));
     loop {
-        let preview_active = session.as_ref().is_some_and(Session::dock_preview_active);
-        let interval = if preview_active || starting.is_some() { 20 } else { 200 };
-        let command = receiver.recv_timeout(Duration::from_millis(interval));
-        let received = command.is_ok();
-        let mut message: MSG = unsafe { zeroed() };
-        while unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+        let mut message = MSG::default();
+        for _ in 0..256 {
+            if unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } == 0 {
+                break;
+            }
             unsafe {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
         }
-        match command {
-            Ok(Ok(command)) => {
-                let id = command.id();
-                let exiting = matches!(command, Command::Stop { .. });
-                let preparing = matches!(command, Command::Prepare { .. });
-                let committing = matches!(command, Command::Commit { .. });
-                match execute_command(path, &mut session, command) {
-                    Ok(_) if preparing || committing => {
-                        starting = Some(id);
-                        if preparing { emit(json!({ "event": "host_preparing" })); }
+
+        let now = Instant::now();
+        if now >= next_poll {
+            let mut interval = Duration::from_millis(200);
+            if let Some(active) = session.as_mut() {
+                let check_startup = || {
+                    if let Some((_, deadline)) = starting {
+                        require_deadline(deadline)?;
                     }
-                    Ok(result) => emit(json!({ "id": id, "ok": true, "result": result })),
-                    Err(reason) => emit(json!({ "id": id, "ok": false, "reason": reason })),
+                    Ok(())
+                };
+                let result = check_startup().and_then(|()| active.poll()).and_then(|()| check_startup());
+                if let Err(reason) = result {
+                    let reason = interrupt_session(Some(active), "host_failure", reason);
+                    if let Some((id, _)) = starting.take() {
+                        reply(id, Err(reason.clone()));
+                    }
+                    return Err(reason);
                 }
-                if exiting {
-                    if let Some(id) = starting.take() {
-                        emit(json!({ "id": id, "ok": false, "reason": "桌面准备已取消。" }));
+                if active.awaiting_commit() || !active.preparing() {
+                    if let Some((id, _)) = starting.take() {
+                        reply(id, Ok(serde_json::Value::Null));
                     }
-                    return Ok(());
+                }
+                if starting.is_some() {
+                    interval = Duration::from_millis(20);
+                }
+            }
+            next_poll = now + interval;
+        }
+
+        let mut wake_at = next_poll;
+        if let Some(active) = session.as_mut() {
+            if active.dock_preview_active() {
+                if now >= next_preview {
+                    active.poll_dock_preview();
+                    next_preview = now + Duration::from_millis(20);
+                }
+                wake_at = wake_at.min(next_preview);
+            }
+        }
+
+        match receiver.try_recv() {
+            Ok(Ok(request)) => {
+                let remaining = match request.remaining() {
+                    Ok(remaining) => remaining,
+                    Err(reason) => {
+                        reply(request.id, Err(reason));
+                        continue;
+                    }
+                };
+                let stop = matches!(request.body, Command::Stop {});
+                let prepare = matches!(request.body, Command::Prepare { .. });
+                let startup = prepare || matches!(request.body, Command::Commit { .. });
+                let deadline = Instant::now() + remaining;
+                let result = execute_command(path, &mut session, request.body, request.id, deadline, &ready);
+                if startup && result.is_ok() {
+                    starting = Some((request.id, deadline));
+                    next_poll = Instant::now();
+                    if prepare {
+                        emit(json!({ "event": "host_preparing" }));
+                    }
+                    continue;
+                }
+                let result = match result {
+                    Ok(None) => continue,
+                    Ok(Some(result)) => Ok(result),
+                    Err(error) => Err(error),
+                };
+                let failed = result.as_ref().err().cloned();
+                reply(request.id, result);
+                if stop {
+                    if let Some((id, _)) = starting {
+                        reply(id, Err("桌面准备已取消。".into()));
+                    }
+                    return failed.map_or(Ok(()), Err);
                 }
             }
             Ok(Err(reason)) => {
                 return Err(interrupt_session(session.as_mut(), "command_channel_failure", reason));
             }
-            Err(RecvTimeoutError::Disconnected) => {
+            Err(TryRecvError::Disconnected) => {
                 return Err(interrupt_session(
                     session.as_mut(),
                     "command_channel_closed",
                     "desktop parent closed command channel".into(),
                 ));
             }
-            Err(RecvTimeoutError::Timeout) => {}
-        }
-        if let Some(active) = session.as_mut() {
-            if received || !preview_active || last_poll.elapsed() >= Duration::from_millis(200) {
-                last_poll = Instant::now();
-                if let Err(reason) = active.poll() {
-                    if let Some(id) = starting.take() {
-                        let reason = match active.stop() {
-                            Ok(()) => reason,
-                            Err(error) => format!("{reason}；恢复系统桌面失败：{error}"),
-                        };
-                        emit(json!({ "id": id, "ok": false, "reason": reason }));
-                        return Ok(());
-                    }
-                    return Err(interrupt_session(Some(active), "host_failure", reason));
+            Err(TryRecvError::Empty) => {
+                // 已排队的停止和取消请求先于异步读取结果处理。
+                if let Some(active) = session.as_mut() {
+                    active.poll_jump_list();
                 }
-                if active.awaiting_commit() || !active.preparing() {
-                    if let Some(id) = starting.take() {
-                        emit(json!({ "id": id, "ok": true, "result": null }));
-                    }
+                let handle = ready.raw();
+                let wait = wake_at.saturating_duration_since(Instant::now());
+                if unsafe {
+                    MsgWaitForMultipleObjectsEx(1, &handle, wait.as_millis().max(1) as u32, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+                } == WAIT_FAILED {
+                    return Err(interrupt_session(session.as_mut(), "host_wait_failure", failure("wait for desktop events")));
                 }
             }
-            active.poll_dock_preview();
         }
+    }
+}
+
+fn reply(id: u32, result: Result<serde_json::Value>) {
+    match result {
+        Ok(result) => emit(json!({ "id": id, "ok": true, "result": result })),
+        Err(reason) => emit(json!({ "id": id, "ok": false, "reason": reason })),
     }
 }
 
@@ -807,7 +870,7 @@ pub fn guardian(path: &Path, session: &str) -> Result<()> {
     if created(parent.0)? != journal.parent_created || created(host.0)? != journal.host_created {
         return Err("guardian process identity changed".into());
     }
-    let restoring = RestoringSignal::new(&journal)?;
+    let signals = SessionSignals::new(&journal)?;
     // 紧急键由独立守护进程持有，宿主无响应时仍可请求恢复。
     if unsafe {
         RegisterHotKey(
@@ -829,54 +892,60 @@ pub fn guardian(path: &Path, session: &str) -> Result<()> {
         }
     }
     let _hotkey = Hotkey;
-    let mut lease = read_lease(path)?;
+    if let Err(error) = crate::write_frame(br#"{"event":"guardian_ready"}"#) {
+        log_restoration_diagnostic(path, &format!("guardian readiness pipe: {error}"));
+    }
+    let handles = [signals.finished.raw(), parent.0, host.0, signals.heartbeat.raw()];
     let mut last_change = Instant::now();
-    emit(json!({ "event": "guardian_ready" }));
-    loop {
-        if !path.exists() {
-            return Ok(());
-        }
-        let mut message: MSG = unsafe { zeroed() };
-        let mut emergency = false;
-        while unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } != 0 {
-            if message.message == WM_HOTKEY && message.wParam == HOTKEY_ID as usize {
-                emergency = true;
-            }
-        }
-        let new_lease = read_lease(path).unwrap_or_default();
-        if new_lease.starts_with(&format!("{session}:")) && new_lease != lease {
-            lease = new_lease;
-            last_change = Instant::now();
-        }
-        let lost_parent = unsafe { WaitForSingleObject(parent.0, 0) } != WAIT_TIMEOUT;
-        let lost_host = unsafe { WaitForSingleObject(host.0, 0) } != WAIT_TIMEOUT;
-        let lost_window = journal.windows.iter().any(|saved| !saved.identity.valid());
-        let reason = if emergency {
-            Some("emergency_shortcut")
-        } else if lost_parent {
-            Some("main_process_exit")
-        } else if lost_host {
-            Some("host_process_exit")
-        } else if lost_window {
-            Some("desktop_window_lost")
-        } else if last_change.elapsed() > LEASE_DURATION {
-            Some("heartbeat_expired")
-        } else {
-            None
+    let mut next_check = last_change;
+    let reason = 'watch: loop {
+        let wait = unsafe {
+            MsgWaitForMultipleObjectsEx(handles.len() as u32, handles.as_ptr(), 200, QS_POSTMESSAGE, MWMO_INPUTAVAILABLE)
         };
-        if let Some(reason) = reason {
-            loop {
-                match restore_interrupted(path, session, reason, &restoring) {
-                    Ok(_) => return Ok(()),
-                    Err(error) => match read_journal(path) {
-                        Ok(None) => return Ok(()),
-                        Ok(Some(saved)) if saved.session != session => return Ok(()),
-                        _ if path.exists() => thread::sleep(Duration::from_millis(500)),
-                        _ => return Err(error),
-                    },
-                }
+        match wait {
+            WAIT_OBJECT_0 => return Ok(()),
+            1 => break "main_process_exit",
+            2 => break "host_process_exit",
+            3 => last_change = Instant::now(),
+            WAIT_FAILED => {
+                log_restoration_diagnostic(path, &failure("wait for desktop guardian events"));
+                break "guardian_wait_failure";
+            }
+            _ => {}
+        }
+        let mut message = MSG::default();
+        for _ in 0..64 {
+            if unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } == 0 {
+                break;
+            }
+            if message.message == WM_HOTKEY && message.wParam == HOTKEY_ID as usize {
+                break 'watch "emergency_shortcut";
             }
         }
-        thread::sleep(Duration::from_millis(200));
+        let now = Instant::now();
+        if now >= next_check {
+            next_check = now + Duration::from_millis(200);
+            if journal.windows.iter().any(|saved| !saved.identity.valid()) {
+                break "desktop_window_lost";
+            }
+            if last_change.elapsed() > LEASE_DURATION {
+                break "heartbeat_expired";
+            }
+        }
+    };
+    let retry_disk_until = Instant::now() + Duration::from_secs(5);
+    loop {
+        match restore_session(path, &journal, &signals, false, Some(reason)) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                log_restoration_diagnostic(path, &error);
+                match read_journal(path) {
+                    Ok(Some(saved)) if saved.same_session(&journal) => {}
+                    Err(_) if Instant::now() < retry_disk_until => {}
+                    _ => return Err(error),
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+        }
     }
 }

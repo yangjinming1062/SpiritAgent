@@ -149,7 +149,6 @@ pub(super) struct AppBar {
     state: Box<State>,
     class: Vec<u16>,
     instance: HINSTANCE,
-    owner_thread: u32,
     bottom: i32,
     position: Option<Bounds>,
     work_area: Option<Bounds>,
@@ -240,7 +239,6 @@ impl AppBar {
             state,
             class,
             instance,
-            owner_thread: unsafe { GetCurrentThreadId() },
             bottom,
             position: None,
             work_area: None,
@@ -275,6 +273,7 @@ impl AppBar {
             self.state.dirty.set(true);
             self.position = None;
         }
+        let mut changed = false;
         if self.state.dirty.replace(false)
             || self.work_area != Some(bounds(current.monitorInfo.rcWork))
         {
@@ -316,12 +315,15 @@ impl AppBar {
                     return Err(failure("position desktop AppBar window"));
                 }
                 self.position = Some(position);
+                changed = true;
             }
         }
-        let current = find_monitor(&self.record.device)?.ok_or("desktop monitor was removed")?;
-        let actual = bounds(current.monitorInfo.rcWork);
-        if bounds(current.monitorInfo.rcMonitor) != self.record.monitor
-            || !actual.valid()
+        let actual = if changed {
+            bounds(current_monitor(self.record.monitor, &self.record.device)?.1.monitorInfo.rcWork)
+        } else {
+            bounds(current.monitorInfo.rcWork)
+        };
+        if !actual.valid()
             || !contains(self.record.monitor, actual)
             || actual.y + actual.height > self.bottom
         {
@@ -335,17 +337,13 @@ impl AppBar {
 impl Drop for AppBar {
     fn drop(&mut self) {
         // HWND 与回调状态由创建线程持有，销毁后才释放 Box 和窗口类。
-        if unsafe { GetCurrentThreadId() } != self.owner_thread {
-            emit(json!({ "event": "failure", "reason": "desktop AppBar moved to another thread" }));
-            std::process::exit(1);
-        }
         if self.state.registered.replace(false) {
-            let _ = self.record.restore();
+            if let Err(error) = self.record.restore() {
+                let _ = writeln!(io::stderr(), "{error}");
+            }
         }
         if self.record.identity.valid() {
-            unsafe {
-                DestroyWindow(self.record.identity.window());
-            }
+            destroy_host_window(self.record.identity.window());
         }
         unsafe {
             UnregisterClassW(self.class.as_ptr(), self.instance);

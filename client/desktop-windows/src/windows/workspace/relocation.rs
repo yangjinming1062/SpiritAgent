@@ -1,194 +1,116 @@
 use super::*;
 use std::cell::RefCell;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle as RestorationHandle};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::thread::JoinHandle;
 
 const MAX_OPERATIONS: usize = 16;
 
 pub(super) enum NativeStep {
     Position(Bounds),
     Placement(WINDOWPLACEMENT),
-    Focus { root: Identity, foreground_at_request: usize, root_placement: FocusPlacement, target_placement: FocusPlacement },
+    Focus(FocusPlan),
 }
 
-struct RegisteredOperation {
-    window: usize,
-    cancelled: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
-    reserved: bool,
+struct Ticket {
+    cancelled: AtomicBool,
+    busy: AtomicBool,
 }
 
 #[derive(Default)]
-pub(super) struct Operations(
-    RefCell<Vec<RegisteredOperation>>,
-    RefCell<Option<Arc<RestorationHandle>>>,
-);
+pub(super) struct Operations {
+    tickets: RefCell<HashMap<usize, Weak<Ticket>>>,
+    pub(super) restoring: Option<Arc<Event>>,
+}
 
 impl Operations {
-    pub(super) fn bind_restoration(&self, handle: HANDLE) -> Result<()> {
-        if self.1.borrow().is_some() || self.0.borrow().iter().any(|operation| operation.worker.is_some() || operation.reserved) {
-            return Err("窗口操作已绑定恢复信号或仍在执行。".into());
-        }
-        let process = unsafe { GetCurrentProcess() };
-        let mut duplicate = null_mut();
-        if unsafe { DuplicateHandle(process, handle, process, &mut duplicate, 0, 0, DUPLICATE_SAME_ACCESS) } == 0 {
-            return Err(failure("复制桌面恢复信号失败"));
-        }
-        let owned = unsafe { RestorationHandle::from_raw_handle(duplicate) };
-        *self.1.borrow_mut() = Some(Arc::new(owned));
-        Ok(())
-    }
-
-    pub(super) fn reap(&self) {
-        let mut operations = self.0.borrow_mut();
-        for operation in operations.iter_mut() {
-            if operation.worker.as_ref().is_some_and(JoinHandle::is_finished) {
-                if let Some(worker) = operation.worker.take() {
-                    let _ = worker.join();
-                }
-            }
-        }
-        operations.retain(|operation| {
-            operation.worker.is_some() || !operation.cancelled.load(Ordering::Acquire)
-        });
-    }
-
     pub(super) fn active(&self, window: HWND) -> bool {
-        self.reap();
-        self.0.borrow().iter().any(|operation| operation.window == window as usize)
+        self.tickets.borrow().get(&(window as usize)).and_then(Weak::upgrade).is_some()
     }
 
     pub(super) fn cancel_window(&self, window: HWND) {
-        for operation in self.0.borrow().iter() {
-            if operation.window == window as usize {
-                operation.cancelled.store(true, Ordering::Release);
-            }
+        if let Some(ticket) = self.tickets.borrow().get(&(window as usize)).and_then(Weak::upgrade) {
+            ticket.cancelled.store(true, Ordering::Release);
         }
-        self.reap();
     }
 
     pub(super) fn cancel_all(&self) {
-        for operation in self.0.borrow().iter() {
-            operation.cancelled.store(true, Ordering::Release);
+        for ticket in self.tickets.borrow().values().filter_map(Weak::upgrade) {
+            ticket.cancelled.store(true, Ordering::Release);
         }
-        self.reap();
     }
 
-    fn returned(&self, cancelled: &Arc<AtomicBool>) -> bool {
-        self.reap();
-        self.0.borrow().iter().all(|operation| {
-            !Arc::ptr_eq(&operation.cancelled, cancelled) || operation.worker.is_none()
-        })
+    pub(super) fn reap(&self) {
+        self.tickets.borrow_mut().retain(|_, ticket| ticket.strong_count() != 0);
+    }
+
+    fn busy(&self) -> usize {
+        self.tickets.borrow().values().filter_map(Weak::upgrade)
+            .filter(|ticket| ticket.busy.load(Ordering::Acquire)).count()
     }
 
     fn reserve(&self, identity: &Identity) -> WindowDispatch<Reservation> {
-        self.reap();
         if !identity.valid() {
             return Err("程序窗口已关闭或改变，停止调整位置。".into());
         }
-        {
-            let operations = self.0.borrow();
-            if operations.iter().any(|operation| {
-                operation.window == identity.window() as usize && (operation.worker.is_some() || operation.reserved)
-            }) || operations.iter().filter(|operation| operation.worker.is_some() || operation.reserved).count() >= MAX_OPERATIONS {
+        self.reap();
+        let handle = identity.handle as usize;
+        if self.busy() >= MAX_OPERATIONS {
+            return Ok(None);
+        }
+        let mut tickets = self.tickets.borrow_mut();
+        if let Some(previous) = tickets.get(&handle).and_then(Weak::upgrade) {
+            if previous.busy.load(Ordering::Acquire) {
                 return Ok(None);
             }
-            for operation in operations.iter().filter(|operation| operation.window == identity.window() as usize) {
-                operation.cancelled.store(true, Ordering::Release);
-            }
+            previous.cancelled.store(true, Ordering::Release);
         }
-        self.reap();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        self.0.borrow_mut().push(RegisteredOperation {
-            window: identity.window() as usize,
-            cancelled: cancelled.clone(),
-            worker: None,
-            reserved: true,
-        });
-        Ok(Some(Reservation { identity: identity.clone(), cancelled, consumed: false }))
+        let ticket = Arc::new(Ticket { cancelled: AtomicBool::new(false), busy: AtomicBool::new(true) });
+        tickets.insert(handle, Arc::downgrade(&ticket));
+        Ok(Some(Reservation { identity: identity.clone(), ticket }))
     }
 
     pub(super) fn start(&self, identity: &Identity, steps: Vec<NativeStep>) -> WindowDispatch<NativeTask> {
-        let Some(reservation) = self.reserve(identity)? else { return Ok(None); };
-        reservation.start(steps, self).map(Some)
+        self.reserve(identity)?.map(|reservation| reservation.start(steps, self)).transpose()
     }
 
-    fn spawn(
-        &self,
-        identity: &Identity,
-        cancelled: &Arc<AtomicBool>,
-        steps: Vec<NativeStep>,
-        reserved: bool,
-    ) -> WindowDispatch<Receiver<Result<NativeOutcome>>> {
-        require_active(cancelled, self.1.borrow().as_deref())?;
-        self.reap();
-        let mut operations = self.0.borrow_mut();
-        if !reserved && operations.iter().filter(|operation| operation.worker.is_some() || operation.reserved).count() >= MAX_OPERATIONS {
-            return Ok(None);
-        }
-        let operation = operations.iter_mut()
-            .find(|operation| Arc::ptr_eq(&operation.cancelled, cancelled))
-            .ok_or("窗口位置请求已结束。")?;
-        if operation.worker.is_some() {
-            return Ok(None);
-        }
-        if operation.reserved != reserved {
-            return Err("窗口操作执行资格已改变。".into());
-        }
+    fn spawn(&self, identity: &Identity, ticket: &Arc<Ticket>, steps: Vec<NativeStep>) -> Result<Receiver<Result<FocusOutcome>>> {
+        require_active(&ticket.cancelled, self.restoring.as_deref())?;
         let identity = identity.clone();
-        let worker_cancelled = cancelled.clone();
-        let restoring = self.1.borrow().clone();
+        let worker = Arc::clone(ticket);
+        let restoring = self.restoring.clone();
         let (sender, receiver) = channel();
-        let worker = thread::Builder::new().name("desktop-window-placement".into())
-            .spawn(move || {
-                let result = execute(&identity, &worker_cancelled, restoring.as_deref(), steps);
-                let _ = sender.send(result);
-            })
-            .map_err(|error| format!("无法启动窗口位置处理: {error}"))?;
-        operation.worker = Some(worker);
-        operation.reserved = false;
-        Ok(Some(receiver))
+        thread::Builder::new().name("desktop-window-placement".into()).spawn(move || {
+            let result = execute(&identity, &worker.cancelled, restoring.as_deref(), steps);
+            // The window call has returned. A new operation can take the slot even before this reply is consumed.
+            worker.busy.store(false, Ordering::Release);
+            let _ = sender.send(result);
+        }).map_err(|error| format!("无法启动窗口位置处理: {error}"))?;
+        Ok(receiver)
     }
 }
 
 struct Reservation {
     identity: Identity,
-    cancelled: Arc<AtomicBool>,
-    consumed: bool,
+    ticket: Arc<Ticket>,
 }
 
 impl Reservation {
-    fn start(mut self, steps: Vec<NativeStep>, operations: &Operations) -> Result<NativeTask> {
-        let receiver = operations.spawn(&self.identity, &self.cancelled, steps, true)?
-            .ok_or("预留的窗口操作执行资格已失效。")?;
-        self.consumed = true;
-        Ok(NativeTask { cancelled: self.cancelled.clone(), receiver, acknowledged: None })
-    }
-}
-
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        if !self.consumed {
-            self.cancelled.store(true, Ordering::Release);
-        }
+    fn start(self, steps: Vec<NativeStep>, operations: &Operations) -> Result<NativeTask> {
+        let receiver = operations.spawn(&self.identity, &self.ticket, steps)?;
+        Ok(NativeTask { ticket: self.ticket, receiver, acknowledged: None })
     }
 }
 
 impl Drop for Operations {
     fn drop(&mut self) {
-        for operation in self.0.get_mut().iter() {
-            operation.cancelled.store(true, Ordering::Release);
-        }
-        // 外部线程可能不响应；只取消后续写入，存活线程随 host 进程退出。
+        self.cancel_all();
     }
 }
 
-fn require_active(cancelled: &AtomicBool, restoring: Option<&RestorationHandle>) -> Result<()> {
+fn require_active(cancelled: &AtomicBool, restoring: Option<&Event>) -> Result<()> {
     if cancelled.load(Ordering::Acquire)
-        || restoring.is_some_and(|signal| unsafe { WaitForSingleObject(signal.as_raw_handle(), 0) } != WAIT_TIMEOUT)
+        || restoring.map(Event::signalled).transpose()?.unwrap_or(false)
     {
         cancelled.store(true, Ordering::Release);
         return Err("窗口操作已取消或桌面恢复已开始。".into());
@@ -196,7 +118,7 @@ fn require_active(cancelled: &AtomicBool, restoring: Option<&RestorationHandle>)
     Ok(())
 }
 
-fn execute(identity: &Identity, cancelled: &AtomicBool, restoring: Option<&RestorationHandle>, steps: Vec<NativeStep>) -> Result<NativeOutcome> {
+fn execute(identity: &Identity, cancelled: &AtomicBool, restoring: Option<&Event>, steps: Vec<NativeStep>) -> Result<FocusOutcome> {
     if unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
         .is_null()
     {
@@ -225,8 +147,8 @@ fn execute(identity: &Identity, cancelled: &AtomicBool, restoring: Option<&Resto
                 placement.flags &= !WPF_ASYNCWINDOWPLACEMENT;
                 unsafe { SetWindowPlacement(identity.window(), &placement) }
             }
-            NativeStep::Focus { root, foreground_at_request, root_placement, target_placement } => {
-                return focus(identity, &root, foreground_at_request, &root_placement, &target_placement, cancelled, restoring);
+            NativeStep::Focus(plan) => {
+                return focus(identity, &plan, cancelled, restoring);
             }
         };
         let error = (accepted == 0).then(|| failure("Windows 未能调整程序窗口位置"));
@@ -236,28 +158,28 @@ fn execute(identity: &Identity, cancelled: &AtomicBool, restoring: Option<&Resto
         }
     }
     require_active(cancelled, restoring)?;
-    Ok(NativeOutcome::Submitted)
+    Ok(FocusOutcome::Submitted)
 }
 
 #[derive(Clone, Copy)]
-enum NativeOutcome {
+pub(in super::super) enum FocusOutcome {
     Submitted,
     Deferred,
     Cancelled,
 }
 
-pub(super) struct NativeTask {
-    cancelled: Arc<AtomicBool>,
-    receiver: Receiver<Result<NativeOutcome>>,
-    acknowledged: Option<NativeOutcome>,
+pub(in super::super) struct NativeTask {
+    ticket: Arc<Ticket>,
+    receiver: Receiver<Result<FocusOutcome>>,
+    acknowledged: Option<FocusOutcome>,
 }
 
 impl NativeTask {
     pub(super) fn cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        self.ticket.cancelled.load(Ordering::Acquire)
     }
 
-    fn poll_acknowledgement(&mut self) -> Result<Option<NativeOutcome>> {
+    pub(in super::super) fn poll_acknowledgement(&mut self) -> Result<Option<FocusOutcome>> {
         if self.cancelled() {
             return Err("窗口位置请求已取消。".into());
         }
@@ -271,19 +193,27 @@ impl NativeTask {
         Ok(self.acknowledged)
     }
 
-    pub(super) fn poll(&mut self, operations: &Operations) -> Result<bool> {
-        Ok(self.poll_acknowledgement()?.is_some() && operations.returned(&self.cancelled))
+    pub(super) fn poll(&mut self) -> Result<bool> {
+        self.poll_acknowledgement().map(|result| result.is_some())
     }
 
     fn next(&mut self, identity: &Identity, operations: &Operations, step: NativeStep) -> Result<bool> {
-        let Some(receiver) = operations.spawn(identity, &self.cancelled, vec![step], false)? else { return Ok(false); };
-        self.receiver = receiver;
+        if operations.busy() >= MAX_OPERATIONS || self.ticket.busy.swap(true, Ordering::AcqRel) {
+            return Ok(false);
+        }
+        match operations.spawn(identity, &self.ticket, vec![step]) {
+            Ok(receiver) => self.receiver = receiver,
+            Err(error) => {
+                self.ticket.busy.store(false, Ordering::Release);
+                return Err(error);
+            }
+        }
         self.acknowledged = None;
         Ok(true)
     }
 }
 
-pub(super) struct FocusPlacement {
+struct FocusPlacement {
     device: String,
     work_area: Option<Bounds>,
 }
@@ -299,7 +229,7 @@ impl FocusPlacement {
     fn satisfied(&self, window: HWND) -> bool {
         (unsafe { IsIconic(window) } == 0)
             && info(unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) })
-                .is_ok_and(|value| device(&value) == self.device)
+                .is_ok_and(|value| on_device(&value, &self.device))
             && self.work_area.is_none_or(|area| visible_bounds(window).is_ok_and(|visual| contains(Bounds {
                 x: area.x - 2, y: area.y - 2, width: area.width + 4, height: area.height + 4,
             }, visual)))
@@ -312,8 +242,17 @@ enum FocusReadiness {
     Cancelled,
 }
 
-fn require_focus(identity: &Identity, root: &Identity, foreground_at_request: usize, root_placement: &FocusPlacement, target_placement: &FocusPlacement, cancelled: &AtomicBool, restoring: Option<&RestorationHandle>) -> Result<FocusReadiness> {
+pub(super) struct FocusPlan {
+    root: Identity,
+    foreground_at_request: usize,
+    root_placement: FocusPlacement,
+    target_placement: FocusPlacement,
+    deadline: Instant,
+}
+
+fn require_focus(identity: &Identity, plan: &FocusPlan, cancelled: &AtomicBool, restoring: Option<&Event>) -> Result<FocusReadiness> {
     require_active(cancelled, restoring)?;
+    let root = &plan.root;
     if !identity.valid() || !root.valid() {
         return Err("程序窗口已关闭或改变，停止激活。".into());
     }
@@ -324,44 +263,38 @@ fn require_focus(identity: &Identity, root: &Identity, foreground_at_request: us
     if foreground.is_null() {
         return Ok(FocusReadiness::Deferred);
     }
-    if foreground as usize != foreground_at_request && !owned_by(foreground, root.window()) {
+    if foreground as usize != plan.foreground_at_request && !owned_by(foreground, root.window()) {
         return Ok(FocusReadiness::Cancelled);
     }
     if !owned_by(identity.window(), root.window()) {
         return Err("程序窗口所属分支已改变，停止激活。".into());
     }
-    if !root_placement.satisfied(root.window()) || !target_placement.satisfied(identity.window()) {
+    if !plan.root_placement.satisfied(root.window()) || !plan.target_placement.satisfied(identity.window()) {
         return Ok(FocusReadiness::Deferred);
     }
     require_active(cancelled, restoring)?;
     Ok(FocusReadiness::Ready)
 }
 
-fn focus(identity: &Identity, root: &Identity, foreground_at_request: usize, root_placement: &FocusPlacement, target_placement: &FocusPlacement, cancelled: &AtomicBool, restoring: Option<&RestorationHandle>) -> Result<NativeOutcome> {
-    match require_focus(identity, root, foreground_at_request, root_placement, target_placement, cancelled, restoring)? {
+fn focus(identity: &Identity, plan: &FocusPlan, cancelled: &AtomicBool, restoring: Option<&Event>) -> Result<FocusOutcome> {
+    match require_focus(identity, plan, cancelled, restoring)? {
         FocusReadiness::Ready => {},
-        FocusReadiness::Deferred => return Ok(NativeOutcome::Deferred),
-        FocusReadiness::Cancelled => return Ok(NativeOutcome::Cancelled),
+        FocusReadiness::Deferred => return Ok(FocusOutcome::Deferred),
+        FocusReadiness::Cancelled => return Ok(FocusOutcome::Cancelled),
     }
+    require_deadline(plan.deadline)?;
     let accepted = unsafe { SetForegroundWindow(identity.window()) } != 0;
     require_active(cancelled, restoring)?;
     if !accepted {
-        match require_focus(identity, root, foreground_at_request, root_placement, target_placement, cancelled, restoring)? {
-            FocusReadiness::Deferred => return Ok(NativeOutcome::Deferred),
-            FocusReadiness::Cancelled => return Ok(NativeOutcome::Cancelled),
-            FocusReadiness::Ready if owned_by(foreground_window(), identity.window()) => return Ok(NativeOutcome::Submitted),
+        match require_focus(identity, plan, cancelled, restoring)? {
+            FocusReadiness::Deferred => return Ok(FocusOutcome::Deferred),
+            FocusReadiness::Cancelled => return Ok(FocusOutcome::Cancelled),
+            FocusReadiness::Ready if owned_by(foreground_window(), identity.window()) => return Ok(FocusOutcome::Submitted),
             FocusReadiness::Ready => {},
         }
         return Err("Windows 拒绝切换到该程序窗口。".into());
     }
-    Ok(NativeOutcome::Submitted)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in super::super) enum FocusOutcome {
-    Submitted,
-    Deferred,
-    Cancelled,
+    Ok(FocusOutcome::Submitted)
 }
 
 pub(in super::super) struct FocusReservation(Reservation);
@@ -371,34 +304,23 @@ impl FocusReservation {
         workspace.operations.reserve(identity).map(|reservation| reservation.map(Self))
     }
 
-    pub(in super::super) fn start(self, root: &Identity, target: &Identity, foreground_at_request: usize, workspace: &Workspace) -> Result<FocusRequest> {
+    pub(in super::super) fn start(self, root: &Identity, target: &Identity, foreground_at_request: usize, workspace: &Workspace, deadline: Instant) -> Result<NativeTask> {
         if !self.0.identity.same_window(target) {
             return Err("预留的程序窗口身份已改变。".into());
         }
-        self.0.start(vec![NativeStep::Focus {
+        self.0.start(vec![NativeStep::Focus(FocusPlan {
             root: root.clone(),
             foreground_at_request,
             root_placement: FocusPlacement::capture(root.window(), workspace),
             target_placement: FocusPlacement::capture(target.window(), workspace),
-        }], &workspace.operations).map(FocusRequest)
-    }
-}
-
-pub(in super::super) struct FocusRequest(NativeTask);
-
-impl FocusRequest {
-    pub(in super::super) fn poll(&mut self) -> Result<Option<FocusOutcome>> {
-        self.0.poll_acknowledgement().map(|outcome| outcome.map(|outcome| match outcome {
-            NativeOutcome::Submitted => FocusOutcome::Submitted,
-            NativeOutcome::Deferred => FocusOutcome::Deferred,
-            NativeOutcome::Cancelled => FocusOutcome::Cancelled,
-        }))
+            deadline,
+        })], &workspace.operations)
     }
 }
 
 impl Drop for NativeTask {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.ticket.cancelled.store(true, Ordering::Release);
     }
 }
 
@@ -430,7 +352,7 @@ impl WindowRelocation {
             return Err("桌面工作区已改变，停止调整窗口位置。".into());
         }
         workspace.monitor()?;
-        if !self.task.poll(&workspace.operations)? {
+        if !self.task.poll()? {
             return Ok(false);
         }
         let window = self.plan.identity.window();
@@ -468,6 +390,7 @@ impl WindowRelocation {
 }
 
 pub(super) struct WindowConstraint {
+    pub(super) deadline: Instant,
     pub(super) identity: Identity,
     pub(super) task: NativeTask,
 }
@@ -496,7 +419,7 @@ impl WindowRestoration {
         }
         workspace.monitor()?;
         if let Some(task) = &mut self.task {
-            if !task.poll(&workspace.operations)? {
+            if !task.poll()? {
                 return Ok(false);
             }
         }

@@ -114,11 +114,15 @@ impl LaunchRequest {
         Ok(request)
     }
 
-    fn launch(self, monitor: usize, cancelled: &AtomicBool) -> Result<ProcessIdentity> {
+    fn launch(self, monitor: usize, cancelled: &AtomicBool, restoring: &Event, deadline: Instant) -> Result<ProcessIdentity> {
+        let check_intent = || {
+            if cancelled.load(Ordering::Acquire) || restoring.signalled()? {
+                return Err("程序打开请求已取消。".into());
+            }
+            require_deadline(deadline)
+        };
+        check_intent()?;
         let _apartment = Apartment::start()?;
-        if cancelled.load(Ordering::Acquire) {
-            return Err("桌面会话已结束。".into());
-        }
         if normalize_target(&self.target).starts_with("shell:appsfolder\\") {
             let id = wide(&self.target[17..]);
             let arguments = wide(&self.arguments);
@@ -126,11 +130,9 @@ impl LaunchRequest {
                 CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_ALL)
             }
             .map_err(|error| error.to_string())?;
-            if cancelled.load(Ordering::Acquire) {
-                return Err("桌面会话已结束。".into());
-            }
             // 前台授权是尽力而为；应用仍可成功启动并由后续流程定位窗口。
             let _ = unsafe { CoAllowSetForegroundWindow(&manager, None) };
+            check_intent()?;
             let pid = unsafe {
                 manager.ActivateApplication(
                     PCWSTR(id.as_ptr()),
@@ -167,9 +169,7 @@ impl LaunchRequest {
         };
         info.nShow = SW_SHOWNORMAL;
         info.Anonymous.hMonitor = monitor as HANDLE;
-        if cancelled.load(Ordering::Acquire) {
-            return Err("桌面会话已结束。".into());
-        }
+        check_intent()?;
         if unsafe { ShellExecuteExW(&mut info) } == 0 {
             return Err(failure("启动程序失败"));
         }
@@ -194,6 +194,7 @@ struct MovingWindow {
     identities: Vec<Identity>,
     relocations: Vec<Option<WindowRelocation>>,
     resolve_modal: bool,
+    deadline: Instant,
 }
 
 struct PendingLaunch {
@@ -230,47 +231,45 @@ impl PendingLaunch {
         let _snapshot = OwnedHandle(snapshot);
         let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
         entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-        let mut entries = Vec::new();
+        let mut parents = HashMap::new();
+        let mut children = HashMap::<u32, Vec<u32>>::new();
         let mut available = unsafe { Process32FirstW(snapshot, &mut entry) };
         while available != 0 {
-            entries.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+            children.entry(entry.th32ParentProcessID).or_default().push(entry.th32ProcessID);
             available = unsafe { Process32NextW(snapshot, &mut entry) };
         }
-        if let Some(launch) = &self.launched_process {
-            self.launch_process_exited = !entries.iter().any(|(pid, _)| *pid == launch.pid);
-        }
-        // PID 可复用；已知进程若仍存在，必须与捕获的创建时间一致。
         self.processes.retain(|pid, birth| {
-            process(*pid).and_then(|owner| created(owner.0)).map_or(
-                !entries.iter().any(|(current, _)| current == pid),
-                |current| current == *birth,
-            )
+            process(*pid).and_then(|owner| created(owner.0))
+                .map_or(!parents.contains_key(pid), |current| current == *birth)
         });
-        for _ in 0..8 {
-            let mut changed = false;
-            for &(pid, parent) in &entries {
-                if self.processes.contains_key(&pid) || self.processes.len() >= 256 {
-                    continue;
-                }
-                let Some(parent_birth) = self.processes.get(&parent) else {
-                    continue;
-                };
-                if let Ok(birth) = process(pid).and_then(|owner| created(owner.0)) {
-                    if birth >= *parent_birth && birth >= self.started_filetime {
-                        self.processes.insert(pid, birth);
-                        changed = true;
+        if let Some(launch) = &self.launched_process {
+            self.launch_process_exited = !parents.contains_key(&launch.pid) || !self.processes.contains_key(&launch.pid);
+        }
+        let mut frontier: Vec<_> = self.processes.keys().copied().collect();
+        while let Some(parent) = frontier.pop() {
+            if let Some(children) = children.get(&parent) {
+                for &pid in children {
+                    if self.processes.contains_key(&pid) {
+                        continue;
+                    }
+                    if self.processes.len() >= 256 {
+                        return Err("程序进程树超过定位范围，请在 Windows 中查看程序。".into());
+                    }
+                    if let Ok(birth) = process(pid).and_then(|owner| created(owner.0)) {
+                        if birth >= self.processes[&parent] && birth >= self.started_filetime {
+                            self.processes.insert(pid, birth);
+                            frontier.push(pid);
+                        }
                     }
                 }
-            }
-            if !changed {
-                break;
             }
         }
         Ok(())
     }
 
     fn new_application_window(&self, tracked: &TrackedWindow) -> bool {
-        if normalize_target(&tracked.value.app_id) != self.app_id
+        if tracked.value.app_id != self.app_id
             || self.baseline.contains(&(
                 tracked.identity.window() as usize,
                 tracked.identity.pid,
@@ -338,7 +337,7 @@ impl PendingLaunch {
         if candidate.is_none() {
             let mut existing = windows
                 .values()
-                .filter(|tracked| normalize_target(&tracked.value.app_id) == self.app_id);
+                .filter(|tracked| tracked.value.app_id == self.app_id);
             candidate = existing.next();
             if existing.next().is_some() {
                 return Err("已提交打开，但匹配到多个程序窗口，未能定位窗口。".into());
@@ -354,12 +353,11 @@ impl PendingLaunch {
 
     fn poll(&mut self, windows: &HashMap<usize, TrackedWindow>, workspace: &Workspace) -> Result<bool> {
         let foreground = foreground_window();
-        if !foreground.is_null() && self.foreground_at_request == 0 {
-            if window_pid(foreground) == self.parent_pid
-                || self.moving.as_ref().is_some_and(|moving| owned_by(foreground, moving.identities[0].window()))
-            {
-                self.foreground_at_request = foreground as usize;
-            }
+        if !foreground.is_null() && self.foreground_at_request == 0
+            && (window_pid(foreground) == self.parent_pid
+                || self.moving.as_ref().is_some_and(|moving| owned_by(foreground, moving.identities[0].window())))
+        {
+            self.foreground_at_request = foreground as usize;
         }
         self.placement_cancelled |= self.moving.as_ref().is_some_and(|moving| {
             moving.identities.iter().any(|identity| workspace.user_moving(identity.window()))
@@ -376,9 +374,16 @@ impl PendingLaunch {
             if self.placement_cancelled {
                 return Ok(true);
             }
-            return Err("已提交打开，但未能定位窗口；请在 Windows 中查看程序。".into());
+            return Err(if self.result.is_some() {
+                "打开程序的结果未确认，请在 Windows 中核对后再试。"
+            } else {
+                "已打开程序，但未能定位窗口；请在 Windows 中查看程序。"
+            }.into());
         }
         if let Some(moving) = &mut self.moving {
+            if Instant::now() >= moving.deadline {
+                return Err("程序已打开，但窗口位置未在规定时间内确认。".into());
+            }
             if moving.identities.iter().any(|identity| !identity.valid()) {
                 return Err("已提交打开，但程序窗口已改变，未能定位窗口。".into());
             }
@@ -501,24 +506,32 @@ impl PendingLaunch {
             identities: vec![tracked.identity.clone()],
             relocations: vec![None],
             resolve_modal: true,
+            deadline: Instant::now() + Duration::from_secs(5),
         });
         Ok(false)
     }
 }
 
 #[derive(Default)]
-pub(super) struct Launches(Vec<PendingLaunch>);
+pub(super) struct Launches {
+    pending: Vec<PendingLaunch>,
+    workers: Vec<thread::JoinHandle<()>>,
+}
 
 impl Launches {
+    pub(super) fn cancel(&mut self) {
+        self.pending.clear();
+    }
+
     pub(super) fn cancel_placement(&mut self) {
-        for pending in &mut self.0 {
+        for pending in &mut self.pending {
             pending.placement_cancelled = true;
             pending.moving = None;
         }
     }
 
     pub(super) fn pending(&self) -> bool {
-        !self.0.is_empty()
+        !self.pending.is_empty()
     }
 
     pub(super) fn start(
@@ -526,13 +539,16 @@ impl Launches {
         request: LaunchRequest,
         parent_pid: u32,
         workspace: &Workspace,
+        deadline: Instant,
     ) -> Result<()> {
         let input_at_request = last_input();
         let started = Instant::now();
-        if self.0.len() >= 8 || self.0.iter().any(|pending| pending.app_id == request.app_id) {
+        self.workers.retain(|worker| !worker.is_finished());
+        if self.pending.len() >= 8 || self.workers.len() >= 8 || self.pending.iter().any(|pending| pending.app_id == request.app_id) {
             return Err("该程序仍在打开，请稍候。".into());
         }
         let monitor = workspace.monitor()? as usize;
+        let restoring = workspace.restoration_event()?;
         let baseline = top_windows()?
             .into_iter()
             .filter_map(|window| {
@@ -570,18 +586,22 @@ impl Launches {
             moving: None,
             cancelled: cancelled.clone(),
         };
-        thread::Builder::new()
+        if Instant::now() >= deadline {
+            return Err("程序打开请求已过期。".into());
+        }
+        let worker = thread::Builder::new()
             .name("desktop-application-launch".into())
             .spawn(move || {
-                let _ = sender.send(request.launch(monitor, &cancelled));
+                let _ = sender.send(request.launch(monitor, &cancelled, &restoring, deadline));
             })
             .map_err(|error| format!("无法启动程序: {error}"))?;
-        self.0.push(pending);
+        self.workers.push(worker);
+        self.pending.push(pending);
         Ok(())
     }
 
     pub(super) fn poll(&mut self, windows: &HashMap<usize, TrackedWindow>, workspace: &Workspace) {
-        self.0.retain_mut(|pending| match pending.poll(windows, workspace) {
+        self.pending.retain_mut(|pending| match pending.poll(windows, workspace) {
             Ok(completed) => !completed,
             Err(reason) => {
                 emit(json!({ "event": "warning", "reason": reason }));

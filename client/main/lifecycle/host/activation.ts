@@ -71,42 +71,6 @@ export function createExternalActivation(runtime: ActivationRuntime) {
     return parseExternalFocusAuthorization(result)
   }
 
-  const waitForForegroundGrant = async (
-    activation: ExternalActivation,
-    focus: ExternalFocusRequest
-  ): Promise<boolean> => {
-    while (current(activation, focus)) {
-      const previous = foregroundGrantProcess
-
-      if (!previous || runtime.exited(previous)) {
-        return true
-      }
-
-      await new Promise<void>(resolve => {
-        const finished = (): void => {
-          previous.removeListener('exit', finished)
-          previous.removeListener('close', finished)
-
-          if (activation.cancelGrant === finished) {
-            activation.cancelGrant = null
-          }
-
-          resolve()
-        }
-
-        activation.cancelGrant = finished
-        previous.once('exit', finished)
-        previous.once('close', finished)
-
-        if (runtime.exited(previous) || !current(activation, focus)) {
-          finished()
-        }
-      })
-    }
-
-    return false
-  }
-
   const runForegroundGrant = (activation: ExternalActivation): Promise<ForegroundGrantResult> => {
     if (foregroundGrantProcess && !runtime.exited(foregroundGrantProcess)) {
       return Promise.reject(new Error('上次前台授权辅助进程尚未退出。'))
@@ -130,6 +94,7 @@ export function createExternalActivation(runtime: ActivationRuntime) {
         }
 
         settled = true
+        clearTimeout(timer)
         activation.cancelGrant = null
 
         if (!grant.killed && !runtime.exited(grant)) {
@@ -147,6 +112,8 @@ export function createExternalActivation(runtime: ActivationRuntime) {
           )
       }
 
+      const timer = setTimeout(() => finishFailure('等待前台授权超时。'), 2_500)
+      timer.unref()
       activation.cancelGrant = () => finishFailure('前台授权请求已失效。')
       grant.stdout.setEncoding('utf8')
       grant.stderr.setEncoding('utf8')
@@ -190,6 +157,7 @@ export function createExternalActivation(runtime: ActivationRuntime) {
           }
 
           settled = true
+          clearTimeout(timer)
           activation.cancelGrant = null
           resolve(
             event === 'foreground_allowed' ? 'allowed' : event === 'foreground_deferred' ? 'deferred' : 'cancelled'
@@ -236,13 +204,19 @@ export function createExternalActivation(runtime: ActivationRuntime) {
         const focus = activation.pendingFocus
         activation.pendingFocus = null
 
-        if (!(await waitForForegroundGrant(activation, focus)) || !current(activation, focus)) {
-          continue
-        }
-
         let grant: ForegroundGrantResult
 
         try {
+          const previous = foregroundGrantProcess
+
+          if (previous && !(await runtime.waitForExit(previous, 2_000))) {
+            throw new Error('上次前台授权辅助进程尚未退出。')
+          }
+
+          if (!current(activation, focus)) {
+            continue
+          }
+
           grant = await runForegroundGrant(activation)
         } catch (error) {
           if (current(activation, focus)) {
@@ -414,7 +388,6 @@ export function createExternalActivation(runtime: ActivationRuntime) {
   return {
     activate,
     clear,
-    dispose: clear,
     message
   }
 }

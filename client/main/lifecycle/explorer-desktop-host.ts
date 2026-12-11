@@ -2,7 +2,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import path from 'node:path'
 
-import type { RunningApplicationsState } from '../shared/desktop-applications'
+import type { RunningApplicationWindow } from '../shared/desktop-applications'
 import type { DesktopHostOperations, DesktopHostOptions } from '../shared/desktop-host'
 import { createSerialQueue } from '../shared/utils'
 
@@ -30,20 +30,13 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
 
   let state: 'idle' | 'starting' | 'prepared' | 'running' | 'stopping' = 'idle'
   let child: ChildProcessWithoutNullStreams | null = null
-  let nextId = 1
+  let nextId = 0
+  let heartbeating = false
   let generation = 0
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null
   const serialize = createSerialQueue()
   let failureReported = false
   let applicationsRevision = 0
-
-  let applicationBatch: {
-    parts: number
-    nextPart: number
-    bytes: number
-    ids: Set<string>
-    state: RunningApplicationsState
-  } | null = null
 
   const pending = new Map<number, PendingRequest>()
 
@@ -58,80 +51,35 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
     waitForExit: processes.waitForExit
   })
 
-  function applicationsMessage(message: Record<string, unknown>, bytes: number): void {
-    const { revision, parts, part, windows, status, error } = message
+  function applicationsMessage(message: Record<string, unknown>): void {
+    const { revision, windows, status, error } = message
 
     if (
-      typeof revision !== 'number' ||
-      !Number.isSafeInteger(revision) ||
       revision !== applicationsRevision + 1 ||
-      typeof parts !== 'number' ||
-      !Number.isSafeInteger(parts) ||
-      parts < 1 ||
-      parts > 128 ||
-      typeof part !== 'number' ||
-      !Number.isSafeInteger(part) ||
-      part < 0 ||
-      part >= parts ||
       (status !== 'ready' && status !== 'unavailable') ||
       (status === 'ready' ? error !== null : typeof error !== 'string' || !error) ||
-      !Array.isArray(windows)
+      !Array.isArray(windows) ||
+      (status === 'unavailable' && windows.length !== 0)
     ) {
       throw new Error('Desktop helper returned an invalid application snapshot')
     }
 
-    if (part === 0) {
-      if (applicationBatch) {
-        throw new Error('Desktop helper application snapshot is incomplete')
-      }
-
-      applicationBatch = {
-        parts,
-        nextPart: 0,
-        bytes: 0,
-        ids: new Set(),
-        state: { status, error: typeof error === 'string' ? error : null, windows: [] }
-      }
-    }
-
-    const batch = applicationBatch
-
-    if (
-      !batch ||
-      batch.parts !== parts ||
-      batch.nextPart !== part ||
-      batch.state.status !== status ||
-      batch.state.error !== error
-    ) {
-      throw new Error('Desktop helper application snapshot is incomplete')
-    }
-
-    batch.bytes += bytes
-
-    if (batch.bytes > 2 * 1024 * 1024) {
-      throw new Error('Desktop helper application snapshot exceeds 2 MiB')
-    }
+    const ids = new Set<string>()
 
     for (const window of windows as unknown[]) {
-      if (!isRunningWindow(window)) {
-        throw new Error('Desktop helper returned an invalid application window')
+      if (!isRunningWindow(window) || ids.has(window.id)) {
+        throw new Error('Desktop helper returned an invalid or duplicate application window')
       }
 
-      if (batch.ids.has(window.id)) {
-        throw new Error('Desktop helper application snapshot contains duplicate windows')
-      }
-
-      batch.ids.add(window.id)
-      batch.state.windows.push(window)
+      ids.add(window.id)
     }
 
-    batch.nextPart += 1
-
-    if (batch.nextPart === parts) {
-      applicationsRevision = revision
-      applicationBatch = null
-      options.onApplicationsChanged?.(batch.state)
-    }
+    applicationsRevision += 1
+    options.onApplicationsChanged?.({
+      status,
+      error: typeof error === 'string' ? error : null,
+      windows: windows as RunningApplicationWindow[]
+    })
   }
 
   function startHeartbeat(): void {
@@ -141,11 +89,23 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
 
     const currentGeneration = generation
     heartbeatTimer = setInterval(() => {
-      void request({ command: 'heartbeat' }, 4_000).catch(error => {
-        if (currentGeneration === generation && state !== 'idle' && state !== 'stopping') {
-          reportFailure(error instanceof Error ? error.message : String(error))
-        }
-      })
+      if (heartbeating) {
+        return
+      }
+
+      heartbeating = true
+
+      void request({ command: 'heartbeat' }, 4_000)
+        .catch(error => {
+          if (currentGeneration === generation && state !== 'idle' && state !== 'stopping') {
+            reportFailure(error instanceof Error ? error.message : String(error))
+          }
+        })
+        .finally(() => {
+          if (currentGeneration === generation) {
+            heartbeating = false
+          }
+        })
     }, 2_000)
     heartbeatTimer.unref()
   }
@@ -171,8 +131,13 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
     clearHeartbeat()
     rejectPending(new Error(reason))
 
-    if (!failureReported && (state === 'running' || state === 'prepared')) {
-      failureReported = true
+    if (failureReported) {
+      return
+    }
+
+    failureReported = true
+
+    if (state === 'running' || state === 'prepared') {
       options.log(`Explorer desktop host failed: ${reason}`)
       options.onFailure(reason)
     }
@@ -185,8 +150,15 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
       throw new Error('Desktop helper is not running')
     }
 
-    const id = nextId++
-    const line = encodeHostCommand(command, id)
+    const control = command.command === 'stop' || command.command === 'heartbeat'
+
+    if ((failureReported && command.command !== 'stop') || (!control && pending.size >= 32)) {
+      throw new Error('桌面宿主当前无法接收请求。')
+    }
+
+    nextId = (nextId % 0xffff_ffff) + 1
+    const id = nextId
+    const line = encodeHostCommand(command, id, Date.now() + timeoutMs)
 
     if (line === null) {
       throw new Error('桌面请求超过原生宿主的大小限制。')
@@ -198,6 +170,11 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
         const reason = `Desktop helper ${String(command.command)} timed out`
 
         reject(new Error(reason))
+
+        if (command.command === 'heartbeat' && process === child && state !== 'stopping') {
+          process.kill()
+          reportFailure(reason)
+        }
       }, timeoutMs)
 
       timer.unref()
@@ -245,7 +222,7 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
         failure: fail,
         close: (code, signal, stderr) =>
           fail(`Desktop helper exited (${code ?? signal ?? 'unknown'})${stderr ? `: ${stderr}` : ''}`),
-        message: (message, bytes) => {
+        message: message => {
           if (currentGeneration !== generation) {
             return
           }
@@ -278,7 +255,7 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
               options.onWarning?.(message.reason)
             }
           } else if (message.event === 'applications') {
-            applicationsMessage(message, bytes)
+            applicationsMessage(message)
           } else if (message.event === 'external_focus') {
             activation.message(message)
           } else if (message.event === 'dock_preview_selected') {
@@ -319,11 +296,6 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
             message.id > 0 &&
             typeof message.ok === 'boolean'
           ) {
-            // 命令回执与窗口分片由宿主的同一线程按序写入。
-            if (applicationBatch) {
-              throw new Error('Desktop helper application snapshot is incomplete')
-            }
-
             const waiting = pending.get(message.id)
 
             if (!waiting) {
@@ -354,11 +326,13 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
     state = 'stopping'
     const process = child
     let stopError: unknown
+    let confirmed = false
 
     if (process && !processes.exited(process)) {
       if (!process.killed) {
         try {
           await request({ command: 'stop' }, 10_000)
+          confirmed = true
         } catch (error) {
           stopError = error
         }
@@ -374,12 +348,16 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
     }
 
     ++generation
-    applicationBatch = null
     child = null
+    heartbeating = false
     rejectPending(new Error('Desktop helper stopped'))
     state = 'idle'
 
-    if (stopError || existsSync(options.journalPath)) {
+    if ((process && (!confirmed || process.exitCode !== 0)) || existsSync(options.journalPath)) {
+      if (stopError) {
+        options.log('[desktop] 原生宿主停止结果未确认，开始检查系统恢复记录。' + String(stopError))
+      }
+
       try {
         const restored = await processes.recoverJournal()
         options.log(`[desktop] 原生恢复检查完成，${restored ? '已按记录恢复系统桌面' : '没有待恢复记录'}。`)
@@ -459,7 +437,6 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
           return false
         }
 
-        // helper 单线程命令循环里启动期首轮应用扫描可达秒级；超时只放弃本次激活，存活由心跳与 lease 兜底。
         await request({ command: 'focus', handle: encodeHandle(handle) }, 3_000)
 
         return true
@@ -574,8 +551,7 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
             command: 'activate_jump_list_task',
             target,
             task_id: task.id,
-            source_name: task.sourceName,
-            expires_at: Date.now() + 5_000
+            source_name: task.sourceName
           },
           5_000
         )
@@ -629,7 +605,6 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
         state = 'starting'
         failureReported = false
         applicationsRevision = 0
-        applicationBatch = null
 
         const cancel = (): void => {
           const reason: unknown = input.signal?.reason

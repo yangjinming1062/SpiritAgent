@@ -1,4 +1,5 @@
 use super::*;
+use super::applications::Apartment;
 use std::collections::HashMap;
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToString};
@@ -45,6 +46,67 @@ pub(super) struct JumpListTask {
 pub(super) struct JumpListRead {
     pub tasks: Vec<JumpListTask>,
     pub diagnostics: Vec<String>,
+}
+
+pub(super) enum TaskRequest {
+    List(String),
+    Execute { target: String, task_id: String, source_name: String },
+}
+
+pub(super) enum TaskResponse {
+    List(JumpListRead),
+    Execute(String, JumpListTask),
+}
+
+pub(super) struct PendingRead {
+    id: Option<u32>,
+    execute: bool,
+    deadline: Instant,
+    result: std::sync::mpsc::Receiver<Result<TaskResponse>>,
+    pub finished: bool,
+}
+
+impl PendingRead {
+    pub(super) fn start(id: u32, deadline: Instant, session: String, request: TaskRequest, wake: Arc<Event>) -> Result<Self> {
+        let execute = matches!(request, TaskRequest::Execute { .. });
+        let (sender, result) = channel();
+        thread::Builder::new().name("desktop-jump-list".into()).spawn(move || {
+            let outcome = (|| {
+                let _apartment = Apartment::start()?;
+                match request {
+                    TaskRequest::List(target) => read_tasks(&target, &session).map(TaskResponse::List),
+                    TaskRequest::Execute { target, task_id, source_name } =>
+                        read_task(&target, &session, &task_id, &source_name)
+                            .map(|task| TaskResponse::Execute(target, task)),
+                }
+            })();
+            let _ = sender.send(outcome);
+            if let Err(error) = wake.set() {
+                let _ = writeln!(io::stderr(), "notify Jump List response: {error}");
+            }
+        }).map_err(|error| format!("启动 Jump List 读取失败: {error}"))?;
+        Ok(Self { id: Some(id), execute, deadline, result, finished: false })
+    }
+
+    pub(super) fn cancel_execution(&mut self) -> Option<u32> {
+        if self.execute { self.id.take() } else { None }
+    }
+
+    pub(super) fn poll(&mut self) -> Option<(u32, Instant, Result<TaskResponse>)> {
+        let result = match self.result.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Disconnected) => Some(Err("Jump List 读取意外结束。".into())),
+            Err(TryRecvError::Empty) => None,
+        };
+        self.finished = result.is_some();
+        let expired = Instant::now() >= self.deadline;
+        if result.is_none() && !expired {
+            return None;
+        }
+        let id = self.id.take()?;
+        let result = if expired { Err("Jump List 读取超时，请重新打开菜单。".into()) } else { result? };
+        Some((id, self.deadline, result))
+    }
 }
 
 struct Reader<'a> {
@@ -138,6 +200,17 @@ fn contains_utf16(bytes: &[u8], value: &str) -> bool {
     haystack.to_lowercase().contains(&value.to_lowercase())
 }
 
+fn truncate_utf16(text: &str, limit: usize) -> String {
+    let mut used = 0;
+    for (index, character) in text.char_indices() {
+        used += character.len_utf16();
+        if used > limit {
+            return text[..index].to_owned();
+        }
+    }
+    text.to_owned()
+}
+
 fn parse_task(bytes: &[u8], target: &str) -> Result<Option<JumpListTask>> {
     let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }
         .map_err(|error| error.to_string())?;
@@ -165,7 +238,7 @@ fn parse_task(bytes: &[u8], target: &str) -> Result<Option<JumpListTask>> {
     let store: IPropertyStore = link.cast().map_err(|error| error.to_string())?;
     if let Some(app_id_target) = app_target {
         let app_id = property_text(&store, &APP_ID);
-        if normalize_target(&app_id) != app_id_target && !contains_utf16(bytes, app_id_target) {
+        if if app_id.is_empty() { !contains_utf16(bytes, app_id_target) } else { normalize_target(&app_id) != app_id_target } {
             return Ok(None);
         }
         let launch_target = if app_id.is_empty() {
@@ -186,15 +259,15 @@ fn parse_task(bytes: &[u8], target: &str) -> Result<Option<JumpListTask>> {
     if title.is_empty() {
         return Ok(None);
     }
-    let args = wide_text(|buffer| unsafe { link.GetArguments(buffer) }).unwrap_or_default();
-    let mut working_directory =
-        wide_text(|buffer| unsafe { link.GetWorkingDirectory(buffer) }).unwrap_or_default();
+    let args = wide_text(|buffer| unsafe { link.GetArguments(buffer) })?;
+    let working_directory = if app_target.is_some() { String::new() } else {
+        wide_text(|buffer| unsafe { link.GetWorkingDirectory(buffer) })?
+    };
     let mut icon_index = 0;
     let mut icon_path =
         wide_text(|buffer| unsafe { link.GetIconLocation(buffer, &mut icon_index) })
             .unwrap_or_default();
     if app_target.is_some() {
-        working_directory.clear();
         icon_index = 0;
         icon_path = explorer_program();
     }
@@ -205,7 +278,7 @@ fn parse_task(bytes: &[u8], target: &str) -> Result<Option<JumpListTask>> {
     Ok(Some(JumpListTask {
         id: String::new(),
         source_name: String::new(),
-        title: title.chars().take(255).collect(),
+        title: truncate_utf16(title, 255),
         description: description.chars().take(1024).collect(),
         icon_path,
         icon_index,
@@ -272,6 +345,9 @@ fn task_key(task: &JumpListTask) -> (Vec<String>, u8) {
     let mut count = 0;
     let argv = unsafe { CommandLineToArgvW(PCWSTR(command.as_ptr()), &mut count) };
     if argv.is_null() || !(1..=1024).contains(&count) {
+        if !argv.is_null() {
+            unsafe { LocalFree(argv.cast()) };
+        }
         return (
             vec![task.program.clone(), task.title.clone(), task.args.clone()],
             0,
@@ -407,99 +483,79 @@ pub(super) fn read_task(
         .ok_or_else(|| "Jump List 任务已失效，请重新打开菜单。".into())
 }
 
-pub(super) fn read_tasks(target: &str, session: &str) -> JumpListRead {
+fn read_tasks(target: &str, session: &str) -> Result<JumpListRead> {
     let mut result = JumpListRead::default();
     let target = normalize_target(target);
-    let scan = (|| -> Result<()> {
-        if !target.starts_with("shell:appsfolder\\") && !Path::new(&target).is_file() {
-            return Err("Jump List 目标程序不存在".into());
+    if !target.starts_with("shell:appsfolder\\") && !Path::new(&target).is_file() {
+        return Err("Jump List 目标程序不存在。".into());
+    }
+    let directory = jump_list_directory().ok_or("Jump List 目录不可用")?;
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(result),
+        Err(error) => return Err(format!("打开 Jump List 目录失败: {error}")),
+    };
+    let started = Instant::now();
+    let mut files = Vec::new();
+    for entry in entries {
+        if started.elapsed() > SCAN_BUDGET {
+            return Err("Jump List 枚举超时".into());
         }
-        let Some(directory) = jump_list_directory() else {
-            return Ok(());
-        };
-        let entries = match fs::read_dir(directory) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.to_string()),
-        };
-        let started = Instant::now();
-        let mut files = Vec::new();
-        for entry in entries {
-            if started.elapsed() > SCAN_BUDGET {
-                return Err("Jump List 枚举超时".into());
-            }
-            let entry = entry.map_err(|error| error.to_string())?;
-            let path = entry.path();
-            if is_jump_list_file(&path) {
-                let modified = entry
-                    .metadata()
-                    .and_then(|metadata| metadata.modified())
-                    .ok();
-                files.push((modified, path));
-            }
+        let entry = entry.map_err(|error| error.to_string())?;
+        let path = entry.path();
+        if is_jump_list_file(&path) {
+            let modified = entry.metadata().and_then(|metadata| metadata.modified()).ok();
+            files.push((modified, path));
         }
-        files.sort_unstable_by(|(left_time, left_path), (right_time, right_path)| {
-            right_time
-                .cmp(left_time)
-                .then_with(|| left_path.cmp(right_path))
-        });
-        let mut total_bytes = 0;
-        let mut positions = HashMap::<Vec<String>, (usize, u8)>::new();
-        for (_, file) in files {
-            if started.elapsed() > SCAN_BUDGET {
-                return Err("Jump List 读取超时".into());
-            }
-            match read_task_file(&file, &target, started, &mut total_bytes) {
-                Ok(tasks) => {
-                    for task in tasks {
-                        let (key, preference) = task_key(&task);
-                        if let Some((index, previous)) = positions.get_mut(&key) {
+    }
+    files.sort_unstable_by(|(left_time, left_path), (right_time, right_path)| {
+        right_time.cmp(left_time).then_with(|| left_path.cmp(right_path))
+    });
+    let mut total_bytes = 0;
+    let mut positions = HashMap::<Vec<String>, (usize, u8)>::new();
+    for (_, file) in files {
+        if started.elapsed() > SCAN_BUDGET {
+            return Err("Jump List 读取超时".into());
+        }
+        match read_task_file(&file, &target, started, &mut total_bytes) {
+            Ok(tasks) => {
+                for task in tasks {
+                    let (key, preference) = task_key(&task);
+                    match positions.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(mut entry) => {
+                            let (index, previous) = entry.get_mut();
                             if preference > *previous {
                                 result.tasks[*index] = task;
                                 *previous = preference;
                             }
-                        } else {
+                        }
+                        std::collections::hash_map::Entry::Vacant(entry) => {
                             if result.tasks.len() == MAX_TASKS {
                                 return Err("Jump List 任务数量超过限制".into());
                             }
-                            positions.insert(key, (result.tasks.len(), preference));
+                            entry.insert((result.tasks.len(), preference));
                             result.tasks.push(task);
                         }
                     }
                 }
-                Err(error) => {
-                    // 文件独立提交结果，损坏或不支持的其他应用不能清空当前应用任务。
-                    if result.diagnostics.len() < 16 {
-                        let name = file.file_name().unwrap_or_default().to_string_lossy();
-                        result
-                            .diagnostics
-                            .push(format!("{name}: {error}").chars().take(512).collect());
-                    }
-                }
             }
-            if total_bytes > MAX_SCAN_BYTES {
-                return Err("Jump List 扫描大小超过限制".into());
+            Err(error) if result.diagnostics.len() < 16 => {
+                let name = file.file_name().unwrap_or_default().to_string_lossy();
+                result.diagnostics.push(format!("{name}: {error}").chars().take(512).collect());
             }
+            Err(_) => {}
         }
-        Ok(())
-    })();
-    if let Err(error) = scan {
-        result.diagnostics.push(error);
+        if total_bytes > MAX_SCAN_BYTES {
+            return Err("Jump List 扫描大小超过限制".into());
+        }
     }
-
     let scope = task_scope(&target, session);
     for task in &mut result.tasks {
         task.id = task_id(task, &scope);
     }
-
-    let response_error = match serde_json::to_vec(&result.tasks) {
-        Ok(bytes) if bytes.len() <= 60 * 1024 => None,
-        Ok(_) => Some("Jump List 响应超过限制".into()),
-        Err(error) => Some(error.to_string()),
-    };
-    if let Some(error) = response_error {
-        result.tasks.clear();
-        result.diagnostics.push(error);
+    let bytes = serde_json::to_vec(&result.tasks).map_err(|error| error.to_string())?;
+    if bytes.len() > 60 * 1024 {
+        return Err("Jump List 响应超过限制".into());
     }
-    result
+    Ok(result)
 }

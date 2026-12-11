@@ -1,101 +1,35 @@
-use super::identity::{Identity, actual_parent, created, process_image};
 use super::*;
 
-pub(crate) struct RestoringSignal {
-    pub(crate) handle: OwnedHandle,
-    pub(crate) session: String,
-    pub(crate) host_pid: u32,
-    pub(crate) host_created: u64,
+pub(crate) struct SessionSignals {
+    pub(crate) restoring: Arc<Event>,
+    pub(crate) heartbeat: Event,
+    pub(crate) finished: Event,
 }
 
-impl RestoringSignal {
+impl SessionSignals {
     pub(crate) fn new(journal: &Journal) -> Result<Self> {
         let mut scope = DefaultHasher::new();
         journal.session.hash(&mut scope);
         journal.host_pid.hash(&mut scope);
         journal.host_created.hash(&mut scope);
-        let name = format!("Local\\SpiritAgentDesktopRestoring-{:016x}", scope.finish());
-        let handle = unsafe { CreateEventW(null(), 1, 0, wide(&name).as_ptr()) };
-        if handle.is_null() {
-            return Err(failure("CreateEventW desktop restoration"));
-        }
+        let scope = scope.finish();
+        let event = |purpose, manual| {
+            Event::new(Some(&wide(&format!("Local\\SpiritAgentDesktop-{purpose}-{scope:016x}"))), manual)
+        };
         Ok(Self {
-            handle: OwnedHandle(handle),
-            session: journal.session.clone(),
-            host_pid: journal.host_pid,
-            host_created: journal.host_created,
+            restoring: Arc::new(event("restore", true)?),
+            finished: event("finished", true)?,
+            heartbeat: event("heartbeat", false)?,
         })
     }
 
-    pub(crate) fn requested(&self) -> Result<bool> {
-        match unsafe { WaitForSingleObject(self.handle.0, 0) } {
-            WAIT_OBJECT_0 => Ok(true),
-            WAIT_TIMEOUT => Ok(false),
-            _ => Err(failure("desktop restoration state")),
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.restoring.signalled()? {
+            return Err("desktop session is restoring".into());
         }
-    }
-
-    pub(crate) fn request(&self) -> Result<bool> {
-        let previous = self.requested()?;
-        if unsafe { SetEvent(self.handle.0) } == 0 {
-            return Err(failure("signal desktop restoration"));
-        }
-        Ok(previous)
-    }
-
-    pub(crate) fn matches(&self, journal: &Journal) -> bool {
-        journal.session == self.session
-            && journal.host_pid == self.host_pid
-            && journal.host_created == self.host_created
+        Ok(())
     }
 }
-
-pub(crate) fn stop_matching_host(journal: &Journal) -> Result<()> {
-    if unsafe { GetCurrentProcessId() } == journal.host_pid {
-        // host 的异常路径在恢复尝试后退出，不会返回命令循环。
-        return Ok(());
-    }
-    if actual_parent()? != journal.host_pid {
-        return Err("restoration cannot stop a process outside its guardian parent".into());
-    }
-    let host = unsafe {
-        OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
-            0,
-            journal.host_pid,
-        )
-    };
-    if host.is_null() {
-        return Err(failure("open restoration host"));
-    }
-    let host = OwnedHandle(host);
-    match unsafe { WaitForSingleObject(host.0, 0) } {
-        WAIT_OBJECT_0 => return Ok(()),
-        WAIT_TIMEOUT => {}
-        _ => return Err(failure("query restoration host state")),
-    }
-    if created(host.0)? != journal.host_created {
-        return Err("restoration host process identity changed".into());
-    }
-    let image = fs::canonicalize(process_image(host.0)?)
-        .map_err(|error| format!("resolve restoration host executable: {error}"))?;
-    let own_image = fs::canonicalize(std::env::current_exe().map_err(|error| error.to_string())?)
-        .map_err(|error| format!("resolve guardian executable: {error}"))?;
-    if !image
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&own_image.to_string_lossy())
-    {
-        return Err("restoration host executable does not match guardian".into());
-    }
-    if unsafe { TerminateProcess(host.0, 1) } == 0 {
-        return Err(failure("stop restoration host"));
-    }
-    if unsafe { WaitForSingleObject(host.0, 1_000) } != WAIT_OBJECT_0 {
-        return Err("restoration host did not stop".into());
-    }
-    Ok(())
-}
-
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -116,8 +50,8 @@ pub(crate) struct RestoreWindow {
 pub(crate) enum JournalPhase {
     Prepared,
     Styling,
+    #[serde(alias = "active")]
     Attaching,
-    Active,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -130,7 +64,7 @@ pub(crate) struct Journal {
     pub(crate) host_pid: u32,
     pub(crate) host_created: u64,
     pub(crate) shell: Vec<Identity>,
-    pub(crate) windows: Vec<RestoreWindow>,
+    pub(crate) windows: [RestoreWindow; 2],
     pub(in crate::windows) appbar: Option<RestoreAppBar>,
     pub(crate) desktop_bounds: Bounds,
     pub(in crate::windows) regions: Vec<SavedRegion>,
@@ -186,18 +120,16 @@ pub(crate) fn read_state(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-pub(crate) fn read_lease(path: &Path) -> Result<String> {
-    let bytes = read_state(&sidecar(path, ".lease"), 256)?.ok_or("desktop lease is missing")?;
-    String::from_utf8(bytes).map_err(|_| "desktop lease is not UTF-8".into())
-}
-
 pub(crate) fn read_journal(path: &Path) -> Result<Option<Journal>> {
     let Some(bytes) = read_state(path, MAX_JOURNAL_BYTES)? else {
         return Ok(None);
     };
-    let journal: Journal = serde_json::from_slice(&bytes)
+    let mut journal: Journal = serde_json::from_slice(&bytes)
         .map_err(|error| format!("invalid desktop journal: {error}"))?;
     validate_journal(&journal)?;
+    if journal.windows[0].role == WindowRole::Overlay {
+        journal.windows.swap(0, 1);
+    }
     Ok(Some(journal))
 }
 
@@ -215,14 +147,12 @@ pub(crate) fn validate_journal(journal: &Journal) -> Result<()> {
     if let Some(style) = &journal.tray_style {
         style.validate(journal)?;
     }
-    if journal.windows.is_empty()
-        || journal.windows.len() > 32
+    if journal.windows[0].role == journal.windows[1].role
         || journal.shell.len() > 128
         || journal.regions.len() > 160
     {
         return Err("invalid desktop journal window count".into());
     }
-    let mut handles = std::collections::HashSet::new();
     let mut region_handles = std::collections::HashSet::new();
     for saved in &journal.regions {
         saved.validate()?;
@@ -248,10 +178,11 @@ pub(crate) fn validate_journal(journal: &Journal) -> Result<()> {
     }
     if journal.session.is_empty()
         || journal.session.len() > 128
+        || journal.windows[0].identity.handle == journal.windows[1].identity.handle
         || journal.windows.iter().any(|entry| {
             entry.parent != 0
                 || entry.identity.handle == 0
-                || !handles.insert(entry.identity.handle)
+                || entry.identity.handle > usize::MAX as u64
                 || entry.identity.class.is_empty()
                 || entry.identity.class.encode_utf16().count() > 255
                 || entry.identity.pid != journal.parent_pid
@@ -268,6 +199,18 @@ pub(crate) fn validate_journal(journal: &Journal) -> Result<()> {
 }
 
 impl Journal {
+    pub(crate) fn background(&self) -> &RestoreWindow {
+        &self.windows[0]
+    }
+
+    pub(crate) fn overlay(&self) -> &RestoreWindow {
+        &self.windows[1]
+    }
+
+    pub(crate) fn same_session(&self, other: &Self) -> bool {
+        self.session == other.session && self.host_pid == other.host_pid && self.host_created == other.host_created
+    }
+
     pub(crate) fn capture_shell(&mut self, identity: Identity) -> Result<()> {
         let placement = RestoreTrayPlacement::capture(&identity, self.desktop_bounds)?;
         let region = SavedRegion::capture(&identity)?;
@@ -293,18 +236,5 @@ impl Journal {
             return Err("desktop recovery journal exceeds byte budget".into());
         }
         atomic_write(path, &bytes)
-    }
-}
-
-pub(crate) fn require_session(path: &Path, session: &str, restoring: &RestoringSignal) -> Result<()> {
-    if restoring.requested()? {
-        return Err("desktop session is restoring".into());
-    }
-    if read_journal(path)?
-        .is_some_and(|journal| journal.session == session && restoring.matches(&journal))
-    {
-        Ok(())
-    } else {
-        Err("desktop session is missing or changed".into())
     }
 }

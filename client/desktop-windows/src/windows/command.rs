@@ -11,57 +11,73 @@ pub(crate) fn execute_command(
     path: &Path,
     session: &mut Option<Session>,
     command: Command,
-) -> Result<serde_json::Value> {
-    match (command, session.as_mut()) {
-        (Command::Prepare { parent_pid, takeover, palette, windows, work_area, .. }, current) => {
-            if current.is_some() {
+    id: u32,
+    deadline: Instant,
+    wake: &Arc<Event>,
+) -> Result<Option<serde_json::Value>> {
+    match command {
+        Command::Prepare { parent_pid, takeover, palette, windows, work_area } => {
+            if session.is_some() {
                 return Err("desktop host is already running".into());
             }
-            *session = Some(Session::prepare(path, parent_pid, takeover, palette, &windows, work_area)?);
-            Ok(json!(null))
+            *session = Some(Session::prepare(path, parent_pid, takeover, palette, &windows, work_area, deadline)?);
         }
-        (Command::Stop { .. }, active) => active.map_or(Ok(()), Session::stop).map(|_| json!(null)),
-        (Command::CancelExternalInteraction { .. }, active) => {
-            if let Some(active) = active {
-                active.applications.cancel_interaction();
-                active.clear_dock_preview();
+        Command::Stop {} => {
+            if let Some(active) = session {
+                active.stop()?;
             }
-            Ok(json!(null))
         }
-        (_, None) => Err("desktop is not running".into()),
-        (Command::Heartbeat { .. }, Some(active)) => active.heartbeat().map(|_| json!(null)),
-        (Command::Commit { palette, .. }, Some(active)) => active.request_commit(palette).map(|_| json!(null)),
-        (_, Some(active)) if active.preparing() => Err("桌面模式正在准备。".into()),
-        (Command::SetPalette { palette, .. }, Some(active)) => active.set_palette(palette).map(|_| json!(null)),
-        (Command::SetTrayLayout { layout, .. }, Some(active)) => active.set_tray_layout(layout).map(|_| json!(null)),
-        (Command::SetDockPreview { layout, .. }, Some(active)) => active.set_dock_preview(layout).map(|_| json!(null)),
-        (Command::Focus { handle, .. }, Some(active)) => active.focus(&handle).map(|_| json!(null)),
-        (Command::RefreshApplications { .. }, Some(active)) => active
-            .refresh_applications(true)
-            .map(|_| json!(null)),
-        (Command::ActivateExternal { window_id, allow_remote, preview_request_id, .. }, Some(active)) => active
-            .activate_external(&window_id, allow_remote, preview_request_id)
-            .map(|activation_id| json!({ "activation_id": activation_id })),
-        (Command::AuthorizeExternalFocus { activation_id, granted, .. }, Some(active)) => {
-            require_session(&active.path, &active.journal.session, &active.restoring)?;
-            active.applications.authorize_focus(&activation_id, granted, &active.workspace)
-                .map(|status| json!({ "status": status.as_str() }))
+        Command::CancelExternalInteraction {} => {
+            if let Some(active) = session {
+                active.cancel_interaction();
+            }
         }
-        (Command::LaunchExternal { target, app_id, source_window_ids, .. }, Some(active)) => active
-            .launch_external(&target, &app_id, source_window_ids.as_deref())
-            .map(|_| json!(null)),
-        (Command::CloseExternal { window_ids, .. }, Some(active)) => active
-            .close_external(&window_ids)
-            .map(|_| json!(null)),
-        (Command::GetJumpListTasks { target, .. }, Some(active)) => {
-            let read = active.get_jump_list_tasks(&target)?;
-            warn_jump_list(&read.diagnostics);
-            Ok(json!({ "tasks": read.tasks }))
-        }
-        (Command::ActivateJumpListTask { target, task_id, source_name, expires_at, .. }, Some(active)) => active
-            .activate_jump_list_task(&target, &task_id, &source_name, expires_at)
-            .map(|_| json!(null)),
+        command => return execute_session(
+            session.as_mut().ok_or("desktop is not running")?, command, id, deadline, wake,
+        ),
     }
+    Ok(Some(serde_json::Value::Null))
+}
+
+fn execute_session(
+    active: &mut Session,
+    command: Command,
+    id: u32,
+    deadline: Instant,
+    wake: &Arc<Event>,
+) -> Result<Option<serde_json::Value>> {
+    match command {
+        Command::Heartbeat {} => active.heartbeat()?,
+        Command::Commit { palette } => active.request_commit(palette, deadline)?,
+        _ if active.preparing() => return Err("桌面模式正在准备。".into()),
+        Command::SetPalette { palette } => active.set_palette(palette, deadline)?,
+        Command::SetTrayLayout { layout } => active.set_tray_layout(layout, deadline)?,
+        Command::SetDockPreview { layout } => active.set_dock_preview(layout, deadline)?,
+        Command::Focus { handle } => active.focus(&handle, deadline)?,
+        Command::RefreshApplications {} => active.refresh_applications(true)?,
+        Command::ActivateExternal { window_id, allow_remote, preview_request_id } => {
+            let activation_id = active.activate_external(&window_id, allow_remote, preview_request_id, deadline)?;
+            return Ok(Some(json!({ "activation_id": activation_id })));
+        }
+        Command::AuthorizeExternalFocus { activation_id, granted } => {
+            let _transaction = active.transaction()?;
+            let status = active.applications.authorize_focus(&activation_id, granted, &active.workspace, deadline)?;
+            return Ok(Some(json!({ "status": status.as_str() })));
+        }
+        Command::LaunchExternal { target, app_id, source_window_ids } =>
+            active.launch_external(&target, &app_id, source_window_ids.as_deref(), deadline)?,
+        Command::CloseExternal { window_ids } => active.close_external(&window_ids, deadline)?,
+        Command::GetJumpListTasks { target } => {
+            active.read_jump_list(id, deadline, jump_lists::TaskRequest::List(target), wake)?;
+            return Ok(None);
+        }
+        Command::ActivateJumpListTask { target, task_id, source_name } => {
+            active.read_jump_list(id, deadline, jump_lists::TaskRequest::Execute { target, task_id, source_name }, wake)?;
+            return Ok(None);
+        }
+        _ => return Err("invalid desktop session command".into()),
+    }
+    Ok(Some(serde_json::Value::Null))
 }
 
 pub(crate) fn interrupt_session(active: Option<&mut Session>, marker: &str, reason: String) -> String {
@@ -69,8 +85,8 @@ pub(crate) fn interrupt_session(active: Option<&mut Session>, marker: &str, reas
         return reason;
     };
     active.cancel_operations();
-    match restore_interrupted(&active.path, &active.journal.session, marker, &active.restoring) {
-        Ok(_) => reason,
+    match restore_session(&active.path, &active.journal, &active.signals, true, Some(marker)) {
+        Ok(()) => reason,
         Err(error) => format!("{reason}; restoration: {error}"),
     }
 }

@@ -1,6 +1,6 @@
 import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process'
 
-import { parseMessage } from './protocol'
+import { MAX_HOST_CONTROL_BYTES, MAX_HOST_SNAPSHOT_BYTES, parseMessage } from './protocol'
 
 interface HelperProcessOptions {
   helperPath: string
@@ -8,7 +8,7 @@ interface HelperProcessOptions {
 }
 
 interface HelperHandlers {
-  message: (message: Record<string, unknown>, bytes: number) => void
+  message: (message: Record<string, unknown>) => void
   failure: (reason: string) => void
   close: (code: number | null, signal: NodeJS.Signals | null, stderr: string) => void
 }
@@ -46,7 +46,8 @@ export function createHelperProcesses({ helperPath, journalPath }: HelperProcess
       windowsHide: true
     })
 
-    let buffer = ''
+    const decoder = new TextDecoder('utf-8', { fatal: true })
+    let buffer: Buffer | null = null
     let bufferBytes = 0
     let stderr = ''
     let failed = false
@@ -61,14 +62,14 @@ export function createHelperProcesses({ helperPath, journalPath }: HelperProcess
       handlers.failure(reason)
     }
 
-    process.stdout.setEncoding('utf8')
     process.stderr.setEncoding('utf8')
     process.stderr.on('data', (chunk: string) => {
       stderr = (stderr + chunk).slice(-4096)
     })
     process.stdin.on('error', error => fail(`Desktop command channel failed: ${error.message}`))
     process.on('error', error => fail(`Desktop helper could not start: ${error.message}`))
-    process.stdout.on('data', (chunk: string) => {
+    process.stdout.on('error', error => fail('Desktop helper output failed: ' + error.message))
+    process.stdout.on('data', (chunk: Buffer) => {
       if (failed) {
         return
       }
@@ -76,40 +77,57 @@ export function createHelperProcesses({ helperPath, journalPath }: HelperProcess
       try {
         let start = 0
 
-        for (;;) {
-          const newline = chunk.indexOf('\n', start)
+        while (start < chunk.length) {
+          const newline = chunk.indexOf(10, start)
+          const end = newline < 0 ? chunk.length : newline
+          const bytes = bufferBytes + end - start
 
-          if (newline < 0) {
-            break
+          if (bytes + 1 > MAX_HOST_SNAPSHOT_BYTES) {
+            throw new Error('Desktop helper output exceeds 2 MiB')
           }
 
-          const segment = chunk.slice(start, newline)
-          const bytes = bufferBytes + Buffer.byteLength(segment)
+          const segment = chunk.subarray(start, end)
 
-          if (bytes > 65_536) {
-            throw new Error('Desktop helper output line exceeds 64 KiB')
+          if (!buffer && newline >= 0) {
+            dispatch(segment)
+          } else {
+            if (!buffer || bytes > buffer.length) {
+              const capacity = Math.min(MAX_HOST_SNAPSHOT_BYTES - 1, Math.max(bytes, (buffer?.length ?? 2048) * 2))
+              const next = Buffer.allocUnsafe(capacity)
+
+              buffer?.copy(next, 0, 0, bufferBytes)
+              buffer = next
+            }
+
+            segment.copy(buffer, bufferBytes)
+            bufferBytes = bytes
+
+            if (newline >= 0) {
+              dispatch(buffer.subarray(0, bufferBytes))
+              buffer = null
+              bufferBytes = 0
+            }
           }
 
-          handlers.message(parseMessage(buffer + segment), bytes)
-          buffer = ''
-          bufferBytes = 0
-          start = newline + 1
+          start = end + 1
         }
-
-        const remaining = chunk.slice(start)
-        bufferBytes += Buffer.byteLength(remaining)
-
-        if (bufferBytes > 65_536) {
-          throw new Error('Desktop helper output line exceeds 64 KiB')
-        }
-
-        buffer += remaining
       } catch (error) {
         fail(error instanceof Error ? error.message : String(error))
       }
     })
+
+    function dispatch(line: Buffer): void {
+      const message = parseMessage(decoder.decode(line))
+
+      if (line.length + 1 > MAX_HOST_CONTROL_BYTES && message.event !== 'applications') {
+        throw new Error('Desktop helper control output exceeds 64 KiB')
+      }
+
+      handlers.message(message)
+    }
+
     process.once('close', (code, signal) => {
-      if (!failed && buffer.length > 0) {
+      if (!failed && bufferBytes > 0) {
         fail('Desktop helper output is incomplete')
       }
 

@@ -1,4 +1,6 @@
 use super::*;
+use super::identity::{SHELL_POPUPS, class_units, has_class, shell_process_image};
+use crate::emit_frame;
 use super::workspace::WindowRelocation;
 use std::collections::{HashMap, HashSet};
 use windows::Win32::Foundation::{HWND as ComHwnd, PROPERTYKEY};
@@ -24,9 +26,9 @@ const APP_ID: PROPERTYKEY = PROPERTYKEY {
     pid: 5,
 };
 
-struct Apartment;
+pub(super) struct Apartment;
 impl Apartment {
-    fn start() -> Result<Self> {
+    pub(super) fn start() -> Result<Self> {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
             .ok()
             .map_err(|e| e.to_string())?;
@@ -41,7 +43,7 @@ impl Drop for Apartment {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RunningWindow {
     id: String,
@@ -57,22 +59,18 @@ struct RunningWindow {
 struct TrackedWindow {
     identity: Identity,
     value: RunningWindow,
+    seen: bool,
 }
 
-fn packaged_id(pid: u32) -> Option<String> {
-    let owner = process(pid).ok()?;
+fn packaged_id(owner: HANDLE) -> Option<String> {
     let mut size = 0;
-    if unsafe { GetApplicationUserModelId(owner.0, &mut size, null_mut()) }
-        != ERROR_INSUFFICIENT_BUFFER
-        || size == 0
-        || size > 1024
+    if unsafe { GetApplicationUserModelId(owner, &mut size, null_mut()) } != ERROR_INSUFFICIENT_BUFFER
+        || !(1..=1024).contains(&size)
     {
         return None;
     }
     let mut buffer = vec![0u16; size as usize];
-    if unsafe { GetApplicationUserModelId(owner.0, &mut size, buffer.as_mut_ptr()) }
-        != ERROR_SUCCESS
-    {
+    if unsafe { GetApplicationUserModelId(owner, &mut size, buffer.as_mut_ptr()) } != ERROR_SUCCESS {
         return None;
     }
     Some(String::from_utf16_lossy(
@@ -105,37 +103,47 @@ unsafe extern "system" fn collect_child_pid(window: HWND, data: LPARAM) -> i32 {
     1
 }
 
-fn application_target(identity: &Identity) -> Option<String> {
-    let mut app_id = window_app_id(identity.window()).or_else(|| packaged_id(identity.pid));
-    if app_id.is_none() && identity.class == "ApplicationFrameWindow" {
+fn application_target(identity: &Identity, app_id: Option<&str>, image: Option<&str>) -> Option<String> {
+    let mut window_id = window_app_id(identity.window());
+    if window_id.is_none() && app_id.is_none() && identity.class == "ApplicationFrameWindow" {
         let mut pids = Vec::<u32>::new();
-        unsafe {
-            EnumChildWindows(
-                identity.window(),
-                Some(collect_child_pid),
-                &mut pids as *mut _ as LPARAM,
-            );
-        }
-        app_id = pids
-            .into_iter()
-            .filter(|pid| *pid != identity.pid)
-            .find_map(packaged_id);
+        unsafe { EnumChildWindows(identity.window(), Some(collect_child_pid), &mut pids as *mut _ as LPARAM) };
+        window_id = pids.into_iter().filter(|&pid| pid != identity.pid)
+            .find_map(|pid| packaged_id(process(pid).ok()?.0));
     }
-    if let Some(id) = app_id {
+    if let Some(id) = window_id.as_deref().or(app_id) {
         return Some(format!("shell:AppsFolder\\{id}"));
     }
-    if identity.class == "ApplicationFrameWindow" {
-        return None;
-    }
-    let owner = process(identity.pid).ok()?;
-    let target = process_image(owner.0).ok()?;
-    (target.len() < 16_384).then_some(target)
+    image.filter(|path| identity.class != "ApplicationFrameWindow" && path.len() < 16_384)
+        .map(str::to_owned)
 }
 
-fn title(window: HWND) -> String {
-    let mut buffer = [0u16; 513];
+fn title_units(window: HWND, buffer: &mut [u16; 513]) -> &[u16] {
     let size = unsafe { GetWindowTextW(window, buffer.as_mut_ptr(), buffer.len() as i32) };
-    String::from_utf16_lossy(&buffer[..size.max(0) as usize])
+    &buffer[..size.max(0) as usize]
+}
+
+fn window_candidate(window: HWND, parent_pid: u32) -> Option<u32> {
+    if unsafe { IsWindowVisible(window) == 0 || GetAncestor(window, GA_ROOT) != window } {
+        return None;
+    }
+    let pid = window_pid(window);
+    let style = unsafe { GetWindowLongPtrW(window, GWL_STYLE) } as u32;
+    let ex = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32;
+    (pid != 0 && pid != parent_pid
+        && style & WS_CHILD == 0 && ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) == 0
+        && (unsafe { GetWindow(window, GW_OWNER) }.is_null() || ex & WS_EX_APPWINDOW != 0))
+        .then_some(pid)
+}
+
+fn excluded_class(class: &[u16]) -> bool {
+    has_class(class, &["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+        "#32768", "tooltips_class32", "IME", "MSCTFIME UI"])
+        || has_class(class, SHELL_POPUPS)
+}
+
+fn window_name(target: &str) -> String {
+    Path::new(target).file_stem().unwrap_or_default().to_string_lossy().into_owned()
 }
 
 fn last_input() -> Option<u32> {
@@ -169,6 +177,30 @@ pub(super) fn activation_target(window: HWND) -> Result<Option<HWND>> {
     Ok(Some(window))
 }
 
+#[derive(Serialize)]
+struct ApplicationSnapshot<'a> {
+    event: &'static str,
+    revision: u64,
+    status: &'static str,
+    error: Option<&'a str>,
+    windows: &'a [&'a RunningWindow],
+}
+
+struct SnapshotBytes(Vec<u8>);
+
+impl Write for SnapshotBytes {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > (2 * 1024 * 1024 - 1) - self.0.len() {
+            return Err(io::Error::other("application snapshot exceeds 2 MiB"));
+        }
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(super) struct Applications {
     desktop: IVirtualDesktopManager,
     // COM 接口须先释放，再退出 apartment。
@@ -181,7 +213,8 @@ pub(super) struct Applications {
     last_foreground: usize,
     last_scan: Instant,
     revision: u64,
-    published: Option<(Vec<RunningWindow>, Option<String>)>,
+    snapshot_error: Option<String>,
+    scan_error: Option<String>,
     launches: Launches,
     activation: Option<PendingActivation>,
     next_activation: u64,
@@ -203,203 +236,211 @@ impl Applications {
             last_foreground: 0,
             last_scan: Instant::now() - Duration::from_secs(2),
             revision: 0,
-            published: None,
+            snapshot_error: None,
+            scan_error: None,
             launches: Launches::default(),
             activation: None,
             next_activation: 0,
         })
     }
 
-    fn eligible(&self, window: HWND) -> Result<bool> {
-        if unsafe {
-            IsWindow(window) == 0
-                || IsWindowVisible(window) == 0
-                || GetAncestor(window, GA_ROOT) != window
-        } || window_pid(window) == self.parent_pid
-            || system_popup(window)
-        {
-            return Ok(false);
+    fn on_virtual_desktop(&self, window: HWND, minimized: bool) -> Result<bool> {
+        if !minimized {
+            let mut cloaked = 0u32;
+            let result = unsafe {
+                DwmGetWindowAttribute(window, DWMWA_CLOAKED as u32,
+                    (&mut cloaked as *mut u32).cast(), size_of::<u32>() as u32)
+            };
+            if result >= 0 && cloaked != 0 {
+                return Ok(false);
+            }
         }
-        let style = unsafe { GetWindowLongPtrW(window, GWL_STYLE) } as u32;
-        let ex = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32;
-        if style & WS_CHILD != 0
-            || ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0
-            || (!unsafe { GetWindow(window, GW_OWNER) }.is_null() && ex & WS_EX_APPWINDOW == 0)
-            || [
-                "Progman",
-                "WorkerW",
-                "Shell_TrayWnd",
-                "Shell_SecondaryTrayWnd",
-                "#32768",
-                "tooltips_class32",
-                "IME",
-                "MSCTFIME UI",
-            ]
-            .contains(&class_name(window).as_str())
-        {
-            return Ok(false);
+        match unsafe { self.desktop.IsWindowOnCurrentVirtualDesktop(ComHwnd(window)) } {
+            Ok(visible) => Ok(visible.as_bool()),
+            // Explorer may not register a newly created or already destroyed window yet.
+            Err(error) if unsafe { IsWindow(window) } == 0
+                || matches!(error.code().0 as u32, 0x80070057 | 0x80070490) => Ok(false),
+            Err(error) => Err(format!("查询窗口所在虚拟桌面失败: {error}")),
         }
-        let mut cloaked = 0u32;
-        unsafe {
-            DwmGetWindowAttribute(
-                window,
-                DWMWA_CLOAKED as u32,
-                &mut cloaked as *mut _ as *mut _,
-                size_of::<u32>() as u32,
-            );
-        }
-        if cloaked != 0 && unsafe { IsIconic(window) } == 0 {
-            return Ok(false);
-        }
-        unsafe {
-            self.desktop
-                .IsWindowOnCurrentVirtualDesktop(ComHwnd(window))
-        }
-        .map(|value| value.as_bool())
-        .map_err(|e| e.to_string())
     }
 
-    fn scan(&mut self, workspace: &Workspace) -> Result<Vec<RunningWindow>> {
-        let handles = top_windows()?;
-        let _ = unsafe {
-            self.desktop
-                .IsWindowOnCurrentVirtualDesktop(ComHwnd(GetShellWindow()))
+    fn eligible(&self, window: HWND) -> Result<bool> {
+        if window_candidate(window, self.parent_pid).is_none()
+            || excluded_class(class_units(window, &mut [0; 256])) || system_popup(window)
+        {
+            return Ok(false);
         }
-        .map_err(|e| e.to_string())?;
-        let initial = self.published.is_none();
+        self.on_virtual_desktop(window, unsafe { IsIconic(window) } != 0)
+    }
+
+    fn scan(&mut self, workspace: &Workspace) -> Result<bool> {
+        let _ = unsafe { self.desktop.IsWindowOnCurrentVirtualDesktop(ComHwnd(GetShellWindow())) }
+            .map_err(|error| format!("查询虚拟桌面服务失败: {error}"))?;
+        self.reconcile(workspace, &top_windows()?, true)
+    }
+
+    fn reconcile(&mut self, workspace: &Workspace, handles: &[HWND], full: bool) -> Result<bool> {
+        let display = workspace.monitor()?;
+        let initial = self.revision == 0;
+        let count = handles.len();
         if initial {
-            self.activity = handles.len() as u64;
+            self.activity = count as u64;
         }
         let foreground = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) } as usize;
         if foreground != self.last_foreground {
             self.last_foreground = foreground;
             self.activity += 1;
         }
-        let mut seen = HashSet::new();
-        let mut output = Vec::new();
-        let count = handles.len();
-        for (index, window) in handles.into_iter().enumerate() {
-            match self.eligible(window) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(_) => continue,
+
+        let mut candidates: Vec<_> = handles.iter().copied().enumerate().filter_map(|(index, window)| {
+            Some((window_candidate(window, self.parent_pid)?, window, (count-index) as u64))
+        }).collect();
+        candidates.sort_unstable_by_key(|(pid, _, _)| *pid);
+
+        let mut dirty = false;
+        for group in candidates.chunk_by(|left, right| left.0 == right.0) {
+            let pid = group[0].0;
+            let Ok(owner) = process(pid) else { continue; };
+            let Ok(birth) = created(owner.0) else { continue; };
+            let image = process_image(owner.0).ok();
+            if image.as_deref().is_some_and(shell_process_image) {
+                continue;
             }
-            let handle = window as usize;
-            if self
-                .windows
-                .get(&handle)
-                .is_some_and(|tracked| !tracked.identity.valid())
-            {
-                self.windows.remove(&handle);
-            }
-            let is_new = !self.windows.contains_key(&handle);
-            if is_new {
-                let Ok(identity) = Identity::capture(window) else {
+            let mut process_app_id = None;
+            for &(_, window, order) in group {
+                let mut class_buffer = [0; 256];
+                let class = class_units(window, &mut class_buffer);
+                if class.is_empty() || excluded_class(class) {
                     continue;
+                }
+                let minimized = unsafe { IsIconic(window) } != 0;
+                if !self.on_virtual_desktop(window, minimized)? || window_pid(window) != pid {
+                    continue;
+                }
+
+                let handle = window as usize;
+                let mut title_buffer = [0; 513];
+                let title = title_units(window, &mut title_buffer);
+                let local = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) } == display;
+                let last_active = owned_by(foreground as HWND, window).then_some(self.activity);
+                let existing = self.windows.get_mut(&handle).filter(|tracked| {
+                    tracked.identity.pid == pid && tracked.identity.created == birth
+                        && tracked.identity.matches_class(class)
+                });
+
+                if let Some(tracked) = existing {
+                    tracked.seen = true;
+                    let value = &mut tracked.value;
+                    if value.target.is_none() {
+                        let app_id = process_app_id.get_or_insert_with(|| packaged_id(owner.0));
+                        if let Some(target) = application_target(&tracked.identity, app_id.as_deref(), image.as_deref()) {
+                            value.name = window_name(&target);
+                            value.app_id = normalize_target(&target);
+                            value.target = Some(target);
+                            dirty = true;
+                        }
+                    }
+                    let decoded = || char::decode_utf16(title.iter().copied()).map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER));
+                    if !value.title.chars().eq(decoded()) {
+                        value.title.clear();
+                        value.title.extend(decoded());
+                        dirty = true;
+                    }
+                    let last_active = last_active.unwrap_or(value.last_active);
+                    dirty |= (value.minimized, value.on_desktop_display, value.last_active)
+                        != (minimized, local, last_active);
+                    (value.minimized, value.on_desktop_display, value.last_active) = (minimized, local, last_active);
+                    continue;
+                }
+
+                let identity = Identity {
+                    handle: handle as u64, pid, created: birth,
+                    class: String::from_utf16_lossy(class), visible: true,
                 };
-                let target = application_target(&identity);
-                let name = target
-                    .as_ref()
-                    .and_then(|target| Path::new(target).file_stem())
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| title(window));
-                let app_id = target
-                    .as_ref()
-                    .map(|target| target.to_lowercase())
-                    .unwrap_or_else(|| format!("window:{}:{}", self.session, self.next_window + 1));
+                let app_id = process_app_id.get_or_insert_with(|| packaged_id(owner.0));
+                let target = application_target(&identity, app_id.as_deref(), image.as_deref());
+                let title = String::from_utf16_lossy(title);
                 self.next_window += 1;
-                self.windows.insert(
-                    handle,
-                    TrackedWindow {
-                        identity,
-                        value: RunningWindow {
-                            id: format!("{}:{}", self.session, self.next_window),
-                            app_id,
-                            target,
-                            name,
-                            title: String::new(),
-                            minimized: false,
-                            on_desktop_display: workspace.on_display(window),
-                            last_active: if initial { (count - index) as u64 } else { 0 },
-                        },
+                self.windows.insert(handle, TrackedWindow {
+                    identity, seen: true,
+                    value: RunningWindow {
+                        id: format!("{}:{}", self.session, self.next_window),
+                        app_id: target.as_deref().map(normalize_target)
+                            .unwrap_or_else(|| format!("window:{}:{}", self.session, self.next_window)),
+                        name: target.as_deref().map_or_else(|| title.clone(), window_name),
+                        target, title, minimized, on_desktop_display: local,
+                        last_active: last_active.unwrap_or(if initial { order } else { 0 }),
                     },
-                );
+                });
+                dirty = true;
             }
-            let tracked = self
-                .windows
-                .get_mut(&handle)
-                .expect("registered running window");
-            // 打包窗口可能先显示框架，随后才挂上实际应用；未识别的宿主不能永久按进程归并。
-            if !is_new && tracked.value.target.is_none() {
-                if let Some(target) = application_target(&tracked.identity) {
-                    tracked.value.app_id = target.to_lowercase();
-                    tracked.value.name = Path::new(&target)
-                        .file_stem()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    tracked.value.target = Some(target);
+        }
+        let before = self.windows.len();
+        if full {
+            self.windows.retain(|_, tracked| std::mem::take(&mut tracked.seen));
+        } else {
+            for window in handles {
+                let handle = *window as usize;
+                if self.windows.get_mut(&handle).is_some_and(|tracked| !std::mem::take(&mut tracked.seen)) {
+                    self.windows.remove(&handle);
                 }
             }
-            tracked.value.title = title(window);
-            tracked.value.minimized = unsafe { IsIconic(window) } != 0;
-            tracked.value.on_desktop_display = workspace.on_display(window);
-            if owned_by(foreground as HWND, window) {
-                tracked.value.last_active = self.activity;
-            }
-            seen.insert(handle);
-            output.push(tracked.value.clone());
         }
-        self.windows.retain(|handle, _| seen.contains(handle));
-        // EnumWindows 的层序不应使快照和图标顺序在每次切换时变化。
-        output.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(output)
+        Ok(dirty || before != self.windows.len())
     }
 
-    pub(super) fn poll(&mut self, events: &[(u32, usize)], force: bool, workspace: &Workspace) {
-        let mut changed = false;
-        for &(event, handle) in events {
-            match event {
-                0 => {
-                    self.cancel_operations();
-                    self.windows.clear();
-                    changed = true;
-                }
-                EVENT_OBJECT_CREATE | EVENT_OBJECT_DESTROY => {
-                    self.windows.remove(&handle);
-                    changed = true;
-                }
-                EVENT_OBJECT_SHOW
-                | EVENT_OBJECT_HIDE
-                | EVENT_OBJECT_NAMECHANGE
-                | EVENT_OBJECT_CLOAKED
-                | EVENT_OBJECT_UNCLOAKED
-                | EVENT_SYSTEM_FOREGROUND
-                | EVENT_SYSTEM_MINIMIZESTART
-                | EVENT_SYSTEM_MINIMIZEEND
-                | EVENT_OBJECT_LOCATIONCHANGE
-                | EVENT_SYSTEM_MOVESIZEEND => changed = true,
-                _ => {}
-            }
-        }
+    pub(super) fn poll(&mut self, events: &[(u32, usize)], force: bool, workspace: &Workspace) -> Result<()> {
         let interval = if self.launches.pending() || self.activation.is_some() {
             Duration::from_millis(100)
         } else {
             Duration::from_secs(2)
         };
-        if !force && !changed && self.last_scan.elapsed() < interval {
-            return;
+        let mut full = force || self.scan_error.is_some() || self.last_scan.elapsed() >= interval;
+        let mut affected = Vec::new();
+        let mut dirty = false;
+        for &(event, handle) in events {
+            match event {
+                0 => {
+                    self.cancel_operations();
+                    dirty |= !self.windows.is_empty();
+                    self.windows.clear();
+                    full = true;
+                }
+                EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED => full = true,
+                EVENT_OBJECT_DESTROY | EVENT_OBJECT_CREATE => {
+                    if self.activation.as_ref().is_some_and(|pending| pending.involves(handle)) {
+                        self.activation = None;
+                        emit(json!({ "event": "warning", "reason": "程序窗口已重新创建，请重新选择。" }));
+                    }
+                    dirty |= self.windows.remove(&handle).is_some();
+                    affected.push(handle as HWND);
+                }
+                EVENT_SYSTEM_MOVESIZESTART => {}
+                _ => affected.push(handle as HWND),
+            }
         }
-        self.last_scan = Instant::now();
-        let (mut windows, mut error) = match self.scan(workspace) {
-            Ok(windows) => (windows, None),
+        if !full && affected.is_empty() {
+            return Ok(());
+        }
+        let scan = if full {
+            self.last_scan = Instant::now();
+            self.scan(workspace)
+        } else {
+            affected.sort_unstable();
+            affected.dedup();
+            self.reconcile(workspace, &affected, false)
+        };
+        let error = match scan {
+            Ok(changed) => {
+                dirty |= changed;
+                None
+            }
             Err(error) => {
                 self.windows.clear();
-                if let Ok(desktop) =
-                    unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL) }
-                {
+                if let Ok(desktop) = unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL) } {
                     self.desktop = desktop;
                 }
-                (Vec::new(), Some(error))
+                Some(error)
             }
         };
         if let Some(mut activation) = self.activation.take() {
@@ -411,54 +452,49 @@ impl Applications {
                 activation.poll(workspace)
             }) {
                 Ok(false) => self.activation = Some(activation),
-                Ok(true) => {},
+                Ok(true) => {}
                 Err(reason) => emit(json!({ "event": "warning", "reason": reason })),
             }
         }
         self.launches.poll(&self.windows, workspace);
-        let encoded_sizes: Vec<usize> = windows
-            .iter()
-            .map(|window| {
-                serde_json::to_vec(window)
-                    .map(|value| value.len())
-                    .unwrap_or(32_768)
-            })
-            .collect();
-        if encoded_sizes.iter().sum::<usize>() > 2 * 1024 * 1024 - 32_768 {
-            windows.clear();
-            error = Some("运行窗口列表超过传输上限。".into());
+        if self.revision == 0 || dirty || error != self.scan_error {
+            self.scan_error = error;
+            self.publish();
         }
-        if self
-            .published
-            .as_ref()
-            .is_some_and(|(last_windows, last_error)| {
-                last_windows == &windows && last_error == &error
-            })
-        {
-            return;
-        }
-        self.published = Some((windows.clone(), error.clone()));
-        self.revision += 1;
-        let mut parts = vec![Vec::new()];
-        let mut bytes = 256;
-        for (window, size) in windows.into_iter().zip(encoded_sizes) {
-            if bytes + size > 32_768 && !parts.last().is_some_and(Vec::is_empty) {
-                parts.push(Vec::new());
-                bytes = 256;
+        if force {
+            if let Some(error) = &self.snapshot_error {
+                return Err(error.clone());
             }
-            bytes += size;
-            parts.last_mut().expect("snapshot part").push(window);
         }
-        for (part, windows) in parts.iter().enumerate() {
-            emit(
-                json!({ "event": "applications", "revision": self.revision, "part": part,
-                "parts": parts.len(), "status": if error.is_some() { "unavailable" } else { "ready" },
-                "error": error, "windows": windows }),
-            );
+        Ok(())
+    }
+
+    fn publish(&mut self) {
+        self.revision += 1;
+        let mut windows: Vec<_> = self.windows.values().map(|tracked| &tracked.value).collect();
+        windows.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        let snapshot = ApplicationSnapshot {
+            event: "applications", revision: self.revision,
+            status: if self.scan_error.is_some() { "unavailable" } else { "ready" },
+            error: self.scan_error.as_deref(),
+            windows: &windows,
+        };
+        let mut output = SnapshotBytes(Vec::new());
+        match serde_json::to_writer(&mut output, &snapshot) {
+            Ok(()) => {
+                self.snapshot_error.clone_from(&self.scan_error);
+                emit_frame(&output.0);
+            }
+            Err(_) => {
+                let reason = "运行窗口列表超过传输上限。";
+                self.snapshot_error = Some(reason.into());
+                emit(json!({ "event": "applications", "revision": self.revision, "status": "unavailable",
+                    "error": reason, "windows": [] }));
+            }
         }
     }
 
-    pub(super) fn close_windows(&self, ids: &[String], workspace: &Workspace) -> Result<()> {
+    pub(super) fn close_windows(&self, ids: &[String], workspace: &Workspace, deadline: Instant) -> Result<()> {
         if ids.is_empty() || ids.iter().collect::<HashSet<_>>().len() != ids.len() {
             return Err("无效窗口列表。".into());
         }
@@ -478,15 +514,24 @@ impl Applications {
             }
             targets.push(&tracked.identity);
         }
-        for identity in targets {
-            if !identity.valid()
-                || !self.eligible(identity.window())?
-                || !workspace.on_display(identity.window())
-            {
-                return Err("窗口已关闭或已离开所选屏幕，请重新选择程序。".into());
-            }
-            if unsafe { PostMessageW(identity.window(), WM_CLOSE, 0, 0) } == 0 {
-                return Err(failure("请求关闭窗口失败"));
+        for (sent, identity) in targets.into_iter().enumerate() {
+            let requested = (|| {
+                let window = identity.window();
+                if !identity.valid() || !self.eligible(window)? || !workspace.on_display(window)
+                    || unsafe { IsWindowEnabled(window) } == 0
+                {
+                    return Err("窗口已改变，请重新选择。".into());
+                }
+                if Instant::now() >= deadline {
+                    return Err("关闭窗口的请求已过期。".into());
+                }
+                if unsafe { PostMessageW(window, WM_CLOSE, 0, 0) } == 0 {
+                    return Err(failure("请求关闭窗口失败"));
+                }
+                Ok(())
+            })();
+            if let Err(error) = requested {
+                return Err(if sent == 0 { error } else { format!("已向 {sent} 个窗口发送关闭请求，其余请求未发送。{error}") });
             }
         }
         Ok(())
@@ -510,7 +555,7 @@ impl Applications {
         }).collect()
     }
 
-    pub(super) fn activate(&mut self, id: &str, allow_remote: bool, local_preview: bool, workspace: &Workspace) -> Result<String> {
+    pub(super) fn activate(&mut self, id: &str, allow_remote: bool, workspace: &Workspace, deadline: Instant) -> Result<String> {
         let tracked = self
             .windows
             .values()
@@ -523,17 +568,22 @@ impl Applications {
         if !allow_remote && !workspace.on_display(window) {
             return Err("窗口已移到其他屏幕，请重新选择程序。".into());
         }
+        require_deadline(deadline)?;
         let identity = tracked.identity.clone();
         self.activation = None;
         self.next_activation += 1;
         let activation_id = format!("{}:activation:{}", self.session, self.next_activation);
-        self.activation = Some(PendingActivation::start(identity, activation_id.clone(), id.into(), self.parent_pid, local_preview, workspace)?);
+        self.activation = Some(PendingActivation::start(identity, activation_id.clone(), id.into(), self.parent_pid, !allow_remote, workspace));
         Ok(activation_id)
     }
 
-    pub(super) fn authorize_focus(&mut self, activation_id: &str, granted: bool, workspace: &Workspace) -> Result<FocusAuthorization> {
-        let Some(pending) = self.activation.as_mut() else { return Ok(FocusAuthorization::Stale); };
-        let result = pending.authorize(activation_id, granted, workspace);
+    pub(super) fn authorize_focus(&mut self, activation_id: &str, granted: bool, workspace: &Workspace, deadline: Instant) -> Result<FocusAuthorization> {
+        let Some(pending) = self.activation.as_ref() else { return Ok(FocusAuthorization::Stale); };
+        if !self.eligible(pending.root().window())? {
+            self.activation = None;
+            return Err("窗口已离开当前虚拟桌面。".into());
+        }
+        let result = self.activation.as_mut().ok_or("窗口激活已结束。")?.authorize(activation_id, granted, workspace, deadline);
         if result.is_err() || matches!(result, Ok(FocusAuthorization::Completed)) {
             self.activation = None;
         }
@@ -545,11 +595,10 @@ impl Applications {
         ids: &[String],
         workspace: &Workspace,
     ) -> Result<()> {
-        let (_, error) = self
-            .published
-            .as_ref()
-            .ok_or("运行程序列表暂时不可用，请重试。")?;
-        if let Some(error) = error {
+        if self.revision == 0 {
+            return Err("运行程序列表暂时不可用，请重试。".into());
+        }
+        if let Some(error) = &self.snapshot_error {
             return Err(error.clone());
         }
 
@@ -578,14 +627,15 @@ impl Applications {
         target: &str,
         app_id: &str,
         workspace: &Workspace,
+        deadline: Instant,
     ) -> Result<()> {
         let request = LaunchRequest::external(target, app_id)?;
-        self.launches.start(request, self.parent_pid, workspace)
+        self.launches.start(request, self.parent_pid, workspace, deadline)
     }
 
     pub(super) fn cancel_operations(&mut self) {
         self.activation = None;
-        self.launches = Launches::default();
+        self.launches.cancel();
     }
 
     pub(super) fn cancel_interaction(&mut self) {
@@ -598,8 +648,9 @@ impl Applications {
         task: &jump_lists::JumpListTask,
         target: &str,
         workspace: &Workspace,
+        deadline: Instant,
     ) -> Result<()> {
         let request = LaunchRequest::jump_list(task, target)?;
-        self.launches.start(request, self.parent_pid, workspace)
+        self.launches.start(request, self.parent_pid, workspace, deadline)
     }
 }
