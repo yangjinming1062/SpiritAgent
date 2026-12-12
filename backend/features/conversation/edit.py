@@ -2,12 +2,14 @@
 
 import json
 import re
+from pathlib import Path
 
 from infrastructure.text import safe_json_loads
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.conversation.asset_releases import collect_message_asset_releases
+from features.conversation.attachments import detached_attachments
 from features.conversation.formatting import message_text
 from features.conversation.last_user_message import find_user_message
 from features.conversation.models import Message
@@ -21,7 +23,7 @@ class EditNotAllowedError(ValueError):
 
 async def replace_user_message(
     db: AsyncSession, user_id: int, session_id: str, source_message_id: int, text: str
-) -> tuple[Message, set[int]]:
+) -> tuple[Message, set[int], list[Path]]:
     """会话及资产锁由调用方持有，替换和受理账本在同一事务提交。"""
     if not text.strip():
         raise EditNotAllowedError("编辑后的消息不能为空")
@@ -52,7 +54,9 @@ async def replace_user_message(
         reply_to_json=source.reply_to_json,
     )
     removed = await collect_message_asset_releases(db, user_id, [conv.id], from_message_id=source_message_id)
+    # 原行的附件由替换行继承，只有之后的消息可能释放文件。
+    files = await detached_attachments(db, conv.id, source_message_id + 1)
     await db.execute(delete(Message).where(Message.conversation_id == conv.id, Message.id >= source_message_id))
     conv.history_revision += 1
     db.add(replacement)
-    return replacement, removed
+    return replacement, removed, files

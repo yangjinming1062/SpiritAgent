@@ -1,12 +1,11 @@
 import base64
 
+from infrastructure.ai.providers._provider_errors import transcription_result
 from infrastructure.ai.providers.base import EmbeddingProvider, ProviderConfig, ProviderError, STTResult
 from infrastructure.ai.providers.http import get_async_client
 
 
 class OpenAIEmbeddingProvider(EmbeddingProvider):
-    """任意 OpenAI 兼容 /embeddings 端点供应商共用基类。"""
-
     def __init__(self, config: ProviderConfig) -> None:
         super().__init__(config)
         self._client = get_async_client(config.api_key, config.base_url)
@@ -24,7 +23,6 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
 async def transcribe_input_audio(
     config: ProviderConfig, audio: bytes, *, mime_type: str, asr_options: dict[str, str] | None
 ) -> STTResult:
-    """经 chat.completions 的 input_audio 内容块整段转写；未正常结束视为失败。"""
     b64_audio = base64.b64encode(audio).decode("utf-8")
     response = await get_async_client(config.api_key, config.base_url).chat.completions.create(
         model=config.model,
@@ -36,10 +34,9 @@ async def transcribe_input_audio(
         ],
         extra_body={"asr_options": asr_options} if asr_options is not None else {},
     )
-    choice = response.choices[0] if response.choices else None
-    if choice is None:
-        raise ProviderError(f"{config.provider_name} transcription response has no choices", status_code=502)
-    if choice.finish_reason != "stop":
-        raise RuntimeError(f"{config.provider_name} transcription did not complete: {choice.finish_reason}")
-    text = (choice.message.content or "") if choice and choice.message else ""
-    return STTResult(text=text.strip())
+    if not response.choices or len(response.choices) != 1:
+        raise ProviderError(f"{config.provider_name} transcription requires exactly one choice", status_code=502)
+    choice = response.choices[0]
+    if choice.finish_reason != "stop" or not choice.message or choice.message.refusal:
+        raise ProviderError(f"{config.provider_name} transcription did not complete", status_code=502)
+    return transcription_result(choice.message.content, family=config.provider_name)

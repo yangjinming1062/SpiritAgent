@@ -5,7 +5,7 @@ import logging
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from functools import partial
 from uuid import uuid4
 
@@ -24,19 +24,22 @@ from infrastructure.assets.image_references import materialize_image_references,
 from infrastructure.assets.paths import parse_companion_asset_path
 from infrastructure.async_io import settle_task
 from infrastructure.constants import VISUAL_REFERENCE_VIDEO_MAX_BYTES
-from infrastructure.database import ENGINE, SESSION_LOCAL
+from infrastructure.database import ENGINE, SESSION_LOCAL, transient_database_error
 from infrastructure.hashing import sha256_hex
 from infrastructure.logger import get_logger
+from infrastructure.models import id_in, text_in
 from infrastructure.redact import redact_sensitive_text
-from infrastructure.text import utc_now
+from infrastructure.text import utc_now, valid_identifier
 from pydantic import TypeAdapter
 from runtime.background import BackgroundTask, TaskScope
 from runtime.paid_work import GenerationWorkPaused
 from runtime.user_maintenance import is_user_in_maintenance
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import ARRAY, ColumnElement, Text, and_, case, delete, func, literal, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
+from sqlalchemy.orm import defer, load_only
+from sqlalchemy.sql.dml import Update
 
 from features.jobs.service import bind_job_assets, settled_job_ids
 from features.media.chain import (
@@ -48,7 +51,7 @@ from features.media.chain import (
 )
 from features.media.video_polling import poll_video_task
 
-from .contracts import VideoAttemptPending, VideoQueueInfo, VideoQueueKind, VideoQueueOwner, VideoQueueStoppedError
+from .contracts import VideoAttemptPending, VideoQueueInfo, VideoQueueOwner, VideoQueueStoppedError
 from .models import MAX_PROVIDER_TASK_ID_LENGTH, ProviderAttempt, ProviderLane
 from .ports import inspect_owner, wake_owner_work
 
@@ -111,6 +114,7 @@ async def _read(request_id: str) -> tuple[ProviderAttempt, ProviderLane]:
         pair = (
             await db.execute(
                 select(ProviderAttempt, ProviderLane)
+                .options(defer(ProviderAttempt.request_json, raiseload=True))
                 .outerjoin(ProviderLane, ProviderLane.id == ProviderAttempt.lane_id)
                 .where(ProviderAttempt.token == request_id)
             )
@@ -257,12 +261,12 @@ def _video_reference_uri(reference: str, user_id: int) -> str:
     return build_data_uri(data, resolved[1])
 
 
-def _queue_info(row: ProviderAttempt, lane: ProviderLane) -> VideoQueueInfo | None:
-    if row.state == "blocked":
+def _queue_info(state: str, not_before: datetime | None) -> VideoQueueInfo | None:
+    if state == "blocked":
         return VideoQueueInfo(state="blocked")
-    if row.state in _PENDING:
-        if lane.not_before and lane.not_before > utc_now():
-            return VideoQueueInfo(state="rate_limited", next_retry_at=lane.not_before)
+    if state in _PENDING:
+        if not_before and not_before > utc_now():
+            return VideoQueueInfo(state="rate_limited", next_retry_at=not_before)
         return VideoQueueInfo(state="waiting")
     return None
 
@@ -272,34 +276,48 @@ async def video_attempt_queue_info(db: AsyncSession, request_ids: Collection[str
     if not request_ids:
         return {}
     rows = await db.execute(
-        select(ProviderAttempt, ProviderLane)
+        select(ProviderAttempt.token, ProviderAttempt.state, ProviderLane.not_before)
         .join(ProviderLane, ProviderLane.id == ProviderAttempt.lane_id)
-        .where(ProviderAttempt.token.in_(request_ids))
+        .where(text_in(ProviderAttempt.token, request_ids))
     )
-    return {row.token: _queue_info(row, lane) for row, lane in rows}
+    return {token: _queue_info(state, not_before) for token, state, not_before in rows}
 
 
 async def video_provider_recovery_basis(
     db: AsyncSession, user_id: int, providers: list[ProviderConfig], exclude_job_id: int
 ) -> int:
     """已配置视频端点的新成功记录可证明之前不可用的生成能力已恢复。"""
-    successes = []
-    for config in providers:
-        latest = await db.scalar(
-            select(func.max(ProviderAttempt.id))
-            .join(ProviderLane, ProviderLane.id == ProviderAttempt.lane_id)
-            .where(
-                ProviderAttempt.user_id == user_id,
-                ProviderAttempt.job_id.is_distinct_from(exclude_job_id),
-                ProviderAttempt.state == "succeeded",
-                ProviderAttempt.model == config.model,
-                ProviderAttempt.frozen_json["base_url"].astext == config.base_url,
-                ProviderLane.provider == config.provider_name,
-                ProviderLane.credential_fingerprint == sha256_hex(config.api_key),
-            )
+    if not providers:
+        return 0
+    matches = (
+        func.unnest(
+            literal([config.provider_name for config in providers], ARRAY(Text)),
+            literal([sha256_hex(config.api_key) for config in providers], ARRAY(Text)),
+            literal([config.model for config in providers], ARRAY(Text)),
+            literal([config.base_url for config in providers], ARRAY(Text)),
         )
-        successes.append(latest or 0)
-    return max(successes, default=0)
+        .table_valued("provider", "fingerprint", "model", "base_url")
+        .render_derived()
+    )
+    latest = await db.scalar(
+        select(func.max(ProviderAttempt.id))
+        .join(ProviderLane, ProviderLane.id == ProviderAttempt.lane_id)
+        .join(
+            matches,
+            and_(
+                ProviderLane.provider == matches.c.provider,
+                ProviderLane.credential_fingerprint == matches.c.fingerprint,
+                ProviderAttempt.model == matches.c.model,
+                ProviderAttempt.frozen_json["base_url"].astext == matches.c.base_url,
+            ),
+        )
+        .where(
+            ProviderAttempt.user_id == user_id,
+            ProviderAttempt.job_id.is_distinct_from(exclude_job_id),
+            ProviderAttempt.state == "succeeded",
+        )
+    )
+    return latest or 0
 
 
 async def get_video_attempt_status(request_id: str) -> VideoJobStatus | None:
@@ -314,8 +332,20 @@ def _status(row: ProviderAttempt) -> VideoJobStatus | None:
         )
     if row.state in ("stopped", "cancelled") or (row.cancel_requested and row.state in _TERMINAL):
         raise VideoQueueStoppedError("本次视频制作已结束，请按需重新发起")
-    if row.result_json:
-        return _STATUS.validate_python(row.result_json)
+    if row.result_json is not None or row.state == "succeeded":
+        try:
+            result = _STATUS.validate_python(row.result_json)
+        except ValueError as exc:
+            raise VideoQueueStoppedError("视频任务的结果记录不可用") from exc
+        if (
+            result.task_id != row.provider_task_id
+            or result.status != row.state
+            or result.status not in ("succeeded", "failed")
+            or result.status == "succeeded"
+            and not (result.download_url or "").strip()
+        ):
+            raise VideoQueueStoppedError("视频任务与结果记录不一致")
+        return result
     if row.state == "failed":
         try:
             reason = FailoverReason(row.error_reason or "unknown")
@@ -334,6 +364,8 @@ async def require_video_attempt_result(
     try:
         row, lane = await _read(request_id)
     except (SQLAlchemyError, OSError) as exc:
+        if not transient_database_error(exc):
+            raise
         logger.warning(
             "video queue state read awaits retry",
             extra={"queue_request_id": request_id, "error_type": type(exc).__name__},
@@ -349,7 +381,7 @@ async def require_video_attempt_result(
     ):
         raise GenerationWorkPaused
     if on_queue is not None:
-        info = _queue_info(row, lane)
+        info = _queue_info(row.state, lane.not_before)
         if request_id not in _REPORTED_PROGRESS or _REPORTED_PROGRESS[request_id] != info:
             try:
                 await on_queue(info)
@@ -372,88 +404,98 @@ async def require_video_attempt_result(
 
 
 async def acknowledge_video_attempt(request_id: str) -> None:
-    async with SESSION_LOCAL() as db:
-        row = await db.scalar(select(ProviderAttempt).where(ProviderAttempt.token == request_id).with_for_update())
-        if row is None or row.state not in _TERMINAL or row.consumed_at is not None:
-            return
-        row.consumed_at, row.request_json = utc_now(), None
-        await db.commit()
+    item = ProviderAttempt
+    async with SESSION_LOCAL.begin() as db:
+        await db.execute(
+            update(item)
+            .where(item.token == request_id, item.state.in_(_TERMINAL), item.consumed_at.is_(None))
+            .values(consumed_at=utc_now(), request_json=None)
+        )
     _REPORTED_PROGRESS.pop(request_id, None)
 
 
+def _cancellation(*filters: ColumnElement[bool]) -> Update:
+    """尚未提交的工作直接取消；已提交的只登记意向，远端仍需收尾。"""
+    item = ProviderAttempt
+    return (
+        update(item)
+        .where(*filters, item.state.not_in(_TERMINAL), ~item.cancel_requested)
+        .values(
+            cancel_requested=True,
+            request_json=None,
+            state=case((item.state.in_(_PENDING + ("claimed",)), "cancelled"), else_=item.state),
+            updated_at=utc_now(),
+        )
+    )
+
+
+async def _cancel_attempts(db: AsyncSession, condition: ColumnElement[bool]) -> None:
+    item = ProviderAttempt
+    changed = await db.scalars(
+        _cancellation(condition)
+        .returning(item)
+        .options(load_only(item.state, item.owner_kind, item.user_id, item.job_id, item.generation_id))
+    )
+    owners = {
+        (row.owner_kind, row.job_id): owner
+        for row in changed
+        if row.state == "cancelled" and (owner := _owner(row)) is not None
+    }
+    for owner in owners.values():
+        await wake_owner_work(db, owner)
+
+
 async def cancel_video_attempt(request_id: str) -> None:
-    """幂等请求取消。已登记的远端任务继续收尾。"""
-    async with SESSION_LOCAL() as db:
-        row = await db.scalar(select(ProviderAttempt).where(ProviderAttempt.token == request_id).with_for_update())
-        if row is None or row.state in _TERMINAL or row.cancel_requested:
-            return
-        row.cancel_requested, row.request_json = True, None
-        if row.state in _PENDING or row.state == "claimed":
-            row.state = "cancelled"
-        await _commit_transition(db, row)
+    async with SESSION_LOCAL.begin() as db:
+        await _cancel_attempts(db, ProviderAttempt.token == request_id)
 
 
 async def pause_video_attempt(request_id: str) -> None:
-    async with SESSION_LOCAL() as db:
-        row = await db.scalar(select(ProviderAttempt).where(ProviderAttempt.token == request_id).with_for_update())
-        # 已提交的尝试继续核对远端；业务暂停不应阻断日后的结果接收。
-        if row is None or row.state not in _PENDING + ("claimed",):
-            return
-        row.pause_requested = True
-        row.state = "paused"
-        row.updated_at = utc_now()
-        await db.commit()
+    item = ProviderAttempt
+    async with SESSION_LOCAL.begin() as db:
+        await db.execute(
+            update(item)
+            .where(item.token == request_id, item.state.in_(_PENDING + ("claimed",)))
+            .values(pause_requested=True, state="paused", updated_at=utc_now())
+        )
 
 
 async def resume_video_attempt(request_id: str) -> None:
-    """恢复业务暂停的未提交尝试；已提交尝试始终由队列继续核对。"""
-    async with SESSION_LOCAL() as db:
-        row = await db.scalar(
-            select(ProviderAttempt)
-            .where(
-                ProviderAttempt.token == request_id,
-                ProviderAttempt.state == "paused",
-                ~ProviderAttempt.cancel_requested,
-            )
-            .with_for_update()
+    item = ProviderAttempt
+    async with SESSION_LOCAL.begin() as db:
+        await db.execute(
+            update(item)
+            .where(item.token == request_id, item.state == "paused", ~item.cancel_requested)
+            .values(state="queued", pause_requested=False, enqueued_at=utc_now(), updated_at=utc_now())
         )
-        if row is None:
-            return
-        row.state, row.pause_requested, row.enqueued_at = "queued", False, utc_now()
-        row.updated_at = utc_now()
-        await db.commit()
 
 
-async def cancel_owner_video_attempts(kind: VideoQueueKind, job_id: int, generation_id: str | None = None) -> None:
-    async with SESSION_LOCAL() as db:
-        query = select(ProviderAttempt.token).where(
-            ProviderAttempt.owner_kind == kind,
-            ProviderAttempt.job_id == job_id,
-            ProviderAttempt.state.not_in(_TERMINAL),
-        )
-        if generation_id is not None:
-            query = query.where(ProviderAttempt.generation_id == generation_id)
-        tokens = list(await db.scalars(query))
-    for token in tokens:
-        await cancel_video_attempt(token)
+async def cancel_removed_video_attempts(db: AsyncSession, user_id: int, job_ids: Collection[int]) -> None:
+    """作业即将删除，连同旧轮次一起撤销，不再唤醒该作业。"""
+    item = ProviderAttempt
+    await db.execute(_cancellation(item.owner_kind == "media", item.user_id == user_id, id_in(item.job_id, job_ids)))
 
 
 async def anonymize_user_video_queue(user_id: int) -> None:
     """清除用户内容，保留已登记远端任务的收尾记录。"""
-    async with SESSION_LOCAL() as db:
-        tokens = list(await db.scalars(select(ProviderAttempt.token).where(ProviderAttempt.user_id == user_id)))
-    for token in tokens:
-        await cancel_video_attempt(token)
-        async with SESSION_LOCAL() as db:
-            row = await db.scalar(select(ProviderAttempt).where(ProviderAttempt.token == token).with_for_update())
-            if row is None:
-                continue
-            row.user_id, row.job_id = None, None
-            row.request_json = row.result_json = None
-            row.error_reason, row.error_status_code, row.error_message = None, None, None
-            row.consumed_at = utc_now() if row.state in _TERMINAL else None
-            row.updated_at = utc_now()
-            await db.commit()
+    item = ProviderAttempt
+    async with SESSION_LOCAL.begin() as db:
+        await _cancel_attempts(db, item.user_id == user_id)
+        await db.execute(
+            update(item)
+            .where(item.user_id == user_id)
+            .values(
+                user_id=None,
+                job_id=None,
+                request_json=None,
+                result_json=None,
+                error_reason=None,
+                error_status_code=None,
+                error_message=None,
+                consumed_at=case((item.state.in_(_TERMINAL), utc_now())),
+                updated_at=utc_now(),
+            )
+        )
 
 
 async def _readiness(row: ProviderAttempt, *, before_submit: bool = True) -> str:
@@ -517,8 +559,8 @@ async def _stop_unconfirmed_submission(message: str, *, request_id: str | None =
     """缺少可续查的句柄时释放占用，保留尝试身份以阻止重发。"""
     statement = update(ProviderAttempt).where(
         ProviderAttempt.capability == "video",
-        ProviderAttempt.state == "submitting",
-        ProviderAttempt.provider_task_id.is_(None),
+        ProviderAttempt.state.in_(("submitting", "processing", "blocked")),
+        or_(ProviderAttempt.provider_task_id.is_(None), ProviderAttempt.provider_task_id == ""),
     )
     if request_id is not None:
         statement = statement.where(ProviderAttempt.token == request_id)
@@ -662,6 +704,8 @@ async def _persist_remote_receipt[T](request_id: str, stage: str, write: Callabl
                 async with asyncio.timeout(_RECEIPT_WRITE_SECONDS):
                     return await write()
             except (SQLAlchemyError, OSError) as exc:
+                if not transient_database_error(exc):
+                    raise
                 logger.warning(
                     "video queue receipt awaits storage",
                     extra={"queue_request_id": request_id, "stage": stage, "error_type": type(exc).__name__},
@@ -769,10 +813,10 @@ async def _run_lane(lane_id: int) -> None:
     try:
         if row.state in _ACTIVE:
             if not row.provider_task_id:
-                if row.state == "submitting":
-                    await _stop_unconfirmed_submission("视频提交中断，未取得远端任务 ID", request_id=row.token)
-                elif row.state == "claimed":
+                if row.state == "claimed":
                     await _change(row.token, expected=("claimed",), state="queued")
+                else:
+                    await _stop_unconfirmed_submission("视频提交中断，未取得远端任务 ID", request_id=row.token)
                 return
             config = await _config(row, lane)
             if config is None:
@@ -869,12 +913,7 @@ async def _run_lane(lane_id: int) -> None:
         async def submit(provider: VideoGenProvider) -> VideoJobStatus:
             status = await provider.submit(request)
             handle = status.task_id
-            if (
-                not isinstance(handle, str)
-                or not handle.strip()
-                or len(handle) > MAX_PROVIDER_TASK_ID_LENGTH
-                or not handle.isprintable()
-            ):
+            if not valid_identifier(handle) or len(handle) > MAX_PROVIDER_TASK_ID_LENGTH:
                 logger.warning(
                     "video provider returned an invalid task handle",
                     extra={
@@ -927,18 +966,6 @@ async def _run_lane(lane_id: int) -> None:
             await _poll(current, config)
     except GenerationWorkPaused:
         await _change(row.token, expected=_PENDING + ("claimed",), state="paused")
-    except (SQLAlchemyError, OSError) as exc:
-        # 前置数据库读取失败不代表业务已删除，也不代表供应商拒单。
-        logger.warning(
-            "video queue database operation awaits retry",
-            extra={
-                "queue_request_id": row.token,
-                "lane_id": lane_id,
-                "job_id": row.job_id,
-                "provider_task_id": task_id,
-                "error_type": type(exc).__name__,
-            },
-        )
     except asyncio.CancelledError:
         if not task_id:
             try:
@@ -951,9 +978,25 @@ async def _run_lane(lane_id: int) -> None:
                 logger.warning("video queue interrupted attempt awaits recovery", extra={"queue_request_id": row.token})
         raise
     except Exception as exc:
+        if transient_database_error(exc):
+            logger.warning(
+                "video queue database operation awaits retry",
+                extra={
+                    "queue_request_id": row.token,
+                    "lane_id": lane_id,
+                    "job_id": row.job_id,
+                    "provider_task_id": task_id,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            return
         current, _lane = await _read(row.token)
         classified = classify_api_error(exc)
-        message = classified.message
+        message = (
+            f"视频队列数据写入或读取失败 ({type(exc).__name__})"
+            if isinstance(exc, SQLAlchemyError)
+            else classified.message
+        )
         if current.state == "submitting" and not current.provider_task_id:
             await _stop_unconfirmed_submission(message, request_id=row.token)
         elif current.state in ("submitting", "processing", "blocked"):
@@ -968,7 +1011,11 @@ async def _run_lane(lane_id: int) -> None:
             )
         logger.warning(
             "video queue worker interrupted",
-            extra={"queue_request_id": row.token, "error": _diagnostic(row.token, message)},
+            extra={
+                "queue_request_id": row.token,
+                "provider_task_id": task_id,
+                "error": _diagnostic(row.token, message),
+            },
         )
     finally:
         if not _STOPPING and row.token in _CONFIGS:
@@ -985,7 +1032,21 @@ async def _run_lane(lane_id: int) -> None:
 
 async def _resume_paused() -> None:
     async with SESSION_LOCAL() as db:
-        rows = list(await db.scalars(select(ProviderAttempt).where(ProviderAttempt.state == "paused")))
+        rows = list(
+            await db.scalars(
+                select(ProviderAttempt)
+                .options(
+                    load_only(
+                        ProviderAttempt.token,
+                        ProviderAttempt.user_id,
+                        ProviderAttempt.job_id,
+                        ProviderAttempt.owner_kind,
+                        ProviderAttempt.generation_id,
+                    )
+                )
+                .where(ProviderAttempt.state == "paused")
+            )
+        )
     for row in rows:
         try:
             readiness = await _readiness(row)
@@ -1044,15 +1105,10 @@ async def _dispatch() -> None:
                     )
                 )
             for lane_id in lane_ids:
-                _WORK.spawn(lane_id, lambda: _run_lane(lane_id), name=f"video-queue-{lane_id}", on_error=_worker_error)
+                _WORK.spawn(lane_id, partial(_run_lane, lane_id), name=f"video-queue-{lane_id}")
         except Exception:
             logger.exception("video queue dispatcher awaits retry")
         await asyncio.sleep(0.5)
-
-
-def _worker_error(task: asyncio.Task[None]) -> None:
-    if not task.cancelled() and task.exception() is not None:
-        logger.error("video queue task failed", extra={"task_name": task.get_name()}, exc_info=task.exception())
 
 
 async def _open_leader() -> AsyncConnection:

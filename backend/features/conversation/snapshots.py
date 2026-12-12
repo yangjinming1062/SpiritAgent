@@ -4,6 +4,24 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from infrastructure.logger import get_logger
+from infrastructure.text import valid_identifier
+
+logger = get_logger(__name__)
+
+
+def stored_tool_calls(message_id: int, value: object) -> list[dict[str, Any]]:
+    if value is None:
+        return []
+    calls = []
+    if isinstance(value, list):
+        for call in value:
+            if isinstance(call, dict) and valid_identifier(call.get("call_id")) and valid_identifier(call.get("name")):
+                calls.append(call)
+    if not isinstance(value, list) or len(calls) != len(value):
+        logger.warning("Invalid stored tool call", extra={"message_id": message_id})
+    return calls
+
 
 @dataclass(frozen=True, slots=True)
 class ConversationSnapshot:

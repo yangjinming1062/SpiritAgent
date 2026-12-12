@@ -21,7 +21,7 @@ from entrypoints.http.routing import get_router
 router = get_router(remote=True)
 
 
-@router.post("/ticket", response_model=GatewayTicketResponse, openapi_extra=operation_policy(ipc=False))
+@router.post("/ticket", openapi_extra=operation_policy(ipc=False))
 async def gateway_ticket(
     request: Request,
     response: Response,

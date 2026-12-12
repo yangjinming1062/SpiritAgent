@@ -14,9 +14,10 @@ from PIL import Image, ImageOps
 
 from infrastructure.logger import get_logger
 
-from .face_detail import review_model_path, upper_body_region
+from .face_detail import upper_body_region
 from .face_timeline import FaceBox
 from .image import visible_rgb
+from .inference import review_model_path
 
 _DETECTOR = "face_detection_yunet_2023mar.onnx"
 _RECOGNIZER = "face_recognition_sface_2021dec_int8.onnx"

@@ -13,6 +13,7 @@ from features.configuration.settings.timezone import resolve_user_timezone
 from features.configuration.settings.values import get_user_setting, load_user_settings
 from features.conversation.ai_routing import conversation_ai_task
 from features.conversation.attachments import inline_video_parts
+from features.conversation.context_window import load_context_messages
 from features.conversation.memory_scope import conversation_memory_scope
 from features.conversation.quote_contracts import QuoteTarget
 from features.conversation.quotes import QuoteSelection, last_selected_quote, quote_model_parts, resolve_quotes
@@ -23,7 +24,7 @@ from features.conversation.request_contracts import ChatMessageRequest, ChatRequ
 from features.conversation.snapshots import ConversationSnapshot, MessageSnapshot
 from features.conversation.store_contracts import CompressionInfo
 from features.conversation.submissions import submission_user_messages
-from features.conversation.turn_access import context_messages, turn_conversation, turn_message
+from features.conversation.turn_access import turn_conversation, turn_message
 from features.conversation.turn_store import persist_compression_checkpoint, persist_user_message
 from features.media.turn_state import MediaTurnState
 from features.memory.memory_retrieval import MemoryRecallResult, choose_proactive_memories, embed_memory_text
@@ -111,7 +112,7 @@ async def compress_session_history(
     session_settings: dict[str, Any],
     client_context: ChatRequestClientContext | None,
 ) -> ManualCompressionResult:
-    """手动压缩会话历史：短会话装配上下文 → 不占会话调用摘要模型 → 短会话写入检查点并重新估算用量；摘要失败抛 CompressionFailedError。调用方负责会话互斥与在途回合校验。"""
+    """压缩前后各用短事务，等待摘要模型时释放连接。"""
     req = ChatRequest(session_id=str(conv.id), message=ChatMessageRequest(content=""))
     memory_scope = conversation_memory_scope(conv, user_id)
     task = conversation_ai_task(conv)
@@ -134,7 +135,7 @@ async def compress_session_history(
         )
     async with SESSION_LOCAL() as db:
         await persist_compression_checkpoint(db, conv.id, info, user_id=user_id)
-        history = await context_messages(db, conv)
+        history = await load_context_messages(db, conv)
     return ManualCompressionResult(
         info=info, total_tokens=estimate_context_tokens(compressed, history), context_window=inputs.ctx_length
     )
@@ -151,7 +152,7 @@ def _history_unlocked_tool_names(input_items: list[dict]) -> set[str]:
             if call_id := item.get("call_id"):
                 call_names[str(call_id)] = name
         elif item.get("type") == "function_call_output":
-            # 只认 search_tools 的结果（与 persistence.py 的解锁门控一致），避免其他工具输出里偶然的 matched_tools 形 JSON 误解锁。
+            # 只接受 search_tools 的结果，其他工具的同名字段不能解锁权限。
             if call_names.get(str(item.get("call_id") or "")) != "search_tools":
                 continue
             unlocked.update(matched_tool_names(item.get("output", "")))
@@ -241,12 +242,12 @@ async def _load_turn_setup(
                 user_message_id = await persist_user_message(db, conv.id, req.message, user_id=user_id)
                 await emitter.send_json({"type": "message.persisted", "role": "user", "message_ids": [user_message_id]})
 
-        # 回合起点重读 user_settings（PUT /api/config 后下一回合即生效）；会话级覆写再覆盖其上，只构建一次供门控与派发共用。
+        # 每轮按会话覆盖账户配置，门控和派发共用。
         effective_settings = merge_session_settings(
             await load_user_settings(db, user_id),
             session_settings if session_settings is not None else (conv.settings_json or {}),
         )
-        # 主动回合在此一次加载历史：既取最近用户发言，也传给 build_turn_inputs 免二次读取。
+        # 主动回合复用历史，避免重复查询。
         judge_turn = decision_enabled() and (memory_scope is not None or call_can_reply_directly)
         current: dict[int, str] = {}
         if user_message_id is not None:
@@ -254,7 +255,7 @@ async def _load_turn_setup(
                 current = await submission_user_messages(db, user_id, conv.id, user_message_id)
             if not current:
                 current = {user_message_id: req.message.content}
-        history = await context_messages(db, conv, retain_from=min(current, default=None))
+        history = await load_context_messages(db, conv, retain_from=min(current, default=None))
         if replacement is not None:
             history = [m for m in history if m.id != replacement.previous.id]
         memory_query = ""
@@ -313,7 +314,7 @@ async def _prepare_turn(
     reply_delivery: TerminalReplyDelivery | None,
     call_record_id: int | None,
 ) -> _TurnContext | None:
-    """上下文阶段：召回与工具装配、自动压缩、截断与媒体状态；`None` 表示已发错误帧结束本轮。"""
+    """已向客户端发送错误时返回 None。"""
     ephemeral = proactive_tier is not None
     async with SESSION_LOCAL() as db:
         try:
@@ -336,7 +337,7 @@ async def _prepare_turn(
                 current_user_ids=frozenset(setup.user_messages),
             )
         except MissingLlmConfigError as exc:
-            # 用户行已落库：配置补齐后可按 retry_message_id 重试，不能以没有重试入口的异常收尾；主动回合没有用户行，异常交由调用方记录。
+            # 已保存的用户输入应保留重试入口。主动回合交给调用方记录失败。
             if setup.user_message_id is None:
                 raise
             logger.warning("LLM turn failed: %s", exc)
@@ -430,7 +431,7 @@ async def _prepare_turn(
     current_context = truncate_responses_context(compressed_context)
     if "personal_evidence" in inputs.context:
         current_context["personal_evidence"] = inputs.context["personal_evidence"]
-    # 视频内联在截断之后，只处理幸存者（每请求上限 2 个）；expected_session_id 防 stale 行/跨会话 URL 串台，非法形态降级为 [video]。
+    # 截断后才内联保留的视频，仍须核对会话归属。
     current_context["input"] = await inline_video_parts(
         current_context["input"], expected_session_id=str(setup.conv.id)
     )
@@ -491,7 +492,7 @@ async def _prepare_turn(
         native_memory=inputs.native_memory,
         guardrails=ToolCallGuardrailController(),
         emitter=emitter,
-        # 子 Agent 回合沿用本回合的无头标志：定时任务等无头回合委派出的本机调用同样不显示桌面工作态。
+        # 无头任务委派的本机调用也不显示桌面工作态。
         delegate_executor=partial(
             run_delegated_turn,
             user_id=user_id,

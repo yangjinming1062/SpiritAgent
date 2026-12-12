@@ -61,7 +61,7 @@ class VoiceCancelResponse(BaseModel):
     cancelled: bool
 
 
-@router.get("", response_model=VoicesListResponse)
+@router.get("")
 async def list_voices(user: CurrentUser, db: DbSession, language: str | None = None) -> VoicesListResponse:
     return await list_tts_voices(db, user.id, normalize_voice_language(language))
 
@@ -78,22 +78,22 @@ class CurrentVoiceRequest(BaseModel):
     voice_id: str = Field(min_length=1, max_length=128)
 
 
-@router.get("/current", response_model=CurrentVoiceResponse)
+@router.get("/current")
 async def get_current_voice(user: CurrentUser, db: DbSession) -> CurrentVoiceResponse:
     return CurrentVoiceResponse(voice_id=await read_current_voice(db, user.id))
 
 
-@router.put("/current", response_model=CurrentVoiceResponse)
+@router.put("/current")
 async def put_current_voice(user: CurrentUser, db: DbSession, body: CurrentVoiceRequest) -> CurrentVoiceResponse:
     return CurrentVoiceResponse(voice_id=await write_current_voice(db, user.id, body.voice_id))
 
 
-@router.post("/match", response_model=VoiceMatchResponse, openapi_extra=operation_policy(wait_for_model=True))
+@router.post("/match", openapi_extra=operation_policy(wait_for_model=True))
 async def post_voice_match(user: CurrentUser, body: VoiceMatchRequest) -> VoiceMatchResponse:
     return await match_user_voice(user.id, body.preference, normalize_voice_language(body.language))
 
 
-@router.post("/candidates", response_model=VoicePreviewResponse, openapi_extra=operation_policy(wait_for_model=True))
+@router.post("/candidates", openapi_extra=operation_policy(wait_for_model=True))
 async def post_voice_candidate(
     user: CurrentUser, body: Annotated[VoiceDesignRequest | VoiceCloneRequest, Body(discriminator="kind")]
 ) -> VoicePreviewResponse:
@@ -111,7 +111,7 @@ async def post_voice_candidate(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@router.post("/prompt", response_model=VoicePromptResponse, openapi_extra=operation_policy(wait_for_model=True))
+@router.post("/prompt", openapi_extra=operation_policy(wait_for_model=True))
 async def post_voice_prompt(user: CurrentUser, body: VoicePromptRequest) -> VoicePromptResponse:
     try:
         return await run_voice_operation(
@@ -123,7 +123,7 @@ async def post_voice_prompt(user: CurrentUser, body: VoicePromptRequest) -> Voic
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@router.post("/candidates/{candidate_id}/confirmation", response_model=VoiceConfirmResponse)
+@router.post("/candidates/{candidate_id}/confirmation")
 async def post_voice_confirmation(
     user: CurrentUser, candidate_id: Annotated[str, Path(pattern=r"^[a-f0-9]{32}$")], body: VoiceConfirmRequest
 ) -> VoiceConfirmResponse:
@@ -133,7 +133,7 @@ async def post_voice_confirmation(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@router.delete("/operations/{operation_id}", response_model=VoiceCancelResponse)
+@router.delete("/operations/{operation_id}")
 async def delete_voice_operation(user: CurrentUser, operation_id: str) -> VoiceCancelResponse:
     try:
         return VoiceCancelResponse(cancelled=cancel_voice_operation(user.id, operation_id))

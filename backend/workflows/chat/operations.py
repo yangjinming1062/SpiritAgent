@@ -9,7 +9,7 @@ from features.conversation.http_contracts import PromptSubmitRequest, SessionSna
 from features.conversation.session_operations import history_snapshot, last_submission, undo_history
 from features.conversation.slash_commands import SlashCommandContext, resolve_slash_command, suggest_commands
 from features.conversation.snapshots import ConversationSnapshot
-from features.conversation.submissions import get_submission
+from features.conversation.submissions import find_submission
 from features.conversation.undo import UndoNotAllowedError
 from infrastructure.async_io import cancel_tasks, wait_for_tasks
 from infrastructure.logger import get_logger
@@ -133,7 +133,7 @@ def chat_operations(
 
     async def turn_receipt(params: dict) -> dict:
         conv = await _require_owned_conv(user_id, params["session_id"])
-        receipt = await get_submission(user_id, conv.id, params["request_id"])
+        receipt = await find_submission(user_id, conv.id, params["request_id"])
         if receipt is None:
             raise RequestError(404, "提交记录不存在", code="not_found")
         return receipt.to_result()
@@ -214,7 +214,7 @@ def chat_operations(
         return result
 
     async def command_dispatch(params: dict) -> dict:
-        """Slash 命令分发：按 command 查 SLASH_COMMANDS 并执行 handler，返回 {command, result} 并同步广播 command.result 事件给同 session 各窗口。"""
+        """命令返回值和广播共用同一结果。"""
         runtime = await _require_runtime(params)
         raw_command = params["command"]
         if not raw_command.strip():

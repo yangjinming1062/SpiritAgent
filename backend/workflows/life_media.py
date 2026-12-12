@@ -8,7 +8,7 @@ from typing import Any, Literal, TypedDict
 
 from features.accounts.queries import user_is_active
 from features.appearance.avatar_service import AvatarSourceUnreadableError
-from features.appearance.identity import VisualIdentityNotReadyError, load_visual_identity
+from features.appearance.identity import VisualIdentityNotReadyError, load_identity_reference
 from features.appearance.visual_identity import (
     build_plain_image_prompt,
     build_plain_video_prompt,
@@ -110,7 +110,7 @@ async def episode_media_capabilities(user_id: int) -> EpisodeMediaCapabilities:
     async with SESSION_LOCAL() as db:
         if not await user_is_active(db, user_id):
             return {"images": images, "video": video}
-        self_ready = await load_visual_identity(db, user_id) is not None
+        self_ready = await load_identity_reference(db, user_id) is not None
         for mode, references in (("plain", False), ("self", True)):
             if references and not self_ready:
                 continue

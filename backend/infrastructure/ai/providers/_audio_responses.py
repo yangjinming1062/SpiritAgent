@@ -2,7 +2,8 @@
 
 import json
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from io import StringIO
 from typing import Any, Literal, Self
 
 from openai import AsyncOpenAI
@@ -16,10 +17,9 @@ from infrastructure.ai.providers._companion_format import chat_completion_respon
 @dataclass(frozen=True)
 class AudioResponseEvent:
     type: Literal[
-        "response.created",
         "response.output_text.delta",
         "response.reasoning_text.delta",
-        "response.function_call_arguments.delta",
+        "audio.tool_call.started",
         "response.refusal.delta",
         "response.output_item.done",
         "response.completed",
@@ -28,6 +28,7 @@ class AudioResponseEvent:
     delta: str | None = None
     item: ResponseOutputItem | None = None
     response: Response | None = None
+    output_index: int | None = None
 
 
 def _parts(parts: list[dict]) -> list[dict]:
@@ -144,11 +145,26 @@ def audio_chat_request(kwargs: dict[str, Any]) -> dict[str, Any]:
     return request
 
 
+@dataclass(slots=True)
+class _ToolCall:
+    id: str = ""
+    name: StringIO = field(default_factory=StringIO)
+    arguments: StringIO = field(default_factory=StringIO)
+
+    def complete(self) -> dict:
+        return {
+            "id": self.id,
+            "type": "function",
+            "function": {"name": self.name.getvalue(), "arguments": self.arguments.getvalue()},
+        }
+
+
 class AudioChatStream:
     def __init__(self, stream: Any, model: str) -> None:
         self._stream = stream
         self._model = model
         self._iterator = self._events()
+        self._closed = False
         self.usage: CompletionUsage | None = None
 
     def __aiter__(self) -> Self:
@@ -159,29 +175,31 @@ class AudioChatStream:
 
     async def close(self) -> None:
         await self._iterator.aclose()
+        await self._close_stream()
+
+    async def _close_stream(self) -> None:
+        if not self._closed:
+            self._closed = True
+            await self._stream.close()
 
     async def _events(self) -> AsyncIterator[AudioResponseEvent]:
         text = ""
         reasoning = ""
         refusal = ""
-        calls: dict[int, dict] = {}
+        calls: dict[int, _ToolCall] = {}
         response_id = ""
         created = 0
-        usage = None
         finish = None
-        first = True
         try:
             async for chunk in self._stream:
+                if response_id and chunk.id and response_id != chunk.id:
+                    raise ValueError("音频流响应身份发生变化")
                 response_id = chunk.id or response_id
                 created = chunk.created or created
-                usage = chunk.usage or usage
-                self.usage = usage
-                if first:
-                    first = False
-                    yield AudioResponseEvent("response.created")
+                self.usage = chunk.usage or self.usage
                 for choice in chunk.choices:
-                    if choice.index != 0:
-                        raise ValueError("音频请求返回了多个响应")
+                    if choice.index != 0 or len(chunk.choices) != 1 or finish is not None:
+                        raise ValueError("音频流包含多余的响应或终态后的内容")
                     delta = choice.delta
                     if delta.content:
                         text += delta.content
@@ -193,21 +211,26 @@ class AudioChatStream:
                         refusal += delta.refusal
                         yield AudioResponseEvent("response.refusal.delta", delta=delta.refusal)
                     for call in delta.tool_calls or []:
-                        current = calls.setdefault(
-                            call.index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
-                        )
+                        if not calls:
+                            # Chat 片段尚无 Responses 输出序号，终态前只标记工具轮，防止按半截正文结算。
+                            yield AudioResponseEvent("audio.tool_call.started")
+                        if type(call.index) is not int or call.index < 0:
+                            raise ValueError("音频流工具调用序号无效")
+                        if call.index not in calls:
+                            calls[call.index] = _ToolCall()
+                        current = calls[call.index]
                         if call.id:
-                            current["id"] = call.id
+                            if current.id and current.id != call.id:
+                                raise ValueError("音频流工具调用身份发生变化")
+                            current.id = call.id
                         if call.function:
-                            current["function"]["name"] += call.function.name or ""
-                            current["function"]["arguments"] += call.function.arguments or ""
-                        yield AudioResponseEvent(
-                            "response.function_call_arguments.delta",
-                            delta=call.function.arguments if call.function else "",
-                        )
+                            current.name.write(call.function.name or "")
+                            current.arguments.write(call.function.arguments or "")
                     finish = choice.finish_reason or finish
             if finish is None:
                 raise RuntimeError("音频流在完成状态之前结束")
+            if calls and max(calls) != len(calls) - 1:
+                raise ValueError("音频流工具调用序号不连续")
             completion = ChatCompletion.model_validate(
                 {
                     "id": response_id,
@@ -223,21 +246,21 @@ class AudioChatStream:
                                 "content": text or None,
                                 "reasoning_content": reasoning,
                                 "refusal": refusal or None,
-                                "tool_calls": [calls[index] for index in sorted(calls)] or None,
+                                "tool_calls": [calls[index].complete() for index in range(len(calls))] or None,
                             },
                         }
                     ],
-                    "usage": usage.model_dump() if usage is not None else None,
+                    "usage": self.usage,
                 }
             )
             response = chat_completion_response(completion)
-            for item in response.output:
-                yield AudioResponseEvent("response.output_item.done", item=item)
+            for index, item in enumerate(response.output):
+                yield AudioResponseEvent("response.output_item.done", item=item, output_index=index)
             yield AudioResponseEvent(
                 "response.completed" if response.status == "completed" else "response.incomplete", response=response
             )
         finally:
-            await self._stream.close()
+            await self._close_stream()
 
 
 class AudioChatResponsesClient:

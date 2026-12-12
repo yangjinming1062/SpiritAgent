@@ -22,7 +22,10 @@ def attachment_root() -> Path:
 
 
 def session_dir(session_id: str) -> Path:
-    return attachment_root() / _validate_session_id(session_id)
+    directory = attachment_root() / _validate_session_id(session_id)
+    if directory.is_symlink():
+        raise ValueError("attachment directory cannot be a symbolic link")
+    return directory
 
 
 def gc_session(session_id: str) -> None:

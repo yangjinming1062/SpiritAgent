@@ -4,6 +4,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 
+from infrastructure.models import id_in, id_value_pairs
 from sqlalchemy import ColumnElement, Select, and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,7 +15,7 @@ from .models import CALL_RECORD_SUBTYPE, Conversation, Message
 from .submission_models import PromptSubmission
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class OriginalMessageSnapshot:
     id: int
     conversation_id: int
@@ -70,6 +71,29 @@ def review_scopes(active_user_ids: Select[tuple[int]]) -> Select[tuple[int, str]
     )
 
 
+_ORIGINALS = select(
+    Message.id,
+    Message.conversation_id,
+    Message.role,
+    Message.created_at,
+    Message.content_type,
+    Message.content,
+    Message.reply_json,
+).join(Conversation)
+
+
+async def _originals(db: AsyncSession, statement: Select) -> list[OriginalMessageSnapshot]:
+    rows = await db.stream(statement.execution_options(yield_per=512))
+    try:
+        return [
+            OriginalMessageSnapshot(row.id, row.conversation_id, row.role, message_text(row), row.created_at)
+            async for batch in rows.partitions()
+            for row in batch
+        ]
+    finally:
+        await rows.close()
+
+
 async def review_messages(
     db: AsyncSession,
     user_id: int,
@@ -81,10 +105,8 @@ async def review_messages(
     query: str | None = None,
     limit: int,
 ) -> list[OriginalMessageSnapshot]:
-    statement = (
-        select(Message)
-        .join(Conversation)
-        .where(Conversation.user_id == user_id, Conversation.system_preset_id == preset_id, _reviewable_message())
+    statement = _ORIGINALS.where(
+        Conversation.user_id == user_id, Conversation.system_preset_id == preset_id, _reviewable_message()
     )
     if session_id is not None:
         statement = statement.where(Conversation.id == session_id)
@@ -94,33 +116,25 @@ async def review_messages(
         statement = statement.where(Message.id > Conversation.memory_reviewed_message_id)
     if query:
         statement = statement.where(message_contains_text(query))
-    rows = await db.scalars(statement.order_by(Message.id.asc() if new_only else Message.id.desc()).limit(limit))
-    return [
-        OriginalMessageSnapshot(row.id, row.conversation_id, row.role, message_text(row), row.created_at)
-        for row in rows
-    ]
+    return await _originals(db, statement.order_by(Message.id.asc() if new_only else Message.id.desc()).limit(limit))
 
 
 async def original_user_messages(
     db: AsyncSession, user_id: int, preset_id: str, message_ids: Collection[int]
 ) -> dict[int, OriginalMessageSnapshot]:
-    rows = await db.scalars(
-        select(Message)
-        .join(Conversation)
-        .where(
-            Message.id.in_(message_ids),
+    rows = await _originals(
+        db,
+        _ORIGINALS.where(
+            id_in(Message.id, message_ids),
             Message.role == "user",
             Message.subtype.is_(None),
             Conversation.user_id == user_id,
             Conversation.system_preset_id == preset_id,
             user_authored_conversation(),
             Message.id > Conversation.context_after_message_id,
-        )
+        ),
     )
-    return {
-        row.id: OriginalMessageSnapshot(row.id, row.conversation_id, row.role, message_text(row), row.created_at)
-        for row in rows
-    }
+    return {row.id: row for row in rows}
 
 
 async def source_conversation_exists(db: AsyncSession, user_id: int, preset_id: str, session_id: int) -> bool:
@@ -180,16 +194,12 @@ def _nightly_scope(user_id: int, preset_id: str) -> ColumnElement[bool]:
 async def nightly_messages(
     db: AsyncSession, user_id: int, preset_id: str, start: datetime, end: datetime
 ) -> list[OriginalMessageSnapshot]:
-    rows = await db.scalars(
-        select(Message)
-        .join(Conversation)
-        .where(_nightly_scope(user_id, preset_id), Message.created_at >= start, Message.created_at < end)
-        .order_by(Message.created_at, Message.id)
+    return await _originals(
+        db,
+        _ORIGINALS.where(
+            _nightly_scope(user_id, preset_id), Message.created_at >= start, Message.created_at < end
+        ).order_by(Message.created_at, Message.id),
     )
-    return [
-        OriginalMessageSnapshot(row.id, row.conversation_id, row.role, message_text(row), row.created_at)
-        for row in rows
-    ]
 
 
 async def nightly_user_message_count(
@@ -217,14 +227,13 @@ async def advance_memory_review_cursors(
     """同域已完成批次的水位一次更新，调用方拥有审阅事务。"""
     if not cursors:
         return
+    progress = id_value_pairs(cursors.items())
     await db.execute(
         Conversation.__table__.update()
         .where(
-            Conversation.user_id == user_id, Conversation.system_preset_id == preset_id, Conversation.id.in_(cursors)
+            Conversation.user_id == user_id,
+            Conversation.system_preset_id == preset_id,
+            Conversation.id == progress.c.id,
         )
-        .values(
-            memory_reviewed_message_id=func.greatest(
-                Conversation.memory_reviewed_message_id, case(cursors, value=Conversation.id)
-            )
-        )
+        .values(memory_reviewed_message_id=func.greatest(Conversation.memory_reviewed_message_id, progress.c.value))
     )

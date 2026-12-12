@@ -17,7 +17,7 @@ from infrastructure.config import SETTINGS
 from infrastructure.logger import get_logger
 from infrastructure.network import read_capped_response, trusted_service_async_client
 from infrastructure.redact import redact_sensitive_data
-from infrastructure.text import approx_text_tokens
+from infrastructure.text import approx_text_tokens, strict_json_loads
 
 logger = get_logger(__name__)
 _MAX_INPUT_TOKENS = 1600
@@ -90,7 +90,7 @@ def _validated_ranking(answer: _Answer, question: DecisionQuestion) -> tuple[str
 
 
 def _validated_rankings(body: bytes, questions: Mapping[str, DecisionQuestion]) -> dict[str, tuple[str, ...]]:
-    answers = _Response.model_validate_json(body).answers
+    answers = _Response.model_validate(strict_json_loads(body)).answers
     if answers.keys() != questions.keys():
         raise ValueError("Unexpected decision answer IDs")
     return {

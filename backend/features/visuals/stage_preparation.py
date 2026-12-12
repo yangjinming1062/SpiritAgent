@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from infrastructure.api_ids import ResourceId
+from infrastructure.async_io import run_blocking
 from infrastructure.models import ModelBase
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import BigInteger, DateTime, ForeignKey, String, func, or_, select, tuple_, update
@@ -403,7 +404,7 @@ async def preparation_stock(
                 continue
             snapshot = VisualSnapshot.model_validate(version.snapshot_json)
             frozen = snapshot.source
-            if not isinstance(frozen, CinematicSource):
+            if not isinstance(frozen, CinematicSource) or frozen.scene.scene_id is None:
                 continue
             key = (
                 version.content_hash,
@@ -414,19 +415,16 @@ async def preparation_stock(
             if key in seen:
                 continue
             clip = frozen.action.clip_kind if media_kind == "video" else "loop"
-            if automatic_media_blocks(
+            if await run_blocking(
+                automatic_media_blocks,
                 media_kind=media_kind,
                 asset_kind="cinematic",
                 media_path=version.media_path,
-                auto_selectable=frozen.media_semantics and frozen.media_semantics.auto_selectable,
                 clip_kind=clip,
                 body=None,
-                presentation_approved=frozen.presentation_approved,
                 review_result=snapshot.review_result,
                 reference_source=version.snapshot_json["source"],
                 media_content_hash=version.content_hash,
-                scene_reference=frozen.scene.scene_id is not None,
-                action_clip_kind=frozen.action.clip_kind,
             ):
                 continue
             seen.add(key)

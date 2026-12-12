@@ -1,15 +1,19 @@
 import sys
 from collections.abc import Callable
 from inspect import isclass, signature
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from fastapi.routing import APIRoute
 from infrastructure.api_errors import ApiErrorResponse
+from infrastructure.api_ids import ResourceId
+from infrastructure.constants import POSTGRES_INT8_MAX
 from infrastructure.http_contracts import HttpIdentity, HttpOperation, register_http_operation
 from starlette.responses import Response
 
 from entrypoints.http.auth_rate_limit import AUTHENTICATION_PATHS
+
+OptionalQueryId = Annotated[ResourceId | None, Query(gt=0, le=POSTGRES_INT8_MAX)]
 
 
 class ContractRouter(APIRouter):

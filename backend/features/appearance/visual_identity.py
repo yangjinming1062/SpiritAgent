@@ -10,8 +10,7 @@ from infrastructure.assets.image_references import require_owned_image_path
 from infrastructure.database import SESSION_LOCAL
 
 from features.appearance.avatar_service import FULLBODY_SIZE, AvatarSourceUnreadableError
-from features.appearance.identity import require_visual_identity
-from features.appearance.models import AvatarAsset
+from features.appearance.identity import require_identity_reference
 from features.appearance.queries import outfit_identity_matches, ready_outfit_snapshot
 from features.companion.visual_state import persona_snapshot
 from features.media.character_images import ImageChainState, ImageProgressWriter, generate_reviewed_images
@@ -69,10 +68,7 @@ async def load_self_visual_context(
     """使用账户穿着，实际画面与该造型相符时可复用出镜画格。"""
     override = (outfit_override or "").strip()
     async with SESSION_LOCAL() as db:
-        identity = await require_visual_identity(db, user_id)
-        avatar = await db.get(AvatarAsset, identity.avatar_id)
-        if avatar is None:
-            raise AvatarSourceUnreadableError("角色形象缺失")
+        avatar = await require_identity_reference(db, user_id)
         persona = await persona_snapshot(db, user_id)
         traits = persona.performance_context if persona else {}
         seed_path = avatar.seed_fullbody_url
@@ -101,7 +97,7 @@ async def load_self_visual_context(
     return SelfVisualPlan(
         context=SelfVisualContext(
             user_id=user_id,
-            identity=identity,
+            identity=avatar.identity,
             identity_path=identity_path,
             fullbody_path=seed_path,
             outfit_description=outfit_description,
@@ -130,7 +126,6 @@ def build_self_image_prompt(plan: SelfVisualPlan, prompt: str, *, has_outfit_ref
 
 
 def build_plain_image_prompt(prompt: str) -> str:
-    """没有角色参考的图片：统一按真实拍摄呈现。"""
     return PLAIN_IMAGE_TEMPLATE.format(prompt=prompt)
 
 

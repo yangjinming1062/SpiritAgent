@@ -3,8 +3,7 @@
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any
 
-from infrastructure.models import ModelBase, TimestampMixin
-from pgvector.sqlalchemy import Vector
+from infrastructure.models import EmbeddingVector, ModelBase, TimestampMixin
 from sqlalchemy import (
     BigInteger,
     Boolean,
@@ -171,4 +170,4 @@ class MemoryEmbeddingRow(ModelBase):
     model_key: Mapped[str] = mapped_column(String(64))
     dimensions: Mapped[int] = mapped_column(Integer)
     content_version: Mapped[int] = mapped_column(Integer)
-    embedding: Mapped[list[float]] = mapped_column(Vector())
+    embedding: Mapped[list[float]] = mapped_column(EmbeddingVector())

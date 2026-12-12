@@ -15,7 +15,7 @@ from features.life.context import read_life_context_in_session
 from features.memory.memory_admin import list_memories
 from features.memory.memory_bootstrap import read_user_profile
 from features.memory.memory_format import format_memory_record
-from features.memory.memory_learning import evidence_fingerprint, forgotten_source_fingerprints, memory_version_digest
+from features.memory.memory_learning import forgotten_message_ids, memory_version_digest
 from features.memory.memory_narratives import load_companion_reflection, save_companion_reflection
 from features.memory.memory_review import review_memories
 from features.memory.memory_store import memory_write_lock, schedule_embedding_rebuild
@@ -340,7 +340,7 @@ async def run_nightly_pipeline(scope: MemoryScope, target_date: date) -> bool:
     try:
         return await _run_nightly_pipeline_inner(scope, target_date, log_id)
     except Exception as exc:
-        # DB 写失败不应掩盖原始异常——cron 的 logger 已有 exc_info，这里只尽力留个 failed 行供 admin 看。
+        # 保存失败记录时保留原始异常。
         with contextlib.suppress(Exception):
             await _update_log(log_id, status="failed", summary=f"未捕获异常: {exc}")
         raise
@@ -407,7 +407,7 @@ async def _run_nightly_pipeline_inner(scope: MemoryScope, target_date: date, log
         await memory_write_lock(db, scope)
         fact_version_digest = await memory_version_digest(db, scope)
         today_messages = await nightly_messages(db, user_id, scope.system_preset_id, utc_start, utc_end)
-        forgotten = await forgotten_source_fingerprints(db, scope)
+        forgotten_messages = await forgotten_message_ids(db, scope, today_messages)
         user_language = resolve_language(await get_user_setting(db, user_id, "language"))
         past_7_count = await nightly_user_message_count(
             db, user_id, scope.system_preset_id, utc_start - timedelta(days=7), utc_start
@@ -420,11 +420,6 @@ async def _run_nightly_pipeline_inner(scope: MemoryScope, target_date: date, log
         persona = _persona_brief(persona_snapshot)
         previous_reflection = await load_companion_reflection(db, scope)
 
-    forgotten_messages = {
-        message.id
-        for message in today_messages
-        if evidence_fingerprint(message.content, message.created_at.isoformat()) in forgotten
-    }
     revised_threads = {message.conversation_id for message in today_messages if message.id in forgotten_messages}
     clean_messages = _clean_messages(
         [

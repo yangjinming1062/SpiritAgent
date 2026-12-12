@@ -3,12 +3,12 @@ from typing import Literal
 
 from infrastructure.config import SETTINGS
 from infrastructure.database import SESSION_LOCAL
+from infrastructure.search import term_match
 from infrastructure.text import utc_now
 from runtime.events.emit import emit_ws_event
 from runtime.memory_scope import MemoryScope
 from sqlalchemy import ColumnElement, and_, delete, func, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.sql import Select
 
 from features.memory.contracts import MemoryConflictError, MemoryDetail, MemoryListItem
 from features.memory.memory_namespaces import MEMORY_KINDS, participates_in_recall
@@ -24,7 +24,7 @@ from features.memory.memory_store import (
 from features.memory.models import USER_PROFILE_MAX_CONTENT_CHARS, Memory, MemoryEvidenceRow, MemoryRevision
 from features.memory.profile_fields import MemoryProfileChange, validate_profile_value
 from features.memory.prompts import CONTEXT_LABELS
-from features.memory.records import clear_memory_details, load_evidence, memory_list_item, memory_record, save_revisions
+from features.memory.records import clear_memory_details, load_evidence, memory_record, save_revisions
 
 _LIST_DEFAULT_LIMIT = 100
 _LIST_MAX_LIMIT = 500
@@ -42,20 +42,7 @@ def _status_condition(status: str) -> ColumnElement[bool]:
     raise ValueError("Invalid memory status filter")
 
 
-def _memory_list_query(
-    scope: MemoryScope, *, kind: str | None = None, status: str = "active", q: str | None = None
-) -> Select[tuple[Memory]]:
-    if kind is not None and kind not in MEMORY_KINDS:
-        raise ValueError(f"kind must be one of {sorted(MEMORY_KINDS)}")
-    stmt = select(Memory).where(scope_filter(scope), _status_condition(status))
-    if kind is not None:
-        stmt = stmt.where(Memory.kind == kind)
-    if q:
-        stmt = stmt.where(
-            or_(Memory.content.icontains(q, autoescape=True), Memory.context.icontains(q, autoescape=True))
-        )
-
-    return stmt
+_LIST_COLUMNS = tuple(getattr(Memory, name) for name in MemoryListItem.model_fields)
 
 
 async def list_memories(
@@ -71,11 +58,22 @@ async def list_memories(
     """列出用户记忆；内部批处理可用 limit=None 读取全部，分页调用仍限制条数。"""
     if limit is not None and (limit <= 0 or limit > _LIST_MAX_LIMIT + 1):
         limit = _LIST_DEFAULT_LIMIT
-    stmt = _memory_list_query(scope, kind=kind, status=status, q=q)
+    if kind is not None and kind not in MEMORY_KINDS:
+        raise ValueError(f"kind must be one of {sorted(MEMORY_KINDS)}")
+    stmt = select(*_LIST_COLUMNS).where(scope_filter(scope), _status_condition(status))
+    if kind is not None:
+        stmt = stmt.where(Memory.kind == kind)
+    if q:
+        stmt = stmt.where(or_(term_match(Memory.content, q), term_match(Memory.context, q)))
     if before is not None:
         stmt = stmt.where(tuple_(Memory.updated_at, Memory.id) < before)
-    rows = (await db.execute(stmt.order_by(Memory.updated_at.desc(), Memory.id.desc()).limit(limit))).scalars().all()
-    return [memory_list_item(row) for row in rows]
+    rows = await db.stream(
+        stmt.order_by(Memory.updated_at.desc(), Memory.id.desc()).limit(limit).execution_options(yield_per=512)
+    )
+    try:
+        return [MemoryListItem.model_validate(row) async for batch in rows.mappings().partitions() for row in batch]
+    finally:
+        await rows.close()
 
 
 async def update_user_profile(scope: MemoryScope, changes: list[MemoryProfileChange]) -> list[MemoryListItem]:
@@ -164,7 +162,7 @@ async def apply_user_profile(
             payload={"system_preset_id": scope.system_preset_id},
         )
     return [
-        memory_list_item(row)
+        MemoryListItem.model_validate(row)
         for row in rows
         if row.status == "active" and (row.expires_at is None or row.expires_at > now)
     ]
@@ -226,7 +224,7 @@ async def update_memory(
             payload={"system_preset_id": scope.system_preset_id, "memory_id": row.id},
         )
         await db.commit()
-        result = memory_list_item(row)
+        result = MemoryListItem.model_validate(row)
         should_index = participates_in_recall(row.kind)
     if should_index:
         schedule_embedding_rebuild(scope.user_id)
@@ -259,4 +257,6 @@ async def memory_detail(db: AsyncSession, scope: MemoryScope, memory_id: int) ->
             .order_by(MemoryRevision.content_version.desc())
         )
     )
-    return MemoryDetail(**memory_list_item(row).model_dump(), evidence=evidence[row.id], revisions=revisions)
+    return MemoryDetail(
+        **MemoryListItem.model_validate(row).model_dump(), evidence=evidence[row.id], revisions=revisions
+    )

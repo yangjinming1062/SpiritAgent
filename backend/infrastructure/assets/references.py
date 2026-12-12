@@ -30,7 +30,14 @@ def asset_paths(value: object, user_id: int | None) -> set[str]:
             pending.extend(item.values())
         elif isinstance(item, (list, tuple)):
             pending.extend(item)
-        elif isinstance(item, str) and ("/" in item or "%" in item or "\\" in item):
+        elif isinstance(item, str):
+            # 无路径标识和转义的内联媒体不进入 URL 缓存，也不作全文正则匹配。
+            if (
+                "companion-assets/" not in item
+                and "/api/companion/asset/" not in item
+                and not any(ch in item for ch in "%\\\t\r\n")
+            ):
+                continue
             collect(item)
             for match in _ASSET_TOKEN.finditer(item):
                 token = match.group(0).rstrip(ASSET_TOKEN_TRAILING_PUNCTUATION)

@@ -4,8 +4,8 @@ from collections import defaultdict
 from collections.abc import Collection
 
 from infrastructure.models import id_in
-from sqlalchemy import BigInteger, column, delete, inspect, select, values
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import BigInteger, delete, func, inspect, literal, select
+from sqlalchemy.dialects.postgresql import ARRAY, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.assets.lifecycle import enqueue_asset_cleanup
@@ -44,26 +44,16 @@ async def sync_message_assets(db: AsyncSession) -> None:
             previous = message_voice_references(history.deleted[0]) if history.deleted else None
             if state.pending or current != previous:
                 voice_changes[row.user_id].append((row, current, state.pending))
+    if not owners:
+        return
+    await db.flush()
     for user_id, records in owners.items():
         voice_records = voice_changes.get(user_id, [])
-        voices = await resolve_custom_voice_references(
-            db, user_id, {reference for _, references, _ in voice_records for reference in references}
-        )
-        paths = {path for _, values, _ in records for path in values}
-        assets = await ensure_assets_in_session(db, user_id, paths | set(voices.asset_paths))
-        await db.flush()
         existing = [row.id for row, _, created in records if not created]
         if existing:
             await db.execute(
                 delete(MessageAsset).where(MessageAsset.user_id == user_id, id_in(MessageAsset.message_id, existing))
             )
-        bindings = [
-            {"user_id": user_id, "message_id": row.id, "asset_id": assets[path]}
-            for row, values, _ in records
-            for path in sorted(values)
-        ]
-        if bindings:
-            await db.execute(insert(MessageAsset), bindings)
         changed = [row.id for row, _, created in voice_records if not created]
         if changed:
             await db.execute(
@@ -71,14 +61,41 @@ async def sync_message_assets(db: AsyncSession) -> None:
                     MessageVoiceRef.user_id == user_id, id_in(MessageVoiceRef.message_id, changed)
                 )
             )
-        voice_bindings = [
-            {"user_id": user_id, "message_id": row.id, "voice_id": voices.identities[reference]}
-            for row, references, _ in voice_records
-            for reference in sorted(references)
-            if reference in voices.identities
-        ]
-        if voice_bindings:
-            await db.execute(insert(MessageVoiceRef), voice_bindings)
+        await bind_message_references(
+            db,
+            user_id,
+            {row.id: values for row, values, _ in records if values},
+            {row.id: values for row, values, _ in voice_records if values},
+        )
+
+
+async def bind_message_references(
+    db: AsyncSession, user_id: int, paths: dict[int, set[str]], references: dict[int, set[str]]
+) -> None:
+    """新消息、派生和改写共用文件登记、音色归属校验及关联写入。"""
+    voices = await resolve_custom_voice_references(
+        db, user_id, {reference for values in references.values() for reference in values}
+    )
+    assets = await ensure_assets_in_session(
+        db, user_id, {p for values in paths.values() for p in values} | set(voices.asset_paths)
+    )
+    if paths:
+        await db.execute(
+            insert(MessageAsset),
+            [
+                {"user_id": user_id, "message_id": mid, "asset_id": assets[path]}
+                for mid, values in paths.items()
+                for path in sorted(values)
+            ],
+        )
+    bindings = [
+        {"user_id": user_id, "message_id": mid, "voice_id": voices.identities[ref]}
+        for mid, values in references.items()
+        for ref in sorted(values)
+        if ref in voices.identities
+    ]
+    if bindings:
+        await db.execute(insert(MessageVoiceRef), bindings)
 
 
 async def commit_conversation(db: AsyncSession) -> None:
@@ -115,19 +132,13 @@ async def message_binding_paths(db: AsyncSession, user_id: int, candidates: set[
 
 
 async def used_message_voice_ids(db: AsyncSession, user_id: int, candidates: Collection[int]) -> set[int]:
-    """从声音候选出发做索引存在性检查，不扫描消息正文或全部历史引用。"""
-    identifiers = sorted(set(candidates))
-    result: set[int] = set()
-    for offset in range(0, len(identifiers), 500):
-        selected = (
-            values(column("voice_id", BigInteger))
-            .data([(identity,) for identity in identifiers[offset : offset + 500]])
-            .alias("candidates")
-        )
-        used = (
-            select(MessageVoiceRef.id)
-            .where(MessageVoiceRef.user_id == user_id, MessageVoiceRef.voice_id == selected.c.voice_id)
-            .exists()
-        )
-        result.update(await db.scalars(select(selected.c.voice_id).where(used)))
-    return result
+    """用候选 ID 做索引存在性检查，避免读取重复的历史引用。"""
+    if not candidates:
+        return set()
+    voices = func.unnest(literal(list(candidates), type_=ARRAY(BigInteger))).table_valued("id").render_derived()
+    used = (
+        select(MessageVoiceRef.id)
+        .where(MessageVoiceRef.user_id == user_id, MessageVoiceRef.voice_id == voices.c.id)
+        .exists()
+    )
+    return set(await db.scalars(select(voices.c.id).where(used)))

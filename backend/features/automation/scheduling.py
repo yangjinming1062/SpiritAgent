@@ -1,8 +1,10 @@
 """定时任务归属的到期查询与事务内 CAS 推进。"""
 
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, fields
 from datetime import datetime
 
+from infrastructure.models import id_in
 from sqlalchemy import ARRAY, BigInteger, Boolean, DateTime, String, delete, func, literal, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,19 +29,8 @@ class DueJob:
     requires_desktop: bool
 
 
-_DUE_COLUMNS = (
-    CronJob.id,
-    CronJob.user_id,
-    CronJob.name,
-    CronJob.schedule,
-    CronJob.next_run_at,
-    CronJob.prompt,
-    CronJob.one_shot,
-    CronJob.kind,
-    CronJob.conversation_id,
-    CronJob.expires_at,
-    CronJob.requires_desktop,
-)
+_DUE_COLUMNS = tuple(getattr(CronJob, field.name) for field in fields(DueJob))
+_NUMERIC_SCHEDULE = re.compile(r"[0-9*/ ,\-]+")
 
 
 async def due_jobs(
@@ -71,12 +62,23 @@ async def advance_due_jobs(
         return []
     current_jobs = {
         row.id: DueJob(*row)
-        for row in await db.execute(select(*_DUE_COLUMNS).where(CronJob.id.in_(ids), CronJob.is_paused.is_(False)))
+        for row in await db.execute(select(*_DUE_COLUMNS).where(id_in(CronJob.id, ids), CronJob.is_paused.is_(False)))
     }
     ready = [job for job in due_jobs if current_jobs.get(job.id) == job]
     if not ready:
         return []
-    next_runs = [None if job.one_shot else compute_next_run_at(job.schedule, now) for job in ready]
+    # 只在同一基准时刻复用普通数字计划，含 R 等扩展语法时逐条求值。
+    schedules: dict[str, datetime | None] = {}
+    next_runs = []
+    for job in ready:
+        if job.one_shot:
+            next_runs.append(None)
+        elif not _NUMERIC_SCHEDULE.fullmatch(job.schedule):
+            next_runs.append(compute_next_run_at(job.schedule, now))
+        else:
+            if job.schedule not in schedules:
+                schedules[job.schedule] = compute_next_run_at(job.schedule, now)
+            next_runs.append(schedules[job.schedule])
     times = ARRAY(DateTime(timezone=True))
     advances = (
         func.unnest(
@@ -112,8 +114,8 @@ async def advance_due_jobs(
 async def delete_consumed_one_shots(db: AsyncSession, jobs: list[DueJob]) -> None:
     ids = [job.id for job in jobs if job.one_shot]
     if ids:
-        await db.execute(delete(CronJob).where(CronJob.id.in_(ids), CronJob.next_run_at.is_(None)))
+        await db.execute(delete(CronJob).where(id_in(CronJob.id, ids), CronJob.next_run_at.is_(None)))
 
 
 async def delete_expired_jobs(db: AsyncSession, job_ids: set[int], now: datetime) -> None:
-    await db.execute(delete(CronJob).where(CronJob.id.in_(job_ids), CronJob.expires_at <= now))
+    await db.execute(delete(CronJob).where(id_in(CronJob.id, job_ids), CronJob.expires_at <= now))

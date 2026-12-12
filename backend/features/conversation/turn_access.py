@@ -1,11 +1,12 @@
 """聊天回合、委派和标题生成使用的会话数据入口。"""
 
+from dataclasses import fields
+
 from infrastructure.api_ids import parse_resource_id
 from infrastructure.database import SESSION_LOCAL
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from features.conversation.context_window import load_context_messages
 from features.conversation.main_conversation import get_or_create_main_conversation
 from features.conversation.memory_scope import conversation_memory_scope
 from features.conversation.models import Conversation, Message
@@ -13,42 +14,11 @@ from features.conversation.snapshots import ConversationSnapshot, MessageSnapsho
 
 
 def conversation_snapshot(conv: Conversation) -> ConversationSnapshot:
-    return ConversationSnapshot(
-        conv.id,
-        conv.user_id,
-        conv.system_preset_id,
-        conv.kind,
-        conv.parent_id,
-        conv.is_automation,
-        conv.settings_json,
-        conv.context_after_message_id,
-        conv.title,
-        conv.updated_at,
-        conv.history_revision,
-    )
+    return ConversationSnapshot(**{field.name: getattr(conv, field.name) for field in fields(ConversationSnapshot)})
 
 
 def message_snapshot(row: Message) -> MessageSnapshot:
-    return MessageSnapshot(
-        row.id,
-        row.conversation_id,
-        row.role,
-        row.subtype,
-        row.content,
-        row.tool_call_id,
-        row.tool_calls,
-        row.prompt_tokens,
-        row.completion_tokens,
-        row.turn_duration_ms,
-        row.content_type,
-        row.media_json,
-        row.reply_json,
-        row.reasoning_content,
-        row.summary_through_message_id,
-        row.created_at,
-        row.call_record_id,
-        row.reply_to_json,
-    )
+    return MessageSnapshot(**{field.name: getattr(row, field.name) for field in fields(MessageSnapshot)})
 
 
 async def turn_conversation(db: AsyncSession, session_id: str, user_id: int) -> ConversationSnapshot | None:
@@ -66,12 +36,6 @@ async def turn_message(db: AsyncSession, message_id: int) -> MessageSnapshot | N
     return message_snapshot(row) if row is not None else None
 
 
-async def context_messages(
-    db: AsyncSession, conv: ConversationSnapshot, *, retain_from: int | None = None
-) -> list[MessageSnapshot]:
-    return [message_snapshot(row) for row in await load_context_messages(db, conv, retain_from=retain_from)]
-
-
 async def conversation_topic_ids(db: AsyncSession, conv: ConversationSnapshot) -> tuple[int, ...]:
     """来源引用跨摘要保留，清空水位前的分享不再进入当前会话上下文。"""
     references = Message.reply_json["used_topic_ids"]
@@ -85,8 +49,7 @@ async def conversation_topic_ids(db: AsyncSession, conv: ConversationSnapshot) -
             references != [],
         )
     )
-    # reply_json 按 JSON/API 表示保存，ResourceId 会序列化为字符串；进入
-    # 数据库条件前恢复为整数，避免与 BIGINT 主键比较时发生类型冲突。
+    # reply_json 的 ResourceId 是字符串，查询 BIGINT 前转回整数。
     return tuple(sorted({parse_resource_id(topic_id) for topic_ids in used_topics for topic_id in topic_ids}))
 
 

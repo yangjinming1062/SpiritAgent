@@ -1,8 +1,9 @@
 from dataclasses import dataclass
-from typing import Any, Literal
+from datetime import datetime
+from typing import Annotated, Any, Literal
 
 from infrastructure.api_ids import ResourceId
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 
 @dataclass(frozen=True)
@@ -24,7 +25,12 @@ class MemoryEvidence(BaseModel):
     source_unavailable: bool | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
+_Timestamp = Annotated[str, BeforeValidator(lambda value: value.isoformat() if isinstance(value, datetime) else value)]
+
+
 class MemorySummary(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: ResourceId
     content_version: int
     content: str
@@ -38,9 +44,9 @@ class MemorySummary(BaseModel):
     usage: Literal["contextual", "background"]
     reason: str
     source_kind: str
-    updated_at: str
-    expires_at: str | None
-    reviewed_at: str | None
+    updated_at: _Timestamp
+    expires_at: _Timestamp | None
+    reviewed_at: _Timestamp | None
 
 
 class MemoryRecord(MemorySummary):
@@ -54,7 +60,7 @@ class MemoryConflictError(ValueError):
 class MemoryListItem(MemorySummary):
     system_preset_id: str
     importance: float
-    created_at: str
+    created_at: _Timestamp
 
 
 class MemoryDetail(MemoryListItem):

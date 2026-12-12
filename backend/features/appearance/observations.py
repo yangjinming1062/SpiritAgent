@@ -13,7 +13,7 @@ async def load_visual_observation(db: AsyncSession, user_id: int) -> VisualObser
         .join(AvatarAsset, AvatarAsset.id == VisualObservationJob.avatar_id)
         .where(
             AvatarAsset.user_id == user_id,
-            AvatarAsset.active.is_(True),
+            AvatarAsset.active,
             AvatarAsset.identity_revision >= 1,
             AvatarAsset.identity_revision == VisualObservationJob.identity_revision,
             VisualObservationJob.state == "succeeded",

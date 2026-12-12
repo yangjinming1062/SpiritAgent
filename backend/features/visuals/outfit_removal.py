@@ -2,13 +2,14 @@
 
 from dataclasses import dataclass, field
 
+from infrastructure.models import id_in, id_value_pairs
 from runtime.events.emit import emit_ws_event
-from sqlalchemy import func, or_, select, tuple_
+from sqlalchemy import Text, func, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.assets.lifecycle import enqueue_asset_cleanup
-from features.jobs.execution import cancel_work
+from features.jobs.execution import cancel_job_work
 from features.jobs.service import RETAINED_JOB_ASSET_ROLE, replace_job_assets
 
 from .generation import cancel_stored_video_attempt, cancel_visual_job
@@ -74,10 +75,11 @@ async def _cancel_jobs(
         source["outfit"]["material_id"].astext == str(outfit_id),
     ]
     if pairs:
+        keys = id_value_pairs(pairs)
         dependencies += [
-            tuple_(VisualJob.target_visual_id, VisualJob.expected_version).in_(pairs),
+            tuple_(VisualJob.target_visual_id, VisualJob.expected_version).in_(select(keys.c.id, keys.c.value)),
             tuple_(source["opening_frame"]["visual_id"].astext, source["opening_frame"]["version"].astext).in_(
-                {(str(visual_id), str(version)) for visual_id, version in pairs}
+                select(keys.c.id.cast(Text), keys.c.value.cast(Text))
             ),
         ]
     jobs = await db.scalars(
@@ -95,7 +97,7 @@ async def _cancel_jobs(
         job.not_before = None
         await discard_job_draft(db, user_id, job)
         await settle_visual_steps(db, user_id, job)
-        await cancel_work(db, kind=VISUAL_WORK_KIND, user_id=user_id, subject_id=job.id, key=str(job.id))
+    await cancel_job_work(db, kind=VISUAL_WORK_KIND, user_id=user_id, job_ids=[job_id for job_id, _ in cancelled])
     return cancelled
 
 
@@ -164,7 +166,7 @@ async def _repair_imports(db: AsyncSession, user_id: int, outfit_id: int, remove
         select(1).where(operation["material_id"].astext == identifier).exists(),
     ]
     if removed_visuals:
-        dependencies.append(VisualImportJob.visual_id.in_(removed_visuals))
+        dependencies.append(id_in(VisualImportJob.visual_id, removed_visuals))
     rows = await db.execute(
         select(VisualImportJob, VisualItem)
         .join(VisualItem, VisualItem.id == VisualImportJob.visual_id)

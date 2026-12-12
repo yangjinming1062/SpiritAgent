@@ -4,10 +4,12 @@ from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, 
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import cached_property
-from typing import ClassVar, Literal
+from io import BytesIO
+from typing import ClassVar, Literal, get_args
 from uuid import UUID
 
 import httpx
+from mutagen import File, MutagenError
 from openai import AsyncOpenAI
 
 from infrastructure.ai.models import ModelModality
@@ -15,44 +17,28 @@ from infrastructure.ai.providers._companion_format import ChatSchemaResponsesCli
 from infrastructure.ai.providers.http import get_async_client, get_http
 from infrastructure.ai.speech_contracts import SpeechStyle
 from infrastructure.ai.tasks import AiTaskKey
+from infrastructure.ai.voice_types import VoiceEntry
 from infrastructure.logger import get_logger
 
 logger = get_logger(__name__)
 
 # 产品对外暴露的推理强度档位（升序）。供应商实际支持集是其子集，由 ChatProvider.REASONING_EFFORTS 声明。
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
-REASONING_EFFORT_ORDER: tuple[ReasoningEffort, ...] = (
-    "none",
-    "minimal",
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-    "ultra",
-)
-REASONING_EFFORT_RANK: dict[str, int] = {effort: rank for rank, effort in enumerate(REASONING_EFFORT_ORDER)}
-PRODUCT_REASONING_EFFORTS: frozenset[str] = frozenset(REASONING_EFFORT_ORDER)
+REASONING_EFFORT_ORDER: tuple[ReasoningEffort, ...] = get_args(ReasoningEffort)
 
 
-def resolve_provider_reasoning_effort(requested: str | None, supported: Collection[str]) -> str | None:
-    """把产品推理档位映射到供应商支持档位：空值/集合外不下发；恰好支持则透传；否则取不高于请求强度的最高支持档（含 none），无候选则不下发。"""
+def resolve_provider_reasoning_effort(requested: str | None, supported: Collection[str]) -> ReasoningEffort | None:
+    """选择不超过请求强度的最高支持档位。"""
     if not requested:
         return None
     raw = requested.strip().lower()
-    if raw not in PRODUCT_REASONING_EFFORTS:
-        return None
-    if raw in supported:
-        return raw
-    request_rank = REASONING_EFFORT_RANK[raw]
-    candidates = [
-        effort
-        for effort in supported
-        if effort in REASONING_EFFORT_RANK and REASONING_EFFORT_RANK[effort] <= request_rank
-    ]
-    if not candidates:
-        return None
-    return max(candidates, key=lambda effort: REASONING_EFFORT_RANK[effort])
+    best = None
+    for effort in REASONING_EFFORT_ORDER:
+        if effort in supported:
+            best = effort
+        if effort == raw:
+            return best
+    return None
 
 
 class ServiceType(StrEnum):
@@ -82,9 +68,7 @@ class ProviderConfig:
 
 
 class BaseProvider(ABC):
-    """供应商根类：子类声明 service_type 与 provider_name，按能力走下方对应 ABC。"""
-
-    service_type: ServiceType = ServiceType.llm
+    service_type: ServiceType
     provider_name: str = ""
     # 信息库未填写端点时使用；模型和预算始终由能力卡片指定。
     DEFAULT_BASE_URL: ClassVar[str] = ""
@@ -138,8 +122,6 @@ class ProviderCapabilityError(ProviderError):
 
 
 class ChatProvider(BaseProvider):
-    """经 OpenAI Responses 协议提供 chat 的供应商。"""
-
     service_type: ServiceType = ServiceType.llm
 
     REASONING_EFFORTS: ClassVar[frozenset[str]] = frozenset({"none", "low", "medium", "high"})
@@ -157,14 +139,12 @@ class ChatProvider(BaseProvider):
 
     @classmethod
     def scale_temperature(cls, normalized: float) -> float:
-        """把 [0, 1] 归一化温度映射到本供应商原生刻度：clamp(归一化值 × MAX, MIN, MAX)，保留两位小数。"""
         return round(max(cls.TEMPERATURE_MIN, min(cls.TEMPERATURE_MAX, normalized * cls.TEMPERATURE_MAX)), 2)
 
     def raw_client(self) -> AsyncOpenAI:
         return self._client
 
     async def reasoning_param(self, requested: str | None) -> dict | None:
-        """Responses 请求的 ``reasoning`` 参数：请求档位按 ``REASONING_EFFORTS`` 向下映射，无可用档位时不传。"""
         effort = resolve_provider_reasoning_effort(requested, self.REASONING_EFFORTS)
         return {"effort": effort} if effort else None
 
@@ -311,9 +291,8 @@ class VideoJobStatus:
 class VideoGenProvider(BaseProvider):
     service_type: ServiceType = ServiceType.video_gen
 
-    # 能力声明（与各适配器 submit 校验保持一致）：编排层据此取链上最保守时长并按供应商选档；None 按适配器自身校验兜底
-    durations: tuple[int, ...] | None = None  # 可用时长档（整数秒，升序）
-    resolutions: tuple[str, ...] | None = None  # 可接受的分辨率档，可能包含兼容别名
+    durations: tuple[int, ...] = ()
+    resolutions: tuple[str, ...] = ()  # 含工具可选档位，提交时映射到原生分辨率。
     supports_first_frame: bool = False  # 支持 first_frame_image 图生视频；False 时带首帧的请求跳过该供应商
     supports_loop_frames: bool = False
     supports_reference_images: bool = False  # 身份参考模式；普通出镜视频据此筛选，动作视频另走首帧模式
@@ -340,7 +319,7 @@ class VideoGenProvider(BaseProvider):
 
     def native_resolution(self, resolution: str) -> str | None:
         """把输入档位映射为供应商原生档位，用于提交及模式上限检查。"""
-        return next((value for value in self.resolutions or () if value.lower() == resolution.lower()), None)
+        return next((value for value in self.resolutions if value.lower() == resolution.lower()), None)
 
     def available_resolutions(
         self,
@@ -352,8 +331,24 @@ class VideoGenProvider(BaseProvider):
         reference_videos: bool = False,
         include_upscaled: bool = False,
     ) -> tuple[str, ...]:
-        """当前输入组合可生成的档位，默认只含原生分辨率；显式输出可包含放大档。"""
-        return ()
+        """规划和提交共用输入限制，默认只列原生档位。"""
+        if (
+            type(duration) is not int
+            or duration not in self.durations
+            or self._reject_reference_media(
+                first_frame=first_frame,
+                last_frame=last_frame,
+                reference_images=reference_images,
+                reference_videos=reference_videos,
+            )
+        ):
+            return ()
+        return self._mode_resolutions(
+            last_frame=last_frame, reference_images=reference_images, include_upscaled=include_upscaled
+        )
+
+    def _mode_resolutions(self, *, last_frame: bool, reference_images: bool, include_upscaled: bool) -> tuple[str, ...]:
+        return self.resolutions
 
     def resolution_size(self, resolution: str, aspect_ratio: str) -> tuple[int, int]:
         """按原生 P 档短边计算规划尺寸；供应商对齐后的实际尺寸须探测成品。"""
@@ -386,7 +381,12 @@ class VideoGenProvider(BaseProvider):
         reference_images: bool = False,
         reference_videos: bool = False,
     ) -> str | None:
-        """参考素材不被支持或与首/尾帧互斥时返回原因；能力声明与 validate_request 共用同一判定。"""
+        if first_frame and not self.supports_first_frame:
+            return f"{self.provider_name} does not support a first frame"
+        if last_frame and not self.supports_loop_frames:
+            return f"{self.provider_name} does not support a last frame"
+        if reference_images and not self.supports_reference_images:
+            return f"{self.provider_name} does not support reference images"
         if reference_videos and not self.supports_reference_videos:
             return f"{self.provider_name} does not support reference videos"
         if (reference_images or reference_videos) and (first_frame or last_frame):
@@ -402,6 +402,18 @@ class VideoGenProvider(BaseProvider):
         )
         if reason:
             raise ProviderError(reason, status_code=400)
+        if req.reference_images and not self.supports_reference_image_count(len(req.reference_images)):
+            raise ProviderError(
+                f"{self.provider_name} accepts at most {self.max_reference_images} reference images", status_code=400
+            )
+        if req.reference_videos and not self.supports_reference_video_count(len(req.reference_videos)):
+            raise ProviderError(
+                f"{self.provider_name} accepts at most {self.max_reference_videos} reference videos", status_code=400
+            )
+        if type(req.duration) is not int or req.duration not in self.durations:
+            raise ProviderError(
+                f"{self.config.model} requires an integer duration in {self.durations}", status_code=400
+            )
 
     @abstractmethod
     async def submit(self, req: VideoGenRequest) -> VideoJobStatus: ...
@@ -418,7 +430,19 @@ class VideoGenProvider(BaseProvider):
 class TTSResult:
     audio: bytes
     mime: str
-    voice: str = ""  # 供应商回退后的音色 id，透出到 X-Voice-Used
+    voice: str = ""
+
+    @classmethod
+    def from_audio(cls, audio: bytes, voice: str) -> "TTSResult":
+        """按实际文件识别格式，防止将 HTTP 200 的错误页作为语音交付。"""
+        try:
+            parsed = File(BytesIO(audio))
+        except MutagenError as exc:
+            raise ProviderError("TTS returned invalid audio", status_code=422) from exc
+        if parsed is None or not parsed.mime or not parsed.mime[0].startswith("audio/"):
+            raise ProviderError("TTS returned unrecognized audio", status_code=422)
+        mime = "audio/mpeg" if parsed.mime[0] == "audio/mp3" else parsed.mime[0]
+        return cls(audio, mime, voice)
 
 
 @dataclass(frozen=True)
@@ -448,7 +472,7 @@ class TTSStreamChunk:
 class TTSProvider(BaseProvider):
     service_type: ServiceType = ServiceType.tts
 
-    VOICE_CATALOG: ClassVar[list[dict]] = []
+    VOICE_CATALOG: ClassVar[tuple[VoiceEntry, ...]] = ()
     BUILTIN_VOICE_MODEL: ClassVar[str | None] = None
 
     VOICE_DESIGN_GUIDE: ClassVar[str | None] = None  # None 不支持音色设计；非空字符串表示支持并作为面向用户的撰写指引
@@ -459,14 +483,12 @@ class TTSProvider(BaseProvider):
 
     @classmethod
     def supports_streaming_config(cls, _config: ProviderConfig) -> bool:
-        """返回配置的模型与协议是否可用于增量合成；供应商可按模型覆写。"""
         return cls.supports_streaming
 
     @abstractmethod
-    async def synthesize(self, text: str, *, voice: str, speech_style: SpeechStyle | None) -> TTSResult:
-        """合成 MP3 音频。"""
+    async def synthesize(self, text: str, *, voice: str, speech_style: SpeechStyle | None) -> TTSResult: ...
 
-    async def synthesize_stream(
+    def synthesize_stream(
         self,
         text: str,
         *,
@@ -477,8 +499,6 @@ class TTSProvider(BaseProvider):
     ) -> AsyncGenerator[TTSStreamChunk]:
         """增量合成音频；默认显式拒绝，避免把整段接口伪装成流式能力。"""
         raise ProviderCapabilityError(f"{self.provider_name} does not support streaming TTS")
-        if False:  # pragma: no cover - 保持该方法为 async generator，供调用方 async for
-            yield TTSStreamChunk(audio=b"", mime="application/octet-stream")
 
     async def design_voice(self, prompt: str, *, preview_text: str) -> VoiceDesignResult:
         raise NotImplementedError(f"{self.provider_name} does not support voice design")
@@ -519,17 +539,12 @@ class STTProvider(BaseProvider):
 
     @classmethod
     def supports_streaming_config(cls, _config: ProviderConfig) -> bool:
-        """返回配置的模型与协议是否可用于实时增量识别。
-
-        供应商的静态能力不足以判断实时协议；适配器可按模型、端点和其它配置
-        约束覆写此方法。默认行为保持已有的静态能力声明。
-        """
         return cls.supports_streaming
 
     @abstractmethod
     async def transcribe(self, audio: bytes, *, mime_type: str = "audio/wav", language: str = "auto") -> STTResult: ...
 
-    async def transcribe_stream(
+    def transcribe_stream(
         self,
         audio: AsyncIterable[bytes],
         *,
@@ -538,8 +553,6 @@ class STTProvider(BaseProvider):
     ) -> AsyncGenerator[STTStreamEvent]:
         """持续接收音频并报告临时/最终识别；默认显式拒绝整段适配器。"""
         raise ProviderCapabilityError(f"{self.provider_name} does not support streaming STT")
-        if False:  # pragma: no cover - 保持该方法为 async generator，供调用方 async for
-            yield STTStreamEvent(text="")
 
 
 class EmbeddingProvider(BaseProvider):
@@ -547,14 +560,14 @@ class EmbeddingProvider(BaseProvider):
 
     @abstractmethod
     async def embed(self, texts: list[str], *, purpose: str = "db") -> list[list[float]]:
-        """purpose 区分入库（"db"）与检索（"query"）；仅部分供应商（如 MiniMax embo-01）按用途优化向量。"""
+        """部分供应商按入库（db）和查询（query）分别编码。"""
 
 
-def pick_catalog_voice(voice: str, catalog: list[dict], *, provider: str) -> str:
-    """voice 不在 catalog 时回退到目录首位，避免向供应商传入陌生 id 触发 400。"""
-    if voice and any(v.get("id") == voice for v in catalog):
+def pick_catalog_voice(voice: str, catalog: tuple[VoiceEntry, ...], *, provider: str) -> str:
+    """陌生音色 ID 会被供应商拒绝，回退到本目录首项。"""
+    if voice and any(v.id == voice for v in catalog):
         return voice
-    chosen = catalog[0]["id"]
+    chosen = catalog[0].id
     if voice:
         logger.info("tts voice substituted", extra={"provider": provider, "requested": voice, "used": chosen})
     return chosen

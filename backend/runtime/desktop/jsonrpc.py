@@ -1,5 +1,4 @@
 import asyncio
-import json
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
@@ -17,10 +16,11 @@ from infrastructure.constants import (
     JSONRPC_PARSE_ERROR,
 )
 from infrastructure.logger import get_logger
-from infrastructure.text import utc_now
+from infrastructure.text import strict_json_loads, utc_now
 from pydantic import JsonValue
 
 from runtime.desktop.buffer import BufferedFrame, ReplayBuffer
+from runtime.task_supervisor import TASK_SUPERVISOR
 
 logger = get_logger(__name__)
 
@@ -75,6 +75,7 @@ class JsonRpcDispatcher:
         self._hold_events = False
         self._hold_timeout_task: asyncio.Task[None] | None = None
         self._outbox = deque[BufferedFrame]()
+        self._unsent_tools: dict[str, BufferedFrame] = {}
         self._writer_ready = asyncio.Event()
         self._writer_task: asyncio.Task[None] | None = None
         self._closed = False
@@ -99,7 +100,10 @@ class JsonRpcDispatcher:
             disconnect = self._disconnect
             self.set_sender(None)
             if disconnect is not None:
-                await disconnect()
+                try:
+                    await disconnect()
+                except Exception:
+                    logger.warning("gateway socket close failed", extra={"stream_id": self.stream_id}, exc_info=True)
 
     async def _send(self, frame: dict[str, Any]) -> bool:
         sender = self._sender
@@ -116,13 +120,18 @@ class JsonRpcDispatcher:
     def start_writer(self) -> None:
         if self._writer_task is None or self._writer_task.done():
             self._writer_task = asyncio.create_task(self._writer_loop())
+            TASK_SUPERVISOR.register(self._writer_task, owner="gateway.writer")
 
     async def stop_writer(self) -> None:
         self._closed = True
-        await cancel_and_wait((self._writer_task, self._hold_timeout_task))
-        self._writer_task = self._hold_timeout_task = None
-        self._outbox.clear()
-        self._pending_event_ids.clear()
+        self.set_sender(None)
+        try:
+            await cancel_and_wait((self._writer_task, self._hold_timeout_task))
+        finally:
+            self._writer_task = self._hold_timeout_task = None
+            self._outbox.clear()
+            self._unsent_tools.clear()
+            self._pending_event_ids.clear()
 
     def drain_delivered_ids(self) -> set[int]:
         ids, self._delivered_ids = self._delivered_ids, set()
@@ -152,15 +161,13 @@ class JsonRpcDispatcher:
         self._cancel_hold_timeout()
 
         async def _timeout_flush() -> None:
-            try:
-                await asyncio.sleep(_HOLD_TIMEOUT_SECONDS)
-                if self._hold_events:
-                    logger.warning("Event hold timed out without mount request; forcing flush_unsent")
-                    await self.flush_unsent()
-            except asyncio.CancelledError:
-                pass
+            await asyncio.sleep(_HOLD_TIMEOUT_SECONDS)
+            if self._hold_events:
+                logger.warning("Event hold timed out without mount request; forcing flush_unsent")
+                await self.flush_unsent()
 
         self._hold_timeout_task = asyncio.create_task(_timeout_flush())
+        TASK_SUPERVISOR.register(self._hold_timeout_task, owner="gateway.resume")
 
     def register(self, method: str, handler: Handler, *, concurrent: bool = False) -> None:
         """仅不依赖普通请求执行顺序的处理器可并发运行。"""
@@ -173,8 +180,8 @@ class JsonRpcDispatcher:
     async def handle_raw(self, data: str) -> None:
         """解析原始 WS 帧并派发：JSON 非法返回 -32700，非对象返回 -32600；错误回复 id 按 JSON-RPC 2.0 §5.1 为 null。"""
         try:
-            msg = json.loads(data)
-        except (ValueError, RecursionError):
+            msg = strict_json_loads(data)
+        except ValueError:
             await self._reply_error(None, JSONRPC_PARSE_ERROR, "Parse error: malformed JSON")
             return
         if not isinstance(msg, dict):
@@ -246,18 +253,17 @@ class JsonRpcDispatcher:
         return self.enqueue_serialized(event_type, serialize_event(event_type, payload), session_id, event_id)
 
     def cancel_unsent_tool(self, call_id: str) -> bool:
-        for entry in self._outbox:
-            params = entry.frame["params"]
-            if not entry.attempted and params["type"] == "tool.call" and params["payload"]["call_id"] == call_id:
-                # 保留原序号。已尝试发送的调用由正常取消指令接续。
-                entry.frame["params"] = {
-                    "type": "tool.cancel",
-                    "stream_id": self.stream_id,
-                    "seq": entry.seq,
-                    "payload": {"call_id": call_id},
-                }
-                return True
-        return False
+        entry = self._unsent_tools.pop(call_id, None)
+        if entry is None:
+            return False
+        # 原位替换以保持序号连续。尝试发送后必须另发取消指令。
+        entry.frame["params"] = {
+            "type": "tool.cancel",
+            "stream_id": self.stream_id,
+            "seq": entry.seq,
+            "payload": {"call_id": call_id},
+        }
+        return True
 
     def require_snapshot(self) -> None:
         self._snapshot_generation += 1
@@ -287,9 +293,10 @@ class JsonRpcDispatcher:
             if event_id is None and event_type not in ("tool.call", "tool.cancel"):
                 self.require_snapshot()
             return False
-        self._outbox.append(
-            self.replay_buffer.append({"jsonrpc": JSON_RPC_VERSION, "method": "event", "params": params}, event_id)
-        )
+        entry = self.replay_buffer.append({"jsonrpc": JSON_RPC_VERSION, "method": "event", "params": params}, event_id)
+        self._outbox.append(entry)
+        if event_type == "tool.call":
+            self._unsent_tools[payload["call_id"]] = entry
         if event_id is not None:
             self._pending_event_ids.add(event_id)
         self._writer_ready.set()
@@ -299,8 +306,10 @@ class JsonRpcDispatcher:
         if self._sender is None:
             return False
         entry = self._outbox[0]
-        entry.attempted = True
-        if not await self._send(entry.frame):
+        params = entry.frame["params"]
+        if params["type"] == "tool.call":
+            self._unsent_tools.pop(params["payload"]["call_id"], None)
+        if not await self._send(entry.frame) or self._closed:
             return False
         self._outbox.popleft()
         self.replay_buffer.record_sent(entry)
@@ -314,6 +323,8 @@ class JsonRpcDispatcher:
 
     async def _flush_locked(self, replay: Iterable[BufferedFrame]) -> bool:
         sender = self._sender
+        if sender is None:
+            return False
         for entry in replay:
             if not await self._send(entry.frame) or self._sender is not sender:
                 return False
@@ -352,7 +363,7 @@ class JsonRpcDispatcher:
                 else None
             )
             frames = replay if replay is not None else self.replay_buffer.recent_cancels()
-            if sender is None or not await self._flush_locked(frames):
+            if not await self._flush_locked(frames):
                 return
             generation = self._snapshot_generation
             payload = result.build_result(replay is not None and not generation, self.replay_buffer.sent_seq)

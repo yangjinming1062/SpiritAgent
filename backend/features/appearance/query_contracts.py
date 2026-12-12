@@ -7,19 +7,6 @@ from infrastructure.api_ids import ResourceId
 from pydantic import BaseModel, ConfigDict
 
 
-class AvatarSnapshot(BaseModel):
-    model_config = ConfigDict(frozen=True, from_attributes=True)
-
-    user_id: ResourceId
-    prompt_json: dict[str, Any]
-    asset_url: str
-    seed_fullbody_url: str
-    is_fullbody_confirmed: bool
-    active: bool
-    created_at: datetime
-    id: ResourceId
-
-
 class OutfitSnapshot(BaseModel):
     model_config = ConfigDict(frozen=True, from_attributes=True)
 

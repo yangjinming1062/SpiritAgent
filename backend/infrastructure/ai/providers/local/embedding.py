@@ -2,7 +2,7 @@ from dataclasses import replace
 from math import hypot, isfinite
 from typing import ClassVar
 
-from infrastructure.ai.providers.base import ProviderConfig, ProviderError, ServiceType
+from infrastructure.ai.providers.base import ProviderConfig, ProviderError
 from infrastructure.ai.providers.openai_compat import OpenAIEmbeddingProvider
 
 
@@ -10,7 +10,6 @@ class LocalEmbeddingProvider(OpenAIEmbeddingProvider):
     """自托管 embeddings；验证维度、归一化，并按模型补查询指令。"""
 
     provider_name = "local"
-    service_type = ServiceType.embedding
     # 默认 LM Studio。
     DEFAULT_BASE_URL: ClassVar[str] = "http://127.0.0.1:1234/v1"
     requires_api_key: ClassVar[bool] = False

@@ -36,7 +36,7 @@ class CommandListResponse(BaseModel):
     commands: list[CommandSummary]
 
 
-@router.get("/presets", response_model=PromptPresetListResponse)
+@router.get("/presets")
 async def get_presets(user: CurrentUser) -> PromptPresetListResponse:
     return PromptPresetListResponse(
         presets=[
@@ -46,12 +46,12 @@ async def get_presets(user: CurrentUser) -> PromptPresetListResponse:
     )
 
 
-@router.get("/commands", response_model=CommandListResponse)
+@router.get("/commands")
 async def get_commands(user: CurrentUser) -> CommandListResponse:
     return CommandListResponse(commands=[CommandSummary.model_validate(row) for row in list_commands_for_user()])
 
 
-@router.get("/memories", response_model=MemoryListResponse)
+@router.get("/memories")
 async def get_memories(
     user: CurrentUser,
     system_preset_id: str,
@@ -68,7 +68,7 @@ async def get_memories(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@router.patch("/memories/profile", response_model=MemoryProfileResponse)
+@router.patch("/memories/profile")
 async def patch_memory_profile(user: CurrentUser, body: MemoryProfileRequest) -> MemoryProfileResponse:
     scope = _scope(user.id, body.system_preset_id)
     try:
@@ -79,7 +79,7 @@ async def patch_memory_profile(user: CurrentUser, body: MemoryProfileRequest) ->
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@router.get("/memories/{memory_id}", response_model=MemoryDetail)
+@router.get("/memories/{memory_id}")
 async def get_memory(user: CurrentUser, memory_id: ResourceId, system_preset_id: str) -> MemoryDetail:
     row = await get_memory_detail(_scope(user.id, system_preset_id), memory_id)
     if row is None:
@@ -87,9 +87,7 @@ async def get_memory(user: CurrentUser, memory_id: ResourceId, system_preset_id:
     return row
 
 
-@router.patch(
-    "/memories/{memory_id}", response_model=MemoryListItem, openapi_extra=operation_policy(wait_for_model=True)
-)
+@router.patch("/memories/{memory_id}", openapi_extra=operation_policy(wait_for_model=True))
 async def patch_memory(user: CurrentUser, memory_id: ResourceId, body: MemoryUpdateRequest) -> MemoryListItem:
     scope = _scope(user.id, body.system_preset_id)
     try:
@@ -103,7 +101,7 @@ async def patch_memory(user: CurrentUser, memory_id: ResourceId, body: MemoryUpd
     return row
 
 
-@router.delete("/memories/{memory_id}", response_model=MemoryDeleteResponse)
+@router.delete("/memories/{memory_id}")
 async def delete_memory(user: CurrentUser, memory_id: ResourceId, system_preset_id: str) -> MemoryDeleteResponse:
     scope = _scope(user.id, system_preset_id)
     if not await forget_manual_memory(scope, memory_id):

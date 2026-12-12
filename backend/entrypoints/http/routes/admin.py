@@ -32,40 +32,40 @@ from entrypoints.http.routing import get_router
 router = get_router(dependencies=[Depends(get_current_admin_token)], identity="admin")
 
 
-@router.post("/ai/models/discover", response_model=ModelDiscoveryResponse)
+@router.post("/ai/models/discover")
 async def discover_ai_models(payload: ModelDiscoveryRequest, db: DbSession) -> ModelDiscoveryResponse:
     return await configuration_admin.discover_ai_models(payload=payload, db=db)
 
 
-@router.get("/users", response_model=UserListResponse)
+@router.get("/users")
 async def list_users(db: DbSession) -> UserListResponse:
     return await account_admin.list_users(db=db)
 
 
-@router.post("/users", response_model=UserResponse)
+@router.post("/users")
 async def create_user(payload: UserCreate, db: DbSession) -> UserResponse:
     return await account_admin.create_user(payload=payload, db=db)
 
 
-@router.patch("/users/{user_id}", response_model=UserResponse)
+@router.patch("/users/{user_id}")
 async def update_user(user_id: ResourceId, payload: UserUpdate, db: DbSession) -> UserResponse:
     return await account_admin.update_user(user_id=user_id, payload=payload, db=db)
 
 
-@router.delete("/users/{user_id}", response_model=MessageResponse)
+@router.delete("/users/{user_id}")
 async def delete_user(user_id: ResourceId, db: DbSession) -> MessageResponse:
     """被遗忘权：在维护边界内停稳该用户的运行时，先删文件再删行（外键级联清理其余数据）；文件先于行删除，任一步失败都保留用户行，管理员重试即可继续清理。"""
     return await maintenance_admin.delete_user(user_id=user_id, db=db)
 
 
-@router.post("/users/{user_id}/activation", response_model=UserResponse)
+@router.post("/users/{user_id}/activation")
 async def regenerate_activation(
     user_id: ResourceId, payload: RegenerateActivationRequest, db: DbSession
 ) -> UserResponse:
     return await account_admin.regenerate_activation(user_id, payload, db)
 
 
-@router.get("/model-configs", response_model=UserModelConfigListResponse)
+@router.get("/model-configs")
 async def list_model_configs(db: DbSession) -> UserModelConfigListResponse:
     return await configuration_admin.list_model_configs(db=db)
 
@@ -88,7 +88,7 @@ async def update_system_settings(payload: dict[str, JsonValue], db: DbSession) -
     return await configuration_admin.update_system_settings(payload=payload, db=db)
 
 
-@router.get("/nightly-activity-logs", response_model=NightlyActivityLogListResponse)
+@router.get("/nightly-activity-logs")
 async def list_nightly_activity_logs(
     db: DbSession,
     user_id: Annotated[ResourceId | None, Query(ge=1, le=POSTGRES_INT8_MAX)] = None,

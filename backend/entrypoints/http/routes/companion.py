@@ -1,5 +1,7 @@
 import asyncio
 import base64
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Annotated
 
 from fastapi import Body, HTTPException, Request, Response, status
@@ -12,10 +14,23 @@ from features.appearance.avatar_service import (
     FullbodyGenerationError,
     ImageSealedError,
     PersonaIncompleteError,
+    accept_fullbody_candidate,
+    adopt_avatar_seed,
+    adopt_fullbody_seed,
+    confirm_fullbody_seed,
+    finalize_avatar,
+    generate_avatar,
+    generate_fullbody_reference,
+    get_active_avatar_view,
     get_avatar_job_lock,
     latest_fullbody_candidate,
+    list_avatar_history,
     prepare_avatar_prompt,
     prepare_fullbody_prompt,
+    regenerate_avatar,
+    regenerate_avatar_from_image,
+    retry_initial_preparation,
+    select_avatar,
 )
 from features.appearance.background_tasks import schedule_appearance_tasks
 from features.appearance.identity import VisualIdentityNotReadyError
@@ -24,9 +39,15 @@ from features.appearance.outfit_service import (
     OutfitError,
     OutfitNotFoundError,
     OutfitStateError,
+    adopt_outfit_draft_image,
+    adopt_outfit_regenerate_image,
+    confirm_outfit_view,
+    create_outfit_draft_view,
     list_outfits,
     prepare_outfit_prompt,
     prepare_outfit_regenerate_prompt,
+    regenerate_outfit_draft,
+    retry_outfit_description,
 )
 from features.appearance.schemas import (
     AvatarAssetResponse,
@@ -49,27 +70,6 @@ from features.appearance.schemas import (
     OutfitRegenerateRequest,
     OutfitResponse,
     PreparationRetryRequest,
-)
-from features.appearance.views import (
-    accept_fullbody_candidate_view,
-    adopt_avatar_seed_view,
-    adopt_fullbody_seed_view,
-    adopt_outfit_draft_image_view,
-    adopt_outfit_regenerate_image_view,
-    confirm_fullbody_seed_view,
-    confirm_outfit_view,
-    create_outfit_draft_view,
-    finalize_avatar_view,
-    generate_avatar_view,
-    generate_fullbody_reference_view,
-    get_active_avatar_view,
-    list_avatar_history_view,
-    regenerate_avatar_from_image_view,
-    regenerate_avatar_view,
-    regenerate_outfit_draft_view,
-    retry_appearance_preparation_view,
-    retry_outfit_description_view,
-    select_avatar_view,
 )
 from features.companion.persona_service import PersonaConflictError, PersonaValidationError, confirm_portrait
 from features.companion.schemas import (
@@ -113,7 +113,7 @@ router = get_router()
 logger = get_logger(__name__)
 
 
-@router.post("/tap", response_model=GestureReactionResponse, openapi_extra=operation_policy(wait_for_model=True))
+@router.post("/tap", openapi_extra=operation_policy(wait_for_model=True))
 async def react_to_tap(user: CurrentUser, body: TapReactionRequest) -> GestureReactionResponse:
     try:
         return await decide_desktop_tap(user.id, body)
@@ -124,30 +124,25 @@ async def react_to_tap(user: CurrentUser, body: TapReactionRequest) -> GestureRe
 
 @router.post(
     "/avatar/{avatar_id}/preparation/retry",
-    response_model=AvatarAssetResponse,
     openapi_extra=operation_policy(identities=("desktop", "remote")),
 )
 async def retry_appearance_preparation(
     avatar_id: ResourceId, body: PreparationRetryRequest, user: CurrentUser, db: DbSession
 ) -> AvatarAssetResponse:
     try:
-        result = await retry_appearance_preparation_view(db, user.id, avatar_id, body.expected_revision)
+        result = await retry_initial_preparation(db, user.id, avatar_id, body.expected_revision)
     except AvatarConflictError as exc:
         raise RequestError(status_code=409, message=str(exc)) from exc
     schedule_appearance_tasks(user.id)
     return result
 
 
-@router.get(
-    "/persona", response_model=PersonaResponse, openapi_extra=operation_policy(identities=("desktop", "remote"))
-)
+@router.get("/persona", openapi_extra=operation_policy(identities=("desktop", "remote")))
 async def get_persona(user: CurrentUser, db: DbSession) -> PersonaResponse:
     return await get_persona_view(db, user.id)
 
 
-@router.put(
-    "/persona", response_model=PersonaResponse, openapi_extra=operation_policy(identities=("desktop", "remote"))
-)
+@router.put("/persona", openapi_extra=operation_policy(identities=("desktop", "remote")))
 async def put_persona(body: PersonaUpdate, user: CurrentUser, db: DbSession) -> PersonaResponse:
     data = body.definition_json
     try:
@@ -159,16 +154,13 @@ async def put_persona(body: PersonaUpdate, user: CurrentUser, db: DbSession) -> 
     return result
 
 
-@router.post(
-    "/portrait/confirm", response_model=CompanionOperationResponse, openapi_extra=operation_policy(wait_for_model=True)
-)
+@router.post("/portrait/confirm", openapi_extra=operation_policy(wait_for_model=True))
 async def post_portrait_confirm(
     body: PortraitConfirmRequest, user: CurrentUser, db: DbSession
 ) -> CompanionOperationResponse:
     try:
         async with get_avatar_job_lock(user.id):
-            asset = await finalize_avatar_view(db, user.id, expected_avatar_id=body.expected_avatar_id)
-            if asset is None:
+            if not await finalize_avatar(db, user.id, expected_avatar_id=body.expected_avatar_id):
                 raise RequestError(status_code=404, message="请先生成或上传头像")
             await confirm_portrait(db, user.id)
     except AvatarConflictError as exc:
@@ -180,9 +172,7 @@ async def post_portrait_confirm(
     return CompanionOperationResponse(ok=True)
 
 
-@router.get(
-    "/avatar", response_model=AvatarAssetResponse, openapi_extra=operation_policy(identities=("desktop", "remote"))
-)
+@router.get("/avatar", openapi_extra=operation_policy(identities=("desktop", "remote")))
 async def get_avatar(user: CurrentUser, db: DbSession) -> AvatarAssetResponse:
     asset = await get_active_avatar_view(db, user.id)
     if asset is None:
@@ -192,7 +182,6 @@ async def get_avatar(user: CurrentUser, db: DbSession) -> AvatarAssetResponse:
 
 @router.post(
     "/avatar",
-    response_model=AvatarAssetResponse,
     status_code=status.HTTP_201_CREATED,
     openapi_extra=operation_policy(upload="image", wait_for_model=True),
 )
@@ -208,7 +197,7 @@ async def post_avatar(
             presentation, presentation_type = await _decode_optional_image(
                 body.presentation_image, body.presentation_content_type
             )
-            asset = await regenerate_avatar_from_image_view(
+            asset = await regenerate_avatar_from_image(
                 user_id=user.id,
                 data=raw,
                 content_type=content_type,
@@ -217,9 +206,9 @@ async def post_avatar(
                 presentation_content_type=presentation_type,
             )
         elif body.mode is not None:
-            asset = await regenerate_avatar_view(user.id, body.feedback, body.mode)
+            asset = await regenerate_avatar(user_id=user.id, feedback=body.feedback, mode=body.mode)
         else:
-            asset = await generate_avatar_view(user_id=user.id, feedback=body.feedback)
+            asset = await generate_avatar(user_id=user.id, feedback=body.feedback)
     except ImageSealedError as exc:
         raise RequestError(status_code=409, message="形象已确认锁定，无法重新生成", details={"reason": str(exc)})
     except PersonaIncompleteError as exc:
@@ -257,7 +246,7 @@ async def _decode_optional_image(image_b64: str | None, content_type: str | None
     return await _decode_upload_image(image_b64, content_type) if image_b64 else (None, None)
 
 
-@router.post("/avatar/prompt", response_model=ImagePromptResponse, openapi_extra=operation_policy(wait_for_model=True))
+@router.post("/avatar/prompt", openapi_extra=operation_policy(wait_for_model=True))
 async def post_avatar_prompt(request: Request, body: AvatarPromptRequest, user: CurrentUser) -> ImagePromptResponse:
     limit_account_operation(request, user.id, SETTINGS.companion_avatar_generate_rate_limit_per_minute)
     try:
@@ -273,7 +262,6 @@ async def post_avatar_prompt(request: Request, body: AvatarPromptRequest, user: 
 
 @router.post(
     "/avatar/adopt",
-    response_model=AvatarAssetResponse,
     status_code=status.HTTP_201_CREATED,
     openapi_extra=operation_policy(upload="image", wait_for_model=True),
 )
@@ -281,23 +269,22 @@ async def post_avatar_adopt(request: Request, body: FullbodyAdoptRequest, user: 
     limit_account_operation(request, user.id, SETTINGS.companion_avatar_generate_rate_limit_per_minute)
     raw, content_type = await _decode_upload_image(body.image, body.content_type)
     try:
-        asset = await adopt_avatar_seed_view(user_id=user.id, data=raw, content_type=content_type)
+        asset = await adopt_avatar_seed(user_id=user.id, data=raw, content_type=content_type)
     except AvatarGenerationError as exc:
         raise _avatar_request_error(exc)
     return asset
 
 
-@router.get("/avatar/history", response_model=AvatarHistoryResponse)
+@router.get("/avatar/history")
 async def get_avatar_history(user: CurrentUser, db: DbSession) -> AvatarHistoryResponse:
-    history = await list_avatar_history_view(db, user.id)
-    return AvatarHistoryResponse(history=history)
+    return AvatarHistoryResponse(history=await list_avatar_history(db, user.id))
 
 
-@router.put("/avatar/{avatar_id}/select", response_model=AvatarAssetResponse)
+@router.put("/avatar/{avatar_id}/select")
 async def put_avatar_select(avatar_id: ResourceId, user: CurrentUser, db: DbSession) -> AvatarAssetResponse:
     try:
         async with get_avatar_job_lock(user.id):
-            asset = await select_avatar_view(db, user.id, avatar_id)
+            asset = await select_avatar(db, user.id, avatar_id)
     except AvatarNotFoundError as exc:
         raise RequestError(status_code=404, message="找不到对应的形象", details={"reason": str(exc)})
     except ImageSealedError as exc:
@@ -307,7 +294,6 @@ async def put_avatar_select(avatar_id: ResourceId, user: CurrentUser, db: DbSess
 
 @router.post(
     "/avatar/{avatar_id}/fullbody/reference",
-    response_model=AvatarAssetResponse | FullbodyCandidateResponse,
     openapi_extra=operation_policy(upload="image", wait_for_model=True),
 )
 async def post_fullbody_reference(
@@ -316,7 +302,7 @@ async def post_fullbody_reference(
     limit_account_operation(request, user.id, SETTINGS.companion_avatar_generate_rate_limit_per_minute)
     raw, content_type = await _decode_optional_image(body.image, body.content_type)
     try:
-        asset = await generate_fullbody_reference_view(
+        asset = await generate_fullbody_reference(
             user.id,
             avatar_id=avatar_id,
             feedback=body.feedback,
@@ -340,21 +326,20 @@ async def post_fullbody_reference(
     return asset
 
 
-@router.get("/avatar/{avatar_id}/fullbody/candidate", response_model=FullbodyCandidateResponse | None)
+@router.get("/avatar/{avatar_id}/fullbody/candidate")
 async def get_fullbody_candidate(avatar_id: ResourceId, user: CurrentUser) -> FullbodyCandidateResponse | None:
     return await latest_fullbody_candidate(user.id, avatar_id)
 
 
 @router.post(
     "/avatar/{avatar_id}/fullbody/candidate/{candidate_id}/accept",
-    response_model=AvatarAssetResponse,
     openapi_extra=operation_policy(wait_for_model=True),
 )
 async def post_fullbody_candidate_accept(
     avatar_id: ResourceId, candidate_id: ResourceId, user: CurrentUser
 ) -> AvatarAssetResponse:
     try:
-        asset = await accept_fullbody_candidate_view(user.id, avatar_id, candidate_id)
+        asset = await accept_fullbody_candidate(user.id, avatar_id, candidate_id)
         schedule_appearance_tasks(user.id)
     except (AvatarGenerationError, VisualReasoningError) as exc:
         raise _avatar_request_error(exc) from exc
@@ -363,7 +348,6 @@ async def post_fullbody_candidate_accept(
 
 @router.post(
     "/avatar/{avatar_id}/fullbody/confirm",
-    response_model=AvatarAssetResponse,
     openapi_extra=operation_policy(wait_for_model=True),
 )
 async def post_fullbody_confirm(
@@ -371,7 +355,7 @@ async def post_fullbody_confirm(
 ) -> AvatarAssetResponse:
     limit_account_operation(request, user.id, SETTINGS.companion_avatar_generate_rate_limit_per_minute)
     try:
-        asset = await confirm_fullbody_seed_view(user.id, avatar_id=avatar_id, expected_url=body.expected_url)
+        asset = await confirm_fullbody_seed(user.id, avatar_id=avatar_id, expected_url=body.expected_url)
     except AvatarGenerationError as exc:
         raise _avatar_request_error(exc)
     schedule_appearance_tasks(user.id)
@@ -396,7 +380,6 @@ def _avatar_request_error(exc: AvatarGenerationError | VisualReasoningError) -> 
 
 @router.post(
     "/avatar/{avatar_id}/fullbody/reference/prompt",
-    response_model=ImagePromptResponse,
     openapi_extra=operation_policy(upload="image", wait_for_model=True),
 )
 async def post_fullbody_prompt(
@@ -425,7 +408,6 @@ async def post_fullbody_prompt(
 
 @router.post(
     "/avatar/{avatar_id}/fullbody/reference/adopt",
-    response_model=AvatarAssetResponse | FullbodyCandidateResponse,
     status_code=status.HTTP_201_CREATED,
     openapi_extra=operation_policy(upload="image", wait_for_model=True),
 )
@@ -436,9 +418,7 @@ async def post_fullbody_adopt(
     limit_account_operation(request, user.id, SETTINGS.companion_avatar_generate_rate_limit_per_minute)
     raw, content_type = await _decode_upload_image(body.image, body.content_type)
     try:
-        asset = await adopt_fullbody_seed_view(
-            user_id=user.id, avatar_id=avatar_id, data=raw, content_type=content_type
-        )
+        asset = await adopt_fullbody_seed(user_id=user.id, avatar_id=avatar_id, data=raw, content_type=content_type)
     except (AvatarGenerationError, VisualReasoningError) as exc:
         raise _avatar_request_error(exc)
     if isinstance(asset, AvatarAssetResponse) and asset.is_fullbody_confirmed:
@@ -446,21 +426,25 @@ async def post_fullbody_adopt(
     return asset
 
 
-def _outfit_request_error(exc: OutfitError | VisualReasoningError) -> RequestError:
-    if isinstance(exc, VisualReasoningError):
-        return RequestError(status_code=502, message=str(exc), code="generation_failed")
-    if isinstance(exc, OutfitNotFoundError):
-        return RequestError(status_code=404, message="找不到对应的外观", details={"reason": str(exc)})
-    if isinstance(exc, OutfitDraftUnavailableError):
-        return RequestError(status_code=409, message=str(exc), code="draft_unavailable")
-    if isinstance(exc, OutfitStateError):
-        return RequestError(status_code=409, message=str(exc), code="invalid_state")
-    return RequestError(status_code=400, message=str(exc), code="invalid_request")
+@contextmanager
+def _outfit_errors(user_id: int) -> Iterator[None]:
+    try:
+        yield
+    except OutfitNotFoundError as exc:
+        raise RequestError(status_code=404, message="找不到对应的外观", details={"reason": str(exc)}) from exc
+    except OutfitDraftUnavailableError as exc:
+        raise RequestError(status_code=409, message=str(exc), code="draft_unavailable") from exc
+    except OutfitStateError as exc:
+        raise RequestError(status_code=409, message=str(exc), code="invalid_state") from exc
+    except OutfitError as exc:
+        raise RequestError(status_code=400, message=str(exc), code="invalid_request") from exc
+    except (AvatarGenerationError, VisualReasoningError) as exc:
+        if isinstance(exc, AvatarGenerationError):
+            logger.warning("outfit generation failed", extra={"user_id": user_id, "error": exc.internal})
+        raise RequestError(status_code=502, message=str(exc), code="generation_failed") from exc
 
 
-@router.get(
-    "/outfits", response_model=OutfitListResponse, openapi_extra=operation_policy(identities=("desktop", "remote"))
-)
+@router.get("/outfits", openapi_extra=operation_policy(identities=("desktop", "remote")))
 async def get_outfits(user: CurrentUser, db: DbSession) -> OutfitListResponse:
     current = await read_current_outfit_reference(db, user.id)
     return OutfitListResponse(
@@ -470,7 +454,6 @@ async def get_outfits(user: CurrentUser, db: DbSession) -> OutfitListResponse:
 
 @router.put(
     "/outfits/current",
-    response_model=OutfitListResponse,
     openapi_extra=operation_policy(identities=("desktop", "remote")),
 )
 async def put_current_outfit(user: CurrentUser, body: CurrentOutfitRequest, db: DbSession) -> OutfitListResponse:
@@ -480,7 +463,6 @@ async def put_current_outfit(user: CurrentUser, body: CurrentOutfitRequest, db: 
 
 @router.post(
     "/outfits",
-    response_model=OutfitResponse,
     status_code=status.HTTP_201_CREATED,
     openapi_extra=operation_policy(identities=("desktop", "remote"), upload="image", wait_for_model=True),
 )
@@ -489,50 +471,32 @@ async def post_outfit(
     user: CurrentUser,
     db: DbSession,
 ) -> OutfitResponse:
-    try:
+    with _outfit_errors(user.id):
         if isinstance(body, OutfitAdoptRequest):
             raw, _ = await _decode_upload_image(body.image, body.content_type)
-            return await adopt_outfit_draft_image_view(db, user.id, description=body.description, data=raw)
+            return await adopt_outfit_draft_image(db, user.id, description=body.description, data=raw)
         raw, content_type = await _decode_optional_image(body.image, body.content_type)
-        outfit = await create_outfit_draft_view(
+        return await create_outfit_draft_view(
             db, user.id, description=body.description, image=raw, content_type=content_type
         )
-    except (OutfitError, VisualReasoningError) as exc:
-        raise _outfit_request_error(exc)
-    except AvatarGenerationError as exc:
-        logger.warning("outfit draft generation failed", extra={"user_id": user.id, "error": exc.internal})
-        raise RequestError(status_code=502, message=str(exc), code="generation_failed") from exc
-    return outfit
 
 
 @router.post(
     "/outfits/prompt",
-    response_model=ImagePromptResponse,
     openapi_extra=operation_policy(identities=("desktop", "remote"), upload="image", wait_for_model=True),
 )
 async def post_outfit_prompt(body: OutfitPromptRequest, user: CurrentUser, db: DbSession) -> ImagePromptResponse:
-    if body.outfit_id is not None:
-        try:
+    with _outfit_errors(user.id):
+        if body.outfit_id is not None:
             return await prepare_outfit_regenerate_prompt(db, user.id, body.outfit_id, feedback=body.feedback)
-        except (OutfitError, VisualReasoningError) as exc:
-            raise _outfit_request_error(exc) from exc
-        except AvatarGenerationError as exc:
-            raise RequestError(status_code=502, message=str(exc), code="generation_failed") from exc
-    raw, content_type = await _decode_optional_image(body.image, body.content_type)
-    try:
+        raw, content_type = await _decode_optional_image(body.image, body.content_type)
         return await prepare_outfit_prompt(
             db, user.id, description=body.description, image=raw, content_type=content_type
         )
-    except (OutfitError, VisualReasoningError) as exc:
-        raise _outfit_request_error(exc)
-    except AvatarGenerationError as exc:
-        logger.warning("outfit prompt failed", extra={"user_id": user.id, "error": exc.internal})
-        raise RequestError(status_code=502, message=str(exc), code="generation_failed")
 
 
 @router.post(
     "/outfits/{outfit_id}/image",
-    response_model=OutfitResponse,
     openapi_extra=operation_policy(identities=("desktop", "remote"), upload="image", wait_for_model=True),
 )
 async def post_outfit_regenerate(
@@ -541,59 +505,39 @@ async def post_outfit_regenerate(
     user: CurrentUser,
     db: DbSession,
 ) -> OutfitResponse:
-    try:
+    with _outfit_errors(user.id):
         if isinstance(body, OutfitImageImportRequest):
             data, _ = await _decode_upload_image(body.image, body.content_type)
-            return await adopt_outfit_regenerate_image_view(db, user.id, outfit_id, data=data)
-        outfit = await regenerate_outfit_draft_view(db, user.id, outfit_id, feedback=body.feedback, mode=body.mode)
-    except (OutfitError, VisualReasoningError) as exc:
-        raise _outfit_request_error(exc)
-    except AvatarGenerationError as exc:
-        # AvatarGenerationError 的 str 按契约是公开文案（含编辑能力缺失等可行动指引），透传不替换。
-        logger.warning(
-            "outfit draft regenerate failed", extra={"user_id": user.id, "outfit_id": outfit_id, "error": exc.internal}
-        )
-        raise RequestError(status_code=502, message=str(exc), code="generation_failed")
-    return outfit
+            return await adopt_outfit_regenerate_image(db, user.id, outfit_id, data=data)
+        return await regenerate_outfit_draft(db, user.id, outfit_id, feedback=body.feedback, mode=body.mode)
 
 
 @router.post(
     "/outfits/{outfit_id}/confirm",
-    response_model=OutfitResponse,
     openapi_extra=operation_policy(identities=("desktop", "remote"), wait_for_model=True),
 )
 async def post_outfit_confirm(outfit_id: ResourceId, user: CurrentUser, db: DbSession) -> OutfitResponse:
     """确认入柜，将静态造型发布为持久参考图。"""
-    try:
-        outfit = await confirm_outfit_view(db, user.id, outfit_id)
-    except OutfitError as exc:
-        raise _outfit_request_error(exc)
-    return outfit
+    with _outfit_errors(user.id):
+        return await confirm_outfit_view(db, user.id, outfit_id)
 
 
 @router.post(
     "/outfits/{outfit_id}/description/retry",
-    response_model=OutfitResponse,
     openapi_extra=operation_policy(identities=("desktop", "remote"), wait_for_model=True),
 )
 async def post_retry_outfit_description(outfit_id: ResourceId, user: CurrentUser, db: DbSession) -> OutfitResponse:
-    try:
-        outfit = await retry_outfit_description_view(db, user.id, outfit_id)
-    except OutfitError as exc:
-        raise _outfit_request_error(exc) from exc
-    return outfit
+    with _outfit_errors(user.id):
+        return await retry_outfit_description(db, user.id, outfit_id)
 
 
 @router.delete(
     "/outfits/{outfit_id}",
-    response_model=CompanionOperationResponse,
     openapi_extra=operation_policy(identities=("desktop", "remote")),
 )
 async def delete_outfit_route(outfit_id: ResourceId, user: CurrentUser, db: DbSession) -> CompanionOperationResponse:
-    try:
+    with _outfit_errors(user.id):
         await delete_outfit_with_visuals(db, user.id, outfit_id)
-    except OutfitError as exc:
-        raise _outfit_request_error(exc)
     return CompanionOperationResponse(ok=True)
 
 

@@ -10,7 +10,7 @@ from infrastructure.ai.token_budget import (
     request_output_budget,
 )
 from infrastructure.logger import get_logger
-from infrastructure.text import approx_text_tokens, is_time_context_text
+from infrastructure.text import approx_text_tokens, is_time_context_text, strict_json_loads
 
 logger = get_logger(__name__)
 
@@ -67,53 +67,28 @@ def _repair_json_text(raw: str) -> str | None:
 
 
 def parse_tool_call_arguments(raw_args: str, tool_name: str) -> dict[str, Any] | None:
-    """尽力解析并修复 LLM tool-call 参数；空值、None 与 null 是无参调用，返回空字典。不可修复或不是 JSON 对象时返回 None，调用方须向模型报告参数错误而不是以空参数派发。参数含用户数据与凭据，日志只记录长度。"""
-    if not raw_args:
-        return {}
+    """只修复语法，拒绝歧义值及无法写入 JSONB 的参数。日志不含用户数据。"""
     raw = raw_args.strip()
+    if raw in ("", "None", "null"):
+        if raw_args:
+            logger.warning("Sanitized empty tool_call arguments", extra={"tool_name": tool_name})
+        return {}
+    info = {"tool_name": tool_name, "raw_len": len(raw)}
     try:
-        parsed = _repair_json(raw, tool_name)
-    except RecursionError:
-        parsed = None
-    if isinstance(parsed, dict):
-        return parsed
-    logger.warning(
-        "Invalid tool_call arguments, tool not dispatched", extra={"tool_name": tool_name, "raw_len": len(raw)}
-    )
+        try:
+            parsed = strict_json_loads(raw)
+        except json.JSONDecodeError:
+            repaired = _repair_json_text(raw)
+            if repaired is None:
+                raise
+            parsed = strict_json_loads(repaired)
+            logger.warning("Repaired malformed tool_call arguments", extra=info)
+        if isinstance(parsed, dict):
+            return parsed
+    except ValueError:
+        pass
+    logger.warning("Invalid tool_call arguments, tool not dispatched", extra=info)
     return None
-
-
-def _repair_json(raw: str, tool_name: str) -> object:
-    """返回解析结果；空值、None 与 null 是无参调用，返回 {}；不可修复时返回 None。"""
-    if not raw:
-        logger.warning("Sanitized empty tool_call arguments", extra={"tool_name": tool_name})
-        return {}
-
-    if raw in ("None", "null"):
-        logger.warning("Sanitized null tool_call arguments", extra={"tool_name": tool_name})
-        return {}
-
-    try:
-        return json.loads(raw)
-    except ValueError:
-        pass
-    try:
-        parsed = json.loads(raw, strict=False)
-    except ValueError:
-        pass
-    else:
-        logger.warning("Repaired unescaped control chars in tool_call arguments", extra={"tool_name": tool_name})
-        return parsed
-
-    repaired = _repair_json_text(raw)
-    if repaired is None:
-        return None
-    try:
-        parsed = json.loads(repaired)
-    except ValueError:
-        return None
-    logger.warning("Repaired malformed tool_call arguments", extra={"tool_name": tool_name, "raw_len": len(raw)})
-    return parsed
 
 
 def _truncate_response_text(value: Any, max_chars: int) -> Any:
@@ -210,12 +185,18 @@ def _removed_history_item(count: int) -> dict[str, Any]:
     }
 
 
-def tool_call_positions(items: list[dict[str, Any]]) -> dict[str, int]:
-    return {
-        item["call_id"]: index
-        for index, item in enumerate(items)
-        if item.get("type") == "function_call" and item.get("call_id")
-    }
+def tool_result_calls(items: list[dict[str, Any]]) -> dict[int, int]:
+    """供应商可跨轮复用 call_id。每个结果只关联此前尚未消费的那次调用。"""
+    pending: dict[str, int] = {}
+    pairs: dict[int, int] = {}
+    for index, item in enumerate(items):
+        if not (call_id := item.get("call_id")):
+            continue
+        if item.get("type") == "function_call":
+            pending[call_id] = index
+        elif item.get("type") == "function_call_output" and (call := pending.pop(call_id, None)) is not None:
+            pairs[index] = call
+    return pairs
 
 
 def truncate_responses_context(context: dict[str, Any]) -> dict[str, Any]:
@@ -226,14 +207,12 @@ def truncate_responses_context(context: dict[str, Any]) -> dict[str, Any]:
     if protected_start is None:
         protected_start = _user_run_start(items, len(items), checkpoint_indices)
     keep_start = min(protected_start, max(0, len(items) - _MAX_RECENT_ITEMS))
-    call_positions = tool_call_positions(items)
+    call_positions = tool_result_calls(items)
     # 并行调用先成批写入，再写结果；按 call_id 扩展边界，不能只退到最近一个调用。
     for index in range(len(items) - 1, -1, -1):
         if index < keep_start:
             break
-        item = items[index]
-        if item.get("type") == "function_call_output":
-            keep_start = min(keep_start, call_positions.get(item.get("call_id"), index))
+        keep_start = min(keep_start, call_positions.get(index, index))
 
     def retained_item(index: int) -> dict[str, Any]:
         if index in checkpoint_indices or index >= protected_start:
@@ -286,6 +265,8 @@ def _fit_input_text(
     """在请求副本中裁剪正文，保留工具配对、媒体和本轮长文本末尾的修正。"""
     items = request["input"]
 
+    original_costs: dict[int, int] = {}
+
     def shorten(text: str, limit: int) -> str:
         if len(text) <= limit:
             return text
@@ -295,7 +276,12 @@ def _fit_input_text(
         tail = limit - head
         parts = (text[:head], marker, text[len(text) - tail :])
         clipped = "\n\n".join(part for part in parts if part)
-        return clipped if approx_text_tokens(clipped) < approx_text_tokens(text) else text
+        # 足够短时按上下界就能确定，避免在二分每一步重扫整篇原文。
+        if 6 * len(clipped) < len(text):
+            return clipped
+        if id(text) not in original_costs:
+            original_costs[id(text)] = approx_text_tokens(text)
+        return clipped if approx_text_tokens(clipped) < original_costs[id(text)] else text
 
     def candidate(limit: int) -> list[dict[str, Any]]:
         fitted = list(items)
@@ -343,14 +329,12 @@ def _fit_history_suffix(
 ) -> tuple[list[dict[str, Any]], set[int], bool]:
     if not protected:
         return items, checkpoints, False
-    call_positions = tool_call_positions(items)
+    call_positions = tool_result_calls(items)
     result_ends = [0] * protected
     last_anchor = fallback = -1
     for index, item in enumerate(items):
-        if item.get("type") == "function_call_output":
-            call = call_positions.get(item.get("call_id"), index)
-            if call < min(index, protected):
-                result_ends[call] = index
+        if (call := call_positions.get(index)) is not None and call < protected:
+            result_ends[call] = index
         if _is_user_anchor(item):
             last_anchor = index
             if index not in checkpoints:
@@ -413,7 +397,7 @@ def fit_chat_history(context: dict[str, Any], request: dict[str, Any], config: P
     """优先留出回复空间，依次缩减较早历史和检查点。必需输入单独超窗时才裁剪本轮正文。"""
     items = request["input"]
     room = material_input_window(config) - request_input_tokens({**request, "input": []})
-    costs = [approx_responses_tokens("", item) for item in items]
+    costs = [approx_responses_tokens("", item, limit=max(room, 0)) for item in items]
     if not items or sum(costs) <= room:
         return items
 

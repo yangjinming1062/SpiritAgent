@@ -4,6 +4,7 @@ from infrastructure.ai.config import (
     AIConfigPublic,
     AIConfigUpdate,
     ProviderCard,
+    ProviderCardPublic,
     ProviderCardUpdate,
 )
 from infrastructure.ai.providers.registry import model_supports_task, providers_supporting
@@ -60,14 +61,9 @@ def validate_ai_config(config: AIConfig, system: AIConfig | None = None) -> None
 def prepare_ai_config(update: AIConfigUpdate, previous: AIConfig | None, system: AIConfig | None = None) -> AIConfig:
     """按稳定 ID 保留密钥，整批校验后返回候选配置；错误不回显配置值。"""
     saved = {card.id: card for card in previous.providers} if previous is not None else {}
-    providers = []
-    for card in update.providers:
-        old = saved.get(card.id)
-        providers.append(prepare_provider_card(card, old).model_dump(mode="json"))
+    providers = [prepare_provider_card(card, saved.get(card.id)) for card in update.providers]
     try:
-        config = AIConfig.model_validate(
-            {**update.model_dump(mode="json", exclude={"providers"}), "providers": providers}
-        )
+        config = AIConfig(providers=providers, capabilities=update.capabilities, tasks=update.tasks)
     except ValidationError as exc:
         reasons = "；".join(error["msg"].removeprefix("Value error, ") for error in exc.errors())
         raise ValueError(f"AI 卡片配置无效：{reasons}") from exc
@@ -78,17 +74,27 @@ def prepare_ai_config(update: AIConfigUpdate, previous: AIConfig | None, system:
 def prepare_provider_card(update: ProviderCardUpdate, previous: ProviderCard | None) -> ProviderCard:
     if previous is not None and previous.provider_type != update.provider_type:
         raise ValueError("供应商类型不能修改，请创建新的供应商条目")
-    return ProviderCard.model_validate(
-        {
-            **update.model_dump(exclude={"api_key_set", "clear_api_key"}),
-            "api_key": "" if update.clear_api_key else update.api_key or (previous.api_key if previous else ""),
-        }
+    return ProviderCard(
+        id=update.id,
+        name=update.name,
+        provider_type=update.provider_type,
+        base_url=update.base_url,
+        api_key="" if update.clear_api_key else update.api_key or (previous.api_key if previous else ""),
     )
 
 
 def public_ai_config(config: AIConfig) -> AIConfigPublic:
-    value = config.model_dump(mode="json")
-    for card in value["providers"]:
-        card["api_key_set"] = bool(card["api_key"])
-        card["api_key"] = ""
-    return AIConfigPublic.model_validate(value)
+    return AIConfigPublic(
+        providers=[
+            ProviderCardPublic(
+                id=card.id,
+                name=card.name,
+                provider_type=card.provider_type,
+                base_url=card.base_url,
+                api_key_set=bool(card.api_key),
+            )
+            for card in config.providers
+        ],
+        capabilities=config.capabilities,
+        tasks=config.tasks,
+    )

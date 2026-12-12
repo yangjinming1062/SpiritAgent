@@ -13,16 +13,19 @@ from infrastructure.ai.decision import (
     decision_input_fits,
 )
 from infrastructure.ai.token_budget import json_tokens
+from infrastructure.constants import POSTGRES_INT8_MAX
 from infrastructure.database import SESSION_LOCAL
+from infrastructure.models import id_in, text_in
 from infrastructure.request_errors import RequestError
-from infrastructure.search import extract_search_terms
+from infrastructure.search import any_term_match, extract_search_terms, term_match
 from infrastructure.text import ensure_utc, utc_now
 from infrastructure.web.social_content import SocialContent, validate_source_url
 from runtime.events.emit import emit_ws_event
 from runtime.memory_scope import MemoryScope
-from sqlalchemy import Select, and_, case, delete, exists, func, literal, or_, select, update
+from sqlalchemy import ARRAY, BigInteger, Select, and_, case, delete, exists, func, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 from features.accounts.locking import lock_account
 
@@ -204,7 +207,7 @@ async def save_selections(
     selected = func.jsonb_extract_path(literal(selections, type_=JSONB), TopicCandidate.candidate_key)
     await db.execute(
         update(TopicCandidate)
-        .where(TopicCandidate.batch_id == batch_id, TopicCandidate.candidate_key.in_(keys))
+        .where(TopicCandidate.batch_id == batch_id, text_in(TopicCandidate.candidate_key, keys))
         .values(reviewed=True, selection=func.coalesce(selected, TopicCandidate.selection))
     )
 
@@ -416,22 +419,31 @@ async def ranked_topic_summaries(
         " ", CompanionTopic.user_relevance, CompanionTopic.companion_interest, CompanionTopic.conversation_angle
     )
 
-    def term_score(column: Any) -> Any:
-        # 西文使用 PostgreSQL 词干与停用词处理，避免 i、a 等短词命中几乎所有旧闻。
-        english = func.to_tsvector("english", column)
-        matches = [
-            english.op("@@")(func.plainto_tsquery("english", term))
-            if term.isascii()
-            else column.icontains(term, autoescape=True)
-            for term in terms
-        ]
+    # 旧话题只需命中一词即可进入排序。英文仍按词干和停用词规则匹配。
+    words = [term for term in terms if not term.isascii()]
+    english = [func.plainto_tsquery("english", term) for term in terms if term.isascii()]
+
+    def term_score(column: ColumnElement[str]) -> ColumnElement[int]:
+        matches = [term_match(column, term) for term in words]
+        if english:
+            vector = func.to_tsvector("english", column)
+            matches.extend(vector.bool_op("@@")(key) for key in english)
         return sum((case((match, 1), else_=0) for match in matches), literal(0))
 
     score, interest_score = term_score(searchable), term_score(interests)
     used = _used(scope)
-    eligibility = or_(TopicBatch.expires_at > now, score > 0)
+    eligibility = TopicBatch.expires_at > now
+    if words:
+        eligibility |= any_term_match(words, searchable)
+    if english:
+        combined = english[0]
+        for key in english[1:]:
+            combined = combined.op("||")(key)
+        eligibility |= func.to_tsvector("english", searchable).bool_op("@@")(combined)
     if historical_topic_ids is not None:
-        eligibility = or_(~used & eligibility, used & CompanionTopic.id.in_(historical_topic_ids))
+        eligibility = ~used & eligibility
+        if historical_topic_ids:
+            eligibility |= used & id_in(CompanionTopic.id, historical_topic_ids)
     fields = (
         CompanionTopic.id.label("topic_id"),
         CompanionTopic.title,
@@ -483,7 +495,7 @@ async def ranked_topic_summaries(
         if selected_ids:
             # 模型等待期间来源或使用状态可能变化。重读时仍要求账户、会话水位与批次资格成立。
             preferred_stmt = stmt.where(
-                CompanionTopic.id.in_(selected_ids), or_(eligibility, ~used & (TopicBatch.expires_at <= now))
+                id_in(CompanionTopic.id, selected_ids), or_(eligibility, ~used & (TopicBatch.expires_at <= now))
             )
             preferred = {row["topic_id"]: _topic_summary(row) for row in (await db.execute(preferred_stmt)).mappings()}
             for topic_id in selected_ids:
@@ -516,7 +528,7 @@ async def read_saved_topics(db: AsyncSession, scope: MemoryScope, topic_ids: Seq
     return await _load_topic_snapshots(
         db,
         scope,
-        CompanionTopic.id.in_(topic_ids),
+        id_in(CompanionTopic.id, topic_ids),
         TopicBatch.status == "ready",
         TopicBatch.available_from <= utc_now(),
     )
@@ -559,13 +571,16 @@ async def record_topic_usage(
         raise ValueError("Topic authorization time is required")
     if authorized_at.tzinfo is None or authorized_at > utc_now():
         raise ValueError("Invalid topic authorization time")
+    if any(type(topic_id) is not int or not 0 < topic_id <= POSTGRES_INT8_MAX for topic_id in topic_ids):
+        raise ValueError("Topic was not authorized for this reply")
+    requested = set(topic_ids)
     topics = (
         await db.execute(
             select(CompanionTopic.id, CompanionTopic.platform, CompanionTopic.source_id, CompanionTopic.url)
             .join(TopicBatch)
             .where(
                 *_scope(CompanionTopic, scope),
-                CompanionTopic.id.in_(topic_ids),
+                id_in(CompanionTopic.id, requested),
                 *_scope(TopicBatch, scope),
                 TopicBatch.status == "ready",
                 TopicBatch.available_from <= authorized_at,
@@ -573,22 +588,16 @@ async def record_topic_usage(
         )
     ).all()
     available = {topic.id for topic in topics}
-    if any(type(topic_id) is not int or topic_id not in available for topic_id in topic_ids):
+    if available != requested:
         raise ValueError("Topic was not authorized for this reply")
     for topic in topics:
         validate_source_url(topic.platform, topic.source_id, topic.url)
+    keys = func.unnest(literal(sorted(available), ARRAY(BigInteger))).column_valued("topic_id")
     await db.execute(
         insert(TopicUsage)
-        .values(
-            [
-                {
-                    "user_id": scope.user_id,
-                    "system_preset_id": scope.system_preset_id,
-                    "topic_id": topic_id,
-                    "message_id": message_id,
-                }
-                for topic_id in sorted(available)
-            ]
+        .from_select(
+            ["user_id", "system_preset_id", "topic_id", "message_id"],
+            select(literal(scope.user_id), literal(scope.system_preset_id), keys, literal(message_id)),
         )
         .on_conflict_do_nothing(constraint="uq_topic_usage_message")
     )
@@ -649,7 +658,7 @@ async def get_topic_feedback(
     rows = await db.execute(
         select(CompanionTopic.id, TopicFeedback.value, TopicFeedback.updated_at)
         .outerjoin(TopicFeedback, and_(TopicFeedback.topic_id == CompanionTopic.id, *_scope(TopicFeedback, scope)))
-        .where(*_scope(CompanionTopic, scope), CompanionTopic.id.in_(ids), _used(scope))
+        .where(*_scope(CompanionTopic, scope), id_in(CompanionTopic.id, ids), _used(scope))
     )
     snapshots = {
         topic_id: TopicFeedbackSnapshot(topic_id=topic_id, value=value, updated_at=updated_at)

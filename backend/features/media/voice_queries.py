@@ -3,8 +3,10 @@
 import json
 import re
 from collections.abc import Collection
+from contextlib import suppress
 
 from infrastructure.assets.asset_store import client_asset_url
+from infrastructure.models import id_in, text_in
 from infrastructure.text import ensure_utc, utc_now
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,21 +22,21 @@ def custom_voice_reference(provider: str, token: str) -> str:
 
 
 def custom_voice_tokens(values: object) -> set[str]:
-    if isinstance(values, dict):
-        return set().union(*(custom_voice_tokens(value) for value in values.values()))
-    if isinstance(values, (list, tuple)):
-        return set().union(*(custom_voice_tokens(value) for value in values))
-    if not isinstance(values, str):
-        return set()
-    match = _REFERENCE.fullmatch(values)
-    if match:
-        return {match[2]}
-    if values.lstrip().startswith(("{", "[")):
-        try:
-            return custom_voice_tokens(json.loads(values))
-        except (ValueError, RecursionError):
-            return set()
-    return set()
+    tokens: set[str] = set()
+    pending = [values]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+        elif isinstance(item, str):
+            if match := _REFERENCE.fullmatch(item):
+                tokens.add(match[2])
+            elif item.lstrip().startswith(("{", "[")) and (":custom:profile:" in item or "\\" in item):
+                with suppress(ValueError, RecursionError):
+                    pending.append(json.loads(item))
+    return tokens
 
 
 async def _custom_voice_row(db: AsyncSession, user_id: int, voice_id: str, *, lock: bool = False) -> CustomVoice | None:
@@ -88,7 +90,7 @@ async def resolve_custom_voice_references(
             )
             .where(
                 CustomVoice.user_id == user_id,
-                CustomVoice.token.in_({token for _, token in local.values()}),
+                text_in(CustomVoice.token, {token for _, token in local.values()}),
                 CustomVoice.kind.in_(("design", "clone")),
             )
             .order_by(CustomVoice.id)
@@ -108,9 +110,7 @@ async def confirmed_custom_voices(
     db: AsyncSession, user_id: int, available_models: Collection[tuple[str, str, str]]
 ) -> list[CustomVoiceSummary]:
     rows = await db.scalars(
-        select(CustomVoice)
-        .where(CustomVoice.user_id == user_id, CustomVoice.is_current.is_(True))
-        .order_by(CustomVoice.id)
+        select(CustomVoice).where(CustomVoice.user_id == user_id, CustomVoice.is_current).order_by(CustomVoice.id)
     )
     return [
         CustomVoiceSummary(
@@ -129,13 +129,13 @@ async def confirmed_custom_voices(
     ]
 
 
-async def voice_asset_references(db: AsyncSession, user_id: int, tokens: Collection[str]) -> set[str]:
-    if not tokens:
+async def voice_asset_references(db: AsyncSession, user_id: int, voice_ids: Collection[int]) -> set[str]:
+    if not voice_ids:
         return set()
     return {
         path
         for path in await db.scalars(
-            select(CustomVoice.reference_path).where(CustomVoice.user_id == user_id, CustomVoice.token.in_(tokens))
+            select(CustomVoice.reference_path).where(CustomVoice.user_id == user_id, id_in(CustomVoice.id, voice_ids))
         )
         if path
     }

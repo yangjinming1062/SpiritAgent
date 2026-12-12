@@ -12,6 +12,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import unquote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -50,7 +51,6 @@ _IMAGE_CHAIN_INPUT_LABEL = re.compile(r"[a-z][a-z0-9_]{0,15}")
 
 
 def build_data_uri(data: bytes, content_type: str | None = None) -> str:
-    """把图片字节编码为 data URI，使供应商内联读取种子图，无需后端可公网访问。"""
     mime = (content_type or "image/png").split(";")[0].strip().lower() or "image/png"
     return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
 
@@ -196,23 +196,30 @@ def verify_signed_asset_request(user_id: int, filename: str, expires: int | None
     return hmac.compare_digest(expected.encode(), sig.encode("utf-8", "surrogatepass"))
 
 
-def _write_atomic(target: Path, data: bytes | Path) -> int:
-    """先写同目录临时文件再原子替换，写入失败或中断都不会在目标路径留下半截文件。"""
+@contextmanager
+def atomic_asset_writer(target: Path) -> Iterator[BinaryIO]:
+    """临时文件与目标同目录，关闭成功后才替换。"""
     temporary = target.with_name(f".{target.name}.{secrets.token_urlsafe(8)}.tmp")
+    stream = temporary.open("xb")
     try:
-        with open(temporary, "wb") as stream:
-            if isinstance(data, Path):
-                with data.open("rb") as source:
-                    shutil.copyfileobj(source, stream, length=256 * 1024)
-            else:
-                stream.write(data)
-            size = stream.tell()
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, target)
-        return size
-    finally:
+        with stream:
+            yield stream
+        temporary.replace(target)
+    except BaseException:
         temporary.unlink(missing_ok=True)
+        raise
+
+
+def _write_atomic(target: Path, data: bytes | Path) -> int:
+    with atomic_asset_writer(target) as stream:
+        if isinstance(data, Path):
+            with data.open("rb") as source:
+                shutil.copyfileobj(source, stream, length=256 * 1024)
+        else:
+            stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+        return stream.tell()
 
 
 def outfit_asset_directory(outfit_id: int) -> str:
@@ -251,12 +258,13 @@ def _asset_target(user_id: int, relative: str) -> Path:
     if user_id <= 0 or not valid_asset_relative_path(relative):
         raise ValueError("invalid asset path")
     root = _assets_root().resolve()
-    user_root = root / str(user_id)
-    target = user_root / relative
-    # 用户目录自身也不得链接到其他账户；拒绝路径中所有符号链接，读写采用相同边界。
-    if any(path.is_symlink() for path in (target, *target.parents) if path != root and path.is_relative_to(root)):
-        raise ValueError("asset path contains a symbolic link")
-    if not target.resolve().is_relative_to(user_root):
+    target = root
+    # 包括用户目录在内逐段核对；配置根目录之外的父路径无需遍历。
+    for part in (str(user_id), *relative.split("/")):
+        target /= part
+        if target.is_symlink():
+            raise ValueError("asset path contains a symbolic link")
+    if not target.resolve().is_relative_to(root / str(user_id)):
         raise ValueError("asset path escapes user directory")
     return target
 
@@ -447,19 +455,25 @@ def delete_user_assets(user_id: int) -> None:
         logger.info("Deleted user asset directory", extra={"user_id": user_id})
 
 
-def unlink_companion_asset(storage_path: str | None) -> None:
-    """尽力删除裸存储路径对应文件；路径非法或文件缺失时忽略，删除失败只记日志。"""
-    parsed = parse_companion_asset_path(storage_path)
-    if parsed is None:
-        return
-    forget_asset_write(storage_path or "")
-    resolved = resolve_companion_asset_path(*parsed)
-    if resolved is None:
-        return
+def unlink_asset_file(user_id: int, relative: str) -> None:
+    """持久回收使用严格路径检查，只有确已不存在的文件才可结算。"""
+    target = _asset_target(user_id, relative)
+    target.unlink(missing_ok=True)
     try:
-        resolved[0].unlink(missing_ok=True)
-    except OSError:
-        logger.warning("Failed to delete companion asset", extra={"path": storage_path}, exc_info=True)
+        target.lstat()
+    except FileNotFoundError:
+        return
+    raise OSError("Asset remains on disk after cleanup")
+
+
+def unlink_companion_asset(storage_path: str | None) -> None:
+    """临时制作回滚不覆盖原始错误，清理失败由目录扫描补偿。"""
+    if parsed := parse_companion_asset_path(storage_path):
+        forget_asset_write(storage_path or "")
+        try:
+            unlink_asset_file(*parsed)
+        except (OSError, ValueError):
+            logger.warning("Failed to delete companion asset", extra={"path": storage_path}, exc_info=True)
 
 
 def sniff_media_ext(data: bytes) -> str | None:

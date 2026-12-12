@@ -1,14 +1,11 @@
 from typing import ClassVar
 
-from infrastructure.ai.providers.base import EmbeddingProvider, ProviderError, ServiceType
+from infrastructure.ai.providers.base import EmbeddingProvider, ProviderError
 from infrastructure.ai.providers.minimax._errors import raise_for_minimax_response
 
 
 class MiniMaxEmbeddingProvider(EmbeddingProvider):
-    """通过 MiniMax 原生 /v1/embeddings HTTP API 提供 embeddings；要求 texts（字符串列表）与 type（"db" 或 "query"），返回 vectors 浮点向量列表（embo-01 维度 1536）。"""
-
     provider_name = "minimax"
-    service_type = ServiceType.embedding
     DEFAULT_BASE_URL: ClassVar[str] = "https://api.minimaxi.com"
 
     async def embed(self, texts: list[str], *, purpose: str = "db") -> list[list[float]]:

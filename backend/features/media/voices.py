@@ -5,7 +5,8 @@ import base64
 from datetime import timedelta
 from uuid import uuid4
 
-from infrastructure.ai.llm_client import MissingLlmConfigError, resolve_provider_chain
+from infrastructure.ai.configuration_reader import read_user_ai_config
+from infrastructure.ai.llm_client import MissingLlmConfigError, configured_chain, resolve_provider_chain
 from infrastructure.ai.llm_fallback import execute_with_fallback
 from infrastructure.ai.providers.base import (
     ProviderConfig,
@@ -15,7 +16,7 @@ from infrastructure.ai.providers.base import (
     VoiceReferenceAudio,
 )
 from infrastructure.ai.tasks import AiTaskKey
-from infrastructure.assets.asset_store import client_asset_url, save_companion_asset_async, unlink_companion_asset
+from infrastructure.assets.asset_store import client_asset_url, save_companion_asset_async
 from infrastructure.assets.references import asset_paths
 from infrastructure.assets.write_protection import protect_asset_write, user_asset_lock
 from infrastructure.constants import (
@@ -86,22 +87,18 @@ async def upload_voice_sample(user_id: int, file: UploadSource) -> VoiceSampleRe
         normalized, user_id=user_id, label="voice-sample", ext="wav", directory="voices"
     )
     token = uuid4().hex
-    try:
-        async with SESSION_LOCAL() as db:
-            db.add(
-                CustomVoice(
-                    user_id=user_id,
-                    token=token,
-                    kind="sample",
-                    reference_path=path,
-                    duration=duration,
-                    expires_at=utc_now() + _SAMPLE_TTL,
-                )
+    async with SESSION_LOCAL() as db:
+        db.add(
+            CustomVoice(
+                user_id=user_id,
+                token=token,
+                kind="sample",
+                reference_path=path,
+                duration=duration,
+                expires_at=utc_now() + _SAMPLE_TTL,
             )
-            await commit_voices(db)
-    except BaseException:
-        await asyncio.to_thread(unlink_companion_asset, path)
-        raise
+        )
+        await commit_voices(db)
     return VoiceSampleResponse(sample_id=token, url=client_asset_url(path), duration=duration)
 
 
@@ -132,30 +129,26 @@ async def _save_preview(
         audio, user_id=user_id, label="voice-preview", ext=extension, directory="voices"
     )
     token = uuid4().hex
-    try:
-        async with SESSION_LOCAL() as db:
-            db.add(
-                CustomVoice(
-                    user_id=user_id,
-                    token=token,
-                    kind=kind,
-                    provider=config.provider_name,
-                    model=config.model,
-                    model_card_id=str(config.model_card_id),
-                    provider_voice_id=native_voice,
-                    prompt=prompt,
-                    reference_path=reference_path,
-                    preview_path=path,
-                    duration=duration,
-                    expected_version=expected_version,
-                    expected_voice_id=expected_voice_id,
-                    expires_at=utc_now() + _SAMPLE_TTL,
-                )
+    async with SESSION_LOCAL() as db:
+        db.add(
+            CustomVoice(
+                user_id=user_id,
+                token=token,
+                kind=kind,
+                provider=config.provider_name,
+                model=config.model,
+                model_card_id=str(config.model_card_id),
+                provider_voice_id=native_voice,
+                prompt=prompt,
+                reference_path=reference_path,
+                preview_path=path,
+                duration=duration,
+                expected_version=expected_version,
+                expected_voice_id=expected_voice_id,
+                expires_at=utc_now() + _SAMPLE_TTL,
             )
-            await commit_voices(db)
-    except BaseException:
-        await asyncio.to_thread(unlink_companion_asset, path)
-        raise
+        )
+        await commit_voices(db)
     return VoicePreviewResponse(
         candidate_id=token,
         voice_id=custom_voice_reference(config.provider_name, token),
@@ -233,8 +226,9 @@ async def confirm_voice(user_id: int, candidate_id: str, expected_version: int) 
         if candidate is None or candidate.kind not in {"design", "clone"}:
             raise ValueError("试听方案不存在，请重新生成")
         current_voice = await lock_user_setting(db, user_id, "companion.voice_id", "")
+        account = await read_user_ai_config(db, user_id)
         for task in (AiTaskKey.companion_voice, AiTaskKey.speech_preview):
-            chain = await resolve_provider_chain(db, user_id, "tts", task=task)
+            chain = configured_chain(account, "tts", task=task)
             if not any(
                 config.provider_name == candidate.provider
                 and config.model == candidate.model
@@ -255,7 +249,7 @@ async def confirm_voice(user_id: int, candidate_id: str, expected_version: int) 
             raise ValueError("试听方案已过期或已被替换，请重新生成")
         previous = await db.scalar(
             select(CustomVoice)
-            .where(CustomVoice.user_id == user_id, CustomVoice.kind == candidate.kind, CustomVoice.is_current.is_(True))
+            .where(CustomVoice.user_id == user_id, CustomVoice.kind == candidate.kind, CustomVoice.is_current)
             .with_for_update()
         )
         current_version = (

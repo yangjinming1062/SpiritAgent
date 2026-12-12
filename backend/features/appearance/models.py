@@ -6,6 +6,7 @@ from infrastructure.ai.selection import GenerationOrigin
 from infrastructure.job_models import JobRecord
 from infrastructure.library_visibility import LibraryMaterial
 from infrastructure.models import ModelBase, TimestampMixin
+from infrastructure.text import utc_now
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import (
     BigInteger,
@@ -53,7 +54,6 @@ class OutfitSource(BaseModel):
         return value or None
 
     def dump(self) -> dict[str, Any]:
-        """写入来源及身份快照，省略空值。"""
         return self.model_dump(mode="json", exclude_none=True)
 
 
@@ -152,6 +152,14 @@ class FullbodyReviewJob(JobRecord):
     candidate_id: Mapped[int | None] = mapped_column(
         ForeignKey("companion_fullbody_candidates.id", ondelete="SET NULL"), unique=True
     )
+
+    def finish(self, *, accepted: bool) -> None:
+        state, stage = ("succeeded", "complete") if accepted else ("cancelled", "cancelled")
+        if (self.state, self.stage) != (state, stage) or self.finished_at is None:
+            self.updated_at = utc_now()
+            if self.state != state or self.finished_at is None:
+                self.finished_at = self.updated_at
+            self.state, self.stage = state, stage
 
 
 class AppearanceImageJob(JobRecord):

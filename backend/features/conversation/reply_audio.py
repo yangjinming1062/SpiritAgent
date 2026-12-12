@@ -7,7 +7,7 @@ from infrastructure.assets import asset_store
 from infrastructure.assets.asset_store import client_asset_url, dated_asset_directory, save_companion_asset_async
 from infrastructure.assets.paths import parse_companion_asset_path
 from infrastructure.assets.write_protection import asset_write_context, user_asset_lock
-from infrastructure.async_io import KeyedLocks, cancel_and_wait, run_blocking, settle_task
+from infrastructure.async_io import KeyedLocks, cancel_and_wait, run_blocking, wait_for_task
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.logger import get_logger
 from infrastructure.text import utc_now
@@ -141,7 +141,7 @@ async def discard_reply_audio(reply: CompanionReply) -> None:
 
 
 async def _discard_unconsumed(pending: dict[int, asyncio.Task[ReplyAudio]], consumed: set[int]) -> None:
-    """排空未消费任务；已成功但未进入消费体的结果属未提交音频，一律清理。"""
+    """回收合成成功但未进入提交阶段的音频。"""
     cancelled = False
     try:
         await cancel_and_wait(pending.values())
@@ -165,11 +165,7 @@ async def _synthesize_reply_audio(
     bubble_index: int | None = None,
     on_bubble_ready: Callable[[int, dict[str, Any]], Awaitable[None]] | None = None,
 ) -> CompanionReply:
-    """按消息串行合成；短事务核对语音语义并合并最新媒体状态，防止迟到覆盖。
-
-    TTS 网络调用并发先行、按下标顺序消费提交；on_bubble_ready 在每个气泡就绪后
-    （语音泡为其音频提交后，其余为轮到其顺序时）按气泡顺序回调，供调用方逐泡交付。
-    """
+    """同一消息的合成请求串行。内部并发请求语音，按气泡顺序核对最新状态，提交后交付。"""
     key = (user_id, message_id)
     lock = _locks[key]
     await lock.acquire()
@@ -217,7 +213,7 @@ async def _synthesize_reply_audio(
                     continue
                 if index in pending:
                     path: str | None = None
-                    committed = False
+                    committing = False
                     try:
                         bubble.audio = await asyncio.shield(pending[index])
                         path = bubble.audio.url
@@ -254,27 +250,32 @@ async def _synthesize_reply_audio(
                                     "bubble": client_reply_bubbles(reply)[index],
                                 },
                             )
-                            commit_task = asyncio.create_task(db.commit())
-                            try:
-                                await asyncio.shield(commit_task)
-                            except asyncio.CancelledError:
-                                await settle_task(commit_task)
-                                committed = True
-                                raise
-                            committed = True
+                            committing = True
+                            await wait_for_task(asyncio.create_task(db.commit()))
                     except LookupError:
                         raise
                     except Exception:
-                        if not committed:
-                            bubble.audio = None
                         logger.warning(
-                            "Voice bubble synthesis failed",
+                            "Voice bubble synthesis or commit failed",
                             extra={"message_id": message_id, "bubble_index": index},
                             exc_info=True,
                         )
+                        # 回执可能丢失。只交付已确认的同一条音频，文件由持久引用决定是否回收。
+                        saved = None
+                        if committing:
+                            async with SESSION_LOCAL() as check:
+                                saved = await check.scalar(
+                                    select(Message.reply_json["bubbles"][index]["audio"]["url"].astext).where(
+                                        Message.id == message_id,
+                                        Message.user_id == user_id,
+                                        Message.content == original_content,
+                                    )
+                                )
+                        if not saved or saved != path:
+                            bubble.audio = None
                     finally:
-                        if path and not committed:
-                            await asyncio.to_thread(asset_store.unlink_companion_asset, path)
+                        if path and not committing:
+                            await run_blocking(asset_store.unlink_companion_asset, path)
                 if on_bubble_ready is not None:
                     await on_bubble_ready(index, client_reply_bubbles(reply)[index])
             return reply

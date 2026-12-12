@@ -4,10 +4,10 @@ from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from infrastructure.api_ids import POSTGRES_BIGINT_MAX, ResourceId
+from infrastructure.api_ids import ResourceId
 from infrastructure.assets.write_protection import user_asset_lock
 from infrastructure.attachments import gc_session as attachments_gc_session
-from infrastructure.constants import SEARCH_INPUT_MAX_LEN, SESSION_PREVIEW_MAX_CHARS, SQL_LIKE_ESCAPE_CHAR
+from infrastructure.constants import POSTGRES_INT8_MAX, SEARCH_INPUT_MAX_LEN, SESSION_PREVIEW_MAX_CHARS
 from infrastructure.logger import get_logger
 from infrastructure.request_errors import RequestError
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
@@ -87,7 +87,6 @@ def _conversation_to_session_info(
 
 
 async def _get_conversation_or_404(db: AsyncSession, user_id: int, session_id: str) -> Conversation:
-    """按 id 查会话并强制归属校验，未命中抛 404。"""
     conv = await Conversation.by_session_id(db, session_id, user_id=user_id)
     if conv is None:
         raise RequestError(status_code=404, message="Session not found")
@@ -102,7 +101,7 @@ class _SessionCursor(BaseModel):
     system: bool = False
     pinned_at: AwareDatetime | None = None
     order_time: AwareDatetime | None = None
-    message_count: int | None = Field(default=None, ge=0, le=POSTGRES_BIGINT_MAX)
+    message_count: int | None = Field(default=None, ge=0, le=POSTGRES_INT8_MAX)
 
 
 def _session_cursor(raw: str | None, mode: str) -> _SessionCursor | None:
@@ -201,31 +200,28 @@ async def list_sessions(
         conditions.append(Conversation.parent_id.is_(None))
     if query:
         query = query[:SEARCH_INPUT_MAX_LEN]
-        escaped = (
-            query.replace(SQL_LIKE_ESCAPE_CHAR, SQL_LIKE_ESCAPE_CHAR * 2)
-            .replace("%", f"{SQL_LIKE_ESCAPE_CHAR}%")
-            .replace("_", f"{SQL_LIKE_ESCAPE_CHAR}_")
-        )
-        pattern = f"%{escaped}%"
         display_title = case(
             (Conversation.kind == SPECIAL_KIND, literal(companion_name, String())), else_=Conversation.title
         )
-        content_ids = (
-            select(Message.conversation_id)
+        # 命中第一条即可停止，不枚举账户的全部匹配消息。
+        matched = (
+            select(Message.id)
             .where(
+                Message.conversation_id == Conversation.id,
                 Message.user_id == user_id,
                 Message.call_record_id.is_(None),
                 Message.subtype.is_distinct_from(PRIVATE_CHECKPOINT_SUBTYPE),
                 message_contains_text(query),
             )
-            .distinct()
-            .correlate(None)
+            .limit(1)
+            .correlate(Conversation)
+            .scalar_subquery()
         )
         conditions.append(
             or_(
-                display_title.ilike(pattern, escape=SQL_LIKE_ESCAPE_CHAR),
-                cast(Conversation.id, String).like(pattern, escape=SQL_LIKE_ESCAPE_CHAR),
-                Conversation.id.in_(content_ids),
+                display_title.icontains(query, autoescape=True),
+                cast(Conversation.id, String).contains(query, autoescape=True),
+                matched.is_not(None),
             )
         )
     mode = "archived" if archived == "only" else order
@@ -324,7 +320,7 @@ async def delete_session(user_id: int, db: AsyncSession, session_id: str) -> Des
             await db.commit()
     await cancel_reply_audio(user_id, removed)
     await cleanup_user_media(user_id)
-    # 级联清理远端模式附件，尽力而为——文件系统错误（权限、磁盘满）不能让已删除会话行残留，日志记录后吞掉；gc_session 校验 session_id 形态并拒绝路径穿越，rmtree 仅作用于 SETTINGS.data_dir/desktop-attachments/。
+    # 会话已提交删除，附件清理失败只记录日志。
     for deleted_id in subtree:
         try:
             await asyncio.to_thread(attachments_gc_session, str(deleted_id))

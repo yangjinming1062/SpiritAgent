@@ -1,7 +1,8 @@
 import asyncio
-import contextlib
 import io
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from infrastructure.ai.error_classifier import LLMRuntimeError
 from infrastructure.ai.providers._size_aspect import SIZE_TO_ASPECT
@@ -14,14 +15,14 @@ from infrastructure.assets.asset_store import (
     read_asset_data_uri,
     resolve_asset_reference,
     save_companion_asset_async,
-    signed_companion_asset_url,
     unlink_companion_asset,
 )
 from infrastructure.async_io import KeyedLocks, run_blocking
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.logger import get_logger
 from infrastructure.request_errors import RequestError
-from infrastructure.temp_files import save_file
+from infrastructure.temp_files import delete_temp_file, save_file
+from infrastructure.text import utc_now
 from infrastructure.video_processing.ffmpeg import ActionMaterialRejectedError, VideoProcessError
 from infrastructure.video_processing.image import prepare_transparent_image
 from infrastructure.video_processing.matting import require_matting_model
@@ -32,14 +33,17 @@ from runtime.events.emit import emit_ws_event
 from runtime.paid_work import GenerationWorkPaused, require_new_generation_call
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from features.appearance.asset_bindings import commit_appearance, flush_appearance
 from features.appearance.fullbody_reference_prompt import build_fullbody_reference_prompt
 from features.appearance.identity import (
+    IDENTITY_NOT_CONFIRMED,
+    VisualIdentityNotReadyError,
     emit_preparation_updated,
     get_visual_identity_asset,
     initialize_visual_identity,
-    require_visual_identity,
+    load_identity_reference,
     visual_identity_is_current,
 )
 from features.appearance.image_jobs import AppearanceImageRevision, complete_appearance_image, generate_appearance_image
@@ -52,7 +56,9 @@ from features.appearance.prompt_assembly import (
 )
 from features.appearance.prompts import EDIT_PRESERVE_AVATAR, EDIT_PRESERVE_FULLBODY
 from features.appearance.queries import initial_outfit_snapshot
+from features.appearance.response_builders import avatar_response, re_sign_bare_path
 from features.appearance.schemas import (
+    AvatarAssetResponse,
     FullbodyCandidateResponse,
     ImagePromptReference,
     ImagePromptResponse,
@@ -141,36 +147,39 @@ async def latest_fullbody_candidate(user_id: int, avatar_id: int) -> FullbodyCan
         )
         if row is None or row.status in ("accepted", "rejected"):
             return None
-        avatar = await db.get(AvatarAsset, avatar_id)
-        identity_asset = await get_visual_identity_asset(db, user_id)
+        avatar = await load_identity_reference(db, user_id)
         if (
             avatar is None
-            or not avatar.active
-            or identity_asset is None
+            or avatar.identity.avatar_id != avatar_id
             or row.base_fullbody_url != avatar.seed_fullbody_url
-            or row.base_revision != identity_asset.identity_revision
+            or row.base_revision != avatar.identity.revision
         ):
             return None
         return fullbody_candidate_response(row)
 
 
 async def _review_fullbody_candidate(user_id: int, candidate_id: int, path: str) -> FullbodyCandidateResponse:
-    """直接对照确认头像复核候选；允许用户明确调整身体。"""
+    """对照确认头像，允许用户调整身体。"""
     async with SESSION_LOCAL() as db:
-        current_candidate = await db.get(FullbodyCandidate, candidate_id)
-        if current_candidate is None or current_candidate.user_id != user_id or current_candidate.image_url != path:
+        candidate = await db.get(FullbodyCandidate, candidate_id, with_for_update=True)
+        if (
+            candidate is None
+            or candidate.user_id != user_id
+            or candidate.image_url != path
+            or candidate.status not in ("pending", "failed")
+        ):
             raise AvatarGenerationError("候选图已更新，请刷新后重试")
-        identity = VisualIdentitySnapshot(
-            avatar_id=current_candidate.avatar_id, revision=current_candidate.base_revision
-        )
-        avatar = await db.get(AvatarAsset, current_candidate.avatar_id)
+        avatar = await load_identity_reference(db, user_id, lock=True)
         if avatar is None:
             raise AvatarNotFoundError("确认形象不存在")
-        portrait_path = avatar.asset_url
-        if not await visual_identity_is_current(db, user_id, identity):
+        identity = avatar.identity
+        if (
+            identity.avatar_id != candidate.avatar_id
+            or identity.revision != candidate.base_revision
+            or avatar.seed_fullbody_url != candidate.base_fullbody_url
+        ):
             raise AvatarGenerationError("确认形象或候选图已更新，请刷新后重试")
-
-    async with SESSION_LOCAL() as db:
+        portrait_path = avatar.asset_url
         review_job = await db.scalar(
             select(FullbodyReviewJob)
             .where(FullbodyReviewJob.candidate_id == candidate_id, FullbodyReviewJob.user_id == user_id)
@@ -186,7 +195,6 @@ async def _review_fullbody_candidate(user_id: int, candidate_id: int, path: str)
             db.add(review_job)
             await db.flush()
         review_job.state, review_job.stage = "running", "reviewing"
-        candidate = await db.get(FullbodyCandidate, candidate_id)
         report_data = (candidate.review_json or {}).get("report")
         saved_report = IdentityReview.model_validate(report_data) if report_data else None
         portrait_path = review_job.checkpoint["portrait_path"]
@@ -205,7 +213,7 @@ async def _review_fullbody_candidate(user_id: int, candidate_id: int, path: str)
                     verdict="review", reason="检查尚未完成", evidence=evidence, status="unavailable"
                 ).model_dump(mode="json"),
             }
-            job.revision += 1
+            job.updated_at = utc_now()
             await bind_job_assets(db, user_id, job.id, {entry.path for entry in evidence.images}, "review")
             await commit_appearance(db, user_id)
 
@@ -247,14 +255,12 @@ async def _review_fullbody_candidate(user_id: int, candidate_id: int, path: str)
         )
         if row is None or row.status not in ("pending", "failed") or row.image_url != path:
             raise AvatarGenerationError("全身候选图已变化，请刷新")
-        current_identity = await visual_identity_is_current(db, user_id, identity)
+        current_identity = await visual_identity_is_current(db, user_id, identity, fullbody_path=row.base_fullbody_url)
         row.status = (
             "pending"
             if identity_verdict is None or identity_verdict.verdict == "review"
-            else "failed"
-            if error
             else "ready"
-            if current_identity
+            if current_identity and not error
             else "failed"
         )
         job = await db.get(FullbodyReviewJob, review_job_id, with_for_update=True)
@@ -270,6 +276,21 @@ async def _review_fullbody_candidate(user_id: int, candidate_id: int, path: str)
         return fullbody_candidate_response(row)
 
 
+@asynccontextmanager
+async def _portrait_handoff(
+    db: AsyncSession, user_id: int, path: str, generation_job_id: int | None
+) -> AsyncIterator[None]:
+    """提交前只撤销未被检查点持有的新图。提交回执丢失时按持久引用或草稿有效期清理。"""
+    try:
+        yield
+        await complete_appearance_image(db, user_id, generation_job_id)
+    except BaseException:
+        if generation_job_id is None or path.startswith("temp-media/"):
+            delete_portrait_file(path)
+        raise
+    await commit_appearance(db, user_id)
+
+
 async def _save_fullbody_candidate(
     user_id: int,
     avatar_id: int,
@@ -279,30 +300,24 @@ async def _save_fullbody_candidate(
     origin: GenerationOrigin | None = None,
     generation_job_id: int | None = None,
 ) -> FullbodyCandidateResponse:
-    replaced_paths: list[str] = []
-    try:
-        async with SESSION_LOCAL() as db:
-            avatar = await db.get(AvatarAsset, avatar_id)
-            if (
-                avatar is None
-                or avatar.user_id != user_id
-                or not avatar.active
-                or avatar.seed_fullbody_url != base_fullbody_url
-                or not await visual_identity_is_current(db, user_id, identity)
+    async with SESSION_LOCAL() as db:
+        async with _portrait_handoff(db, user_id, image_url, generation_job_id):
+            if identity.avatar_id != avatar_id or not await visual_identity_is_current(
+                db, user_id, identity, fullbody_path=base_fullbody_url
             ):
                 raise AvatarGenerationError("确认形象已更新，请重新生成全身图")
-            previous = (
+            replaced_paths = (
                 await db.scalars(
-                    select(FullbodyCandidate).where(
+                    update(FullbodyCandidate)
+                    .where(
                         FullbodyCandidate.user_id == user_id,
                         FullbodyCandidate.avatar_id == avatar_id,
                         FullbodyCandidate.status.in_(("pending", "ready", "failed")),
                     )
+                    .values(status="rejected")
+                    .returning(FullbodyCandidate.image_url)
                 )
             ).all()
-            for older in previous:
-                older.status = "rejected"
-                replaced_paths.append(older.image_url)
             row = FullbodyCandidate(
                 user_id=user_id,
                 avatar_id=avatar_id,
@@ -314,13 +329,7 @@ async def _save_fullbody_candidate(
             )
             db.add(row)
             await enqueue_asset_cleanup(db, user_id, replaced_paths)
-            await complete_appearance_image(db, user_id, generation_job_id)
-            await commit_appearance(db, user_id)
-            candidate_id = row.id
-    except BaseException:
-        if generation_job_id is None or image_url.startswith("temp-media/"):
-            delete_portrait_file(image_url)
-        raise
+        candidate_id = row.id
     for path in replaced_paths:
         if path.startswith("temp-media/"):
             delete_portrait_file(path)
@@ -328,7 +337,7 @@ async def _save_fullbody_candidate(
     return await _review_fullbody_candidate(user_id, candidate_id, image_url)
 
 
-async def accept_fullbody_candidate(user_id: int, avatar_id: int, candidate_id: int) -> AvatarAsset:
+async def accept_fullbody_candidate(user_id: int, avatar_id: int, candidate_id: int) -> AvatarAssetResponse:
     async with get_avatar_job_lock(user_id):
         async with SESSION_LOCAL() as db:
             image_path = await db.scalar(
@@ -357,16 +366,8 @@ async def accept_fullbody_candidate(user_id: int, avatar_id: int, candidate_id: 
                 )
                 .with_for_update()
             )
-            avatar = await db.get(AvatarAsset, avatar_id, with_for_update={"of": AvatarAsset})
-            identity_asset = await get_visual_identity_asset(db, user_id, lock=True)
-            if (
-                row is None
-                or avatar is None
-                or identity_asset is None
-                or avatar.user_id != user_id
-                or not avatar.active
-                or not avatar.is_fullbody_confirmed
-            ):
+            avatar = await get_visual_identity_asset(db, user_id, lock=True)
+            if row is None or avatar is None or avatar.id != avatar_id or not avatar.is_fullbody_confirmed:
                 raise AvatarNotFoundError("全身候选图或当前角色不存在")
             if row.status != "ready":
                 raise AvatarGenerationError("请先完成候选图的图片复核")
@@ -389,25 +390,24 @@ async def accept_fullbody_candidate(user_id: int, avatar_id: int, candidate_id: 
                 or not await asyncio.to_thread(review_media_intact, evidence, row.image_url)
             ):
                 raise AvatarGenerationError("候选检查尚未完成或证据已变化，不能采纳")
-            if (
-                identity_asset.identity_revision != row.base_revision
-                or avatar.seed_fullbody_url != row.base_fullbody_url
-            ):
+            if avatar.identity_revision != row.base_revision or avatar.seed_fullbody_url != row.base_fullbody_url:
                 raise AvatarGenerationError("确认形象已更新，请重新生成全身图")
             if row.image_url != image_path:
                 raise AvatarGenerationError("全身候选图已变化，请刷新")
             avatar.seed_fullbody_url = row.image_url
             avatar.fullbody_generation_origin_json = row.generation_origin_json
             avatar.fullbody_review_json = row.review_json
-            review_job_id = (row.review_json or {}).get("job_id")
-            if review_job_id:
-                accepted_review = await db.get(FullbodyReviewJob, review_job_id, with_for_update=True)
-                if accepted_review:
-                    accepted_review.state, accepted_review.stage = "succeeded", "complete"
+            accepted_review = await db.scalar(
+                select(FullbodyReviewJob)
+                .where(FullbodyReviewJob.user_id == user_id, FullbodyReviewJob.candidate_id == row.id)
+                .with_for_update()
+            )
+            if accepted_review:
+                accepted_review.finish(accepted=True)
             row.status = "accepted"
             await initialize_visual_identity(db, avatar)
             await commit_appearance(db, user_id)
-            return avatar
+            return avatar_response(avatar)
 
 
 class AvatarSourceUnreadableError(AvatarGenerationError):
@@ -419,7 +419,6 @@ class ImageSealedError(AvatarGenerationError):
 
 
 def _raise_if_sealed(persona: PersonaSnapshot, active_asset: AvatarAsset | None) -> None:
-    """以激活头像的全身确认标志锁定身份；active_asset 为调用方读到的激活头像。"""
     if (
         persona.is_complete
         and persona.is_portrait_confirmed
@@ -430,25 +429,21 @@ def _raise_if_sealed(persona: PersonaSnapshot, active_asset: AvatarAsset | None)
 
 
 async def raise_if_image_sealed(db: AsyncSession, user_id: int, persona: PersonaSnapshot) -> None:
-    """形象锁定则抛；规则不可能触发时跳过 active_asset 读取。"""
     if not (persona.is_complete and persona.is_portrait_confirmed):
         return
-    _raise_if_sealed(persona, await get_active_avatar(db, user_id))
+    _raise_if_sealed(persona, await get_visual_identity_asset(db, user_id))
 
 
 def get_avatar_job_lock(user_id: int) -> asyncio.Lock:
-    """取得当前账户的形象制作锁。"""
     return _AVATAR_JOB_LOCKS[user_id]
 
 
 async def persist_portrait_bytes(user_id: int, data: bytes, content_type: str, *, directory: str = "") -> str:
-    """写入用户资产目录的永久立绘并返回裸路径。"""
     ext = _UPLOAD_EXTS.get(content_type.split(";", maxsplit=1)[0].strip().lower(), "jpg")
     return await save_companion_asset_async(data, user_id=user_id, label="portrait", ext=ext, directory=directory)
 
 
 async def persist_portrait_or_draft(data: bytes, user_id: int, content_type: str, *, persist: bool) -> str:
-    """按确认状态保存永久立绘或临时草稿，返回裸路径。"""
     if persist:
         return await persist_portrait_bytes(user_id, data, content_type)
     src_content_type = content_type.split(";", maxsplit=1)[0].strip().lower()
@@ -529,8 +524,8 @@ async def _write_avatar_step(
     secondary_reference_image: str | None = None,
     origin: GenerationOrigin | None = None,
     generation_job_id: int | None = None,
-) -> AvatarAsset:
-    """以新头像行替换激活头像并撤销头像确认；正式原图继续由历史行持有。"""
+) -> AvatarAssetResponse:
+    """历史头像保留原图，新头像必须重新确认。"""
     prompt_payload: dict[str, str] = {"avatar_prompt": avatar_prompt, "style": style}
     if feedback is not None:
         prompt_payload["feedback"] = feedback
@@ -540,10 +535,10 @@ async def _write_avatar_step(
     if secondary_reference_image is not None:
         prompt_payload["secondary_reference_image"] = secondary_reference_image.split(",", 1)[0]
     async with SESSION_LOCAL() as db:
-        try:
+        async with _portrait_handoff(db, user_id, asset_url, generation_job_id):
             previous_url = await db.scalar(
                 update(AvatarAsset)
-                .where(AvatarAsset.user_id == user_id, AvatarAsset.active.is_(True))
+                .where(AvatarAsset.user_id == user_id, AvatarAsset.active)
                 .values(active=False)
                 .returning(AvatarAsset.asset_url)
                 .execution_options(synchronize_session=False)
@@ -558,20 +553,13 @@ async def _write_avatar_step(
             await reset_portrait_confirmation(db, user_id)
             db.add(asset)
             await enqueue_asset_cleanup(db, user_id, [previous_url] if previous_url else [])
-            await complete_appearance_image(db, user_id, generation_job_id)
-            await commit_appearance(db, user_id)
-        except BaseException:
-            await db.rollback()
-            if generation_job_id is None or asset_url.startswith("temp-media/"):
-                delete_portrait_file(asset_url)
-            raise
         # 响应出口在会话外读取制作任务，新建行需先取回关系，否则脱离会话后无法补查。
         await db.refresh(asset)
 
     if persist and previous_url is not None and previous_url.startswith("temp-media/"):
         delete_portrait_file(previous_url)
     await cleanup_user_assets(user_id)
-    return asset
+    return avatar_response(asset)
 
 
 async def _generate_avatar_step(
@@ -585,7 +573,7 @@ async def _generate_avatar_step(
     secondary_reference_image: str | None = None,
     image_edit: bool = False,
     revision: AppearanceImageRevision | None = None,
-) -> AvatarAsset:
+) -> AvatarAssetResponse:
     """先在会话外完成立绘生成，再用一次短写会话提交新的 active AvatarAsset 行。"""
     asset_url, origin, generation_job_id = await _generate_portrait(
         avatar_prompt,
@@ -628,23 +616,14 @@ def delete_portrait_file(path: str | None) -> None:
     if path and path.startswith("companion-assets/"):
         unlink_companion_asset(path)
         return
-    resolved = resolve_asset_reference(path)
-    if resolved is not None:
-        with contextlib.suppress(OSError):
-            resolved[0].unlink(missing_ok=True)
-
-
-def re_sign_bare_path(bare_path: str | None) -> str | None:
-    """响应出口把立绘裸路径签名为新鲜 URL；temp-media 草稿转为 /api/media/files/ 免签名地址。"""
-    if not bare_path:
-        return None
-    if bare_path.startswith("temp-media/"):
-        return f"/api/media/files/{bare_path.removeprefix('temp-media/')}"
-    return signed_companion_asset_url(bare_path)
+    if path and path.startswith("temp-media/"):
+        try:
+            delete_temp_file(path.removeprefix("temp-media/"))
+        except OSError:
+            logger.warning("portrait draft cleanup failed", exc_info=True)
 
 
 async def _require_complete_persona(db: AsyncSession, user_id: int) -> PersonaSnapshot:
-    """重读 persona（缺则建）并要求引导已完成。"""
     persona = await ensure_persona_snapshot(db, user_id)
     if not persona.is_complete:
         raise PersonaIncompleteError("请先完成引导再生成形象", internal="persona is incomplete")
@@ -652,10 +631,9 @@ async def _require_complete_persona(db: AsyncSession, user_id: int) -> PersonaSn
 
 
 async def _verified_persona(user_id: int) -> tuple[PersonaSnapshot, AvatarAsset | None]:
-    """头像入口共用的前置校验：onboarding 完成且形象未锁定；同时返回同一次读取的激活头像。"""
     async with SESSION_LOCAL() as db:
         persona = await _require_complete_persona(db, user_id)
-        current = await get_active_avatar(db, user_id)
+        current = await get_visual_identity_asset(db, user_id)
         _raise_if_sealed(persona, current)
     return persona, current
 
@@ -677,8 +655,7 @@ async def _avatar_description(
         raise AvatarGenerationError("形象描述生成失败，请稍后重试", internal=str(exc)) from exc
 
 
-async def generate_avatar(user_id: int, *, feedback: str | None = None) -> AvatarAsset:
-    """按角色资料与本次要求生成头像。"""
+async def generate_avatar(user_id: int, *, feedback: str | None = None) -> AvatarAssetResponse:
     async with get_avatar_job_lock(user_id):
         persona, _ = await _verified_persona(user_id)
         return await _generate_avatar(user_id, feedback=feedback, persona=persona)
@@ -690,7 +667,7 @@ async def _generate_avatar(
     persona: PersonaSnapshot,
     feedback: str | None = None,
     revision: AppearanceImageRevision | None = None,
-) -> AvatarAsset:
+) -> AvatarAssetResponse:
     return await _generate_avatar_step(
         user_id,
         revision=revision,
@@ -703,30 +680,27 @@ async def _generate_avatar(
     )
 
 
-async def get_active_avatar(db: AsyncSession, user_id: int) -> AvatarAsset | None:
-    return await db.scalar(select(AvatarAsset).where(AvatarAsset.user_id == user_id, AvatarAsset.active.is_(True)))
+async def get_active_avatar_view(db: AsyncSession, user_id: int) -> AvatarAssetResponse | None:
+    asset = await get_visual_identity_asset(db, user_id)
+    return avatar_response(asset) if asset is not None else None
 
 
-async def select_avatar(db: AsyncSession, user_id: int, avatar_id: int) -> AvatarAsset:
-    """将指定头像设为激活态，并取消该用户其余头像的激活；换用另一张头像时撤销头像确认。"""
-    # 切换头像会改变已确认身份，同样受身份锁保护。
+async def select_avatar(db: AsyncSession, user_id: int, avatar_id: int) -> AvatarAssetResponse:
+    """调用方持有头像锁。换用其他头像时撤销确认。"""
     persona = await ensure_persona_snapshot(db, user_id)
     await raise_if_image_sealed(db, user_id, persona)
     asset = await db.scalar(select(AvatarAsset).where(AvatarAsset.id == avatar_id, AvatarAsset.user_id == user_id))
     if asset is None:
         raise AvatarNotFoundError("找不到对应的形象", internal=f"avatar {avatar_id} not found")
     if not asset.active:
-        # 与生成新头像一致：确认只对当时的头像有效，换用的头像须重新确认后才能锁定身份。
         await reset_portrait_confirmation(db, user_id)
-    await db.execute(
-        update(AvatarAsset).where(AvatarAsset.user_id == user_id, AvatarAsset.active.is_(True)).values(active=False)
-    )
+    await db.execute(update(AvatarAsset).where(AvatarAsset.user_id == user_id, AvatarAsset.active).values(active=False))
     asset.active = True
     await commit_appearance(db, user_id)
-    return asset
+    return avatar_response(asset)
 
 
-async def list_avatar_history(db: AsyncSession, user_id: int, limit: int = 20) -> list[AvatarAsset]:
+async def list_avatar_history(db: AsyncSession, user_id: int, limit: int = 20) -> list[AvatarAssetResponse]:
     assets = (
         await db.scalars(
             select(AvatarAsset)
@@ -735,27 +709,26 @@ async def list_avatar_history(db: AsyncSession, user_id: int, limit: int = 20) -
             .limit(limit)
         )
     ).all()
-    survivors: list[AvatarAsset] = []
+    survivors: list[AvatarAssetResponse] = []
     for asset in assets:
         if _is_orphan_temp_media_asset(asset):
             await db.delete(asset)
             continue
-        survivors.append(asset)
+        survivors.append(avatar_response(asset))
     if len(survivors) != len(assets):
         await commit_appearance(db, user_id)
     return survivors
 
 
 def _is_orphan_temp_media_asset(asset: AvatarAsset) -> bool:
-    """头像草稿所有图片字段都指向已过期 temp-media → DB 行无可用图片，按孤儿清理。字段全空或任一字段仍有活图则不视作孤儿。"""
+    """仅当所有非空图片均是过期草稿才清理。"""
     paths = [path for path in (asset.asset_url, asset.seed_fullbody_url) if path]
     return bool(paths) and all(
         path.startswith("temp-media/") and resolve_asset_reference(path) is None for path in paths
     )
 
 
-async def regenerate_avatar(mode: ImageReviseMode, user_id: int, feedback: str | None = None) -> AvatarAsset:
-    """根据反馈微调当前头像，或按角色资料重新生成。"""
+async def regenerate_avatar(mode: ImageReviseMode, user_id: int, feedback: str | None = None) -> AvatarAssetResponse:
     async with get_avatar_job_lock(user_id):
         persona, current = await _verified_persona(user_id)
         revision = AppearanceImageRevision(mode, _generation_origin(current))
@@ -789,7 +762,7 @@ async def regenerate_avatar_from_image(
     description: str | None = None,
     presentation_data: bytes | None = None,
     presentation_content_type: str | None = None,
-) -> AvatarAsset:
+) -> AvatarAssetResponse:
     """以用户图锚定身份重绘头像，第二张图仅参考光线、色调与构图。"""
     async with get_avatar_job_lock(user_id):
         persona, current = await _verified_persona(user_id)
@@ -821,11 +794,11 @@ async def regenerate_avatar_from_image(
         )
 
 
-async def finalize_avatar(db: AsyncSession, user_id: int, *, expected_avatar_id: int) -> AvatarAsset | None:
-    """确认头像；全身草稿只由全身确认入口转正。激活头像须仍是预览的那一条，否则零副作用拒绝。"""
-    asset = await get_active_avatar(db, user_id)
+async def finalize_avatar(db: AsyncSession, user_id: int, *, expected_avatar_id: int) -> bool:
+    """只转正确认时仍激活的预览头像。全身图单独确认。"""
+    asset = await get_visual_identity_asset(db, user_id)
     if asset is None:
-        return None
+        return False
     if asset.id != expected_avatar_id:
         raise AvatarConflictError("当前头像已更新，请重新加载预览后确认")
 
@@ -834,40 +807,36 @@ async def finalize_avatar(db: AsyncSession, user_id: int, *, expected_avatar_id:
         if draft is None:
             raise AvatarSourceUnreadableError("头像草稿已过期或无法读取，请重新生成")
         new_path = await persist_portrait_bytes(user_id, *draft)
-        try:
-            asset.asset_url = new_path
-            await commit_appearance(db, user_id)
-        except BaseException:
-            await db.rollback()
-            delete_portrait_file(new_path)
-            raise
+        asset.asset_url = new_path
+        await commit_appearance(db, user_id)
     elif await asyncio.to_thread(resolve_asset_reference, asset.asset_url) is None:
         raise AvatarSourceUnreadableError("头像文件缺失或无法读取，请重新生成")
-    return asset
+    return True
 
 
 async def _fetch_fullbody_target(db: AsyncSession, user_id: int, avatar_id: int) -> tuple[AvatarAsset, PersonaSnapshot]:
-    """按 id 取回属于该用户的头像行与 persona。"""
     asset = await db.scalar(select(AvatarAsset).where(AvatarAsset.id == avatar_id, AvatarAsset.user_id == user_id))
     if asset is None:
         raise AvatarNotFoundError("找不到对应的形象", internal=f"avatar {avatar_id} not found")
     return asset, await ensure_persona_snapshot(db, user_id)
 
 
-async def _resolve_fullbody_identity(db: AsyncSession, asset: AvatarAsset) -> VisualIdentitySnapshot | None:
-    """目标须为当前激活头像；已确认身份时冻结当前视觉身份快照。"""
+def _resolve_fullbody_identity(asset: AvatarAsset) -> VisualIdentitySnapshot | None:
     if not asset.active:
         raise AvatarNotFoundError("请先选择当前角色的头像")
-    return await require_visual_identity(db, asset.user_id) if asset.is_fullbody_confirmed else None
+    if not asset.is_fullbody_confirmed:
+        return None
+    if not asset.asset_url or not asset.seed_fullbody_url:
+        raise VisualIdentityNotReadyError(IDENTITY_NOT_CONFIRMED)
+    return VisualIdentitySnapshot(avatar_id=asset.id, revision=asset.identity_revision)
 
 
 async def _load_fullbody_target(
     user_id: int, avatar_id: int
 ) -> tuple[AvatarAsset, PersonaSnapshot, VisualIdentitySnapshot | None]:
-    """取回当前激活的目标头像与 persona；已确认身份时同时冻结当前视觉身份快照。"""
     async with SESSION_LOCAL() as db:
         asset, persona = await _fetch_fullbody_target(db, user_id, avatar_id)
-        identity = await _resolve_fullbody_identity(db, asset)
+        identity = _resolve_fullbody_identity(asset)
     return asset, persona, identity
 
 
@@ -882,7 +851,6 @@ async def _prepare_fullbody_reference(
     canvas_aspect: str | None = None,
     require_transparent_background: bool = False,
 ) -> tuple[str, str]:
-    """返回头像参考与完整提示词，供内部生成和外部制作共用。"""
     reference = await asyncio.to_thread(read_asset_data_uri, asset.seed_fullbody_url if identity else asset.asset_url)
     if not reference:
         raise AvatarSourceUnreadableError("头像缺失或无法读取，请重新生成头像")
@@ -933,40 +901,28 @@ async def _install_fullbody_seed(
     prompt: str | None,
     origin: GenerationOrigin | None = None,
     generation_job_id: int | None = None,
-) -> AvatarAsset:
-    """安装首次全身图；已确认原图的失败替换与任务重置同事务提交。调用方持用户锁。"""
-    try:
-        async with SESSION_LOCAL() as session:
-            target = await session.scalar(
-                select(AvatarAsset).where(
-                    AvatarAsset.id == avatar_id, AvatarAsset.user_id == user_id, AvatarAsset.active.is_(True)
-                )
-            )
-            if target is None:
-                raise AvatarNotFoundError("当前角色已切换，请重新打开全身参考图")
-            if target.is_fullbody_confirmed:
-                raise AvatarGenerationError("角色资料正在准备或已更新，请重新加载全身形象")
-            previous_url = target.seed_fullbody_url
-            raw = target.prompt_json or {}
-            payload = raw if isinstance(raw, dict) else {}
-            if prompt is None:
-                payload.pop("fullbody_reference_prompt", None)
-            else:
-                payload["fullbody_reference_prompt"] = prompt
-            target.prompt_json = payload
-            target.seed_fullbody_url = url
-            target.fullbody_generation_origin_json = origin.model_dump(mode="json") if origin else None
-            await enqueue_asset_cleanup(session, user_id, [previous_url] if previous_url else [])
-            await complete_appearance_image(session, user_id, generation_job_id)
-            await commit_appearance(session, user_id)
-    except BaseException:
-        if generation_job_id is None or url.startswith("temp-media/"):
-            delete_portrait_file(url)
-        raise
+) -> AvatarAssetResponse:
+    """仅首次安装，调用方持有头像锁。"""
+    async with SESSION_LOCAL() as session, _portrait_handoff(session, user_id, url, generation_job_id):
+        target = await get_visual_identity_asset(session, user_id, lock=True)
+        if target is None or target.id != avatar_id:
+            raise AvatarNotFoundError("当前角色已切换，请重新打开全身参考图")
+        if target.is_fullbody_confirmed:
+            raise AvatarGenerationError("角色资料正在准备或已更新，请重新加载全身形象")
+        previous_url = target.seed_fullbody_url
+        payload = dict(target.prompt_json or {})
+        if prompt is None:
+            payload.pop("fullbody_reference_prompt", None)
+        else:
+            payload["fullbody_reference_prompt"] = prompt
+        target.prompt_json = payload
+        target.seed_fullbody_url = url
+        target.fullbody_generation_origin_json = origin.model_dump(mode="json") if origin else None
+        await enqueue_asset_cleanup(session, user_id, [previous_url] if previous_url else [])
     if previous_url and previous_url != url and previous_url.startswith("temp-media/"):
         delete_portrait_file(previous_url)
     await cleanup_user_assets(user_id)
-    return target
+    return avatar_response(target)
 
 
 async def generate_fullbody_reference(
@@ -978,7 +934,7 @@ async def generate_fullbody_reference(
     reference_image: bytes | None = None,
     reference_content_type: str | None = None,
     candidate_id: int | None = None,
-) -> AvatarAsset | FullbodyCandidateResponse:
+) -> AvatarAssetResponse | FullbodyCandidateResponse:
     """生成或编辑当前全身种子；已确认身份时产物进入候选，等待采纳。"""
     async with get_avatar_job_lock(user_id):
         asset, persona, identity = await _load_fullbody_target(user_id, avatar_id)
@@ -1062,7 +1018,7 @@ async def generate_fullbody_reference(
         )
 
 
-async def confirm_fullbody_seed(user_id: int, *, avatar_id: int, expected_url: str) -> AvatarAsset:
+async def confirm_fullbody_seed(user_id: int, *, avatar_id: int, expected_url: str) -> AvatarAssetResponse:
     """保存用户确认的原图并登记后台准备；确认后可继续引导。"""
     async with get_avatar_job_lock(user_id):
         async with SESSION_LOCAL() as db:
@@ -1070,7 +1026,7 @@ async def confirm_fullbody_seed(user_id: int, *, avatar_id: int, expected_url: s
             if not asset.active or not persona.is_portrait_confirmed:
                 raise AvatarGenerationError("请先确认当前头像")
             if asset.is_fullbody_confirmed:
-                return asset
+                return avatar_response(asset)
             original_avatar_url = asset.asset_url
             original_seed_url = asset.seed_fullbody_url
         if (
@@ -1084,28 +1040,24 @@ async def confirm_fullbody_seed(user_id: int, *, avatar_id: int, expected_url: s
         if seed is None:
             raise AvatarSourceUnreadableError("全身形象缺失或已过期，请重新生成")
         seed_path: str | None = None
-        try:
-            if original_seed_url.startswith("temp-media/"):
-                seed_path = await persist_portrait_bytes(user_id, seed[0], seed[1])
-            async with SESSION_LOCAL() as db:
-                asset, persona = await _fetch_fullbody_target(db, user_id, avatar_id)
-                await db.refresh(asset, with_for_update={"of": AvatarAsset})
-                persona = await lock_persona_snapshot(db, user_id)
-                if (
-                    not asset.active
-                    or not persona.is_portrait_confirmed
-                    or asset.is_fullbody_confirmed
-                    or asset.asset_url != original_avatar_url
-                    or asset.seed_fullbody_url != original_seed_url
-                ):
-                    raise AvatarGenerationError("形象已变更，请重新加载后确认")
-                asset.seed_fullbody_url = seed_path or original_seed_url
-                await initialize_visual_identity(db, asset)
-                await commit_appearance(db, user_id)
-        except BaseException:
-            delete_portrait_file(seed_path)
-            raise
-        return asset
+        if original_seed_url.startswith("temp-media/"):
+            seed_path = await persist_portrait_bytes(user_id, seed[0], seed[1])
+        async with SESSION_LOCAL() as db:
+            asset = await get_visual_identity_asset(db, user_id, lock=True)
+            persona = await lock_persona_snapshot(db, user_id)
+            if (
+                asset is None
+                or asset.id != avatar_id
+                or not persona.is_portrait_confirmed
+                or asset.is_fullbody_confirmed
+                or asset.asset_url != original_avatar_url
+                or asset.seed_fullbody_url != original_seed_url
+            ):
+                raise AvatarGenerationError("形象已变更，请重新加载后确认")
+            asset.seed_fullbody_url = seed_path or original_seed_url
+            await initialize_visual_identity(db, asset)
+            await commit_appearance(db, user_id)
+        return avatar_response(asset)
 
 
 async def prepare_initial_fullbody(user_id: int, *, preparation_id: str) -> bool:
@@ -1128,44 +1080,39 @@ async def prepare_initial_fullbody(user_id: int, *, preparation_id: str) -> bool
         prepared = await run_blocking(prepare_transparent_image, seed[0], require_clean_edges=False)
     except VideoProcessError as exc:
         raise AvatarGenerationError(str(exc), internal=exc.internal or str(exc)) from exc
-    outfit_path: str | None = None
-    try:
-        async with get_avatar_job_lock(user_id), SESSION_LOCAL() as db:
-            asset = await get_visual_identity_asset(db, user_id, lock=True)
-            if (
-                asset is None
-                or asset.id != avatar_id
-                or asset.identity_revision != revision
-                or asset.preparation_job is None
-                or asset.preparation_job.preparation_id != preparation_id
-            ):
-                return False
-            outfit = await db.scalar(
-                select(CompanionOutfit).where(CompanionOutfit.user_id == user_id, CompanionOutfit.is_initial.is_(True))
+    async with get_avatar_job_lock(user_id), SESSION_LOCAL() as db:
+        asset = await get_visual_identity_asset(db, user_id, lock=True)
+        if (
+            asset is None
+            or asset.id != avatar_id
+            or asset.identity_revision != revision
+            or asset.preparation_job is None
+            or asset.preparation_job.preparation_id != preparation_id
+        ):
+            return False
+        outfit = await db.scalar(
+            select(CompanionOutfit).where(CompanionOutfit.user_id == user_id, CompanionOutfit.is_initial.is_(True))
+        )
+        if outfit is not None and outfit.fullbody_url:
+            return True
+        if outfit is None:
+            outfit = CompanionOutfit(
+                user_id=user_id,
+                name="默认外观",
+                fullbody_url="",
+                status="ready",
+                is_initial=True,
+                source_json=OutfitSource(identity_reference_path=source_path, identity_revision=revision).dump(),
             )
-            if outfit is not None and outfit.fullbody_url:
-                return True
-            if outfit is None:
-                outfit = CompanionOutfit(
-                    user_id=user_id,
-                    name="默认外观",
-                    fullbody_url="",
-                    status="ready",
-                    is_initial=True,
-                    source_json=OutfitSource(identity_reference_path=source_path, identity_revision=revision).dump(),
-                )
-                db.add(outfit)
-                await flush_appearance(db, user_id)
-            outfit_path = await persist_portrait_bytes(
-                user_id, prepared, "image/png", directory=outfit_asset_directory(outfit.id)
-            )
-            outfit.fullbody_url = outfit_path
-            outfit.description_status = "pending"
-            emit_ws_event(db, user_id=user_id, event_type="companion.outfit.updated", payload={"outfit_id": outfit.id})
-            await commit_appearance(db, user_id)
-    except BaseException:
-        delete_portrait_file(outfit_path)
-        raise
+            db.add(outfit)
+            await flush_appearance(db, user_id)
+        outfit_path = await persist_portrait_bytes(
+            user_id, prepared, "image/png", directory=outfit_asset_directory(outfit.id)
+        )
+        outfit.fullbody_url = outfit_path
+        outfit.description_status = "pending"
+        emit_ws_event(db, user_id=user_id, event_type="companion.outfit.updated", payload={"outfit_id": outfit.id})
+        await commit_appearance(db, user_id)
     await cleanup_user_assets(user_id)
     return True
 
@@ -1208,14 +1155,14 @@ async def prepare_fullbody_prompt(
 
 async def adopt_fullbody_seed(
     user_id: int, *, avatar_id: int, data: bytes, content_type: str
-) -> AvatarAsset | FullbodyCandidateResponse:
+) -> AvatarAssetResponse | FullbodyCandidateResponse:
     """安装用户确认的全身图；未确认身份时保留草稿，已确认时不改变既有外观。"""
     if not data:
         raise ValueError("image data is required")
     async with get_avatar_job_lock(user_id):
         async with SESSION_LOCAL() as db:
             asset, _ = await _fetch_fullbody_target(db, user_id, avatar_id)
-            identity = await _resolve_fullbody_identity(db, asset)
+            identity = _resolve_fullbody_identity(asset)
         if identity is None:
             url = await persist_portrait_or_draft(data, user_id, content_type, persist=asset.is_fullbody_confirmed)
             return await _install_fullbody_seed(user_id, avatar_id=avatar_id, url=url, prompt=None)
@@ -1227,8 +1174,7 @@ async def adopt_fullbody_seed(
         return await _save_fullbody_candidate(user_id, avatar_id, url, identity, asset.seed_fullbody_url)
 
 
-async def adopt_avatar_seed(user_id: int, *, data: bytes, content_type: str) -> AvatarAsset:
-    """直接使用用户上传的图片作为头像，跳过 AI 生成。"""
+async def adopt_avatar_seed(user_id: int, *, data: bytes, content_type: str) -> AvatarAssetResponse:
     async with get_avatar_job_lock(user_id):
         if not data:
             raise ValueError("image data is required")
@@ -1246,7 +1192,6 @@ async def adopt_avatar_seed(user_id: int, *, data: bytes, content_type: str) -> 
 async def prepare_avatar_prompt(
     user_id: int, *, feedback: str | None = None, has_reference: bool = False
 ) -> ImagePromptResponse:
-    """头像自备图提示词；有参考时明确其身份用途，无图时按开放角色描述生成。"""
     persona, _ = await _verified_persona(user_id)
     prompt = await enhance_avatar_prompt(user_id, persona, feedback=feedback, has_reference=has_reference)
     references: list[ImagePromptReference] = []
@@ -1258,7 +1203,7 @@ async def prepare_avatar_prompt(
 
 async def retry_initial_preparation(
     db: AsyncSession, user_id: int, avatar_id: int, expected_revision: int
-) -> AvatarAsset:
+) -> AvatarAssetResponse:
     asset = await get_visual_identity_asset(db, user_id, lock=True)
     if (
         asset is None
@@ -1271,17 +1216,21 @@ async def retry_initial_preparation(
         asset.preparation_job.state, asset.preparation_job.error = "queued", None
         emit_preparation_updated(db, user_id, avatar_id)
         await commit_appearance(db, user_id)
-    return asset
+    return avatar_response(asset)
 
 
 async def fullbody_review_view(user_id: int, job_id: int) -> MediaJobView:
     async with SESSION_LOCAL() as db:
-        job = await db.scalar(
-            select(FullbodyReviewJob).where(FullbodyReviewJob.id == job_id, FullbodyReviewJob.user_id == user_id)
-        )
-        if job is None:
+        pair = (
+            await db.execute(
+                select(FullbodyReviewJob, FullbodyCandidate)
+                .outerjoin(FullbodyCandidate, FullbodyCandidate.id == FullbodyReviewJob.candidate_id)
+                .where(FullbodyReviewJob.id == job_id, FullbodyReviewJob.user_id == user_id)
+            )
+        ).one_or_none()
+        if pair is None:
             raise RequestError(status_code=404, message="找不到全身检查任务")
-        candidate = await db.get(FullbodyCandidate, job.candidate_id)
+        job, candidate = pair
         report_data = candidate.review_json if candidate else {}
         report = IdentityReview.model_validate(report_data["report"]) if report_data.get("report") else None
         candidate_key = candidate_review_key(job.source_key)
@@ -1320,14 +1269,24 @@ async def fullbody_review_view(user_id: int, job_id: int) -> MediaJobView:
 
 
 async def recover_fullbody_reviews() -> None:
-    async with SESSION_LOCAL() as db:
-        jobs = await db.scalars(select(FullbodyReviewJob).where(FullbodyReviewJob.state == "running"))
-        for job in jobs:
-            job.state, job.stage = "paused", "review_pending"
-            job.error = "图片检查已中断，候选和原依据已保留"
-            candidate = await db.get(FullbodyCandidate, job.candidate_id) if job.candidate_id else None
-            if candidate is not None:
-                candidate.review_json = {"job_id": job.id, "report": (job.checkpoint or {}).get("report")}
-                candidate.status, candidate.error = "pending", job.error
-                await flush_appearance(db, job.user_id)
-        await db.commit()
+    async with SESSION_LOCAL.begin() as db:
+        review, image = FullbodyReviewJob, FullbodyCandidate
+        rows = await db.execute(
+            select(review, image)
+            .outerjoin(image, image.id == review.candidate_id)
+            .options(defer(review.checkpoint), defer(image.generation_origin_json))
+            .where(review.state == "running")
+        )
+        now = utc_now()
+        for job, candidate in rows:
+            job.updated_at = now
+            if candidate is None or candidate.status in ("accepted", "rejected"):
+                job.finish(accepted=candidate is not None and candidate.status == "accepted")
+            elif candidate.status == "ready":
+                job.state, job.stage = "paused", "confirmation"
+            else:
+                job.state, job.stage = "paused", "review_pending"
+                job.error = "图片检查已中断，候选和原依据已保留"
+                # 报告和证据绑定由候选持有。中断只补任务号，不改动文件引用。
+                candidate.review_json = {**candidate.review_json, "job_id": job.id}
+                candidate.status, candidate.error, candidate.updated_at = "pending", job.error, now

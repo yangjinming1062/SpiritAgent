@@ -1,26 +1,18 @@
 """社交来源登录凭据的结构校验，不请求平台或记录凭据内容。"""
 
-import json
 import re
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from infrastructure.text import strict_json_loads
+
 _X_COOKIE_NAMES = ("auth_token", "ct0")
-
-
-def _unique_json_object(entries: list[tuple[str, object]]) -> dict[str, object]:
-    value: dict[str, object] = {}
-    for name, item in entries:
-        if name in value:
-            raise ValueError("JSON Cookie 对象含重复字段")
-        value[name] = item
-    return value
 
 
 def _json_cookie_entries(raw: str) -> list[tuple[str, object]]:
     try:
-        value = json.loads(raw, object_pairs_hook=_unique_json_object)
-    except (ValueError, RecursionError):
+        value = strict_json_loads(raw)
+    except ValueError:
         return []
     if isinstance(value, dict) and "cookies" in value:
         value = value["cookies"]

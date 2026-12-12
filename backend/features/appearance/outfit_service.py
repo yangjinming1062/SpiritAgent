@@ -2,11 +2,10 @@
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import Awaitable, Callable
 from functools import partial
 
-from infrastructure.ai.prompt_engineer import chat
+from infrastructure.ai.prompt_engineer import VisualReasoningError, chat
 from infrastructure.ai.selection import GenerationOrigin
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.assets.asset_store import (
@@ -39,23 +38,21 @@ from features.appearance.avatar_service import (
     FULLBODY_ASPECT,
     FULLBODY_SIZE,
     AvatarGenerationError,
-    get_active_avatar,
     get_avatar_job_lock,
     persist_portrait_bytes,
-    re_sign_bare_path,
     read_portrait_bytes,
     validate_transparent_portrait,
 )
 from features.appearance.identity import (
-    VisualIdentityNotReadyError,
-    require_visual_identity,
+    IdentityReference,
+    load_identity_reference,
     visual_identity_is_current,
 )
-from features.appearance.models import AvatarAsset, CompanionOutfit, OutfitCreationJob, OutfitSource
+from features.appearance.models import CompanionOutfit, OutfitCreationJob, OutfitSource
 from features.appearance.outfit_progress import complete_outfit_creation, read_outfit_progress, save_outfit_progress
 from features.appearance.prompt_assembly import build_image_edit_prompt, build_outfit_prompt, describe_garment_image
 from features.appearance.prompts import EDIT_PRESERVE_OUTFIT, OUTFIT_DESCRIBE_SYSTEM
-from features.appearance.response_builders import outfit_response
+from features.appearance.response_builders import outfit_response, re_sign_bare_path
 from features.appearance.schemas import ImagePromptReference, ImagePromptResponse, ImageReviseMode, OutfitResponse
 from features.assets.lifecycle import cleanup_asset_directories, cleanup_user_assets, enqueue_asset_cleanup
 from features.companion.persona_service import load_persona_definition
@@ -84,7 +81,6 @@ _DESCRIBE = TaskScope("appearance.outfit_descriptions")
 
 
 def _valid_outfit_name(name: str, language: str) -> bool:
-    """Keep the stored wardrobe label aligned with the naming contract in ``OUTFIT_DESCRIBE_SYSTEM``."""
     if language == "zh":
         return 1 <= len(name) <= 8
     return 1 <= len(name.split()) <= 5 and len(name) <= 64
@@ -130,10 +126,7 @@ async def _prepare_outfit_upload(user_id: int, data: bytes) -> bytes:
         raise OutfitError(str(exc)) from exc
 
 
-async def _require_fullbody_seed_readable(avatar: AvatarAsset) -> str:
-    """换装/自备图身份锚点：全身种子路径存在且字节可读时返回 data URI。不可读是源资产状态冲突（与 avatar/scenes 自备图同语义），抛 OutfitStateError 由 API 映射 409，不能降级纯文字。"""
-    if not avatar.seed_fullbody_url:
-        raise OutfitStateError("全身形象缺失或无法读取，请在设置的“角色与记忆”中重新生成")
+async def _require_fullbody_seed_readable(avatar: IdentityReference) -> str:
     uri = await asyncio.to_thread(read_asset_data_uri, avatar.seed_fullbody_url)
     if uri is None:
         raise OutfitStateError("全身形象缺失或无法读取，请在设置的“角色与记忆”中重新生成")
@@ -158,7 +151,7 @@ async def observe_outfit_image(
 async def outfit_creation_block_reason(
     db: AsyncSession, user_id: int, job: OutfitCreationJob | None = None, *, lock: bool = False
 ) -> str | None:
-    """自主造型受理、供应商调用、续行与采纳共用授权；采纳时持锁到发布事务提交。"""
+    """受理、提交、续行和采纳共用。采纳前持锁至发布提交。"""
     if not await user_is_active(db, user_id, share_lock=lock):
         return "账户不可用"
     persona = await persona_snapshot(db, user_id, lock=lock)
@@ -214,7 +207,7 @@ async def _require_outfit_draft(db: AsyncSession, user_id: int, outfit_id: int) 
 
 
 async def list_outfits(db: AsyncSession, user_id: int) -> list[OutfitResponse]:
-    """不取用户任务锁：生成可能长时间持锁，列表读取不必等它。"""
+    """列表无需等待制作锁。"""
     outfits = (
         (
             await db.execute(
@@ -232,50 +225,49 @@ async def list_outfits(db: AsyncSession, user_id: int) -> list[OutfitResponse]:
     return [outfit_response(outfit) for outfit in outfits]
 
 
-async def _outfit_generation_context(
-    db: AsyncSession, user_id: int
-) -> tuple[AvatarAsset, str, VisualIdentitySnapshot, str]:
-    avatar = await get_active_avatar(db, user_id)
-    if avatar is None or not avatar.is_fullbody_confirmed:
+async def _outfit_generation_context(db: AsyncSession, user_id: int) -> tuple[IdentityReference, str, str]:
+    avatar = await load_identity_reference(db, user_id)
+    if avatar is None:
         raise OutfitStateError("请先确认全身形象")
     persona = await ensure_persona_snapshot(db, user_id)
     if not persona.is_complete:
         raise OutfitStateError("请先完成引导再设计外观")
     definition = load_persona_definition(persona)
     species = str(definition.get("biological_type") or "").strip()
-    try:
-        identity = await require_visual_identity(db, user_id)
-    except VisualIdentityNotReadyError as exc:
-        raise OutfitStateError(str(exc)) from exc
-    return (avatar, species, identity, str(definition.get("personality") or "").strip())
+    return avatar, species, str(definition.get("personality") or "").strip()
 
 
-async def _describe_reference_garment(
+async def _outfit_requirement(
     user_id: int,
     source: OutfitSource,
     image: bytes | None = None,
     content_type: str | None = None,
-    requirement: str = "",
-) -> str | None:
-    """把服装参考图与用户文字整合为着装设计稿；视觉链缺失或失败返回 None（降级纯描述）。成功时写入 source 供调用方持久化，重生成不再重复整合；整合走独立短会话，不占请求连接。"""
-    try:
-        garment_uri = (
-            await asyncio.to_thread(build_data_uri, image, content_type)
-            if image is not None
-            else await asyncio.to_thread(read_asset_data_uri, source.reference_image_path)
-        )
-        if garment_uri is None:
-            return None
-        text = await describe_garment_image(user_id, garment_uri, requirement)
-    except Exception:
-        logger.warning(
-            "garment reference describe failed; falling back to text-only generation",
-            extra={"user_id": user_id},
-            exc_info=True,
-        )
-        return None
-    source.reference_description = text
-    return text
+    *,
+    feedback: str = "",
+) -> str:
+    """已有设计稿直接复用。只有文字或反馈可用时才能跳过失败的图片识别。"""
+    if source.reference_description:
+        return source.reference_description
+    has_text = bool(source.description or feedback or source.feedback_history)
+    if image is not None or source.reference_image_path:
+        try:
+            uri = (
+                await asyncio.to_thread(build_data_uri, image, content_type)
+                if image is not None
+                else await asyncio.to_thread(read_asset_data_uri, source.reference_image_path)
+            )
+            description = (await describe_garment_image(user_id, uri, source.description)).strip() if uri else ""
+            if not description:
+                raise VisualReasoningError("服装参考图未能识别，请重试或补充着装描述")
+            source.reference_description = description
+            return description
+        except VisualReasoningError:
+            if not has_text:
+                raise
+            logger.warning("Outfit reference unavailable, using text", extra={"user_id": user_id}, exc_info=True)
+    if not has_text:
+        raise OutfitError("请先描述想要的着装或修改要求")
+    return source.description
 
 
 async def _generate_outfit_fullbody(
@@ -338,7 +330,6 @@ async def _generate_outfit_fullbody(
         save_progress = save_manual
 
     async def generate(text: str) -> tuple[list[str], GenerationOrigin | None]:
-        state = image_state if image_state is not None else ImageChainState()
         paths = await generate_reviewed_images(
             text,
             user_id=user_id,
@@ -350,11 +341,11 @@ async def _generate_outfit_fullbody(
             image_edit=image_edit,
             prefer_transparent_background=True,
             task=AiTaskKey.outfit,
-            state=state,
+            state=image_state,
             save_progress=save_progress,
             before_submit=before_submit,
         )
-        return paths, state.selected_origin()
+        return paths, image_state.selected_origin()
 
     try:
         paths, origin = await generate_with_moderation_retry(
@@ -380,11 +371,9 @@ async def _generate_outfit_fullbody(
         # 供应商图片地址在图片链内下载，失败时没有候选；API 日志只记 internal，堆栈在此保留。
         logger.warning("outfit image generation failed", extra={"user_id": user_id}, exc_info=True)
         raise AvatarGenerationError("造型图片制作未完成，请稍后重试", internal=f"{type(exc).__name__}: {exc}") from exc
-    retained = False
     try:
         data, _mime = await image_asset_bytes(paths[0])
         await asyncio.to_thread(validate_transparent_portrait, data)
-        retained = True
         if manual_job_id is not None:
             async with SESSION_LOCAL() as session:
                 manual_job = await session.get(OutfitCreationJob, manual_job_id, with_for_update=True)
@@ -400,24 +389,6 @@ async def _generate_outfit_fullbody(
         raise AvatarGenerationError(str(exc), internal=exc.internal) from exc
     except OSError as exc:
         raise AvatarGenerationError("生成结果保存失败，请稍后重试", internal=f"{type(exc).__name__}: {exc}") from exc
-    finally:
-        if not retained and save_progress is None:
-            for path in paths:
-                await asyncio.to_thread(unlink_companion_asset, path)
-
-
-async def _outfit_requirement(user_id: int, source: OutfitSource) -> str:
-    """草稿重绘沿用的着装要求：优先参考图设计稿（创建时整合失败则补一次），缺失时退回用户原话。"""
-    garment_text = source.reference_description
-    if not garment_text and source.reference_image_path:
-        garment_text = await _describe_reference_garment(user_id, source, requirement=source.description)
-    return garment_text or source.description
-
-
-def _require_outfit_design(requirement: str, feedback: str, previous_feedback: list[str]) -> None:
-    """重绘至少需要原设计、已接受反馈或本次反馈之一；否则只会生成身份图的默认造型。"""
-    if not (requirement or feedback or previous_feedback):
-        raise OutfitError("请先描述想要的着装或修改要求")
 
 
 def _new_outfit_description(description: str | None, image: bytes | None) -> str:
@@ -429,7 +400,7 @@ def _new_outfit_description(description: str | None, image: bytes | None) -> str
 
 async def _outfit_prompt(
     user_id: int,
-    context: tuple[AvatarAsset, str, VisualIdentitySnapshot, str],
+    context: tuple[IdentityReference, str, str],
     identity_uri: str,
     *,
     requirement: str,
@@ -438,8 +409,7 @@ async def _outfit_prompt(
     external: bool = False,
     before_submit: Callable[[], Awaitable[None]] | None = None,
 ) -> str:
-    """新装与重绘共用装配入口；外部制作额外要求画幅与透明背景。"""
-    _, species, _, personality = context
+    _, species, personality = context
     return await build_outfit_prompt(
         user_id=user_id,
         reference_image=identity_uri,
@@ -454,18 +424,6 @@ async def _outfit_prompt(
     )
 
 
-async def _new_outfit_requirement(
-    user_id: int, source: OutfitSource, image: bytes | None, content_type: str | None
-) -> str:
-    """新装要求：参考图整合出的设计稿优先，其次用户原话。"""
-    garment_text = (
-        await _describe_reference_garment(user_id, source, image, content_type, requirement=source.description)
-        if image is not None
-        else None
-    )
-    return garment_text or source.description or "为角色设计一套新的着装"
-
-
 async def _commit_outfit_draft_image(
     db: AsyncSession, user_id: int, outfit: CompanionOutfit, *, image_url: str, source: OutfitSource, original_url: str
 ) -> None:
@@ -477,18 +435,6 @@ async def _commit_outfit_draft_image(
     await commit_appearance(db, user_id)
 
 
-@asynccontextmanager
-async def _draft_swap(db: AsyncSession, user_id: int, *, new_url: str) -> AsyncIterator[None]:
-    """换草稿文件生命周期：失败回收新图；成功后回收旧图并触发资产清理。"""
-    try:
-        yield
-    except BaseException:
-        await db.rollback()
-        unlink_companion_asset(new_url)
-        raise
-    await cleanup_user_assets(user_id)
-
-
 async def create_outfit_draft(
     db: AsyncSession,
     user_id: int,
@@ -498,7 +444,6 @@ async def create_outfit_draft(
     content_type: str | None = None,
     job_id: int | None = None,
 ) -> CompanionOutfit:
-    """根据文字与可选服装参考图创建外观草稿。"""
     progress = await read_outfit_progress(user_id, job_id) if job_id is not None else {}
     reference_path = progress.get("reference_image_path")
     effective_description = (
@@ -515,7 +460,8 @@ async def create_outfit_draft(
     ):
         raise OutfitImageUnavailableError(reason)
     context = await _outfit_generation_context(db, user_id)
-    avatar, _, identity, _ = context
+    avatar, _, _ = context
+    identity = avatar.identity
     identity_uri = await _require_fullbody_seed_readable(avatar)
     # 先领取序列值；生成等待不持有事务，也不暴露尚无图片的空草稿。
     outfit_id = progress.get("outfit_id") or await db.scalar(
@@ -551,9 +497,7 @@ async def create_outfit_draft(
             )
             if job_id is not None:
                 await save_outfit_progress(user_id, job_id, reference_description=source.reference_description)
-        requirement = source.reference_description or await _new_outfit_requirement(
-            user_id, source, image, content_type
-        )
+        requirement = await _outfit_requirement(user_id, source, image, content_type)
         prompt = await _outfit_prompt(
             user_id, context, identity_uri, requirement=requirement, before_submit=before_submit
         )
@@ -579,15 +523,13 @@ async def create_outfit_draft(
 
     source.generation_origin = origin
     source.review_result = review
-    ref_path: str | None = None
     try:
         if image is not None:
-            ref_path = await persist_portrait_bytes(
+            source.reference_image_path = await persist_portrait_bytes(
                 user_id, image, content_type or "image/png", directory=outfit_asset_directory(outfit_id)
             )
-            source.reference_image_path = ref_path
         async with get_avatar_job_lock(user_id):
-            if not await visual_identity_is_current(db, user_id, identity):
+            if not await visual_identity_is_current(db, user_id, identity, fullbody_path=avatar.seed_fullbody_url):
                 if job_id is not None:
                     raise OutfitContinuationBlocked("原任务的确认形象已变化，制作进度已保留")
                 raise OutfitStateError("确认形象已更新，请重新生成外观")
@@ -615,9 +557,6 @@ async def create_outfit_draft(
             await commit_appearance(db, user_id)
     except BaseException:
         await db.rollback()
-        unlink_companion_asset(ref_path)
-        if job_id is None:
-            unlink_companion_asset(draft_url)
         raise
     await db.refresh(outfit)
     return outfit
@@ -625,7 +564,7 @@ async def create_outfit_draft(
 
 async def regenerate_outfit_draft(
     db: AsyncSession, user_id: int, outfit_id: int, *, feedback: str | None, mode: ImageReviseMode
-) -> CompanionOutfit:
+) -> OutfitResponse:
     """微调或重新生成外观；成功后回到草稿，等待用户确认。"""
     outfit = await _require_outfit_draft(db, user_id, outfit_id)
     original_url = outfit.fullbody_url
@@ -640,7 +579,8 @@ async def regenerate_outfit_draft(
         raise OutfitImageUnavailableError(reason)
 
     context = await _outfit_generation_context(db, user_id)
-    avatar, _, identity, _ = context
+    avatar, _, _ = context
+    identity = avatar.identity
 
     source = OutfitSource.model_validate(outfit.source_json)
     await commit_appearance(db, user_id)
@@ -658,8 +598,7 @@ async def regenerate_outfit_draft(
         await _require_fullbody_seed_readable(avatar)
     else:
         reference_uri = await _require_fullbody_seed_readable(avatar)
-        requirement = await _outfit_requirement(user_id, source)
-        _require_outfit_design(requirement, effective_feedback, source.feedback_history)
+        requirement = await _outfit_requirement(user_id, source, feedback=effective_feedback)
         prompt = await _outfit_prompt(
             user_id,
             context,
@@ -681,11 +620,11 @@ async def regenerate_outfit_draft(
         expected_url=original_url,
     )
 
-    async with _draft_swap(db, user_id, new_url=draft_url), get_avatar_job_lock(user_id):
+    async with get_avatar_job_lock(user_id):
         outfit = await _get_outfit(db, user_id, outfit_id, lock=True)
         if outfit is None or outfit.status != original_status or outfit.fullbody_url != original_url:
             raise OutfitStateError("外观已发生变化，请刷新后重试")
-        if not await visual_identity_is_current(db, user_id, identity):
+        if not await visual_identity_is_current(db, user_id, identity, fullbody_path=avatar.seed_fullbody_url):
             raise OutfitStateError("确认形象已更新，请重新生成外观")
         source.identity_revision = identity.revision
         source.identity_reference_path = avatar.seed_fullbody_url
@@ -702,8 +641,9 @@ async def regenerate_outfit_draft(
         await _commit_outfit_draft_image(
             db, user_id, outfit, image_url=draft_url, source=source, original_url=original_url
         )
+    await cleanup_user_assets(user_id)
     await db.refresh(outfit)
-    return outfit
+    return outfit_response(outfit)
 
 
 async def confirm_outfit(
@@ -775,6 +715,25 @@ async def confirm_outfit(
     return outfit
 
 
+async def create_outfit_draft_view(
+    db: AsyncSession,
+    user_id: int,
+    *,
+    description: str | None,
+    image: bytes | None = None,
+    content_type: str | None = None,
+) -> OutfitResponse:
+    return outfit_response(
+        await create_outfit_draft(
+            db=db, user_id=user_id, description=description, image=image, content_type=content_type
+        )
+    )
+
+
+async def confirm_outfit_view(db: AsyncSession, user_id: int, outfit_id: int) -> OutfitResponse:
+    return outfit_response(await confirm_outfit(db=db, user_id=user_id, outfit_id=outfit_id))
+
+
 async def prepare_outfit_prompt(
     db: AsyncSession,
     user_id: int,
@@ -787,7 +746,7 @@ async def prepare_outfit_prompt(
     effective_description = _new_outfit_description(description, image)
 
     context = await _outfit_generation_context(db, user_id)
-    avatar, _, _, _ = context
+    avatar, _, _ = context
     identity_uri = await _require_fullbody_seed_readable(avatar)
     identity_path = avatar.seed_fullbody_url
     await commit_appearance(db, user_id)
@@ -796,7 +755,7 @@ async def prepare_outfit_prompt(
         user_id,
         context,
         identity_uri,
-        requirement=await _new_outfit_requirement(
+        requirement=await _outfit_requirement(
             user_id,
             OutfitSource(description=effective_description, identity_reference_path=identity_path),
             image,
@@ -812,19 +771,17 @@ async def prepare_outfit_prompt(
 async def prepare_outfit_regenerate_prompt(
     db: AsyncSession, user_id: int, outfit_id: int, *, feedback: str | None
 ) -> ImagePromptResponse:
-    """根据已有草稿设计与反馈生成外部制作提示词。"""
     outfit = await _require_outfit_draft(db, user_id, outfit_id)
     effective_feedback = (feedback or "").strip()
 
     context = await _outfit_generation_context(db, user_id)
-    avatar, _, _, _ = context
+    avatar, _, _ = context
     identity_uri = await _require_fullbody_seed_readable(avatar)
     identity_path = avatar.seed_fullbody_url
     source = OutfitSource.model_validate(outfit.source_json)
     await commit_appearance(db, user_id)
 
-    requirement = await _outfit_requirement(user_id, source)
-    _require_outfit_design(requirement, effective_feedback, source.feedback_history)
+    requirement = await _outfit_requirement(user_id, source, feedback=effective_feedback)
     prompt = await _outfit_prompt(
         user_id,
         context,
@@ -842,33 +799,26 @@ async def prepare_outfit_regenerate_prompt(
 async def _prepare_adopted_outfit_image(
     db: AsyncSession, user_id: int, data: bytes
 ) -> tuple[VisualIdentitySnapshot, str, str]:
-    """自备造型图先透明化并保存为正式资产；返回身份、身份原图与新图路径。"""
-    avatar, _, identity, _ = await _outfit_generation_context(db, user_id)
+    avatar, _, _ = await _outfit_generation_context(db, user_id)
     identity_path = avatar.seed_fullbody_url
     await commit_appearance(db, user_id)
     prepared = await _prepare_outfit_upload(user_id, data)
-    return identity, identity_path, await persist_portrait_bytes(user_id, prepared, "image/png")
+    return avatar.identity, identity_path, await persist_portrait_bytes(user_id, prepared, "image/png")
 
 
 async def _require_current_outfit_identity(
     db: AsyncSession, user_id: int, *, identity: VisualIdentitySnapshot, identity_path: str
 ) -> None:
-    current_avatar = await get_active_avatar(db, user_id)
-    if (
-        current_avatar is None
-        or current_avatar.seed_fullbody_url != identity_path
-        or not await visual_identity_is_current(db, user_id, identity)
-    ):
+    if not await visual_identity_is_current(db, user_id, identity, fullbody_path=identity_path):
         raise OutfitStateError("确认形象已更新，请重新上传外观")
 
 
 async def adopt_outfit_draft_image(
     db: AsyncSession, user_id: int, *, description: str | None, data: bytes
-) -> CompanionOutfit:
-    """透明化自备全身图并创建草稿，确认后转正。"""
+) -> OutfitResponse:
     identity, identity_path, fullbody_url = await _prepare_adopted_outfit_image(db, user_id, data)
-    try:
-        async with get_avatar_job_lock(user_id):
+    async with get_avatar_job_lock(user_id):
+        try:
             await _require_current_outfit_identity(db, user_id, identity=identity, identity_path=identity_path)
             outfit = CompanionOutfit(
                 user_id=user_id,
@@ -882,23 +832,22 @@ async def adopt_outfit_draft_image(
                 ).dump(),
             )
             db.add(outfit)
-            await commit_appearance(db, user_id)
-    except BaseException:
-        await db.rollback()
-        unlink_companion_asset(fullbody_url)
-        raise
+        except BaseException:
+            await db.rollback()
+            unlink_companion_asset(fullbody_url)
+            raise
+        await commit_appearance(db, user_id)
     await db.refresh(outfit)
-    return outfit
+    return outfit_response(outfit)
 
 
 async def adopt_outfit_regenerate_image(
     db: AsyncSession, user_id: int, outfit_id: int, *, data: bytes
-) -> CompanionOutfit:
-    """透明化自备全身图后替换草稿，成功同事务发送更新事件。"""
+) -> OutfitResponse:
     outfit = await _require_outfit_draft(db, user_id, outfit_id)
     original_url = outfit.fullbody_url
     identity, identity_path, fullbody_url = await _prepare_adopted_outfit_image(db, user_id, data)
-    async with _draft_swap(db, user_id, new_url=fullbody_url), get_avatar_job_lock(user_id):
+    async with get_avatar_job_lock(user_id):
         outfit = await _get_outfit(db, user_id, outfit_id, lock=True)
         if outfit is None or outfit.status != "draft" or outfit.fullbody_url != original_url:
             raise OutfitStateError("外观已发生变化，请刷新后重试")
@@ -911,12 +860,12 @@ async def adopt_outfit_regenerate_image(
         await _commit_outfit_draft_image(
             db, user_id, outfit, image_url=fullbody_url, source=source, original_url=original_url
         )
+    await cleanup_user_assets(user_id)
     await db.refresh(outfit)
-    return outfit
+    return outfit_response(outfit)
 
 
 async def delete_outfit(db: AsyncSession, user_id: int, outfit_id: int) -> None:
-    """删除外观素材；提交后立即回收无引用的专属文件。"""
     async with get_avatar_job_lock(user_id):
         await lock_domain(db, user_id, "appearance")
         outfit = await _get_outfit(db, user_id, outfit_id)
@@ -945,7 +894,7 @@ def schedule_outfit_description(user_id: int, outfit_id: int) -> None:
     )
 
 
-async def retry_outfit_description(db: AsyncSession, user_id: int, outfit_id: int) -> CompanionOutfit:
+async def retry_outfit_description(db: AsyncSession, user_id: int, outfit_id: int) -> OutfitResponse:
     async with get_avatar_job_lock(user_id):
         outfit = await _get_outfit(db, user_id, outfit_id)
         if outfit is None:
@@ -953,11 +902,11 @@ async def retry_outfit_description(db: AsyncSession, user_id: int, outfit_id: in
         if outfit.status != "ready":
             raise OutfitStateError("请先确认外观参考图")
         if _DESCRIBE.running((user_id, outfit_id)) is not None:
-            return outfit
+            return outfit_response(outfit)
         outfit.description_status, outfit.description_error = "pending", None
         await commit_appearance(db, user_id)
         schedule_outfit_description(user_id, outfit_id)
-        return outfit
+        return outfit_response(outfit)
 
 
 async def drain_outfit_descriptions() -> None:
@@ -977,7 +926,7 @@ async def recover_outfit_descriptions() -> None:
 
 
 async def _describe_outfit(user_id: int, outfit_id: int) -> None:
-    """后台生成着装描述；读 → LLM（无会话）→ 写三段各自短会话，失败只记日志不阻塞就绪。"""
+    """模型等待期间释放连接。描述失败可重试，不影响入柜。"""
     fullbody_url = ""
     try:
         async with SESSION_LOCAL() as db:
@@ -1039,10 +988,7 @@ async def _describe_outfit(user_id: int, outfit_id: int) -> None:
             outfit = await _get_outfit(db, user_id, outfit_id)
             if outfit is None or outfit.fullbody_url != fullbody_url:
                 return
-            if name:
-                outfit.name = name
-            if description:
-                outfit.description = description
+            outfit.name, outfit.description = name, description
             outfit.description_status, outfit.description_error = "ready", None
             emit_ws_event(db, user_id=user_id, event_type="companion.outfit.updated", payload={"outfit_id": outfit_id})
             await commit_appearance(db, user_id)

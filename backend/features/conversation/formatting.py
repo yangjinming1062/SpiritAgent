@@ -1,4 +1,5 @@
 import json
+from typing import Protocol
 
 from infrastructure.text import format_local_iso, safe_json_loads
 from pydantic import JsonValue
@@ -9,7 +10,6 @@ from sqlalchemy.orm.util import AliasedClass
 
 from features.conversation.models import CALL_RECORD_SUBTYPE, Conversation, Message
 from features.conversation.replies import CompanionReply, LinkBubble, LinkBubbleInput, MediaBubble, MediaBubbleInput
-from features.conversation.snapshots import MessageSnapshot
 
 # 与 chat-runtime.ts 的分段和 JavaScript trim 保持一致。
 _BLANK_LINE_SPLIT = r"\r?\n(?:[ \t]*\r?\n)+"
@@ -71,13 +71,16 @@ def message_contains_text(query: str) -> ColumnElement[bool]:
         .correlate(Message)
         .exists()
     )
-    # 非 JSON 数组的多模态行不按原文匹配，避免把 parts 结构当文本搜。
+    # 未转义的原文不含查询词时跳过 JSON 解码。链接的标题与地址只保存在交付快照中。
+    raw_match = Message.content.icontains(query, autoescape=True)
+    raw_candidate = or_(raw_match, func.strpos(Message.content, "\\") > 0)
     jsonb_array = _is_json_array()
     return case(
+        (Message.content_type == "text", raw_match),
+        (~raw_candidate & ~func.coalesce(Message.reply_json.contains({"bubbles": [{"type": "link"}]}), False), false()),
         (and_(Message.content_type == "companion_reply", jsonb_array), or_(bubble_match, source_match)),
         (and_(Message.content_type == "multimodal_v1", jsonb_array), text_part_match),
-        (Message.content_type.in_(("companion_reply", "multimodal_v1")), false()),
-        else_=Message.content.icontains(query, autoescape=True),
+        else_=false(),
     )
 
 
@@ -152,7 +155,13 @@ def visible_bubble_count(
     )
 
 
-def companion_context_items(message: Message | MessageSnapshot, *, dialogue_only: bool) -> list[dict[str, JsonValue]]:
+class MessageTextSource(Protocol):
+    content: str | None
+    content_type: str
+    reply_json: dict | None
+
+
+def companion_context_items(message: MessageTextSource, *, dialogue_only: bool) -> list[dict[str, JsonValue]]:
     delivery, source = CompanionReply.load_saved_snapshot(message.reply_json or {}, message.content or "")
     media = {b.media_id: b for b in delivery.bubbles if isinstance(b, MediaBubble)}
     links = {b.topic_id: b for b in delivery.bubbles if isinstance(b, LinkBubble)}
@@ -169,11 +178,11 @@ def companion_context_items(message: Message | MessageSnapshot, *, dialogue_only
     ]
 
 
-def companion_context_content(message: Message | MessageSnapshot, *, dialogue_only: bool = False) -> str:
+def companion_context_content(message: MessageTextSource, *, dialogue_only: bool = False) -> str:
     return json.dumps(companion_context_items(message, dialogue_only=dialogue_only), ensure_ascii=False)
 
 
-def message_text(m: Message | MessageSnapshot) -> str:
+def message_text(m: MessageTextSource) -> str:
     """提取可读内容；结构化回复保留逐泡数组，只移除演绎，不合并气泡。"""
     raw = (m.content or "").strip()
     content_type = m.content_type

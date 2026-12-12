@@ -1,4 +1,5 @@
 import json
+from collections import deque
 from typing import Any
 
 from features.conversation.store_contracts import CompressionInfo
@@ -17,11 +18,12 @@ from infrastructure.ai.response_validation import validate_response
 from infrastructure.ai.responses import approx_responses_tokens, build_responses_kwargs
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.ai.token_budget import ContextOverflowError, material_input_window
+from infrastructure.ai.usage import read_llm_usage
 from infrastructure.ai.user_config import load_user_llm_config
 from infrastructure.logger import get_logger
-from infrastructure.text import resolve_prompt_text
+from infrastructure.text import cjk_count, resolve_prompt_text, tokens_from_counts
 
-from workflows.chat.message_sanitization import tool_call_positions
+from workflows.chat.message_sanitization import tool_result_calls
 from workflows.chat.prompts import (
     COMPANION_CONTEXT_SUMMARY_PROMPTS,
     COMPRESSION_CHECKPOINT_TITLE_TEXTS,
@@ -47,40 +49,30 @@ class CompressionFailedError(RuntimeError):
     """摘要调用失败、未完成或返回空摘要；历史保持不变。"""
 
 
-def _summary_items(block: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """摘要仅接收文字与媒体引用，不把未提供视觉内容的 base64 当作文字资料。"""
-    items = []
-    for item in block:
-        if item.get("type") == "reasoning":
-            continue
-        # 多模态工具结果的媒体在 function_call_output 的 output。
-        key = "output" if item.get("type") == "function_call_output" else "content"
-        content = item.get(key)
-        if not isinstance(content, list):
-            items.append(item)
-            continue
-        parts = []
-        for part in content:
-            if isinstance(part, dict) and part.get("type") in ("input_image", "input_video", "input_audio"):
-                source = part.get("image_url") or part.get("video_url") or part.get("audio_url") or ""
-                reference = source if isinstance(source, str) and not source.startswith("data:") else "inline media"
-                parts.append(
-                    {
-                        "type": "input_text",
-                        "text": part.get("transcript")
-                        or f"[Media reference: {reference}; contents not supplied to this summary]",
-                    }
-                )
-            else:
-                parts.append(part)
-        items.append({**item, key: parts})
-    return items
+def _summary_item(item: dict[str, Any]) -> dict[str, Any]:
+    """摘要只携带转写或媒体引用，滤掉内联数据。"""
+    key = "output" if item.get("type") == "function_call_output" else "content"
+    content = item.get(key)
+    if not isinstance(content, list):
+        return item
+    parts = []
+    for part in content:
+        if isinstance(part, dict) and part.get("type") in ("input_image", "input_video", "input_audio"):
+            source = part.get("image_url") or part.get("video_url") or part.get("audio_url") or ""
+            reference = source if isinstance(source, str) and not source.startswith("data:") else "inline media"
+            part = {
+                "type": "input_text",
+                "text": part.get("transcript")
+                or f"[Media reference: {reference}; contents not supplied to this summary]",
+            }
+        parts.append(part)
+    return {**item, key: parts}
 
 
 async def _summary_conflicts(block: list[dict[str, Any]], indices: set[int], summary: str) -> bool:
     if not decision_enabled():
         return False
-    history: list[dict[str, str]] = []
+    history: deque[dict[str, str]] = deque(maxlen=6)
     for index, item in enumerate(block):
         role = item.get("role")
         body = item.get("content")
@@ -96,7 +88,7 @@ async def _summary_conflicts(block: list[dict[str, Any]], indices: set[int], sum
         )
     evidence: list[dict[str, str]] = []
     state = {"summary_excerpt": summary[:480], "source_excerpts": evidence}
-    for line in reversed(history[-6:]):
+    for line in reversed(history):
         evidence.insert(0, line)
         if not decision_input_fits(state, questions=_SUMMARY_REVIEW_QUESTIONS):
             del evidence[0]
@@ -123,36 +115,25 @@ def _pick_compressible_block(
     if current_input_start is not None:
         keep_start = min(keep_start, current_input_start)
     keep_start = min(keep_start, next((i for i, mid in enumerate(source_message_ids) if mid is None), len(rest)))
-    call_positions = tool_call_positions(rest)
+    call_positions = tool_result_calls(rest)
     # 一条持久化消息可展开成多个输入项，工具批次也不可在 call/result 之间断开。
     for index in range(len(rest) - 1, -1, -1):
         if index < keep_start:
             if source_message_ids[index] != source_message_ids[index + 1]:
                 break
             keep_start = index
-        if rest[index].get("type") == "function_call_output":
-            keep_start = min(keep_start, call_positions.get(rest[index].get("call_id"), index))
+        keep_start = min(keep_start, call_positions.get(index, index))
     return rest[:keep_start], rest[keep_start:]
 
 
+def _include(item: dict[str, Any], index: int, indices: set[int] | None) -> bool:
+    return item.get("type") != "reasoning" and (indices is None or index in indices)
+
+
 def _summary_input(block: list[dict[str, Any]], included_indices: set[int] | None) -> list[dict[str, Any]]:
-    if included_indices is not None:
-        block = [item for index, item in enumerate(block) if index in included_indices]
-    return [
-        {
-            "role": "user",
-            "content": [
-                {
-                    "type": "input_text",
-                    "text": json.dumps(
-                        {"conversation_items": _summary_items(block)},
-                        ensure_ascii=False,
-                        default=str,
-                    ),
-                }
-            ],
-        }
-    ]
+    items = [_summary_item(item) for i, item in enumerate(block) if _include(item, i, included_indices)]
+    text = json.dumps({"conversation_items": items}, ensure_ascii=False, default=str)
+    return [{"role": "user", "content": [{"type": "input_text", "text": text}]}]
 
 
 def _fit_summary_block(
@@ -164,10 +145,22 @@ def _fit_summary_block(
     instructions: str,
     included_indices: set[int] | None,
 ) -> list[dict[str, Any]]:
-    """只总结预算内的完整原消息前缀；超长单条保留原文，不把截断资料当作完整覆盖。"""
+    """逐项累计实际 JSON 长度，只在完整消息与工具批次的边界停下。"""
     pending_calls: set[str] = set()
-    boundaries = []
+    empty = _summary_input([], None)
+    wrapper = empty[0]["content"][0]["text"]
+    budget = input_budget - approx_responses_tokens(instructions, empty) + tokens_from_counts(len(wrapper), 0)
+    encoder = json.JSONEncoder(ensure_ascii=False, default=str)
+    length, cjk, separator = len(wrapper), 0, 0
+    boundary = 0
     for index, item in enumerate(block):
+        if _include(item, index, included_indices):
+            value = encoder.encode(_summary_item(item))
+            length += separator + len(value)
+            separator = len(encoder.item_separator)
+            cjk += cjk_count(value)
+            if boundary and tokens_from_counts(length, cjk) > budget:
+                break
         call_id = item.get("call_id")
         if item.get("type") == "function_call" and call_id:
             pending_calls.add(call_id)
@@ -175,19 +168,13 @@ def _fit_summary_block(
             pending_calls.discard(call_id)
         end = index + 1
         if end > first_new_index and not pending_calls and (end == len(block) or source_ids[index] != source_ids[end]):
-            boundaries.append(end)
-    if not boundaries:
+            # 首批仍可占用预留空间，最终请求层会核算实际输出预算。
+            boundary = end
+            if tokens_from_counts(length, cjk) > budget:
+                break
+    if not boundary:
         raise ContextOverflowError("摘要请求没有可覆盖的完整历史批次")
-    lo, hi = 0, len(boundaries)
-    while lo < hi:
-        mid = (lo + hi) // 2
-        tokens = approx_responses_tokens(instructions, _summary_input(block[: boundaries[mid]], included_indices))
-        if tokens <= input_budget:
-            lo = mid + 1
-        else:
-            hi = mid
-    # 首个能推进覆盖边界的完整批次可使用预留空间。调用层按实际请求核算可用输出，超窗时尝试下一模型。
-    return block[: boundaries[max(0, lo - 1)]]
+    return block[:boundary]
 
 
 async def _summarize_block(
@@ -209,9 +196,7 @@ async def _summarize_block(
     )
     response = await call_with_retry(client, config=config, **request)
     validate_response(response)
-    usage = getattr(response, "usage", None)
-    prompt_tokens = getattr(usage, "input_tokens", 0) if usage else 0
-    completion_tokens = getattr(usage, "output_tokens", 0) if usage else 0
+    prompt_tokens, completion_tokens = read_llm_usage(response.usage).message_tokens
     return response.output_text.strip(), prompt_tokens, completion_tokens
 
 

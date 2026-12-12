@@ -1,5 +1,6 @@
 """确认图决定视觉身份；版本只随用户的明确采纳推进。"""
 
+from dataclasses import dataclass
 from uuid import uuid4
 
 from infrastructure.ai.prompt_engineer import VisualReasoningError
@@ -24,14 +25,25 @@ class VisualIdentityNotReadyError(VisualReasoningError):
     pass
 
 
-async def get_visual_identity_asset(db: AsyncSession, user_id: int, *, lock: bool = False) -> AvatarAsset | None:
+@dataclass(frozen=True, slots=True)
+class IdentityReference:
+    identity: VisualIdentitySnapshot
+    asset_url: str
+    seed_fullbody_url: str
+
+
+async def _flush_identity(db: AsyncSession, user_id: int) -> None:
     if any(
         isinstance(row, (AvatarAsset, AppearancePreparationJob)) and row.user_id == user_id for row in db.new | db.dirty
     ):
         await flush_appearance(db, user_id)
+
+
+async def get_visual_identity_asset(db: AsyncSession, user_id: int, *, lock: bool = False) -> AvatarAsset | None:
+    await _flush_identity(db, user_id)
     query = (
         select(AvatarAsset)
-        .where(AvatarAsset.user_id == user_id, AvatarAsset.active.is_(True))
+        .where(AvatarAsset.user_id == user_id, AvatarAsset.active)
         .execution_options(populate_existing=True)
     )
     if lock:
@@ -39,40 +51,37 @@ async def get_visual_identity_asset(db: AsyncSession, user_id: int, *, lock: boo
     return await db.scalar(query)
 
 
-def identity_snapshot(asset: AvatarAsset) -> VisualIdentitySnapshot:
-    return VisualIdentitySnapshot(avatar_id=asset.id, revision=asset.identity_revision)
-
-
-async def load_visual_identity(db: AsyncSession, user_id: int) -> VisualIdentitySnapshot | None:
-    asset = await get_visual_identity_asset(db, user_id)
-    if (
-        asset is None
-        or not asset.is_fullbody_confirmed
-        or asset.identity_revision < 1
-        or not asset.asset_url
-        or not asset.seed_fullbody_url
-    ):
+async def load_identity_reference(db: AsyncSession, user_id: int, *, lock: bool = False) -> IdentityReference | None:
+    """一次读取身份版本与两张原图，防止并发换图时混用新旧引用。"""
+    await _flush_identity(db, user_id)
+    query = select(
+        AvatarAsset.id, AvatarAsset.identity_revision, AvatarAsset.asset_url, AvatarAsset.seed_fullbody_url
+    ).where(AvatarAsset.user_id == user_id, AvatarAsset.active)
+    if lock:
+        query = query.with_for_update()
+    row = (await db.execute(query)).one_or_none()
+    if row is None or row.identity_revision < 1 or not row.asset_url or not row.seed_fullbody_url:
         return None
-    return identity_snapshot(asset)
+    return IdentityReference(
+        VisualIdentitySnapshot(avatar_id=row.id, revision=row.identity_revision), row.asset_url, row.seed_fullbody_url
+    )
 
 
-async def require_visual_identity(db: AsyncSession, user_id: int) -> VisualIdentitySnapshot:
-    identity = await load_visual_identity(db, user_id)
-    if identity is None:
+async def require_identity_reference(db: AsyncSession, user_id: int) -> IdentityReference:
+    reference = await load_identity_reference(db, user_id)
+    if reference is None:
         raise VisualIdentityNotReadyError(IDENTITY_NOT_CONFIRMED)
-    return identity
+    return reference
 
 
 async def visual_identity_is_current(
     db: AsyncSession, user_id: int, snapshot: VisualIdentitySnapshot, *, fullbody_path: str | None = None
 ) -> bool:
-    asset = await get_visual_identity_asset(db, user_id, lock=True)
+    reference = await load_identity_reference(db, user_id, lock=True)
     return (
-        asset is not None
-        and asset.is_fullbody_confirmed
-        and asset.id == snapshot.avatar_id
-        and asset.identity_revision == snapshot.revision
-        and (fullbody_path is None or asset.seed_fullbody_url == fullbody_path)
+        reference is not None
+        and reference.identity == snapshot
+        and (fullbody_path is None or reference.seed_fullbody_url == fullbody_path)
     )
 
 

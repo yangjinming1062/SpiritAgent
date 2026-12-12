@@ -1,8 +1,8 @@
-import contextlib
+import asyncio
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 
-from fastapi import WebSocket
+from fastapi import WebSocket, WebSocketDisconnect
 from infrastructure.logger import get_logger
 
 from runtime.client_context import ChatRequestClientContext
@@ -49,6 +49,16 @@ def set_event_loop_hooks(*, notify: NotifyHook, deliver_ack: DeliverAckHook) -> 
     _deliver_ack_hook = deliver_ack
 
 
+async def close_socket(websocket: WebSocket, code: int, *, reason: str = "", timeout: float = 5) -> None:
+    try:
+        async with asyncio.timeout(timeout):
+            await websocket.close(code=code, reason=reason)
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        logger.warning("gateway close failed", extra={"code": code, "error_type": type(exc).__name__})
+
+
 class ConnectionManager:
     def __init__(self) -> None:
         self.active_connections: dict[int, WebSocket] = {}
@@ -58,14 +68,12 @@ class ConnectionManager:
         self._desktop_contexts: dict[int, ChatRequestClientContext | None] = {}
 
     async def connect(self, websocket: WebSocket, user_id: int) -> None:
-        """accept 并注册；同一用户已存在的 socket 也在此处关闭，把单设备登录不变量集中在一处，不与调用方分散。"""
         prior = self.active_connections.get(user_id)
         await websocket.accept()
         self.active_connections[user_id] = websocket
         logger.info("User connected", extra={"user_id": user_id})
         if prior is not None:
-            with contextlib.suppress(Exception):
-                await prior.close(code=1000)
+            await close_socket(prior, 1000)
 
     def disconnect(self, websocket: WebSocket, user_id: int) -> None:
         if self.active_connections.get(user_id) is websocket:
@@ -119,7 +127,6 @@ class ConnectionManager:
         return user_id in self.active_connections or user_id in self._dispatchers
 
     def local_user_ids(self) -> list[int]:
-        """已注册 dispatcher 的 user_id 快照——outbox 轮询循环用它限定认领范围。"""
         return list(self._dispatchers)
 
     def register_remote(
@@ -185,6 +192,8 @@ class ConnectionManager:
         except Exception:
             if event_id is not None:
                 raise
+            for peer in peers:
+                peer.require_snapshot()
             logger.warning(
                 "shared event validation failed", extra={"user_id": user_id, "event_type": event_type}, exc_info=True
             )

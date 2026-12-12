@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
+from infrastructure.search import any_term_match, term_match
 from sqlalchemy import ColumnElement, Select, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -20,18 +21,13 @@ def _filters(
     keywords: list[str] | None = None,
 ) -> list[ColumnElement[bool]]:
     conditions: list[ColumnElement[bool]] = []
-    if keywords:
-        # 多关键词任一命中即召回；供候选预筛使用。
+    words = [(word, normalize_action_name(word)) for word in (keywords or [])[:8]]
+    normalized = [name for _, name in words if name]
+    if normalized:
         conditions.append(
             or_(
-                *[
-                    or_(
-                        ActionDefinition.normalized_name.contains(normalize_action_name(word), autoescape=True),
-                        ActionDefinition.motion_description.icontains(word, autoescape=True),
-                    )
-                    for word in keywords[:8]
-                    if normalize_action_name(word)
-                ]
+                *(ActionDefinition.normalized_name.contains(name, autoescape=True) for name in normalized),
+                any_term_match([word for word, name in words if name], ActionDefinition.motion_description),
             )
         )
     needle = normalize_action_name(query or "")
@@ -39,7 +35,7 @@ def _filters(
         conditions.append(
             or_(
                 ActionDefinition.normalized_name.contains(needle, autoescape=True),
-                ActionDefinition.motion_description.icontains((query or "").strip(), autoescape=True),
+                term_match(ActionDefinition.motion_description, (query or "").strip()),
             )
         )
     if clip_kind:

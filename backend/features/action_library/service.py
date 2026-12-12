@@ -11,7 +11,7 @@ from infrastructure.domain_locks import lock_domain
 from infrastructure.library_visibility import current_library_work, library_work
 from infrastructure.text import ensure_utc
 from runtime.events.emit import emit_ws_event
-from sqlalchemy import select
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.life.schemas import LifeStepRequest
@@ -32,22 +32,45 @@ class ActionRequestConflictError(ValueError):
     """同一请求身份已绑定另一份动作设计；客户端应换新请求身份或重新整理。"""
 
 
-def _design_fields_match(row: ActionDefinition, design: ActionAssetDesign) -> bool:
-    """行为字段逐项核对；名称与理由是否纳入由调用方的身份语义决定。"""
+def _motion_fields(design: ActionAssetDesign) -> dict[str, object]:
+    return {
+        "motion_description": design.motion_description,
+        "use_when_json": list(design.use_when),
+        "avoid_when_json": list(design.avoid_when),
+        "allowed_triggers_json": list(design.triggers),
+        "clip_kind": design.clip_kind,
+        "duration_seconds": design.duration_seconds,
+        "semantic_tags_json": list(design.semantic_tags),
+        "performance_role": design.performance_role,
+        "motion_intensity": design.motion_intensity,
+        "interruptible": design.interruptible,
+    }
 
-    return (
-        row.motion_description == design.motion_description
-        and row.use_when_json == design.use_when
-        and row.avoid_when_json == design.avoid_when
-        and row.allowed_triggers_json == design.triggers
-        and row.clip_kind == design.clip_kind
-        and row.duration_seconds == design.duration_seconds
-        and row.semantic_tags_json == design.semantic_tags
-        and row.performance_role == design.performance_role
-        and row.motion_intensity == design.motion_intensity
-        and (row.motion_intensity_explicit is True) == design.motion_intensity_explicit
-        and row.interruptible == design.interruptible
+
+def _design_fields_match(row: ActionDefinition, design: ActionAssetDesign) -> bool:
+    return (row.motion_intensity_explicit is True) == design.motion_intensity_explicit and all(
+        getattr(row, name) == value for name, value in _motion_fields(design).items()
     )
+
+
+def _preset_fields(preset: ActionAssetDesign) -> dict[str, object]:
+    return {"name": preset.name, "normalized_name": normalize_action_name(preset.name), **_motion_fields(preset)}
+
+
+async def outdated_preset_owners(db: AsyncSession, user_id: int | None) -> list[int]:
+    """只筛已有预设且定义缺失或变更的账户，写入前仍在账户锁内复核。"""
+    expected = [{"preset_key": preset.key, **_preset_fields(preset)} for preset in ACTION_PRESETS]
+    if not expected:
+        return []
+    item = ActionDefinition
+    fields = expected[0].keys()
+    current = tuple_(*(getattr(item, name) for name in fields)).in_(
+        [tuple(values[name] for name in fields) for values in expected]
+    )
+    stmt = select(item.user_id).where(item.source == "preset")
+    if user_id is not None:
+        stmt = stmt.where(item.user_id == user_id)
+    return list(await db.scalars(stmt.group_by(item.user_id).having(func.count().filter(current) < len(expected))))
 
 
 async def create_action(
@@ -116,17 +139,8 @@ async def create_action(
         **({"source_key": import_key} if import_key is not None else {}),
         name=design.name,
         normalized_name=normalize_action_name(design.name),
-        motion_description=design.motion_description,
-        use_when_json=list(design.use_when),
-        avoid_when_json=list(design.avoid_when),
-        allowed_triggers_json=list(design.triggers),
-        clip_kind=design.clip_kind,
-        duration_seconds=design.duration_seconds,
-        semantic_tags_json=list(design.semantic_tags),
-        performance_role=design.performance_role,
-        motion_intensity=design.motion_intensity,
+        **_motion_fields(design),
         motion_intensity_explicit=design.motion_intensity_explicit,
-        interruptible=design.interruptible,
         reason=design.reason,
         source=source,
         status="pending",
@@ -152,20 +166,7 @@ async def ensure_builtin_actions(db: AsyncSession, user_id: int) -> None:
     }
     changed = False
     for preset in ACTION_PRESETS:
-        values = {
-            "name": preset.name,
-            "normalized_name": normalize_action_name(preset.name),
-            "motion_description": preset.motion_description,
-            "use_when_json": list(preset.use_when),
-            "avoid_when_json": list(preset.avoid_when),
-            "allowed_triggers_json": list(preset.triggers),
-            "clip_kind": preset.clip_kind,
-            "duration_seconds": preset.duration_seconds,
-            "semantic_tags_json": list(preset.semantic_tags),
-            "performance_role": preset.performance_role,
-            "motion_intensity": preset.motion_intensity,
-            "interruptible": preset.interruptible,
-        }
+        values = _preset_fields(preset)
         row = existing.get(preset.key)
         if row is None:
             db.add(
@@ -257,21 +258,12 @@ async def update_action(
     updated = prepare_action_update(current, design, expected_updated_at)
     if updated is None:
         return current
-    design = updated
-    row.name = design.name
-    row.normalized_name = normalize_action_name(design.name)
-    row.motion_description = design.motion_description
-    row.use_when_json = list(design.use_when)
-    row.avoid_when_json = list(design.avoid_when)
-    row.allowed_triggers_json = list(design.triggers)
-    row.clip_kind = design.clip_kind
-    row.duration_seconds = design.duration_seconds
-    row.semantic_tags_json = list(design.semantic_tags)
-    row.performance_role = design.performance_role
-    row.motion_intensity = design.motion_intensity
-    row.motion_intensity_explicit = design.motion_intensity_explicit
-    row.interruptible = design.interruptible
-    row.reason = design.reason
+    row.name = updated.name
+    row.normalized_name = normalize_action_name(updated.name)
+    for name, value in _motion_fields(updated).items():
+        setattr(row, name, value)
+    row.motion_intensity_explicit = updated.motion_intensity_explicit
+    row.reason = updated.reason
     _reset_review(row, review_source_json)
     await db.flush()
     emit_ws_event(db, user_id=user_id, event_type="companion.action.updated", payload={})

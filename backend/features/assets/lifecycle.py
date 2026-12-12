@@ -4,10 +4,9 @@ import asyncio
 from collections.abc import Iterable
 from contextlib import suppress
 from datetime import datetime
-from itertools import batched
 from pathlib import Path
 
-from infrastructure.assets.asset_store import unlink_companion_asset
+from infrastructure.assets.asset_store import unlink_asset_file
 from infrastructure.assets.paths import parse_companion_asset_path, valid_asset_relative_path
 from infrastructure.assets.write_protection import (
     asset_write_in_progress,
@@ -20,8 +19,8 @@ from infrastructure.database import SESSION_LOCAL
 from infrastructure.logger import get_logger
 from infrastructure.text import utc_now
 from runtime.user_maintenance import track_user_task
-from sqlalchemy import func, select
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import Text, func, literal, select
+from sqlalchemy.dialects.postgresql import ARRAY, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.assets.contributions import cleanup_obsolete_references, forget_deleted_references
@@ -61,21 +60,13 @@ async def enqueue_asset_cleanup(
     if expedite:
         updates["not_before"] = func.least(Asset.not_before, statement.excluded.not_before)
     statement = statement.on_conflict_do_update(index_elements=[Asset.user_id, Asset.path], set_=updates)
-    for batch in batched(sorted(owned), 1000):
-        await db.execute(
-            statement.values(
-                [
-                    {
-                        "user_id": user_id,
-                        "path": path,
-                        "requested_at": now,
-                        "not_before": not_before or now,
-                        "state": "cleanup",
-                    }
-                    for path in batch
-                ]
-            )
+    paths_to_release = func.unnest(literal(sorted(owned), type_=ARRAY(Text))).column_valued("path")
+    await db.execute(
+        statement.from_select(
+            ["user_id", "path", "requested_at", "not_before", "state"],
+            select(literal(user_id), paths_to_release, literal(now), literal(not_before or now), literal("cleanup")),
         )
+    )
 
 
 def _report_scan_error(error: OSError) -> None:
@@ -157,6 +148,25 @@ def _remove_empty_directories(user_id: int) -> None:
                 directory.rmdir()
 
 
+def _unlink_unreferenced(user_id: int, paths: list[str]) -> dict[str, str | None]:
+    """仅返回实际尝试的文件，None 表示删除成功。"""
+    results: dict[str, str | None] = {}
+    for path in paths:
+        if asset_write_in_progress(path):
+            continue
+        try:
+            parsed = parse_companion_asset_path(path)
+            if parsed is None or parsed[0] != user_id:
+                raise ValueError("Invalid asset owner or path")
+            unlink_asset_file(*parsed)
+        except (OSError, ValueError) as exc:
+            results[path] = str(exc)[:1000]
+            logger.warning("Asset cleanup will retry", extra={"user_id": user_id, "path": path}, exc_info=True)
+        else:
+            results[path] = None
+    return results
+
+
 async def _cleanup_user_assets(user_id: int, *, discover: bool = False) -> int:
     """先持久化待办，再锁内只读核对与删除，最后保存结果；不持文件锁等待业务行锁。"""
     prune_completed_asset_writes()
@@ -169,7 +179,7 @@ async def _cleanup_user_assets(user_id: int, *, discover: bool = False) -> int:
         await enqueue_asset_cleanup(db, user_id, released)
         await db.commit()
 
-    deleted_paths: list[str] = []
+    deleted = 0
     async with user_asset_lock(user_id), SESSION_LOCAL() as db:
         # 先锁资产行再读业务引用，与引用登记共用顺序；跳过正在被业务采纳的文件。
         pending = list(
@@ -181,39 +191,32 @@ async def _cleanup_user_assets(user_id: int, *, discover: bool = False) -> int:
                 .with_for_update(skip_locked=True)
             )
         )
-        if not pending:
-            return 0
-        referenced = await collect_live_asset_paths(db, user_id, candidates={entry.id: entry.path for entry in pending})
-        # 本轮仍受保护或删除失败的文件排到已到期队列末尾，给后续待办留出处理机会。
-        retry_at = utc_now()
-        for entry in pending:
-            if entry.path in referenced or asset_write_in_progress(entry.path):
-                entry.not_before = retry_at
-                continue
-            try:
-                await run_blocking(unlink_companion_asset, entry.path)
-                if (Path(SETTINGS.data_dir) / entry.path).exists():
-                    raise OSError("Asset remains on disk after cleanup")
-            except OSError as exc:
-                entry.not_before = retry_at
-                entry.attempts += 1
-                entry.last_error = str(exc)[:1000]
-                logger.warning(
-                    "Asset cleanup will retry", extra={"user_id": user_id, "path": entry.path}, exc_info=True
-                )
-            else:
-                entry.state = "deleted"
-                entry.last_error = None
-                deleted_paths.append(entry.path)
-        await db.commit()
-        await run_blocking(_remove_empty_directories, user_id)
-
-    # 资产终态先提交并释放行锁，再清理业务诊断字段，避免反向等待制作行锁。
-    if deleted_paths:
-        async with SESSION_LOCAL() as db:
-            await forget_deleted_references(db, user_id, deleted_paths)
+        if pending:
+            referenced = await collect_live_asset_paths(
+                db, user_id, candidates={entry.id: entry.path for entry in pending}
+            )
+            results = await run_blocking(
+                _unlink_unreferenced, user_id, [row.path for row in pending if row.path not in referenced]
+            )
+            now = utc_now()
+            for row in pending:
+                row.updated_at = now
+                if row.path in results:
+                    row.last_error = results[row.path]
+                    if row.last_error is None:
+                        row.state = "deleted"
+                        deleted += 1
+                        continue
+                    row.attempts += 1
+                row.not_before = now
             await db.commit()
-    return len(deleted_paths)
+            if deleted:
+                await run_blocking(_remove_empty_directories, user_id)
+
+    # 释放资产锁再写业务表。以持久终态为准，重启或上次断连后即使没有新删除也能补偿。
+    async with SESSION_LOCAL.begin() as db:
+        await forget_deleted_references(db, user_id)
+    return deleted
 
 
 async def cleanup_user_assets(user_id: int, *, discover: bool = False) -> int:

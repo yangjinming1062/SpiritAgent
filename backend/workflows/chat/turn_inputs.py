@@ -2,7 +2,7 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Literal, get_args
+from typing import Any, Literal
 
 from features.companion.disturbance import ContactTier
 from features.companion.persona_service import build_system_prompt_extras, load_persona_definition, render_extras
@@ -11,14 +11,14 @@ from features.companion.rhythm import rhythm_prompt_context
 from features.companion.visual_state import persona_snapshot
 from features.configuration.desktop_config import DEFAULT_CONFIG
 from features.configuration.settings.timezone import resolve_user_timezone
-from features.conversation.context_window import CHECKPOINT_SUBTYPES
+from features.conversation.context_window import CHECKPOINT_SUBTYPES, load_context_messages
 from features.conversation.formatting import companion_context_content, message_text
 from features.conversation.models import PRIVATE_CHECKPOINT_SUBTYPE
 from features.conversation.quote_contracts import QuoteTarget
 from features.conversation.quotes import quote_model_parts, resolve_quotes
 from features.conversation.request_contracts import ChatRequest
-from features.conversation.snapshots import ConversationSnapshot, MessageSnapshot
-from features.conversation.turn_access import context_messages, conversation_topic_ids
+from features.conversation.snapshots import ConversationSnapshot, MessageSnapshot, stored_tool_calls
+from features.conversation.turn_access import conversation_topic_ids
 from features.life.context import read_life_context_in_session
 from features.life.prompts import LIFE_FACT_GUIDANCE
 from features.media.speech import resolve_reply_voice
@@ -30,7 +30,12 @@ from features.memory.memory_retrieval import (
     revalidate_proactive_memories,
 )
 from infrastructure.ai.llm_client import MissingLlmConfigError, resolve_provider_chain
-from infrastructure.ai.providers.base import ProviderConfig, ReasoningEffort
+from infrastructure.ai.providers.base import (
+    REASONING_EFFORT_ORDER,
+    ProviderConfig,
+    ReasoningEffort,
+    resolve_provider_reasoning_effort,
+)
 from infrastructure.ai.providers.registry import resolve_context_tokens
 from infrastructure.ai.responses import approx_responses_tokens, message_to_response_items
 from infrastructure.ai.tasks import AiTaskKey
@@ -42,6 +47,7 @@ from infrastructure.constants import (
     TEMPERATURE_MAX,
     TEMPERATURE_MIN,
 )
+from infrastructure.logger import get_logger
 from infrastructure.search import QueryEmbedding
 from infrastructure.text import (
     format_day_marker,
@@ -65,6 +71,8 @@ from workflows.chat.prompt_presets import COMPANION_MEDIA_TOOL_NAMES, preset_exc
 from workflows.chat.system_prompt import build_system_prompt
 from workflows.chat.tool_dispatch import INTERRUPTED_RUNNING_ERROR
 from workflows.tool_availability import unavailable_action_tool_names, unavailable_image_tool_names
+
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -105,7 +113,9 @@ class InferenceSettings:
 
 def resolve_inference_settings(settings: dict[str, Any]) -> InferenceSettings:
     reasoning = settings.get("agent.reasoning_effort")
-    reasoning = _parse_reasoning_effort(reasoning) if isinstance(reasoning, str) else None
+    reasoning = (
+        resolve_provider_reasoning_effort(reasoning, REASONING_EFFORT_ORDER) if isinstance(reasoning, str) else None
+    )
     threshold = parse_temperature(
         settings.get("chat.context_compression_threshold"), CONTEXT_COMPRESSION_THRESHOLD_DEFAULT
     )
@@ -157,7 +167,7 @@ def db_message_to_response_items(msg: MessageSnapshot) -> list[dict[str, Any]]:
         item["tool_call_id"] = msg.tool_call_id
     items = message_to_response_items(item)
     if msg.role == "assistant" and msg.tool_calls:
-        items.extend(call for call in msg.tool_calls if isinstance(call, dict))
+        items.extend(stored_tool_calls(msg.id, msg.tool_calls))
     return items
 
 
@@ -176,6 +186,25 @@ def _maybe_append_day_marker(
         if marker_text:
             items.append(user_text_item(marker_text))
     return cur_date_key or prev_date_key
+
+
+def _tool_history_gaps(history: list[MessageSnapshot]) -> tuple[set[tuple[int, str]], set[int]]:
+    """缺失结果的调用须标明中断。失去调用的结果不能单独交给供应商。"""
+    pending: dict[str, int] = {}
+    missing: set[tuple[int, str]] = set()
+    orphaned: set[int] = set()
+    for message in history:
+        if message.role == "tool":
+            if not message.tool_call_id or pending.pop(message.tool_call_id, None) is None:
+                orphaned.add(message.id)
+        elif message.tool_calls:
+            for call in stored_tool_calls(message.id, message.tool_calls):
+                call_id = call["call_id"]
+                if call_id in pending:
+                    missing.add((pending[call_id], call_id))
+                pending[call_id] = message.id
+    missing.update((message_id, key) for key, message_id in pending.items())
+    return missing, orphaned
 
 
 def _history_to_responses_context(
@@ -201,9 +230,12 @@ def _history_to_responses_context(
     }
     prev_date_key: str | None = None
     last_user_at: datetime | None = None
-    answered_call_ids = {msg.tool_call_id for msg in db_msgs if msg.role == "tool" and msg.tool_call_id}
+    unanswered, orphaned = _tool_history_gaps(db_msgs)
 
     for msg in db_msgs:
+        if msg.id in orphaned:
+            logger.warning("Skipping unpaired tool result in model context", extra={"message_id": msg.id})
+            continue
         item_start = len(context["input"])
         if msg.role == "user" and msg.id in current_user_ids:
             context.setdefault("current_input_start", item_start)
@@ -237,7 +269,7 @@ def _history_to_responses_context(
         # 调用行已落库而缺结果行（如进程在保存结果前退出）时补记结果未知，孤立调用会让供应商拒绝整个上下文。
         for item in items:
             call_id = item.get("call_id") if item.get("type") == "function_call" else None
-            if call_id and call_id not in answered_call_ids:
+            if call_id and (msg.id, call_id) in unanswered:
                 context["input"].append(
                     {
                         "type": "function_call_output",
@@ -266,7 +298,6 @@ def _history_to_responses_context(
 
 
 def _find_authoritative_token_baseline(history: list[MessageSnapshot]) -> tuple[int | None, list[MessageSnapshot]]:
-    """寻找最新已记录的 Token 基线；所有会话均标准保留工具帧，基线统一可靠。"""
     for i in range(len(history) - 2, -1, -1):
         msg = history[i]
         if msg.role == "assistant" and msg.prompt_tokens > 0:
@@ -282,7 +313,7 @@ def estimate_context_tokens(context: dict[str, Any], history: list[MessageSnapsh
         return full_context_tokens
     delta_items = [item for m in subsequent_msgs for item in db_message_to_response_items(m)]
     baseline_tokens = baseline + approx_responses_tokens("", delta_items)
-    # 提示词与 Schema 漂移保护：若基线估算与当前全量装配的上下文差异过大（>20% 且 >200 tokens），采用全量估算
+    # 基线与当前上下文偏差过大时使用全量估算。
     drift = abs(baseline_tokens - full_context_tokens)
     return full_context_tokens if drift > max(200, int(full_context_tokens * 0.2)) else baseline_tokens
 
@@ -306,12 +337,12 @@ async def build_turn_inputs(
     history: list[MessageSnapshot] | None = None,
     current_user_ids: frozenset[int] = frozenset(),
 ) -> TurnInputs:
-    """解析身份 prompt、schemas、历史与 LLM client。``memory_scope`` 由调用方经 ``conversation_memory_scope`` 校验；自动化会话没有记忆域。"""
+    """调用方先校验记忆作用域。自动化会话不读取账户记忆。"""
     preset_id = conv.system_preset_id
     delegated = conv.parent_id is not None
     is_companion = preset_id == COMPANION_PRESET_ID and not delegated
     if history is None:
-        history = await context_messages(db, conv)
+        history = await load_context_messages(db, conv)
     first_user_msg = next((m for m in history if m.role == "user" and m.call_record_id is None), None)
     # 标题只依据文字：多模态行的正文是 part 数组 JSON，附件地址不进标题请求。
     first_user_msg_content = message_text(first_user_msg) if first_user_msg else None
@@ -332,7 +363,7 @@ async def build_turn_inputs(
         user_id, user_settings=user_settings, exclude=excluded_tool_names | action_excluded
     )
     persona = await persona_snapshot(db, user_id) if is_companion else None
-    # 入口处一次性 normalize 语言：避免 lang="fr" 等未支持值在 volatile header 与 day marker 处分别走不同分支。
+    # 统一语言，防止页首与日期标记使用不同回退。
     session_lang = resolve_language(user_settings.get("language"))
     # 自动化任务没有记忆域，不装配用户画像或长期记忆；其它 preset 即使 persona 未完成也能承载背景上下文。
     user_profile_extras = ""
@@ -493,16 +524,7 @@ async def build_turn_inputs(
     )
 
 
-def _parse_reasoning_effort(raw: str | None) -> ReasoningEffort | None:
-    """规范化持久化的 reasoning_effort；未设置或集合外的值使用通用默认值。"""
-    if not raw:
-        return None
-    raw = raw.strip().lower()
-    return next((effort for effort in get_args(ReasoningEffort) if effort == raw), None)
-
-
 def parse_temperature(raw: Any, default: float) -> float:
-    """解析并校验归一化温度；空、非数值或越界 [0, 1] 回退到 default。"""
     if raw is None:
         return default
     try:

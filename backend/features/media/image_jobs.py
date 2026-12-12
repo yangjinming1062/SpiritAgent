@@ -12,18 +12,25 @@ from infrastructure.async_io import KeyedLocks
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.domain_locks import lock_domain
 from infrastructure.logger import get_logger
+from infrastructure.models import id_in
 from infrastructure.request_errors import RequestError
 from infrastructure.text import utc_now
 from runtime.background import TaskScope
 from runtime.events.emit import emit_ws_event
 from runtime.paid_work import GenerationWorkPaused
-from sqlalchemy import select
+from sqlalchemy import BigInteger, ColumnElement, cast, func, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.accounts.queries import user_is_active
 from features.assets.lifecycle import enqueue_asset_cleanup
-from features.jobs.service import bind_job_assets, bind_job_request, requested_job_id
+from features.jobs.service import (
+    bind_job_assets,
+    bind_job_request,
+    mark_jobs_for_cleanup,
+    remove_discarded_jobs,
+    requested_job_id,
+)
 
 from .character_images import ImageChainState, generate_reviewed_images
 from .continuations import wait_for_media
@@ -55,16 +62,18 @@ def _selected_results(state: ImageChainState, params: ImageJobParams) -> ImageCh
     return ImageChainState(generation_id=state.generation_id, candidates=selected, selections=state.selections)
 
 
-async def _snapshot(row: ImageGenJob) -> MediaJobView:
+def _snapshot(row: ImageGenJob) -> MediaJobView:
     state = ImageChainState.model_validate((row.checkpoint or {}).get("chain") or row.result_json.get("chain") or {})
     params = ImageJobParams.model_validate(row.params_json)
     slots: list[MediaSlotView] = []
+    delivered_slots = set(row.result_json.get("delivered_slots", []))
+    invalid_slots = set(row.result_json.get("invalid_slots", []))
     for index, media_id in enumerate(params.media_ids):
-        delivered = media_id in row.result_json.get("delivered_slots", [])
+        delivered = media_id in delivered_slots
         chosen = state.delivery_candidate(index, params.required_dimensions)
         if (
             row.cleanup_requested_at
-            or media_id in row.result_json.get("invalid_slots", [])
+            or media_id in invalid_slots
             or (not delivered and row.result_json.get("delivery_blocked"))
         ):
             chosen = None
@@ -75,7 +84,7 @@ async def _snapshot(row: ImageGenJob) -> MediaJobView:
         elif (
             row.state in {"succeeded", "failed", "cancelled"}
             or row.cleanup_requested_at
-            or media_id in row.result_json.get("invalid_slots", [])
+            or media_id in invalid_slots
             or (index in state.selections and state.selections[index].mode == "not_delivered")
         ):
             status = "failed"
@@ -116,7 +125,7 @@ async def image_job_view(user_id: int, job_id: int) -> MediaJobView:
         row = await db.scalar(select(ImageGenJob).where(ImageGenJob.id == job_id, ImageGenJob.user_id == user_id))
         if row is None or row.cleanup_requested_at:
             raise RequestError(status_code=404, message="找不到图片任务")
-        return await _snapshot(row)
+        return _snapshot(row)
 
 
 async def produce_image_batch(
@@ -141,7 +150,7 @@ async def produce_image_batch(
         previous = await requested_job_id(db, user_id, request_id, fingerprint)
         row = await db.get(ImageGenJob, previous) if previous else None
         if row is not None:
-            return await _snapshot(row)
+            return _snapshot(row)
         if previous:
             raise ValueError("原图片任务已清理，不能重复制作")
         references = {"identity": plan.reference_image, "outfit": plan.secondary_reference_image}
@@ -237,7 +246,7 @@ async def _run_image_job(user_id: int, job_id: int) -> None:
                 return
             if await _block_stale_identity(db, user_id, row):
                 await db.flush()
-                await deliver_image_result(db, await _snapshot(row))
+                await deliver_image_result(db, _snapshot(row))
                 emit_ws_event(db, user_id=user_id, event_type="media.review.updated", payload={"job_id": str(job_id)})
                 await db.commit()
                 return
@@ -263,7 +272,7 @@ async def _run_image_job(user_id: int, job_id: int) -> None:
                 if new_choices and current.bindings_json:
                     await _block_stale_identity(db, user_id, current)
                     await db.flush()
-                    await deliver_image_result(db, await _snapshot(current))
+                    await deliver_image_result(db, _snapshot(current))
                 await db.commit()
                 if current.result_json.get("delivery_blocked"):
                     raise _ImageDeliveryEnded
@@ -337,7 +346,7 @@ async def _run_image_job(user_id: int, job_id: int) -> None:
             current.error = error
             await _block_stale_identity(db, user_id, current)
             await db.flush()
-            await deliver_image_result(db, await _snapshot(current))
+            await deliver_image_result(db, _snapshot(current))
             emit_ws_event(db, user_id=user_id, event_type="media.review.updated", payload={"job_id": str(job_id)})
             await db.commit()
 
@@ -380,7 +389,7 @@ async def bind_image_reply(
                 "delivered_slots": list(dict.fromkeys([*row.result_json.get("delivered_slots", []), media_id])),
             }
     await db.flush()
-    view = await _snapshot(row)
+    view = _snapshot(row)
     index = params.media_ids.index(media_id)
     if view.slots[index].status in {"pending", "result_unknown"}:
         # 消息选定版本后才登记续行；同目标未选用的版本只保留制作记录。
@@ -433,7 +442,7 @@ async def checked_image_result(db: AsyncSession, user_id: int, job_id: int) -> M
                 **row.result_json,
                 "invalid_slots": [*row.result_json.get("invalid_slots", []), media_id],
             }
-    return await _snapshot(row)
+    return _snapshot(row)
 
 
 async def conversation_image_jobs(db: AsyncSession, user_id: int, session_id: str) -> tuple[MediaJobView, ...]:
@@ -446,29 +455,57 @@ async def conversation_image_jobs(db: AsyncSession, user_id: int, session_id: st
         )
         .order_by(ImageGenJob.id)
     )
-    return tuple([await _snapshot(row) for row in rows])
+    return tuple(_snapshot(row) for row in rows)
+
+
+def _bound_to(message_ids: set[int]) -> ColumnElement[bool]:
+    bindings = func.jsonb_each_text(ImageGenJob.bindings_json).table_valued("key", "value")
+    return (
+        select(1)
+        .select_from(bindings)
+        .where(id_in(cast(bindings.c.value, BigInteger), message_ids))
+        .correlate(ImageGenJob)
+        .exists()
+    )
 
 
 async def invalidate_image_jobs(db: AsyncSession, user_id: int, message_ids: set[int], session_ids: set[str]) -> None:
-    rows = await db.scalars(select(ImageGenJob).where(ImageGenJob.user_id == user_id).with_for_update())
-    for row in rows:
-        if (
-            row.source_message_id in message_ids
-            or str(row.conversation_id) in session_ids
-            or any(int(value) in message_ids for value in row.bindings_json.values())
-        ):
-            row.cleanup_requested_at = utc_now()
-            row.state, row.stage = "cancelled", "discarded"
+    owned = or_(
+        id_in(ImageGenJob.conversation_id, [int(sid) for sid in session_ids]),
+        id_in(ImageGenJob.source_message_id, message_ids),
+        _bound_to(message_ids),
+    )
+    ids = (
+        await db.scalars(
+            select(ImageGenJob.id)
+            .where(ImageGenJob.user_id == user_id, owned)
+            .order_by(ImageGenJob.id)
+            .with_for_update()
+        )
+    ).all()
+    if not ids:
+        return
+    now = utc_now()
+    await db.execute(
+        update(ImageGenJob.__table__)
+        .where(ImageGenJob.owner_id == user_id, id_in(ImageGenJob.id, ids))
+        .values(cleanup_requested_at=now)
+    )
+    await mark_jobs_for_cleanup(db, user_id, ids, discard=True)
 
 
 async def transfer_image_bindings(db: AsyncSession, user_id: int, from_message_id: int, to_message_id: int) -> None:
-    rows = await db.scalars(select(ImageGenJob).where(ImageGenJob.user_id == user_id).with_for_update())
+    rows = await db.scalars(
+        select(ImageGenJob)
+        .where(ImageGenJob.user_id == user_id, _bound_to({from_message_id}))
+        .order_by(ImageGenJob.id)
+        .with_for_update()
+    )
     for row in rows:
-        if str(from_message_id) in row.bindings_json.values():
-            row.bindings_json = {
-                key: str(to_message_id) if value == str(from_message_id) else value
-                for key, value in row.bindings_json.items()
-            }
+        row.bindings_json = {
+            key: str(to_message_id) if value == str(from_message_id) else value
+            for key, value in row.bindings_json.items()
+        }
 
 
 _RECOVERY = TaskScope("media.image_recovery")
@@ -497,16 +534,18 @@ async def drain_image_jobs() -> None:
 
 async def cleanup_user_image_jobs(user_id: int) -> None:
     async with SESSION_LOCAL() as db:
-        rows = list(
-            await db.scalars(
-                select(ImageGenJob)
-                .where(ImageGenJob.user_id == user_id, ImageGenJob.cleanup_requested_at.is_not(None))
-                .with_for_update()
-            )
+        rows = await db.execute(
+            select(ImageGenJob.id, ImageGenJob.params_json, ImageGenJob.checkpoint, ImageGenJob.result_json)
+            .where(ImageGenJob.user_id == user_id, ImageGenJob.cleanup_requested_at.is_not(None))
+            .order_by(ImageGenJob.id)
+            .with_for_update()
         )
-        for row in rows:
-            await enqueue_asset_cleanup(
-                db, user_id, asset_paths([row.params_json, row.checkpoint, row.result_json], user_id)
-            )
-            await db.delete(row)
-        await db.commit()
+        paths: set[str] = set()
+        ids = []
+        for job_id, params, checkpoint, result in rows:
+            ids.append(job_id)
+            paths.update(asset_paths((params, checkpoint, result), user_id))
+        if ids:
+            await enqueue_asset_cleanup(db, user_id, paths)
+            await remove_discarded_jobs(db, user_id, ids)
+            await db.commit()

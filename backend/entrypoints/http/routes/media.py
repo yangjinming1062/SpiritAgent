@@ -29,7 +29,6 @@ router = get_router()
 
 @router.post(
     "/voice-samples",
-    response_model=VoiceSampleResponse,
     openapi_extra=operation_policy(identities=("desktop", "remote"), upload="audio"),
 )
 async def upload_voice_reference(
@@ -61,7 +60,6 @@ async def serve_session_audio(session_id: str, file_id: str, db: DbSession, user
 
 @router.post(
     "/audios",
-    response_model=ChatAudioUploadResponse,
     openapi_extra=operation_policy(identities=("desktop", "remote"), upload="audio"),
 )
 async def upload_chat_audio(
@@ -73,7 +71,6 @@ async def upload_chat_audio(
 
 @router.post(
     "/videos",
-    response_model=ChatVideoUploadResponse,
     openapi_extra=operation_policy(identities=("desktop", "remote"), upload="video"),
 )
 async def upload_chat_video(
@@ -99,23 +96,18 @@ async def text_to_speech(request: Request, body: TtsRequest, user: CurrentUser) 
         raise provider_request_error(exc.error, exc.operation) from exc.error
 
 
-@router.get(
-    "/jobs/{job_id}", response_model=MediaJobView, openapi_extra=operation_policy(identities=("desktop", "remote"))
-)
+@router.get("/jobs/{job_id}", openapi_extra=operation_policy(identities=("desktop", "remote")))
 async def get_media_job(job_id: ResourceId, user: CurrentUser) -> MediaJobView:
     return await query_media_job(user.id, job_id)
 
 
-@router.get(
-    "/jobs", response_model=list[MediaJobView], openapi_extra=operation_policy(identities=("desktop", "remote"))
-)
+@router.get("/jobs", openapi_extra=operation_policy(identities=("desktop", "remote")))
 async def get_outfit_review_jobs(user: CurrentUser) -> list[MediaJobView]:
     return await list_outfit_review_jobs(user.id)
 
 
 @router.post(
     "/jobs/{job_id}/manual",
-    response_model=MediaJobView,
     openapi_extra=operation_policy(identities=("desktop", "remote"), wait_for_model=True),
 )
 async def manually_handle_media(job_id: ResourceId, body: MediaManualRequest, user: CurrentUser) -> MediaJobView:
@@ -124,7 +116,6 @@ async def manually_handle_media(job_id: ResourceId, body: MediaManualRequest, us
 
 @router.post(
     "/jobs/{job_id}/continue",
-    response_model=MediaJobView,
     openapi_extra=operation_policy(identities=("desktop", "remote")),
 )
 async def continue_media_business(job_id: ResourceId, body: MediaContinueRequest, user: CurrentUser) -> MediaJobView:

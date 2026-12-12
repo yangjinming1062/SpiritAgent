@@ -18,22 +18,21 @@
 
 ## 模块依赖边界
 
-- ORM 归所属领域。跨域查询返回 DTO 或冻结快照，跨域原子写入由 workflow 调用所属领域的事务内操作。共享任务可继承 [JobRecord](infrastructure/job_models.py)，业务详情仍由所属模块读写。依赖门禁见 [分层检查](../scripts/check_services_architecture.py)。
-- HTTP [路由注册](entrypoints/http/routes/__init__.py) 负责解析、鉴权和错误转换。[请求体限制](entrypoints/http/body_limit.py) 与[认证限流](entrypoints/http/auth_rate_limit.py) 在解析请求体前执行，改认证入口时一并核对。
-- [业务配额](entrypoints/http/rate_limit.py) 在已登录的高成本操作中按账户和 API 操作计数。同一操作的不同资源 ID 共用额度，超额响应带剩余等待秒数。
-- [装配入口](bootstrap/registrations.py) 注册供应商、工具和内部事件。[生命周期](bootstrap/lifecycle.py) 持有独占锁、负责启停，[运行时装配](bootstrap/runtime_lifecycle.py) 负责恢复。后台任务需登记所有者，由[监督器](runtime/task_supervisor.py) 管理退出和错误，恢复使用所属领域的持久状态。
+- ORM 归所属领域。跨域读取返回 DTO 或冻结快照，跨域写入由工作流组合领域事务。共享 [JobRecord](infrastructure/job_models.py) 不转移业务详情的所有权。见[分层检查](../scripts/check_services_architecture.py)。
+- [HTTP 路由](entrypoints/http/routes/__init__.py) 负责解析、鉴权和错误转换。解析前执行[请求体限制](entrypoints/http/body_limit.py)和[认证限流](entrypoints/http/auth_rate_limit.py)。登录后按账户与操作计算[业务配额](entrypoints/http/rate_limit.py)，不同资源 ID 共用额度，超额时返回等待秒数。
+- [装配入口](bootstrap/registrations.py) 注册供应商、工具和事件。[生命周期](bootstrap/lifecycle.py) 管理独占锁与启停，[运行时装配](bootstrap/runtime_lifecycle.py) 负责恢复。后台任务向[监督器](runtime/task_supervisor.py)登记所有者，按领域持久状态恢复。
 
 ## 配置与迁移
 
-- 启动配置优先级由高到低为环境变量、`backend/.env`、`config.toml` 和[示例配置](config.toml.example)。正式字段和凭据校验见 [Settings](infrastructure/config.py)。运营参数由[系统配置](features/configuration/system_settings.py) 持久化，提交成功后应用到运行时。
-- 启动执行 `alembic upgrade head`，结构和数据迁移归[修订目录](alembic/versions/)。空库启动后，在管理后台登记供应商并创建账户。
-- 同地址切换空库后，从桌面托盘「切换账户 → 移除账户」清除旧账户的本机数据再激活。手机清除该地址的站点数据后重新扫码。新库可能复用旧缓存中的账户和会话 ID。
+- [启动配置](infrastructure/config.py) 依次取环境变量、`backend/.env`、`config.toml` 和[示例默认值](config.toml.example)。[运营参数](features/configuration/system_settings.py) 提交后生效。
+- 启动时执行 `alembic upgrade head`，见[迁移修订](alembic/versions/)。空库由管理员登记供应商并创建账户。
+- 同地址换库可能复用账户和会话 ID。重新激活前，从桌面托盘「切换账户 → 移除账户」清除旧账户数据。手机清除站点数据后重新扫码。
 
 ## 数据与运行可靠性
 
-- 等待用户锁、模型响应或文件下发前结束只读事务，关系在事务内显式加载。请求鉴权与处理共用[数据库会话](infrastructure/database.py)。
-- [账户删除](workflows/maintenance/admin_operations.py)先由[维护上下文](workflows/maintenance/user.py)拦截新操作并收敛任务。新增用户文件位置须接入删除流程，删除失败时保留用户记录供重试。
-- [事件回路](runtime/events/loop.py)在数据库恢复后补写网关送达确认。持久处理器完成业务后才确认事件，重投须幂等。排障按 `event_id` 查找处理失败和死信记录。清理由[事件回收](runtime/events/outbox_gc.py)负责，回合所有权见[账户运行态](runtime/chat_accounts.py)。
+- 鉴权与请求处理共用[数据库会话](infrastructure/database.py)。在事务内加载关系，等待用户锁、模型或文件传输前结束只读事务。
+- [删除账户](workflows/maintenance/admin_operations.py)时，[维护上下文](workflows/maintenance/user.py)拦截新操作并收敛任务。新增文件位置须纳入清理，失败保留账户供重试。
+- [事件回路](runtime/events/loop.py)在数据库恢复后补写网关确认。业务完成后才确认持久事件，重投须幂等。按 `event_id` 查失败与死信。另见[事件回收](runtime/events/outbox_gc.py)和[回合所有权](runtime/chat_accounts.py)。
 
 ## 业务调度
 
@@ -61,7 +60,7 @@
 
 ### Docker Compose 部署
 
-复制 [config.toml.example](config.toml.example) 为 `config.toml`，填写密钥和管理员凭据。复制 [.env.example](.env.example) 为 `.env`，填写 PostgreSQL 账号、密码和数据库名。在 `backend` 目录执行 `docker compose up -d`。
+在 `backend` 下复制 [config.toml.example](config.toml.example) 和 [.env.example](.env.example) 并去掉 `.example` 后缀。分别填写服务密钥及管理员凭据、PostgreSQL 账户密码及库名，然后执行 `docker compose up -d`。
 
 | 操作 | 命令或配置 |
 |---|---|
@@ -82,7 +81,7 @@
 
 ### 透明素材模型
 
-全身和衣柜制作需要手动把抠像模型放到数据目录的 `models/`，文件名与解析见 [matting.py](infrastructure/video_processing/matting.py)。镜像附带面部与姿态复核模型。源码运行可从 [Dockerfile](Dockerfile) 的 `review-models` 阶段导出模型到数据目录的 `models/`，同名本地文件优先。
+全身与衣柜制作需要在数据目录的 `models/` 下配置[抠像模型](infrastructure/video_processing/matting.py)。镜像内置面部和姿态权重，源码运行可从 [Dockerfile](Dockerfile) 的 `review-models` 阶段导出到同一目录。[本机推理](infrastructure/video_processing/inference.py)优先使用本地同名文件，按需加载 ONNX Runtime 并关闭其遥测。
 
 ### 免费社交资讯来源
 
@@ -96,9 +95,9 @@
 
 ### LLM 调试日志
 
-`LLM usage` 记录逻辑模型调用的终态、耗时和用量。需要核对实际请求时，临时开启 LLM 调试及 DEBUG 日志。原始请求和响应可能包含对话，留存的验证材料须脱敏。
+按 `LLM usage` 查模型调用终态、耗时和用量。核对请求时临时开启 LLM 调试和 DEBUG 日志，留存前脱敏。
 
-排查 HTTP 500 时，用响应头 `X-Request-ID` 或错误信封中的 `request_id` 搜索 `http.unhandled_error`。从 `operation` 定位路由，再用 `cause_type` 和 `cause_source` 找失败位置。
+HTTP 500 可用 `X-Request-ID` 或 `request_id` 查 `http.unhandled_error`，由 `operation`、`cause_type` 和 `cause_source` 定位路由和异常。
 
 ## 提示词定位
 

@@ -1,16 +1,26 @@
 import json
+import math
 import time
 from collections.abc import Sequence
 from functools import partial
+from typing import Literal
 from uuid import UUID
 
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from infrastructure.ai.config import AIConfig, CapabilityCard, ProviderCard
 from infrastructure.ai.configuration_reader import read_user_ai_config
 from infrastructure.ai.llm_debug import log_event, new_call_id, truncate_for_log
 from infrastructure.ai.models import ModelModality
-from infrastructure.ai.providers.base import BaseProvider, ChatProvider, EmbeddingProvider, ProviderConfig, ServiceType
+from infrastructure.ai.providers.base import (
+    BaseProvider,
+    ChatProvider,
+    EmbeddingProvider,
+    ProviderConfig,
+    ProviderError,
+    ServiceType,
+)
 from infrastructure.ai.providers.registry import (
     configured_base_url,
     model_supports_task,
@@ -24,6 +34,7 @@ from infrastructure.hashing import sha256_hex
 from infrastructure.logger import get_logger
 
 logger = get_logger(__name__)
+VISION_INPUT = frozenset({ModelModality.text, ModelModality.image})
 
 
 def scale_temperature(provider_name: str | None, normalized: float) -> float:
@@ -41,7 +52,6 @@ class MissingVideoModelError(MissingLlmConfigError):
 
 
 def _provider_connection(service_type: ServiceType, provider: ProviderCard) -> tuple[str, str] | None:
-    """读取供应商实例的有效端点与凭据。"""
     provider_type = provider.provider_type
     base_url = configured_base_url(provider_type, provider.base_url, service_type)
     adapter = try_resolve(service_type, provider_type)
@@ -91,31 +101,27 @@ def _chain_from_ai_config(
     task: AiTaskKey | None,
     config_source: str,
 ) -> list[ProviderConfig]:
-    models: list[tuple[CapabilityCard, AIConfig]] = []
+    # 用户模型可以引用系统供应商，系统模型只能读取系统凭据。
+    system_providers = {card.id: card for card in system.providers} if system is not None else {}
+    providers = {card.id: card for card in config.providers}
+    own: list[CapabilityCard] = getattr(config.capabilities, service_type)
     if card_ids is None:
-        models = [(card, config) for card in getattr(config.capabilities, service_type)]
+        models = [(card, providers) for card in own]
     else:
-        remaining = set(card_ids)
-        by_id: dict[UUID, tuple[CapabilityCard, AIConfig]] = {}
-        for owner in (config, system):
-            if owner is None or not remaining:
-                break
-            for card in getattr(owner.capabilities, service_type):
-                if card.id in remaining:
-                    by_id[card.id] = (card, owner)
-                    remaining.remove(card.id)
-                    if not remaining:
-                        break
-        if remaining:
-            missing = next(model_id for model_id in card_ids if model_id in remaining)
-            raise MissingLlmConfigError(f"任务引用的模型卡片无效：{missing}")
-        models = [by_id[model_id] for model_id in card_ids]
-    # 向量先选模型再核对凭据；首张失效不能改用另一向量空间。
+        by_id = {card.id: (card, providers) for card in own}
+        if system is not None:
+            for card in getattr(system.capabilities, service_type):
+                by_id.setdefault(card.id, (card, system_providers))
+        try:
+            models = [by_id[model_id] for model_id in card_ids]
+        except KeyError as exc:
+            raise MissingLlmConfigError(f"任务引用的模型卡片无效：{exc.args[0]}") from exc
+    # 首张向量卡失效时不能改用另一向量空间。
     if service_type == ServiceType.embedding:
         models = models[:1]
     result: list[ProviderConfig] = []
     for card, owner in models:
-        provider = owner.find_provider(card.provider_id, system if owner is config else None)
+        provider = owner.get(card.provider_id) or system_providers.get(card.provider_id)
         if provider is None:
             raise MissingLlmConfigError(f"模型引用的供应商不存在：{card.provider_id}")
         entry = _chain_entry(service_type, provider, card, task=task, config_source=config_source)
@@ -132,10 +138,22 @@ async def resolve_provider_chain(
     task: AiTaskKey,
     required_modalities: frozenset[ModelModality] | None = None,
 ) -> list[ProviderConfig]:
+    return configured_chain(
+        await read_user_ai_config(db, user_id), service_type, task=task, required_modalities=required_modalities
+    )
+
+
+def configured_chain(
+    user_ai: AIConfig,
+    service_type: str,
+    *,
+    task: AiTaskKey,
+    required_modalities: frozenset[ModelModality] | None = None,
+) -> list[ProviderConfig]:
+    """同一次能力检查涉及多个任务时，共用这次读取的账户配置。"""
     service = ServiceType(service_type)
     if service.value not in AI_TASK_BY_ID[task].services:
         raise ValueError(f"AI task {task.value!r} does not use {service.value!r}")
-    user_ai = await read_user_ai_config(db, user_id)
     system_ai = SETTINGS.ai_config
     user_task = user_ai.tasks.get(task)
     system_task = system_ai.tasks.get(task)
@@ -175,7 +193,7 @@ async def resolve_vision_chain(
         user_id,
         ServiceType.llm,
         task=task,
-        required_modalities=frozenset({ModelModality.text, ModelModality.image}),
+        required_modalities=VISION_INPUT,
     )
 
 
@@ -207,10 +225,37 @@ def embedding_model_key(config: ProviderConfig) -> str:
     return sha256_hex(json.dumps(identity, ensure_ascii=True))
 
 
-async def _embed(
-    texts: list[str], provider: EmbeddingProvider | None, *, user_id: int | None, purpose: str
+_VECTOR = TypeAdapter(list[float])
+
+
+def _valid_vectors(vectors: list[list[float]], count: int, dimensions: int | None) -> bool:
+    if not isinstance(vectors, list) or len(vectors) != count or not vectors or not isinstance(vectors[0], list):
+        return False
+    size = dimensions if dimensions is not None else len(vectors[0])
+    if not 1 <= size <= 16_000:
+        return False
+    # pgvector 以 float32 计算余弦距离，范数过小或过大会在平方求和时归零或溢出。
+    try:
+        return all(
+            isinstance(vector, list)
+            and len(vector) == size
+            and 2.0**-63 <= math.hypot(*_VECTOR.validate_python(vector, strict=True)) <= 2.0**63
+            for vector in vectors
+        )
+    except (ValidationError, OverflowError):
+        return False
+
+
+async def generate_embeddings(
+    texts: list[str],
+    provider: EmbeddingProvider | None,
+    *,
+    user_id: int,
+    purpose: Literal["db", "query"] = "db",
+    dimensions: int | None = None,
 ) -> list[list[float]] | None:
-    """调用 embedding 并记调试日志；未配置或失败时返回 None。"""
+    if not texts:
+        return []
     started = time.monotonic()
     log = partial(
         log_event,
@@ -231,6 +276,8 @@ async def _embed(
         return None
     try:
         vectors = await provider.embed(texts, purpose=purpose)
+        if not _valid_vectors(vectors, len(texts), dimensions):
+            raise ProviderError("Invalid embedding response shape or values")
     except Exception as exc:
         # 记忆随即降级为关键词召回；只记供应商与错误类别，不记输入文本
         logger.warning(
@@ -257,25 +304,6 @@ async def _embed(
         num_vectors=len(vectors),
     )
     return vectors
-
-
-async def generate_embedding(
-    text: str, provider: EmbeddingProvider | None, *, user_id: int | None = None, purpose: str = "db"
-) -> list[float] | None:
-    """为单段文本生成 embedding 向量；未配置或失败时返回 None。purpose 见 EmbeddingProvider.embed。"""
-    if not text or not text.strip():
-        return None
-    vectors = await _embed([text], provider, user_id=user_id, purpose=purpose)
-    return vectors[0] if vectors else None
-
-
-async def generate_embeddings(
-    texts: list[str], provider: EmbeddingProvider | None, *, user_id: int | None = None
-) -> list[list[float]] | None:
-    """为多段文本生成 embedding 向量列表。"""
-    if not texts:
-        return []
-    return await _embed(texts, provider, user_id=user_id, purpose="db")
 
 
 async def resolve_video_poll_config(

@@ -3,17 +3,17 @@ from typing import Any, Literal
 from infrastructure.ai.models import ModelModality
 from infrastructure.text import approx_text_tokens
 
-# Responses API: DB↔input-item conversion, token estimation, kwargs assembly.
 INPUT_IMAGE_TOKEN_ESTIMATE: int = 800
 # 视频没有时长时采用平坦估算；媒体用量以供应商返回为准。
 INPUT_VIDEO_TOKEN_ESTIMATE: int = 2000
 
 
-def approx_responses_tokens(instructions: str, input_items: Any) -> int:
-    return approx_text_tokens(instructions or "") + _value_tokens(input_items)
+def approx_responses_tokens(instructions: str, input_items: Any, *, limit: int | None = None) -> int:
+    """只判断是否超窗时，明显容纳不下的单段正文按下界计。"""
+    return approx_text_tokens(instructions or "") + _value_tokens(input_items, limit)
 
 
-def _value_tokens(value: Any) -> int:
+def _value_tokens(value: Any, limit: int | None) -> int:
     if isinstance(value, dict):
         if value.get("type") == "input_image":
             return INPUT_IMAGE_TOKEN_ESTIMATE
@@ -26,31 +26,39 @@ def _value_tokens(value: Any) -> int:
                 if isinstance(duration, int | float) and duration > 0
                 else INPUT_VIDEO_TOKEN_ESTIMATE
             )
-        return sum(_value_tokens(item) for item in value.values())
+        return sum(_value_tokens(item, limit) for item in value.values())
     if isinstance(value, str):
+        if limit is not None and len(value) > 4 * limit:
+            return limit + 1
         return approx_text_tokens(value)
     if isinstance(value, list):
-        return sum(_value_tokens(item) for item in value)
+        return sum(_value_tokens(item, limit) for item in value)
     return approx_text_tokens(str(value)) if value is not None else 0
 
 
+_MEDIA_TYPES = {
+    "input_image": ModelModality.image,
+    "input_video": ModelModality.video,
+    "input_audio": ModelModality.audio,
+}
+
+
 def request_input_modalities(value: Any) -> frozenset[ModelModality]:
-    """含工具结果的实际输入要求；不把媒体地址或 JSON 字符串当成输入部件。"""
-    media = set()
-    if isinstance(value, dict):
-        modality = {
-            "input_image": ModelModality.image,
-            "input_video": ModelModality.video,
-            "input_audio": ModelModality.audio,
-        }.get(value.get("type"))
-        if modality is not None:
-            media.add(modality)
-        for child in value.values():
-            if isinstance(child, dict | list):
-                media.update(request_input_modalities(child))
-    elif isinstance(value, list):
-        for child in value:
-            media.update(request_input_modalities(child))
+    """检查嵌套工具结果，媒体地址和 JSON 字符串不算输入部件。"""
+    media: set[ModelModality] = set()
+
+    def visit(item: Any) -> None:
+        if isinstance(item, dict):
+            if modality := _MEDIA_TYPES.get(item.get("type")):
+                media.add(modality)
+            for child in item.values():
+                if isinstance(child, (dict, list)):
+                    visit(child)
+        elif isinstance(item, list):
+            for child in item:
+                visit(child)
+
+    visit(value)
     return frozenset(media)
 
 
@@ -86,8 +94,7 @@ def message_to_response_items(message: dict[str, Any]) -> list[dict[str, Any]]:
     parts = content if isinstance(content, list) else ([content] if content else [])
     normalized = [normalized for part in parts if (normalized := _input_part(part)) is not None]
     if role == "assistant":
-        # Earlier assistant text is still request input; output_text belongs to response items.
-        # type: message is required — llama.cpp /v1/responses rejects role-only assistant EasyInput.
+        # llama.cpp 要求历史回复显式标明 message，并使用 input_text。
         input_text = [part for part in normalized if part.get("type") == "input_text"]
         return [{"type": "message", "role": "assistant", "content": input_text}] if input_text else []
     if role == "user":

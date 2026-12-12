@@ -5,7 +5,7 @@ from datetime import timedelta
 
 from infrastructure.models import id_in
 from infrastructure.text import utc_now
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.assets.lifecycle import enqueue_asset_cleanup
@@ -52,6 +52,7 @@ async def cleanup_obsolete_assets(db: AsyncSession, user_id: int) -> set[str]:
                     VisualJob.state.in_(("succeeded", "failed", "cancelled")),
                     VisualJob.cleanup_pending.is_(False),
                     VisualJob.finished_at < utc_now() - timedelta(days=90),
+                    or_(VisualJob.snapshot_json != {}, VisualJob.feedback != "", VisualJob.video_feedback != ""),
                 )
             )
         )

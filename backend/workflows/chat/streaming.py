@@ -2,10 +2,11 @@ import asyncio
 import contextlib
 import json
 import random
-import re
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from functools import cache
+from io import StringIO
 from typing import Any, Literal
 
 from features.companion.intent_contracts import DeferredReply
@@ -20,18 +21,18 @@ from infrastructure.ai.providers.speech_style import speech_style_guidance
 from infrastructure.ai.response_validation import (
     IncompleteLlmResponseError,
     validate_response,
-    validate_response_output,
+    validate_response_item,
 )
 from infrastructure.ai.responses import build_responses_kwargs
 from infrastructure.ai.token_budget import (
     ContextOverflowError,
     material_input_window,
     request_input_tokens,
-    request_output_budget,
 )
+from infrastructure.ai.usage import read_llm_usage
 from infrastructure.ai.user_config import UserLlmConfig
 from infrastructure.logger import get_logger
-from infrastructure.text import resolve_prompt_text
+from infrastructure.text import resolve_prompt_text, strict_json_loads, valid_db_text, valid_identifier
 from openai.types.responses import Response
 
 from workflows.chat.bubble import BubbleEvent, BubbleSplitter
@@ -60,10 +61,10 @@ from workflows.chat.prompts import (
 from workflows.chat.reply_delivery import (
     companion_reply_schema,
     companion_reply_source,
+    incremental_dialogue,
     normalize_incremental_dialogue_bubble,
     reply_draft_parts,
     resolve_companion_reply,
-    unwrap_companion_reply_fence,
 )
 from workflows.chat.reply_links import ReplyReferences, reply_reference_texts
 from workflows.chat.system_prompt import refresh_volatile_header_in_prompt
@@ -79,95 +80,132 @@ BUBBLE_BREAK_MAX_SECONDS = 1.5
 
 
 class _ReplyBubbleExtractor:
-    """只从已确认的顶层 dialogue 连续取完整气泡；每个气泡仍经交付校验。"""
-
-    _array = re.compile(r'(?:[{,])\s*"bubbles"\s*:\s*\[')
-    _decoder = json.JSONDecoder()
+    """只在完整气泡边界解码一次，交付前仍须校验内容。"""
 
     def __init__(self) -> None:
-        self._buffer = ""
-        self._cursor: int | None = None
-        self._after_bubble = False
-        self._done = False
+        self._buffer = StringIO()
+        self._depth = 0
+        self._quoted = self._escaped = False
+        self._dialogue = self._after_bubble = self._done = False
 
     def feed(self, text: str) -> list[dict[str, Any]]:
         if self._done:
             return []
-        self._buffer += text
-        if self._cursor is None:
-            content = unwrap_companion_reply_fence(self._buffer, partial=True)
-            marker = self._array.search(content)
-            if marker is None:
-                return []
-            try:
-                header = json.loads(content[: marker.end()] + "]}")
-            except (ValueError, RecursionError):
-                return []
-            if not isinstance(header, dict):
-                return []
-            if "kind" not in header:
-                # kind 排在数组之后时，收到完整对象才能确定能否朗读。
-                if not content.rstrip().endswith("}"):
-                    return []
-                try:
-                    envelope = json.loads(content)
-                except (ValueError, RecursionError):
-                    return []
-                self._done = True
-                if isinstance(envelope, dict) and envelope.get("kind") == "dialogue":
-                    bubbles = envelope.get("bubbles")
-                    if isinstance(bubbles, list) and all(isinstance(bubble, dict) for bubble in bubbles):
-                        return bubbles
-                return []
-            if header["kind"] != "dialogue":
-                self._done = True
-                return []
-            self._buffer = content
-            self._cursor = marker.end()
-
         result = []
-        while self._cursor < len(self._buffer):
-            char = self._buffer[self._cursor]
-            if char in " \t\r\n":
-                self._cursor += 1
+        start = 0
+        for end, char in enumerate(text, 1):
+            if self._quoted:
+                if self._escaped:
+                    self._escaped = False
+                elif char == "\\":
+                    self._escaped = True
+                elif char == '"':
+                    self._quoted = False
                 continue
-            if self._after_bubble and char == ",":
-                self._after_bubble = False
-                self._cursor += 1
+            if char == '"':
+                self._quoted = True
+            elif char in "{[":
+                self._depth += 1
+            elif char in "}]":
+                self._depth -= 1
+            else:
                 continue
-            if char != "{" or self._after_bubble:
+
+            if self._dialogue and self._depth < 2:
                 self._done = True
-                break
+                return result
+            boundary = "}" if self._dialogue else "["
+            if self._depth != 0 and not (self._depth == 2 and char == boundary):
+                continue
+            self._buffer.write(text[start:end])
+            start = end
+            raw = self._buffer.getvalue()
+            if self._dialogue:
+                self._buffer = StringIO()
             try:
-                bubble, self._cursor = self._decoder.raw_decode(self._buffer, self._cursor)
-            except (ValueError, RecursionError):
-                break
-            result.append(bubble)
-            self._after_bubble = True
+                if not self._dialogue:
+                    items = incremental_dialogue(raw, open_array=self._depth > 0)
+                    if items is None:
+                        continue
+                    if not self._depth:
+                        self._done = True
+                        return items
+                    self._dialogue = True
+                    self._buffer = StringIO()
+                else:
+                    raw = raw.lstrip(" \t\r\n")
+                    if self._after_bubble:
+                        if not raw.startswith(","):
+                            self._done = True
+                            return result
+                        raw = raw[1:]
+                    bubble = strict_json_loads(raw)
+                    if not isinstance(bubble, dict):
+                        self._done = True
+                        return result
+                    result.append(bubble)
+                    self._after_bubble = True
+            except ValueError:
+                self._done = True
+                return result
+        self._buffer.write(text[start:])
         return result
 
 
+@dataclass(slots=True)
+class _StreamedTool:
+    """同一输出位置可补全缺失字段，已交付的标识、名称和参数前缀不可改写。"""
+
+    item_id: str | None = None
+    call_id: str | None = None
+    name: str | None = None
+    prefix: StringIO = field(default_factory=StringIO)
+    arguments: str | None = None
+
+    def observe(self, item: Any, event: str) -> bool:
+        arguments_event = "function_call_arguments" in event
+        item_id = getattr(item, "item_id" if arguments_event else "id", None)
+        if arguments_event and item_id is None:
+            return False
+        call_id = getattr(item, "call_id", None)
+        name = getattr(item, "name", None)
+        for known, value in ((self.item_id, item_id), (self.call_id, call_id), (self.name, name)):
+            if value is not None and (not valid_identifier(value) or (known and known != value)):
+                return False
+        if event == "response.completed" and self.item_id and self.item_id != item_id:
+            return False
+        self.item_id = self.item_id or item_id
+        self.call_id = self.call_id or call_id
+        self.name = self.name or name
+        if event == "response.function_call_arguments.delta":
+            if self.arguments is not None or not isinstance(delta := getattr(item, "delta", None), str):
+                return False
+            self.prefix.write(delta)
+            return True
+        arguments = getattr(item, "arguments", None)
+        if event == "response.output_item.added":
+            if self.arguments is not None or self.prefix.tell() or not isinstance(arguments, str | None):
+                return False
+            self.prefix.write(arguments or "")
+            return True
+        if getattr(item, "status", None) not in (None, "completed") or not isinstance(arguments, str):
+            return False
+        if self.arguments is not None:
+            return arguments == self.arguments
+        if not arguments.startswith(self.prefix.getvalue()):
+            return False
+        self.arguments = arguments
+        return True
+
+
 class _StreamErrorEvent(RuntimeError):
-    """流内 ``error`` 事件：SDK 只在载荷带顶层 error 键时抛错，Responses 的 error 事件（code / message）作为普通事件产出。属性按 SDK 异常的形状暴露，供 ``classify_api_error`` 分类。"""
+    """SDK 可能直接交付带 code 和 message 的错误事件，按同一错误契约分类。"""
 
     def __init__(self, code: object, message: object) -> None:
         text = message if isinstance(message, str) and message.strip() else "LLM stream error"
         self.code = code if isinstance(code, str) else None
         self.body = {"code": self.code, "message": text}
         super().__init__(text)
-
-
-def _usage_payload(usage: Any) -> dict[str, Any]:
-    payload = {
-        "prompt_tokens": usage.input_tokens,
-        "completion_tokens": usage.output_tokens,
-        "total_tokens": usage.total_tokens,
-        "input_tokens": usage.input_tokens,
-        "output_tokens": usage.output_tokens,
-    }
-    if details := getattr(usage, "output_tokens_details", None):
-        payload["reasoning_tokens"] = getattr(details, "reasoning_tokens", None)
-    return payload
 
 
 def _reasoning_item_text(item: Any) -> str:
@@ -187,12 +225,12 @@ def _misdirected_reply(tool_calls: list[dict[str, Any]], active_schemas: list[di
         return None
     arguments = tool_calls[0].get("arguments")
     try:
-        parsed = json.loads(arguments) if isinstance(arguments, str) else None
-    except (ValueError, RecursionError):
+        parsed = strict_json_loads(arguments) if isinstance(arguments, str) else None
+    except ValueError:
         return None
     if (
         isinstance(parsed, dict)
-        and parsed.get("kind") in {"dialogue", "written", "recollection"}
+        and parsed.get("kind") in ("dialogue", "written", "recollection")
         and isinstance(parsed.get("bubbles"), list)
     ):
         return arguments
@@ -278,7 +316,7 @@ async def generate_provider_response(
             capability_guidance += speech_style_guidance(
                 speech_config.provider_name, speech_config.model, language=lang
             )
-        # 没有可引用产物时任何媒体标识都无效，不说明媒体气泡；产物含历史回合中仍可引用的图片与视频。
+        # 可引用媒体包括历史作品，没有候选时不提供媒体气泡。
         if media_turn.artifacts:
             capability_guidance += resolve_prompt_text(COMPANION_MEDIA_REPLY_GUIDANCES, lang)
             capability_guidance += "\n" + json.dumps(
@@ -313,8 +351,8 @@ async def generate_provider_response(
         if reply_repair:
             # 编辑对象只有未交付响应；人设单独传递，不随历史压缩或截断丢失。
             draft = reply_format_error.raw_reply
-            with contextlib.suppress(ValueError, RecursionError):
-                draft = json.loads(draft)
+            with contextlib.suppress(ValueError):
+                draft = strict_json_loads(draft)
             request_input = [
                 {
                     "role": "user",
@@ -417,17 +455,15 @@ async def generate_provider_response(
             raise ContextOverflowError("修复模型的窗口无法容纳原回复已选择的来源")
     if reply_preference is not None and not reply_repair:
         context["supplied_topic_ids"] = tuple(topic_cards)
-    kwargs["max_output_tokens"] = request_output_budget(provider.config, kwargs)
 
-    # 只记录含图片的输入项数量，多模态请求异常时可确认是否带图而无需抓包。
-    image_items = [
-        item
+    image_items = sum(
+        1
         for item in kwargs["input"]
         if isinstance(item.get("content"), list)
         and any(isinstance(part, dict) and part.get("type") == "input_image" for part in item["content"])
-    ]
+    )
     if image_items:
-        logger.info("multimodal request shape", extra={"model_name": model_name, "image_items": len(image_items)})
+        logger.info("multimodal request shape", extra={"model_name": model_name, "image_items": image_items})
 
     turn_start_time = time.monotonic()
     # 请求失败交给编排层处理回退，避免先向客户端报错又交付下一供应商的正文。
@@ -440,7 +476,8 @@ async def generate_provider_response(
     pending_reasoning: list[str] = []
     reasoning_items: list[dict[str, Any]] = []
     tool_calls_list: list[dict] = []
-    completed_tool_ids: set[str] = set()
+    response_id: str | None = None
+    streamed_calls: dict[int, _StreamedTool] = {}
     tool_call_started = False
     final_prompt_tokens = final_completion_tokens = 0
     final_usage_payload: dict | None = None
@@ -488,11 +525,20 @@ async def generate_provider_response(
         logger.warning("Recovered delivered companion bubbles", extra={"bubble_count": len(confirmed)})
         return True
 
-    def _record_usage(usage: Any) -> None:
-        """非流式终态与流式 completed 事件共用同一次用量记录。"""
+    def _record_usage(raw: object) -> None:
         nonlocal final_prompt_tokens, final_completion_tokens, final_usage_payload
-        final_prompt_tokens, final_completion_tokens = usage.input_tokens, usage.output_tokens
-        final_usage_payload = {**_usage_payload(usage), "context_window": provider.config.context_window}
+        usage = read_llm_usage(raw)
+        final_prompt_tokens, final_completion_tokens = usage.message_tokens
+        final_usage_payload = {
+            "prompt_tokens": usage.input_tokens,
+            "completion_tokens": usage.output_tokens,
+            "total_tokens": usage.total_tokens,
+            "input_tokens": usage.input_tokens,
+            "output_tokens": usage.output_tokens,
+            "context_window": provider.config.context_window,
+        }
+        if usage.reasoning_tokens is not None:
+            final_usage_payload["reasoning_tokens"] = usage.reasoning_tokens
 
     def _log_reply_format_failure(exc: CompanionReplyFormatError) -> None:
         # Pydantic 的 msg 和 extra_forbidden 路径末项仍可能带原始输入，不能写入常规日志。
@@ -548,7 +594,7 @@ async def generate_provider_response(
                 segment = "".join(bubble_parts).strip()
                 if not segment:
                     continue
-                # 分隔符仅作传输用：发 break 帧给渲染端，但不要合并到 turn_content（持久化文本会被 TTS 朗读，不能漏出）。
+                # 分隔符只供渲染切泡，不能写入朗读文本。
                 turn_parts.append(segment)
                 bubble_parts.clear()
                 await emitter.send_json({"type": "bubble.break"})
@@ -564,9 +610,8 @@ async def generate_provider_response(
         if reply_extractor is None or reply_bubble_sink is None or incremental_blocked:
             return
         for bubble in reply_extractor.feed(text):
-            # A media/link bubble, or an invalid dialogue bubble, blocks later bubbles so an
-            # incomplete prefix can never be skipped by an independently delivered suffix.
-            if bubble.get("type") not in {"text", "voice"}:
+            # 只允许连续交付前缀，不能绕过未确认的气泡。
+            if bubble.get("type") not in ("text", "voice"):
                 incremental_blocked = True
                 break
             try:
@@ -620,14 +665,6 @@ async def generate_provider_response(
                     on_text_delivered()
                 text_emitted = True
 
-    def _check_refusal(items: list[Any], *, final_reply: bool) -> None:
-        try:
-            validate_response_output(items)
-        except LLMRuntimeError as exc:
-            if final_reply:
-                raise FinalReplyStreamError(exc.classified) from exc
-            raise
-
     def _validate_terminal(terminal: Response | None) -> None:
         if terminal is None:
             raise IncompleteResponseError(
@@ -643,7 +680,7 @@ async def generate_provider_response(
                 exc.reason,
                 text_emitted=text_emitted,
                 final_reply=_has_final_reply(terminal),
-                retryable=terminal.status == "incomplete",
+                retryable=getattr(terminal, "status", None) == "incomplete",
             ) from exc
         except LLMRuntimeError as exc:
             if _has_final_reply(terminal):
@@ -652,18 +689,17 @@ async def generate_provider_response(
 
     async def _collect_terminal_output(terminal: Response) -> None:
         has_reasoning_deltas = bool(reasoning_parts)
-        seen_calls: set[str] = set()
-        for item in terminal.output:
+        for index, item in enumerate(terminal.output):
             if item.type == "function_call":
-                if not item.call_id or item.call_id in seen_calls or item.status not in (None, "completed"):
-                    raise IncompleteResponseError("invalid_terminal_tool_calls", text_emitted=text_emitted)
-                seen_calls.add(item.call_id)
+                observed = streamed_calls.pop(index, None)
+                if observed is not None and not observed.observe(item, "response.completed"):
+                    raise IncompleteResponseError("terminal_tool_call_mismatch", text_emitted=text_emitted)
                 tool_calls_list.append(item.model_dump(exclude_none=True))
             elif item.type == "reasoning":
                 reasoning_items.append(item.model_dump(exclude_none=True))
                 if not has_reasoning_deltas and (extracted := _reasoning_item_text(item)):
                     await _collect_reasoning(extracted)
-        if (tool_call_started and not seen_calls) or not completed_tool_ids.issubset(seen_calls):
+        if streamed_calls or (tool_call_started and not tool_calls_list):
             raise IncompleteResponseError("terminal_tool_call_missing", text_emitted=text_emitted)
 
     def _has_final_reply(response: Any) -> bool:
@@ -678,8 +714,7 @@ async def generate_provider_response(
         with contextlib.suppress(AttributeError, TypeError):
             if (text := getattr(response, "output_text", "")) and text.strip():
                 return True
-        text = "".join([*pending_text, *turn_parts, *bubble_parts])
-        return bool(text.strip())
+        return text_emitted or any(part.strip() for part in pending_text)
 
     if delivery == "complete":
         completed_response = response
@@ -707,7 +742,19 @@ async def generate_provider_response(
         try:
             async for chunk in response:
                 event_type = str(getattr(chunk, "type", ""))
-                if event_type == "response.output_text.delta":
+                if event_type in {"response.created", "response.in_progress"}:
+                    current_id = getattr(getattr(chunk, "response", None), "id", None)
+                    if (
+                        not isinstance(current_id, str)
+                        or not current_id.strip()
+                        or response_id
+                        and current_id != response_id
+                    ):
+                        raise IncompleteResponseError("response_id_mismatch", text_emitted=text_emitted)
+                    response_id = current_id
+                elif event_type == "response.output_text.delta":
+                    if not isinstance(getattr(chunk, "delta", None), str) or not valid_db_text(chunk.delta):
+                        raise IncompleteResponseError("invalid_text_delta", text_emitted=text_emitted)
                     pending_text.append(chunk.delta)
                     if delivery == "reply_stream":
                         await _emit_reply_bubbles(chunk.delta)
@@ -719,19 +766,34 @@ async def generate_provider_response(
                     "response.reasoning.delta",
                 ):
                     delta = getattr(chunk, "delta", None)
-                    if isinstance(delta, str) and delta:
+                    if not isinstance(delta, str) or not valid_db_text(delta):
+                        raise IncompleteResponseError("invalid_reasoning_delta", text_emitted=text_emitted)
+                    if delta:
                         await _collect_reasoning(delta)
-                elif event_type in {"response.output_item.added", "response.output_item.done"}:
-                    item = getattr(chunk, "item", None)
-                    if getattr(item, "type", None) == "function_call":
-                        tool_call_started = True
-                        call_id = getattr(item, "call_id", None)
-                        if event_type == "response.output_item.done" and isinstance(call_id, str) and call_id:
-                            completed_tool_ids.add(call_id)
-                    elif item is not None and event_type == "response.output_item.done":
-                        _check_refusal([item], final_reply=_has_final_reply(None))
-                elif event_type in ("response.function_call_arguments.delta", "response.function_call_arguments.done"):
+                elif event_type == "audio.tool_call.started":
                     tool_call_started = True
+                elif event_type in (
+                    "response.output_item.added",
+                    "response.output_item.done",
+                    "response.function_call_arguments.delta",
+                    "response.function_call_arguments.done",
+                ):
+                    item = getattr(chunk, "item", chunk)
+                    if event_type.startswith("response.output_item") and getattr(item, "type", None) != "function_call":
+                        if event_type == "response.output_item.done":
+                            try:
+                                validate_response_item(item)
+                            except IncompleteLlmResponseError as exc:
+                                raise IncompleteResponseError(exc.reason, text_emitted=text_emitted) from exc
+                        continue
+                    tool_call_started = True
+                    index = getattr(chunk, "output_index", None)
+                    if type(index) is not int or index < 0:
+                        raise IncompleteResponseError("invalid_tool_index", text_emitted=text_emitted)
+                    if index not in streamed_calls:
+                        streamed_calls[index] = _StreamedTool()
+                    if not streamed_calls[index].observe(item, event_type):
+                        raise IncompleteResponseError("tool_call_changed", text_emitted=text_emitted)
                 elif event_type in ("response.refusal.delta", "response.refusal.done"):
                     raise LLMRuntimeError(
                         ClassifiedError(FailoverReason.content_policy_blocked, None, "LLM response refused")
@@ -739,6 +801,8 @@ async def generate_provider_response(
                 elif event_type in ("response.completed", "response.incomplete", "response.failed"):
                     completed_response = getattr(chunk, "response", None)
                     _validate_terminal(completed_response)
+                    if event_type != "response.completed" or (response_id and response_id != completed_response.id):
+                        raise IncompleteResponseError("terminal_response_mismatch", text_emitted=text_emitted)
                     if usage := getattr(completed_response, "usage", None):
                         _record_usage(usage)
                     await _collect_terminal_output(completed_response)
@@ -781,7 +845,7 @@ async def generate_provider_response(
                 await response.aclose()
             except Exception as exc:
                 logger.warning("Failed to close LLM response stream", extra={"error_type": type(exc).__name__})
-            # 工作台已显示的增量在失败时也须收尾；缓冲的未确认正文始终丢弃；flush 失败不得覆盖正在传播的原始流异常。
+            # 收尾已发布的增量，丢弃未确认正文，保留原始流异常。
             if delivery == "stream" and text_emitted and not response_finished:
                 with contextlib.suppress(Exception):
                     await _emit_bubble_events(bubbles.flush())
@@ -804,8 +868,7 @@ async def generate_provider_response(
     if delivery != "stream" and not tool_calls_list and not tool_decision:
         text = "".join(pending_text)
         if not text.strip() and reply_format_error is None and (reply_preference is not None or requires_text):
-            # 模型完成响应却没有任何正文：不是可编辑的草稿。先按不完整终态重试；恢复预算用尽后仍为空，
-            # 视为没有台词的回复，只交付本回合已生成的媒体（没有媒体则照常报告格式错误）。
+            # 空正文先按未完成重试。预算耗尽后只交付已有媒体，否则报告格式错误。
             if reply_preference is None or not allow_voice_fallback or not media_turn.required_goals:
                 raise IncompleteResponseError("empty_output", text_emitted=False)
             text = '{"kind":"dialogue","bubbles":[]}'
@@ -886,7 +949,6 @@ async def generate_provider_response(
             await _emit_bubble_events(bubbles.feed(text))
             await _emit_bubble_events(bubbles.flush())
 
-    # 收尾最后气泡：若 break 后立即结束，bubble_parts 为空则不追加，turn_parts 已持有前面气泡。
     if bubble_parts:
         segment = "".join(bubble_parts).strip()
         if segment:

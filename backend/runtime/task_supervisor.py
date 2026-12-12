@@ -51,8 +51,11 @@ class TaskSupervisor:
         if ownership is None or task.cancelled() or (error := task.exception()) is None:
             return
         if ownership.on_error is not None:
-            ownership.on_error(task)
-            return
+            try:
+                ownership.on_error(task)
+                return
+            except Exception:
+                self._logger.exception("background error handler failed", extra={"owner": ownership.owner})
         self._logger.error(
             "background task failed",
             extra={"owner": ownership.owner, "user_id": ownership.user_id, "task_name": task.get_name()},

@@ -5,33 +5,40 @@ from typing import Any
 
 from infrastructure.assets.asset_store import resolve_asset_reference
 from infrastructure.models import id_in
-from sqlalchemy import func, or_, select
+from infrastructure.search import any_term_match
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.companion.appearance_ports import AppearanceReadiness
 from features.companion.queries import portrait_is_confirmed
 
 from .models import AvatarAsset, CompanionOutfit, OutfitSource
-from .query_contracts import AvatarSnapshot, OutfitSnapshot
+from .query_contracts import OutfitSnapshot
 
 
 async def active_identity_reference(db: AsyncSession, user_id: int) -> str | None:
     return await db.scalar(
-        select(AvatarAsset.seed_fullbody_url).where(AvatarAsset.user_id == user_id, AvatarAsset.active.is_(True))
+        select(AvatarAsset.seed_fullbody_url).where(AvatarAsset.user_id == user_id, AvatarAsset.active)
     )
 
 
 async def appearance_readiness(db: AsyncSession, user_ids: Collection[int]) -> dict[int, AppearanceReadiness]:
     rows = await db.execute(
         select(AvatarAsset.user_id, AvatarAsset.seed_fullbody_url, AvatarAsset.identity_revision).where(
-            id_in(AvatarAsset.user_id, user_ids), AvatarAsset.active.is_(True)
+            id_in(AvatarAsset.user_id, user_ids), AvatarAsset.active
         )
     )
     return {user_id: AppearanceReadiness(path, revision >= 1) for user_id, path, revision in rows}
 
 
 async def confirmed_media_reference_paths(db: AsyncSession, user_id: int) -> tuple[str, ...]:
-    avatar = await db.scalar(select(AvatarAsset).where(AvatarAsset.user_id == user_id, AvatarAsset.active.is_(True)))
+    avatar = (
+        await db.execute(
+            select(AvatarAsset.seed_fullbody_url, AvatarAsset.asset_url, AvatarAsset.identity_revision).where(
+                AvatarAsset.user_id == user_id, AvatarAsset.active
+            )
+        )
+    ).one_or_none()
     if avatar is None:
         return ()
     portrait_confirmed = await portrait_is_confirmed(db, user_id)
@@ -40,22 +47,29 @@ async def confirmed_media_reference_paths(db: AsyncSession, user_id: int) -> tup
     return tuple(
         path
         for path in (
-            avatar.seed_fullbody_url if avatar.is_fullbody_confirmed else None,
+            avatar.seed_fullbody_url if avatar.identity_revision >= 1 else None,
             avatar.asset_url if portrait_confirmed else None,
         )
         if path
     )
 
 
-async def avatar_snapshot(db: AsyncSession, user_id: int, avatar_id: int) -> AvatarSnapshot | None:
-    row = await db.scalar(select(AvatarAsset).where(AvatarAsset.user_id == user_id, AvatarAsset.id == avatar_id))
-    return AvatarSnapshot.model_validate(row) if row is not None else None
-
-
 def outfit_identity_matches(source_json: dict[str, Any], identity_reference_path: str) -> bool:
     """只核对全身来源；人物设定修改不改变身体身份。"""
     source = OutfitSource.model_validate(source_json)
     return bool(identity_reference_path) and source.identity_reference_path == identity_reference_path
+
+
+async def ready_outfit_ids(db: AsyncSession, user_id: int, ids: Collection[int]) -> set[int]:
+    if not ids:
+        return set()
+    return set(
+        await db.scalars(
+            select(CompanionOutfit.id).where(
+                CompanionOutfit.user_id == user_id, CompanionOutfit.status == "ready", id_in(CompanionOutfit.id, ids)
+            )
+        )
+    )
 
 
 async def ready_outfit_snapshot(db: AsyncSession, user_id: int, outfit_id: int) -> OutfitSnapshot | None:
@@ -135,27 +149,13 @@ async def count_ready_outfits(db: AsyncSession, user_id: int) -> int:
 async def search_outfit_snapshots(
     db: AsyncSession, user_id: int, keywords: list[str], *, limit: int = 30, cursor: int | None = None
 ) -> tuple[list[OutfitSnapshot], bool]:
-    """按名称或描述命中任一关键词检索已就绪造型；无关键词时返回最新一页。
-
-    第二个返回值表示关键词命中是否还有更多，供候选目录判断截断。
-    """
-
+    """多取一条判断匹配目录是否截断。"""
     limit = max(1, min(limit, 100))
     conditions: list[Any] = [CompanionOutfit.user_id == user_id, CompanionOutfit.status == "ready"]
     if cursor is not None:
         conditions.append(CompanionOutfit.id < cursor)
     if keywords:
-        conditions.append(
-            or_(
-                *[
-                    or_(
-                        CompanionOutfit.name.icontains(word, autoescape=True),
-                        CompanionOutfit.description.icontains(word, autoescape=True),
-                    )
-                    for word in keywords[:8]
-                ]
-            )
-        )
+        conditions.append(any_term_match(keywords[:8], CompanionOutfit.name, CompanionOutfit.description))
     rows = list(
         await db.scalars(
             select(CompanionOutfit).where(*conditions).order_by(CompanionOutfit.id.desc()).limit(limit + 1)

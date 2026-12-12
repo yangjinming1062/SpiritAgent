@@ -5,10 +5,10 @@ from collections.abc import Awaitable, Callable
 
 from infrastructure.async_io import cancel_and_wait
 from infrastructure.correlation import begin_local_scope
-from infrastructure.database import SESSION_LOCAL
+from infrastructure.database import SESSION_LOCAL, transient_database_error
 from infrastructure.logger import get_logger
 from runtime.background import BackgroundTask, TaskScope
-from runtime.user_maintenance import user_request_scope
+from runtime.user_maintenance import is_user_in_maintenance, user_request_scope
 from sqlalchemy.exc import SQLAlchemyError
 
 from .execution import (
@@ -64,7 +64,7 @@ async def _heartbeat(work: Work, runner: asyncio.Task) -> None:
         try:
             async with asyncio.timeout(_STORAGE_RETRY_SECONDS):
                 renewed = await renew_work(work)
-        except (OSError, TimeoutError, SQLAlchemyError):
+        except (OSError, SQLAlchemyError):
             if loop.time() - last_renewed < LEASE_SECONDS - _STORAGE_RETRY_SECONDS:
                 delay = _STORAGE_RETRY_SECONDS
                 continue
@@ -87,12 +87,17 @@ async def _store_result(work: Work, result: WorkResult) -> None:
                 state = await settle_work(db, work, result)
                 await db.commit()
             break
-        except (OSError, TimeoutError, SQLAlchemyError) as exc:
-            logger.warning(
-                "Durable work outcome awaits storage",
-                extra={**_fields(work), "result": result.state, "error_type": type(exc).__name__},
-            )
-            await asyncio.sleep(_STORAGE_RETRY_SECONDS)
+        except Exception as exc:
+            details = {**_fields(work), "result": result.state, "error_type": type(exc).__name__}
+            if transient_database_error(exc):
+                logger.warning("Durable work outcome awaits storage", extra=details)
+                await asyncio.sleep(_STORAGE_RETRY_SECONDS)
+                continue
+            # 结算回调或数据永久无效时保留工作与原结果，不能无限续租或重跑业务。
+            if result.state == "uncertain" and result.on_settled is None:
+                raise
+            logger.error("Durable work settlement requires reconciliation", extra=details)
+            result = WorkResult("uncertain", error=f"settlement_{result.state}: {type(exc).__name__}")
     if state is None:
         logger.info("Durable work outcome no longer owns the lease", extra={**_fields(work), "result": result.state})
     elif state in ("failed", "uncertain"):
@@ -115,10 +120,9 @@ async def _run_claimed(work: Work, handler: WorkHandler) -> None:
             await _store_result(work, result)
     except asyncio.CancelledError:
         try:
-            async with asyncio.timeout(_STORAGE_RETRY_SECONDS), SESSION_LOCAL() as db:
-                await settle_work(db, work, result if result is not None else WorkResult("retry", retry_after=0))
-                await db.commit()
-        except (OSError, TimeoutError, SQLAlchemyError):
+            async with asyncio.timeout(_STORAGE_RETRY_SECONDS):
+                await _store_result(work, result or WorkResult("retry", retry_after=0))
+        except (OSError, SQLAlchemyError):
             logger.warning("Durable work will be recovered after lease expiry", extra=_fields(work), exc_info=True)
         raise
     finally:
@@ -137,6 +141,7 @@ async def _launch(work: Work, handler: WorkHandler) -> asyncio.Task[None] | None
     identity = (*subject, work.key)
     if (
         _accepting
+        and not is_user_in_maintenance(work.user_id)
         and _running_subject(subject) is None
         and _TASKS.spawn(
             identity,
@@ -148,9 +153,8 @@ async def _launch(work: Work, handler: WorkHandler) -> asyncio.Task[None] | None
     ):
         return _TASKS.running(identity)
     # 暂停后立即恢复等交错可能在上个协程退出前重新认领。
-    async with asyncio.timeout(_STORAGE_RETRY_SECONDS), SESSION_LOCAL() as db:
-        await settle_work(db, work, WorkResult("retry", retry_after=1))
-        await db.commit()
+    async with asyncio.timeout(_STORAGE_RETRY_SECONDS):
+        await _store_result(work, WorkResult("retry", retry_after=1))
     return None
 
 

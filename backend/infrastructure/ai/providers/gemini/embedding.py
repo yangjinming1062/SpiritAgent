@@ -1,15 +1,12 @@
 from typing import ClassVar
 
 from infrastructure.ai.providers._provider_errors import raise_for_provider_response
-from infrastructure.ai.providers.base import EmbeddingProvider, ProviderConfig, ProviderError, ServiceType
+from infrastructure.ai.providers.base import EmbeddingProvider, ProviderConfig, ProviderError
 from infrastructure.ai.providers.http import get_http
 
 
 class GeminiEmbeddingProvider(EmbeddingProvider):
-    """通过 Google Gemini 的 Generative Language API 提供 embeddings，支持 gemini-embedding-001 与 gemini-embedding-2。"""
-
     provider_name = "gemini"
-    service_type = ServiceType.embedding
     DEFAULT_BASE_URL: ClassVar[str] = "https://generativelanguage.googleapis.com"
 
     def __init__(self, config: ProviderConfig) -> None:

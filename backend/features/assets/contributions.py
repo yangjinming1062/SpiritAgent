@@ -4,11 +4,14 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 
 from infrastructure.library_visibility import all_asset_references
+from sqlalchemy import Select, select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from .models import Asset
 
 type References = Callable[[AsyncSession, int, set[int] | None], Awaitable[set[str]]]
 type Cleanup = Callable[[AsyncSession, int], Awaitable[set[str]]]
-type Forget = Callable[[AsyncSession, int, Sequence[str]], Awaitable[None]]
+type Forget = Callable[[AsyncSession, int, Select[tuple[str]]], Awaitable[None]]
 
 
 @dataclass(frozen=True)
@@ -45,7 +48,8 @@ async def cleanup_obsolete_references(db: AsyncSession, user_id: int) -> set[str
         return released
 
 
-async def forget_deleted_references(db: AsyncSession, user_id: int, paths: Sequence[str]) -> None:
+async def forget_deleted_references(db: AsyncSession, user_id: int) -> None:
+    paths = select(Asset.path).where(Asset.user_id == user_id, Asset.state == "deleted")
     with all_asset_references(db):
         for contribution in asset_contributions():
             if contribution.forget is not None:

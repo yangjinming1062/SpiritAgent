@@ -18,6 +18,13 @@ class LlmUsage:
     invalid_fields: tuple[str, ...] = ()
 
     @property
+    def message_tokens(self) -> tuple[int, int]:
+        # 消息用 0 标记没有可信用量基线，下一轮按实际输入重估。
+        if self.input_tokens is None or self.output_tokens is None:
+            return 0, 0
+        return self.input_tokens, self.output_tokens
+
+    @property
     def cache_hit_rate(self) -> float | None:
         if self.input_tokens and self.cached_input_tokens is not None:
             return self.cached_input_tokens / self.input_tokens
@@ -39,7 +46,8 @@ def read_llm_usage(raw: object) -> LlmUsage:
                 value = _field(value, part)
             if value is None:
                 continue
-            if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 9_007_199_254_740_991:
+            maximum = 2**31 - 1 if name in ("input_tokens", "output_tokens") else 2**53 - 1
+            if type(value) is int and 0 <= value <= maximum:
                 return value
             invalid.append(name)
             return None

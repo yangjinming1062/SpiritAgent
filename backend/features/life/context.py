@@ -6,7 +6,7 @@
 from collections.abc import Collection
 from datetime import datetime
 
-from infrastructure.search import extract_search_terms
+from infrastructure.search import extract_search_terms, term_match
 from infrastructure.text import format_local_iso, utc_now
 from sqlalchemy import Select, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -70,7 +70,7 @@ async def read_life_context_in_session(
             query = query.order_by(
                 or_(
                     *(
-                        field.icontains(term, autoescape=True)
+                        term_match(field, term)
                         for term in terms
                         for field in (LifePursuit.title, LifePursuit.desired_result)
                     )
@@ -97,9 +97,7 @@ async def read_life_context_in_session(
     terms = extract_search_terms(" ".join((growth_query, state.current_activity, *(row.title for row in pursuit_rows))))
     ranking = [LifeGrowth.updated_at.desc(), LifeGrowth.id.desc()]
     if terms:
-        ranking.insert(
-            0, case((or_(*(LifeGrowth.text.icontains(term, autoescape=True) for term in terms)), 0), else_=1)
-        )
+        ranking.insert(0, case((or_(*(term_match(LifeGrowth.text, term) for term in terms)), 0), else_=1))
     if preferred_growth is not None:
         ranking.insert(0, case((LifeGrowth.id == preferred_growth, 0), else_=1))
     ranked = (

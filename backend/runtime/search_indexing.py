@@ -3,10 +3,10 @@
 from infrastructure.ai.llm_client import embedding_model_key, generate_embeddings, resolve_embedding_provider
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.logger import get_logger
-from infrastructure.search import QueryEmbedding, valid_vectors
+from infrastructure.models import vector_array
+from infrastructure.search import QueryEmbedding
 from infrastructure.search_index import SearchIndexRow
-from pgvector.sqlalchemy import Vector
-from sqlalchemy import BigInteger, String, column, or_, select, update, values
+from sqlalchemy import ARRAY, BigInteger, String, func, literal, or_, select, update
 from sqlalchemy.sql.elements import ColumnElement
 
 from .background import TaskScope
@@ -67,17 +67,20 @@ class SearchIndexWorker:
                     )
                 if not rows:
                     return
-                vectors = await generate_embeddings([row.embedding_text for row in rows], provider, user_id=user_id)
-                if vectors is None or is_user_in_maintenance(user_id):
-                    return
-                if not valid_vectors(vectors, len(rows), dimensions):
-                    logger.warning("Invalid search embeddings", extra={"owner": self._name, "user_id": user_id})
+                vectors = await generate_embeddings(
+                    [row.embedding_text for row in rows], provider, user_id=user_id, dimensions=dimensions
+                )
+                if not vectors or is_user_in_maintenance(user_id):
                     return
                 async with SESSION_LOCAL() as db:
                     batch = (
-                        values(column("id", BigInteger), column("content_hash", String), column("embedding", Vector()))
-                        .data([(row.id, row.content_hash, vector) for row, vector in zip(rows, vectors, strict=True)])
-                        .alias("batch")
+                        func.unnest(
+                            literal([r.id for r in rows], ARRAY(BigInteger)),
+                            literal([r.content_hash for r in rows], ARRAY(String)),
+                            vector_array(vectors),
+                        )
+                        .table_valued("id", "content_hash", "embedding")
+                        .render_derived()
                     )
                     await db.execute(
                         update(model)
@@ -85,7 +88,7 @@ class SearchIndexWorker:
                             model.user_id == user_id, model.id == batch.c.id, model.content_hash == batch.c.content_hash
                         )
                         .values(
-                            embedding=batch.c.embedding.cast(Vector()),
+                            embedding=batch.c.embedding,
                             model_key=key,
                             dimensions=len(vectors[0]),
                             embedded_hash=batch.c.content_hash,

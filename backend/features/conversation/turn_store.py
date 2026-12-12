@@ -1,6 +1,5 @@
 import json
 from collections.abc import Callable
-from copy import deepcopy
 from typing import Any, Literal
 
 from infrastructure.assets.write_protection import user_asset_lock
@@ -17,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from features.assets.lifecycle import enqueue_asset_cleanup
 from features.assets.references import message_asset_paths
 from features.conversation.asset_bindings import commit_conversation, flush_conversation
-from features.conversation.attachments import prune_media_in_range
+from features.conversation.attachments import prune_media_before
 from features.conversation.context_window import CHECKPOINT_SUBTYPE
 from features.conversation.models import PRIVATE_CHECKPOINT_SUBTYPE, Conversation, Message
 from features.conversation.quotes import require_quote_targets
@@ -38,7 +37,6 @@ logger = get_logger(__name__)
 
 
 def _tool_result_row(content: Any) -> tuple[str, Literal["text", "multimodal_v1"]]:
-    """工具结果行的正文与类型；非字符串负载 JSON 编码后保存。"""
     if isinstance(content, str):
         return content, "text"
     text = json.dumps(content, ensure_ascii=False, default=str)
@@ -47,7 +45,6 @@ def _tool_result_row(content: Any) -> tuple[str, Literal["text", "multimodal_v1"
 
 
 def build_persisted_content(text: str, attachments: list[ChatAttachment] | None) -> tuple[str, str]:
-    """纯文本返回 ``(text, "text")``；有附件时返回 ``multimodal_v1`` 的 Responses 形状 parts 数组 JSON。"""
     if not attachments:
         return text, "text"
     parts = [{"type": "input_text", "text": text}]
@@ -68,7 +65,6 @@ def build_persisted_content(text: str, attachments: list[ChatAttachment] | None)
 
 
 async def persist_user_message(db: AsyncSession, conv_id: int, message: ChatMessageRequest, *, user_id: int) -> int:
-    """插入 user 角色 Message 行并提交，返回行 id。"""
     db_content, db_content_type = build_persisted_content(message.content, message.attachments)
     if message.reply_to is not None:
         await require_quote_targets(db, conv_id, [message.reply_to])
@@ -122,8 +118,7 @@ async def persist_compression_checkpoint(
         )
     await commit_conversation(db)
     if info.prune_before_message_id:
-        await prune_media_in_range(db, conv_id, hi=info.prune_before_message_id)
-        await commit_conversation(db)
+        await prune_media_before(db, conv_id, info.prune_before_message_id)
     return message_snapshot(checkpoint)
 
 
@@ -148,28 +143,47 @@ async def persist_tool_results(
         await commit_conversation(db)
 
 
+def _assistant_message(
+    conv_id: int, user_id: int, data: AssistantTurnData, call_record_id: int | None = None
+) -> Message:
+    row = Message(
+        user_id=user_id,
+        conversation_id=conv_id,
+        role="assistant",
+        call_record_id=call_record_id,
+        reasoning_content=data.reasoning or None,
+        prompt_tokens=data.prompt_tokens,
+        completion_tokens=data.completion_tokens,
+        turn_duration_ms=data.duration_ms,
+        generation_origin_json=data.generation_origin.model_dump(mode="json") if data.generation_origin else None,
+    )
+    if data.tool_calls:
+        row.tool_calls = data.tool_calls
+    else:
+        row.content = data.content or None
+        row.content_type = "companion_reply" if data.reply is not None else "text"
+        row.reply_json = data.reply.model_dump(mode="json") if data.reply else None
+        row.reply_to_json = data.reply_to.model_dump(mode="json") if data.reply_to else None
+    return row
+
+
 async def persist_tool_call(
     conv_id: int, data: AssistantTurnData, *, user_id: int, call_record_id: int | None = None
 ) -> None:
     async with SESSION_LOCAL() as db:
-        db.add(
-            Message(
-                user_id=user_id,
-                conversation_id=conv_id,
-                role="assistant",
-                call_record_id=call_record_id,
-                content=None,
-                tool_calls=data.tool_calls,
-                reasoning_content=data.reasoning or None,
-                prompt_tokens=data.prompt_tokens,
-                completion_tokens=data.completion_tokens,
-                turn_duration_ms=data.duration_ms,
-                generation_origin_json=data.generation_origin.model_dump(mode="json")
-                if data.generation_origin
-                else None,
-            )
-        )
+        db.add(_assistant_message(conv_id, user_id, data, call_record_id))
         await commit_conversation(db)
+
+
+async def _bind_reply(db: AsyncSession, row: Message, reply: CompanionReply) -> None:
+    await bind_reply_videos(db, row, reply, row.user_id)
+    await record_topic_usage(
+        db,
+        MemoryScope(row.user_id, COMPANION_PRESET_ID),
+        reply.used_topic_ids,
+        row.id,
+        authorized_at=reply.topic_context_at,
+    )
 
 
 async def persist_assistant_message(
@@ -182,33 +196,12 @@ async def persist_assistant_message(
     call_record_id: int | None = None,
 ) -> int:
     async with SESSION_LOCAL() as db:
-        row = Message(
-            user_id=user_id,
-            conversation_id=conv_id,
-            role="assistant",
-            call_record_id=call_record_id,
-            content=data.content or None,
-            content_type="companion_reply" if data.reply is not None else "text",
-            reply_to_json=data.reply_to.model_dump(mode="json") if data.reply_to else None,
-            media_json=media if media else None,
-            reasoning_content=data.reasoning or None,
-            reply_json=data.reply.model_dump(mode="json") if data.reply else None,
-            prompt_tokens=data.prompt_tokens,
-            completion_tokens=data.completion_tokens,
-            turn_duration_ms=data.duration_ms,
-            generation_origin_json=data.generation_origin.model_dump(mode="json") if data.generation_origin else None,
-        )
+        row = _assistant_message(conv_id, user_id, data, call_record_id)
+        row.media_json = media or None
         db.add(row)
         if data.reply is not None:
             await flush_conversation(db)
-            await bind_reply_videos(db, row, data.reply, user_id)
-            await record_topic_usage(
-                db,
-                MemoryScope(user_id, COMPANION_PRESET_ID),
-                data.reply.used_topic_ids,
-                row.id,
-                authorized_at=data.reply.topic_context_at,
-            )
+            await _bind_reply(db, row, data.reply)
         await commit_conversation(db)
         if on_committed is not None:
             on_committed()
@@ -229,21 +222,9 @@ async def replace_assistant_message(
         raise ValueError("Replacement requires a complete final answer")
     async with user_asset_lock(user_id), SESSION_LOCAL() as db:
         source_id = await replacement_source_id(db, user_id, str(conv_id), old_message_id)
-        await db.execute(select(Message).where(Message.id == source_id).with_for_update())
-        row = Message(
-            user_id=user_id,
-            conversation_id=conv_id,
-            role="assistant",
-            content=data.content,
-            content_type="companion_reply" if data.reply is not None else "text",
-            reply_to_json=data.reply_to.model_dump(mode="json") if data.reply_to else None,
-            reasoning_content=data.reasoning or None,
-            prompt_tokens=data.prompt_tokens,
-            completion_tokens=data.completion_tokens,
-            turn_duration_ms=data.duration_ms,
-            generation_origin_json=data.generation_origin.model_dump(mode="json") if data.generation_origin else None,
-            reply_json=data.reply.model_dump(mode="json") if data.reply else None,
-        )
+        if await db.scalar(select(Message.id).where(Message.id == source_id).with_for_update()) is None:
+            raise ValueError("Previous user message is no longer available")
+        row = _assistant_message(conv_id, user_id, data)
         db.add(row)
         await flush_conversation(db)
         await transfer_image_bindings(db, user_id, old_message_id, row.id)
@@ -261,35 +242,30 @@ async def replace_assistant_message(
         if row.reply_to_json is None:
             row.reply_to_json = old.reply_to_json
         reply = data.reply
-        if reply is None and old.reply_json:
-            previous_reply = CompanionReply.from_saved_snapshot(old.reply_json, old.content or "")
-            previous_bubbles = [bubble for bubble in previous_reply.bubbles if isinstance(bubble, MediaBubble)]
-            if previous_bubbles:
-                reply = CompanionReply(
-                    bubbles=([TextBubble(type="text", text=data.content)] if data.content.strip() else [])
-                    + previous_bubbles
-                )
-                row.content_type = "companion_reply"
-                row.content = json.dumps(
-                    [bubble.model_dump(include={"type", "text", "media_id"}) for bubble in reply.bubbles],
-                    ensure_ascii=False,
-                )
+        previous_bubbles = (
+            [
+                bubble
+                for bubble in CompanionReply.from_saved_snapshot(old.reply_json, old.content or "").bubbles
+                if isinstance(bubble, MediaBubble)
+            ]
+            if old.reply_json
+            else []
+        )
+        if reply is None and previous_bubbles:
+            reply = CompanionReply(bubbles=[TextBubble(type="text", text=data.content), *previous_bubbles])
+            row.content_type = "companion_reply"
+            row.content = json.dumps(
+                [bubble.model_dump(include={"type", "text", "media_id"}) for bubble in reply.bubbles],
+                ensure_ascii=False,
+            )
+            row.reply_json = reply.model_dump(mode="json")
         if reply is not None:
-            old_reply = (
-                CompanionReply.from_saved_snapshot(old.reply_json, old.content or "") if old.reply_json else None
-            )
-            previous_waits = (
-                {b.media_id: b.followup_source_id for b in old_reply.bubbles if isinstance(b, MediaBubble)}
-                if old_reply
-                else {}
-            )
+            previous_waits = {b.media_id: b.followup_source_id for b in previous_bubbles}
             for bubble in reply.bubbles:
                 if isinstance(bubble, MediaBubble) and previous_waits.get(bubble.media_id):
                     bubble.followup_source_id = previous_waits[bubble.media_id]
             selected = {b.media_id for b in reply.bubbles if isinstance(b, MediaBubble)}
-            if old_reply is not None and any(
-                isinstance(b, MediaBubble) and b.media_id not in selected for b in old_reply.bubbles
-            ):
+            if not previous_waits.keys() <= selected:
                 raise ValueError("Replacement must retain the previous media")
             jobs_by_id = {job.id: job for job in jobs}
             for bubble in reply.bubbles:
@@ -298,24 +274,15 @@ async def replace_assistant_message(
                 artifact = MediaArtifact(bubble.media_id, "video", bubble.goal_id, bubble.status, job_id=bubble.job_id)
                 apply_video_status(artifact, jobs_by_id[bubble.job_id])
                 bubble.status, bubble.url, bubble.error = artifact.status, artifact.url, artifact.error
-            row.reply_json = reply.model_dump(mode="json")
-            await bind_reply_videos(db, row, reply, user_id)
-            await record_topic_usage(
-                db,
-                MemoryScope(user_id, COMPANION_PRESET_ID),
-                reply.used_topic_ids,
-                row.id,
-                authorized_at=reply.topic_context_at,
-            )
+            await _bind_reply(db, row, reply)
         else:
-            previous_media = deepcopy(old.media_json) if old.media_json else []
-            merged = [*previous_media, *(media or [])]
+            merged = [*(old.media_json or []), *(media or [])]
             row.media_json = (
                 list({json.dumps(entry, sort_keys=True): entry for entry in merged}.values()) if merged else None
             )
-        released = message_asset_paths(old, user_id) - message_asset_paths(row, user_id)
-        await invalidate_history_events(db, user_id, {old_message_id}, (), ())
-        await enqueue_asset_cleanup(db, user_id, released)
+        released = await invalidate_history_events(db, user_id, {old_message_id}, (), ())
+        released |= message_asset_paths(old, user_id)
+        await enqueue_asset_cleanup(db, user_id, released - message_asset_paths(row, user_id))
         await db.delete(old)
         await db.execute(
             update(Conversation)

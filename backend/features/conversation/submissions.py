@@ -2,19 +2,20 @@
 
 from collections.abc import Sequence
 from contextlib import nullcontext
-from copy import deepcopy
 from dataclasses import dataclass, field
 
 from infrastructure.assets.write_protection import user_asset_lock
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.logger import get_logger
-from sqlalchemy import BigInteger, case, delete, literal, select
+from infrastructure.models import id_in
+from sqlalchemy import ARRAY, BigInteger, delete, func, literal, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 from sqlalchemy.orm.attributes import set_committed_value
 
 from features.conversation.asset_bindings import commit_conversation, flush_conversation
+from features.conversation.attachments import remove_attachments
 from features.conversation.edit import replace_user_message
 from features.conversation.formatting import message_text
 from features.conversation.history import build_session_messages
@@ -85,21 +86,13 @@ class SubmissionReceipt:
         }
 
 
-def _receipt(row: PromptSubmission, conversation_id: int, fingerprint: str | None) -> SubmissionReceipt:
-    if row.conversation_id != conversation_id or (fingerprint is not None and row.fingerprint != fingerprint):
-        raise SubmissionConflictError("提交标识已用于另一条消息")
-    return SubmissionReceipt(
-        row.request_id,
-        row.status,
-        row.error,
-        deepcopy(row.message_ids),
-        replace_reply_message_id=row.replace_reply_message_id,
-        result_message_id=row.result_message_id,
-    )
-
-
 async def find_submission(
-    user_id: int, conversation_id: int, request_id: str, fingerprint: str | None, *, is_realtime_call: bool = False
+    user_id: int,
+    conversation_id: int,
+    request_id: str,
+    fingerprint: str | None = None,
+    *,
+    is_realtime_call: bool = False,
 ) -> SubmissionReceipt | None:
     async with SESSION_LOCAL() as db:
         row = await db.scalar(
@@ -109,30 +102,25 @@ async def find_submission(
         )
         if row is None:
             return None
-        if row.is_realtime_call != is_realtime_call:
-            if fingerprint is not None:
-                raise SubmissionConflictError("提交标识已用于另一条消息")
-            return None
-        if fingerprint is None and row.conversation_id != conversation_id:
-            return None
-        receipt = _receipt(row, conversation_id, fingerprint)
-        delivered_ids = [*receipt.message_ids]
-        if receipt.result_message_id is not None and receipt.result_message_id not in delivered_ids:
-            delivered_ids.append(receipt.result_message_id)
+        if row.is_realtime_call != is_realtime_call or row.conversation_id != conversation_id:
+            if fingerprint is None:
+                return None
+            raise SubmissionConflictError("提交标识已用于另一条消息")
+        if fingerprint is not None and row.fingerprint != fingerprint:
+            raise SubmissionConflictError("提交标识已用于另一条消息")
+        delivered_ids = list(row.message_ids)
+        if row.result_message_id is not None and row.result_message_id not in delivered_ids:
+            delivered_ids.append(row.result_message_id)
         messages = await build_session_messages(conversation_id, db, only_ids=delivered_ids) if delivered_ids else []
         return SubmissionReceipt(
-            receipt.request_id,
-            receipt.status,
-            receipt.error,
-            receipt.message_ids,
+            row.request_id,
+            row.status,
+            row.error,
+            list(row.message_ids),
             messages,
-            receipt.replace_reply_message_id,
-            receipt.result_message_id,
+            row.replace_reply_message_id,
+            row.result_message_id,
         )
-
-
-async def get_submission(user_id: int, conversation_id: int, request_id: str) -> SubmissionReceipt | None:
-    return await find_submission(user_id, conversation_id, request_id, None)
 
 
 async def reserve_submission(
@@ -198,12 +186,18 @@ async def replace_submission_messages(db: AsyncSession, submission: PromptSubmis
             )
         )
     if ids:
-        positions = case(*[(Message.id == identifier, position) for position, identifier in enumerate(ids)])
-        source = select(Message.user_id, literal(submission.id, BigInteger()), Message.id, positions).where(
-            Message.user_id == submission.user_id,
-            Message.conversation_id == submission.conversation_id,
-            Message.role == "user",
-            Message.id.in_(ids),
+        # 位置由数组顺序确定，避免为每条消息展开 CASE 与额外绑定。
+        inputs = (
+            func.unnest(literal(ids, ARRAY(BigInteger))).table_valued("id", with_ordinality="position").render_derived()
+        )
+        source = (
+            select(Message.user_id, literal(submission.id, BigInteger()), Message.id, inputs.c.position - 1)
+            .join(inputs, Message.id == inputs.c.id)
+            .where(
+                Message.user_id == submission.user_id,
+                Message.conversation_id == submission.conversation_id,
+                Message.role == "user",
+            )
         )
         inserted = set(
             await db.scalars(
@@ -250,9 +244,9 @@ async def persist_submission_inputs(
                 raise SubmissionConflictError("这个提交已经绑定了其他输入消息")
             existing = {
                 row.id: row
-                for row in await db.scalars(
-                    select(Message).where(
-                        Message.id.in_(identifiers),
+                for row in await db.execute(
+                    select(Message.id, Message.content, Message.content_type, Message.reply_to_json).where(
+                        id_in(Message.id, identifiers),
                         Message.user_id == user_id,
                         Message.conversation_id == conversation_id,
                         Message.role == "user",
@@ -280,7 +274,7 @@ async def persist_submission_inputs(
         if submission.status != "accepted":
             raise SubmissionConflictError("提交已结束，不能重新创建输入消息")
         if edit_message_id is not None:
-            replacement, removed = await replace_user_message(
+            replacement, removed, files = await replace_user_message(
                 db, user_id, str(conversation_id), edit_message_id, messages[0].content
             )
             await flush_conversation(db)
@@ -309,6 +303,7 @@ async def persist_submission_inputs(
             edited = await build_session_messages(conversation_id, db)
         await commit_conversation(db)
     if edit_message_id is not None:
+        await remove_attachments(files)
         await cancel_reply_audio(user_id, removed)
         try:
             await cleanup_user_media(user_id)

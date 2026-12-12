@@ -17,12 +17,10 @@ from infrastructure.logger import get_logger
 
 logger = get_logger(__name__)
 
-# 文档规定的输出面积、宽高比与单次张数上限，与 _image_canvas.select_image_canvas 的 minimax 分支保持一致。
 _MIN_AREA = 655_360
 _MAX_AREA = 20_000_000
 _MAX_RATIO = 3.0
 _MAX_IMAGES = 10
-# 面积档的目标像素数，用于判断 b64_json 的总输出面积上限。
 _AREA_PIXELS: dict[str, int] = {"1K": 1024**2, "2K": 2048**2, "4K": 4096**2}
 _MIME_BY_OUTPUT_FORMAT: dict[str, str] = {
     "jpeg": "image/jpeg",
@@ -34,7 +32,6 @@ _CONTENT_POLICY_CODES = frozenset({"1026", "1027"})
 
 
 def _parse_pixel_size(value: str | None) -> tuple[int, int] | None:
-    """取「宽x高」像素；比例标签（16:9）与 auto 不属于指定宽高。"""
     if not value:
         return None
     width_text, separator, height_text = value.strip().lower().partition("x")
@@ -45,7 +42,6 @@ def _parse_pixel_size(value: str | None) -> tuple[int, int] | None:
 
 
 def _normalized_aspect(value: str | None) -> str | None:
-    """规范化为请求可接受的 X:Y；比例标签或像素串都能还原，越界返回 None。"""
     if not value:
         return None
     width = height = 0
@@ -105,7 +101,6 @@ def _policy_failure(failures: list[dict]) -> dict | None:
 
 
 def _raise_error_response(resp: httpx.Response, body: dict) -> None:
-    """HTTP 与 base_resp 失败统一翻译；整请求审核拒绝按单张错误码归类为内容审核。"""
     if failure := _policy_failure(_response_failures(body)):
         code = str(failure.get("code") or "")
         raise ProviderError(
@@ -114,7 +109,7 @@ def _raise_error_response(resp: httpx.Response, body: dict) -> None:
             body={"error": {"code": code, "message": str(failure.get("message") or "")}},
             retry_after_seconds=response_retry_after(resp),
         )
-    raise_for_minimax_response(resp)
+    raise_for_minimax_response(resp, body=body)
 
 
 def _no_images_error(body: dict, failures: list[dict]) -> ProviderError:
@@ -138,13 +133,10 @@ def _no_images_error(body: dict, failures: list[dict]) -> ProviderError:
 
 
 class MiniMaxImageGenProvider(ImageGenProvider):
-    """通过 MiniMax-H3-Image 的 /v1/images/generations 与 /v1/images/edits 生图：尺寸用「宽x高」或「宽高比+面积档」二选一，带参考图走编辑端点，返回 URL 或 b64_json。原生透明背景不支持，保持基类默认。"""
-
     provider_name = "minimax"
     DEFAULT_BASE_URL: ClassVar[str] = "https://api.minimaxi.com"
     max_prompt_chars: ClassVar[int | None] = 32000  # 文档上限
     max_images_per_request: ClassVar[int | None] = _MAX_IMAGES
-    # 编辑端点接受 1~16 张参考图；身份条件化与图像编辑共用同一入口。
     supports_reference_image: ClassVar[bool] = True
     supports_multiple_reference_images: ClassVar[bool] = True
     supports_environment_reference_image: ClassVar[bool] = True
@@ -176,7 +168,7 @@ class MiniMaxImageGenProvider(ImageGenProvider):
 
         resp = await self.http_client.post("/v1/images/edits" if references else "/v1/images/generations", json=payload)
         body = response_json(resp)
-        if resp.status_code >= 400 or body.get("base_resp"):
+        if resp.status_code >= 400 or "base_resp" in body:
             _raise_error_response(resp, body)
 
         mime = _MIME_BY_OUTPUT_FORMAT.get(str(body.get("output_format") or "").lower(), "image/jpeg")

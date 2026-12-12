@@ -67,40 +67,46 @@ def face_timeline_evidence(
     scale = min(1.0, 768 / max(size))
     width, height = (max(2, round(side * scale)) for side in size)
     signals: dict[int, tuple[np.ndarray, float]] = {}
+    scores: list[tuple[bool, float, FaceTransition]] = []
     count = 0
     with raw_video_frames(src, (width, height), pixel_format="gray", input_args=decoder_args) as frames:
-        for index, frame in enumerate(frames):
-            count = index + 1
-            if index in boxes:
-                pixels = np.frombuffer(frame, dtype=np.uint8).reshape(height, width)
-                if signal := _face_signal(pixels, boxes[index], scale):
-                    signals[index] = signal
+        for following, frame in enumerate(frames):
+            count = following + 1
+            if count > len(times):
+                raise VideoProcessError("面部扫描的解码帧与时间轴不一致")
+            # 最远比较前后三帧。右侧样本到达后立即评分，保留七帧即可。
+            signals.pop(following - 7, None)
+            if following not in boxes:
+                continue
+            pixels = np.frombuffer(frame, dtype=np.uint8).reshape(height, width)
+            signal = _face_signal(pixels, boxes[following], scale)
+            if signal is None:
+                continue
+            signals[following] = signal
+            for offset in (1, 3):
+                previous, index = following - 2 * offset, following - offset
+                if previous not in signals or index not in signals or times[following] - times[previous] > 0.30:
+                    continue
+                current, detail = signals[index]
+                before, before_detail = signals[previous]
+                after, after_detail = signals[following]
+                # 本帧比前后都软，或出现前后画面均无法解释的局部变化。
+                nearby_detail = min(before_detail, after_detail)
+                blur = (nearby_detail - detail) / max(nearby_detail, 0.05)
+                neighbor_change = float(np.abs(before - after).mean())
+                change = float(np.abs(current - (before + after) * 0.5).mean()) - 0.55 * neighbor_change
+                score = max(blur / 0.30, change / 0.18)
+                if score >= 1:
+                    # 两个紧邻帧接近，中间一帧却有显著结构变化或大幅丢失细节。
+                    transient = (
+                        offset == 1
+                        and times[following] - times[previous] <= 0.12
+                        and neighbor_change <= 0.15
+                        and (change >= 0.34 or (blur >= 0.55 and nearby_detail >= 0.08))
+                    )
+                    scores.append((transient, score, (previous, index, following)))
     if count != len(times):
         raise VideoProcessError("面部扫描的解码帧与时间轴不一致")
-
-    scores: list[tuple[bool, float, FaceTransition]] = []
-    for index, (current, detail) in signals.items():
-        for offset in (1, 3):
-            previous, following = index - offset, index + offset
-            if previous not in signals or following not in signals or times[following] - times[previous] > 0.30:
-                continue
-            before, before_detail = signals[previous]
-            after, after_detail = signals[following]
-            # 本帧比前后都软，或出现前后画面均无法解释的局部变化。
-            nearby_detail = min(before_detail, after_detail)
-            blur = (nearby_detail - detail) / max(nearby_detail, 0.05)
-            neighbor_change = float(np.abs(before - after).mean())
-            change = float(np.abs(current - (before + after) * 0.5).mean()) - 0.55 * neighbor_change
-            score = max(blur / 0.30, change / 0.18)
-            if score >= 1:
-                # 两个紧邻帧接近，中间一帧却有显著结构变化或大幅丢失细节。
-                transient = (
-                    offset == 1
-                    and times[following] - times[previous] <= 0.12
-                    and neighbor_change <= 0.15
-                    and (change >= 0.34 or (blur >= 0.55 and nearby_detail >= 0.08))
-                )
-                scores.append((transient, score, (previous, index, following)))
     selected: list[FaceTransition] = []
     evidence: dict[int, FaceBox] = {}
     transient_frames: list[int] = []

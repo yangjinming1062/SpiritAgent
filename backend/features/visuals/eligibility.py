@@ -3,7 +3,7 @@
 from infrastructure.assets.asset_store import resolve_asset_reference
 
 from features.media.review_contracts import VisualReview, visual_reference_basis
-from features.media.review_evidence import review_evidence_intact
+from features.media.review_evidence import review_media_intact
 
 from .schemas import VisualAutoPlayBlock
 
@@ -25,28 +25,19 @@ def automatic_media_blocks(
     media_kind: str,
     asset_kind: str,
     media_path: str,
-    auto_selectable: bool | None,
     clip_kind: str | None,
     body: dict | None,
-    presentation_approved: bool | None = False,
-    review_result: VisualReview | dict | None = None,
-    reference_source: dict | None = None,
-    media_content_hash: str | None = None,
-    scene_reference: bool = True,
-    action_clip_kind: str | None = None,
+    review_result: VisualReview | dict | None,
+    reference_source: dict,
+    media_content_hash: str,
 ) -> list[VisualAutoPlayBlock]:
-    """返回自动使用资格的确定性阻塞项；资格判断和提示必须共用这一份逻辑。"""
-
+    """从同一冻结来源核对自动播出条件、审核证据与成品文件。"""
     blocks: list[VisualAutoPlayBlock] = []
-
     recovery_step = (
         "reanalyze"
-        if reference_source is not None
-        and reference_source.get("analysis_job_id") is not None
-        and not reference_source.get("image_upgrade")
+        if reference_source.get("analysis_job_id") is not None and not reference_source.get("image_upgrade")
         else "redo"
     )
-
     try:
         report = (
             review_result if isinstance(review_result, VisualReview) else VisualReview.model_validate(review_result)
@@ -55,15 +46,14 @@ def automatic_media_blocks(
         report = None
 
     required = {"goal", "quality"} | ({"identity"} if asset_kind in {"actor", "cinematic"} else set())
-    asset_exists = existing_asset(media_path) is not None
     if (
-        not asset_exists
-        or media_content_hash is None
+        media_content_hash is None
         or report is None
         or report.evidence is None
         or report.evidence.media_hash != media_content_hash
-        or not review_evidence_intact(report.evidence)
+        or not review_media_intact(report.evidence, media_path)
     ):
+        asset_exists = existing_asset(media_path) is not None
         blocks.append(
             VisualAutoPlayBlock(
                 code="media_unavailable" if not asset_exists else "presentation_review",
@@ -76,7 +66,7 @@ def automatic_media_blocks(
             )
         )
 
-    if reference_source is None or report is None or report.reference_basis != visual_reference_basis(reference_source):
+    if report is None or report.reference_basis != visual_reference_basis(reference_source):
         if not any(block.code == "presentation_review" for block in blocks):
             blocks.append(
                 VisualAutoPlayBlock(
@@ -86,7 +76,7 @@ def automatic_media_blocks(
                 )
             )
     elif (
-        not presentation_approved
+        reference_source.get("presentation_approved") is not True
         or not required.issubset(report.required)
         or report.verdict != "pass"
         or report.evidence is None
@@ -122,28 +112,32 @@ def automatic_media_blocks(
             VisualAutoPlayBlock(
                 code="timing_mismatch",
                 reason="环境短片适合播放一次，常驻背景使用循环视频"
-                if reference_source and reference_source.get("image_upgrade")
+                if reference_source.get("image_upgrade")
                 else "环境视频必须是可循环的持续画面",
-                next_step="none" if reference_source and reference_source.get("image_upgrade") else "redo",
+                next_step="none" if reference_source.get("image_upgrade") else "redo",
             )
         )
-    elif media_kind == "video" and asset_kind != "scene" and clip_kind != action_clip_kind:
+    elif (
+        media_kind == "video"
+        and asset_kind != "scene"
+        and clip_kind != (reference_source.get("action") or {}).get("clip_kind")
+    ):
         blocks.append(
             VisualAutoPlayBlock(code="timing_mismatch", reason="视频时序与对应动作的播放方式不一致", next_step="redo")
         )
 
-    if asset_kind in {"scene", "cinematic"} and not scene_reference:
+    if asset_kind in {"scene", "cinematic"} and not reference_source.get("scene"):
         blocks.append(
             VisualAutoPlayBlock(
                 code="materials_incomplete", reason="还没有确认与影像相符的环境素材", next_step="confirm_materials"
             )
         )
-    if asset_kind != "scene" and auto_selectable is not True:
+    if asset_kind != "scene" and (reference_source.get("media_semantics") or {}).get("auto_selectable") is not True:
         blocks.append(
             VisualAutoPlayBlock(
                 code="semantics_unclear",
                 reason="影像的实际动作或适用情境还不足以支持自动选择",
-                next_step="reanalyze" if reference_source and reference_source.get("kind") == "analysis" else "redo",
+                next_step="reanalyze" if reference_source.get("kind") == "analysis" else "redo",
             )
         )
     if asset_kind == "actor" and not actor_body_ready(body, clip_kind):

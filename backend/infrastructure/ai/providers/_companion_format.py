@@ -146,6 +146,12 @@ def chat_completion_response(completion: ChatCompletion) -> Response:
     )
     if reason is None and choice.finish_reason not in {"stop", "tool_calls", "function_call"}:
         raise ValueError("Chat request did not reach a known completion state")
+    if (
+        reason is None
+        and choice.finish_reason in {"tool_calls", "function_call"}
+        and not (message.tool_calls or message.function_call)
+    ):
+        raise ValueError("Chat completion omitted its tool calls")
     output: list[dict] = []
     if reasoning_text := getattr(message, "reasoning_content", None):
         output.append(
@@ -167,8 +173,8 @@ def chat_completion_response(completion: ChatCompletion) -> Response:
             }
         )
     for call in message.tool_calls or []:
-        if call.type != "function":
-            raise ValueError("Schema repair returned an unsupported tool call")
+        if call.type != "function" or not call.id.strip() or not call.function.name.strip():
+            raise ValueError("Chat completion returned an invalid tool call")
         output.append(
             {
                 "id": call.id,
@@ -203,9 +209,9 @@ def chat_completion_response(completion: ChatCompletion) -> Response:
             "output": output,
             # SDK 声明详情为必填整数，但兼容供应商可能省略；不能用零冒充未提供的数据。
             "usage": ResponseUsage.model_construct(
-                input_tokens=usage.prompt_tokens,
-                output_tokens=usage.completion_tokens,
-                total_tokens=usage.total_tokens,
+                input_tokens=parsed_usage.input_tokens,
+                output_tokens=parsed_usage.output_tokens,
+                total_tokens=parsed_usage.total_tokens,
                 input_tokens_details=InputTokensDetails.model_construct(
                     cached_tokens=parsed_usage.cached_input_tokens, cache_write_tokens=parsed_usage.cache_write_tokens
                 ),

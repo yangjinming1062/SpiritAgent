@@ -3,13 +3,12 @@
 from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from itertools import batched
 
 from features.assets.service import ensure_assets_in_session, referenced_asset_paths
 from infrastructure.job_models import JobRecord
 from infrastructure.models import id_in
 from infrastructure.text import utc_now
-from sqlalchemy import Select, delete, or_, select, update
+from sqlalchemy import ARRAY, BigInteger, Select, case, delete, func, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.selectable import CTE
@@ -56,6 +55,34 @@ async def owned_job_control(
         statement = statement.with_for_update()
     row = (await db.execute(statement)).mappings().first()
     return JobControl(**row) if row else None
+
+
+async def mark_jobs_for_cleanup(db: AsyncSession, user_id: int, job_ids: Collection[int], *, discard: bool) -> None:
+    """业务已按 ID 锁定作业。外部取消尚未完成时保留原状态和资产。"""
+    if not job_ids:
+        return
+    now = utc_now()
+    statement = update(JobRecord).where(JobRecord.user_id == user_id, id_in(JobRecord.id, job_ids))
+    if discard:
+        statement = statement.values(
+            state="cancelled",
+            stage="discarded",
+            finished_at=case((JobRecord.state == "cancelled", JobRecord.finished_at), else_=now),
+        )
+    else:
+        statement = statement.values(cleanup_pending=True)
+    await db.execute(statement.values(revision=JobRecord.revision + 1, updated_at=now))
+
+
+async def remove_discarded_jobs(db: AsyncSession, user_id: int, job_ids: Collection[int]) -> None:
+    await db.execute(
+        delete(JobRecord).where(
+            JobRecord.user_id == user_id,
+            id_in(JobRecord.id, job_ids),
+            JobRecord.state == "cancelled",
+            JobRecord.stage == "discarded",
+        )
+    )
 
 
 def completion_cte(user_id: int, job_id: int, expected_revision: int, checkpoint: dict) -> CTE:
@@ -126,22 +153,6 @@ async def bind_job_request(db: AsyncSession, user_id: int, job_id: int, request_
             raise ValueError("请求标识已经绑定另一个工作项")
 
 
-async def clear_expired_job_checkpoints(db: AsyncSession, user_id: int) -> int:
-    """仅压缩明确终态；未知提交、在途工作和引用关系不因保留期被删除。"""
-    result = await db.execute(
-        update(JobRecord)
-        .where(
-            JobRecord.user_id == user_id,
-            JobRecord.state.in_(("succeeded", "failed", "cancelled")),
-            JobRecord.cleanup_pending.is_(False),
-            JobRecord.finished_at < utc_now() - timedelta(days=7),
-            JobRecord.checkpoint.is_not(None),
-        )
-        .values(checkpoint=None)
-    )
-    return result.rowcount
-
-
 async def bind_job_assets(db: AsyncSession, user_id: int, job_id: int, paths: Collection[str], role: str) -> None:
     assets = await ensure_assets_in_session(db, user_id, paths)
     await bind_job_asset_ids(db, user_id, job_id, list(assets.values()), role)
@@ -150,10 +161,14 @@ async def bind_job_assets(db: AsyncSession, user_id: int, job_id: int, paths: Co
 async def bind_job_asset_ids(
     db: AsyncSession, user_id: int, job_id: int, asset_ids: Collection[int], role: str
 ) -> None:
-    for batch in batched(sorted(set(asset_ids)), 1000):
+    if asset_ids:
+        ids = func.unnest(literal(sorted(set(asset_ids)), ARRAY(BigInteger))).column_valued("asset_id")
         await db.execute(
             insert(JobAsset)
-            .values([{"user_id": user_id, "job_id": job_id, "asset_id": asset_id, "role": role} for asset_id in batch])
+            .from_select(
+                ["user_id", "job_id", "asset_id", "role"],
+                select(literal(user_id, BigInteger), literal(job_id, BigInteger), ids, literal(role)),
+            )
             .on_conflict_do_nothing(constraint="uq_job_assets_role")
         )
 
@@ -189,25 +204,21 @@ async def job_asset_paths(db: AsyncSession, user_id: int, candidates: set[int] |
 
 
 async def cleanup_job_assets(db: AsyncSession, user_id: int) -> set[str]:
-    completed = select(JobRecord.id).where(
+    now = utc_now()
+    completed = (
         JobRecord.user_id == user_id,
         JobRecord.state.in_(("succeeded", "failed", "cancelled")),
         JobRecord.cleanup_pending.is_(False),
-        JobRecord.finished_at < utc_now() - timedelta(days=7),
+        JobRecord.finished_at < now - timedelta(days=7),
     )
-    expired = (JobAsset.job_id.in_(completed), JobAsset.role != RETAINED_JOB_ASSET_ROLE)
+    expired = (JobAsset.job_id.in_(select(JobRecord.id).where(*completed)), JobAsset.role != RETAINED_JOB_ASSET_ROLE)
     released = delete(JobAsset).where(*expired).returning(JobAsset.asset_id).cte("released")
     paths = await referenced_asset_paths(db, user_id, select(released.c.asset_id))
-    await clear_expired_job_checkpoints(db, user_id)
+    clear_error = (JobRecord.finished_at < now - timedelta(days=90)) & JobRecord.error.is_not(None)
     await db.execute(
         update(JobRecord)
-        .where(
-            JobRecord.user_id == user_id,
-            JobRecord.state.in_(("succeeded", "failed", "cancelled")),
-            JobRecord.cleanup_pending.is_(False),
-            JobRecord.finished_at < utc_now() - timedelta(days=90),
-        )
-        .values(error=None)
+        .where(*completed, or_(JobRecord.checkpoint.is_not(None), clear_error))
+        .values(checkpoint=None, error=case((clear_error, None), else_=JobRecord.error))
     )
     return paths
 

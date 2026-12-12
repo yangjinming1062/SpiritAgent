@@ -1,6 +1,6 @@
 """持久任务的认领、租约与结算。业务事务可原子登记工作或提交终态。"""
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal
@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from infrastructure.backoff import backoff_for_poll
 from infrastructure.database import SESSION_LOCAL
+from infrastructure.models import id_in
 from infrastructure.redact import storage_diagnostic
 from sqlalchemy import DateTime, Integer, Select, String, bindparam, case, column, func, select, true, update, values
 from sqlalchemy.dialects.postgresql import insert
@@ -182,15 +183,23 @@ async def wake_work(
     return woken is not None
 
 
-async def cancel_work(db: AsyncSession, *, kind: str, user_id: int, subject_id: int, key: str) -> bool:
+async def cancel_job_work(db: AsyncSession, *, kind: str, user_id: int, job_ids: Collection[int]) -> None:
+    """只取消以任务 ID 为键、尚未产生外部副作用的执行。"""
+    if not job_ids:
+        return
     item = DurableWorkItem
-    cancelled = await db.scalar(
-        _named_work(kind, user_id, subject_id, key)
-        .where(item.state.in_(("held", "pending", *_ACTIVE_STATES)), item.effects_started.is_(False))
+    await db.execute(
+        update(item)
+        .where(
+            item.kind == kind,
+            item.user_id == user_id,
+            id_in(item.subject_id, job_ids),
+            item.key == item.subject_id.cast(String),
+            item.state.in_(("held", "pending", *_ACTIVE_STATES)),
+            item.effects_started.is_(False),
+        )
         .values(state="cancelled", lease_token=None, lease_until=None, payload=None, error=None, finished_at=func.now())
-        .returning(item.id)
     )
-    return cancelled is not None
 
 
 async def recover_leases(*, restart: bool = False) -> list[tuple[int, str, int, int]]:

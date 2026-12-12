@@ -14,7 +14,7 @@ from features.action_library.queries import (
     action_by_preset_key,
     approved_action_planning_materials,
 )
-from features.appearance.identity import load_visual_identity
+from features.appearance.identity import load_identity_reference
 from features.appearance.queries import available_outfit_snapshots
 from features.appearance.query_contracts import OutfitSnapshot
 from features.companion.persona_service import onboarded_user_ids
@@ -177,10 +177,10 @@ async def _context(db: AsyncSession, user_id: int) -> _Context | None:
     prefs = await creation_preferences(db, user_id)
     intent = project_stage_intent(await get_life_state_view(db, user_id) or empty_state_view(user_id))
     adopted = await read_current_outfit_reference(db, user_id)
-    identity = await load_visual_identity(db, user_id)
+    avatar = await load_identity_reference(db, user_id)
     outfits = await _available_outfits(db, user_id, adopted.material_id if adopted else None)
     persona = await planning_persona(db, user_id)
-    if identity is None or not outfits or persona is None:
+    if avatar is None or not outfits or persona is None:
         return None
     now = utc_now()
     rhythm = await read_rhythm(db, user_id, now=now)
@@ -220,7 +220,7 @@ async def _context(db: AsyncSession, user_id: int) -> _Context | None:
         {
             **{key: data[key] for key in ("character", "current", "routine")},
             "upcoming": upcoming,
-            "identity": identity.model_dump(mode="json"),
+            "identity": avatar.identity.model_dump(mode="json"),
             "outfits": [(str(outfit.id), outfit.fullbody_url) for outfit in outfits],
             "idle_scene_id": data["idle_scene_id"],
             "scenes": [(scene.prompt_data(), scene.media_path) for scene in scenes],
@@ -232,7 +232,7 @@ async def _context(db: AsyncSession, user_id: int) -> _Context | None:
     )
     return _Context(
         basis,
-        identity,
+        avatar.identity,
         outfits,
         target,
         language if isinstance(language, str) else "",

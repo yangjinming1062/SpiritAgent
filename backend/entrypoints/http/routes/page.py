@@ -28,7 +28,7 @@ class _AdminFileResponse(FileResponse):
         await super().__call__({**scope, "headers": headers}, receive, send)
 
 
-@router.post("/admin/login", response_model=AdminTokenResponse)
+@router.post("/admin/login")
 async def admin_login(payload: AdminLoginRequest) -> AdminTokenResponse:
     # compare_digest 仅接受 ASCII str，先编码避免非 ASCII 输入触发 TypeError（500）而非 401
     user_ok = hmac.compare_digest(payload.username.encode("utf-8"), SETTINGS.admin_username.encode("utf-8"))

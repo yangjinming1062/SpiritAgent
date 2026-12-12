@@ -9,12 +9,12 @@ from entrypoints.http.routing import get_router
 router = get_router()
 
 
-@router.get("", response_model=DesktopConfigResponse)
+@router.get("")
 async def get_config(user: CurrentUser, db: DbSession) -> DesktopConfigResponse:
     return await desktop_configuration.get_config(user=user, db=db)
 
 
-@router.put("", response_model=DesktopConfigResponse)
+@router.put("")
 async def put_config(body: DesktopConfigPutRequest, user: CurrentUser, db: DbSession) -> DesktopConfigResponse:
     return await desktop_configuration.put_config(
         body=body, user=user, db=db, on_timezone_change=reschedule_timezone_change

@@ -1,5 +1,3 @@
-import json
-import math
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
@@ -7,7 +5,9 @@ from html.parser import HTMLParser
 import httpx
 
 from infrastructure.ai.providers.base import ProviderError, STTResult
+from infrastructure.ai.providers.http import ProviderResultUnknownError, is_replayable
 from infrastructure.redact import redact_sensitive_text
+from infrastructure.text import strict_json_loads, valid_db_text
 
 
 def response_retry_after(resp: httpx.Response) -> float | None:
@@ -25,7 +25,9 @@ def response_retry_after(resp: httpx.Response) -> float | None:
         if retry_at.tzinfo is None:
             retry_at = retry_at.replace(tzinfo=UTC)
         return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
-    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+    # 冷却时间最终会写入数据库，异常秒数不能溢出时间戳计算。
+    maximum = (datetime.max.replace(tzinfo=UTC) - datetime.now(UTC)).total_seconds()
+    return seconds if 0 <= seconds < maximum - 1 else None
 
 
 class _ErrorPageText(HTMLParser):
@@ -65,37 +67,44 @@ def _non_json_error(resp: httpx.Response) -> dict:
     return {**metadata, "raw": diagnostic[:500]} if diagnostic else metadata
 
 
+def invalid_response(resp: httpx.Response, message: str) -> ProviderError | ProviderResultUnknownError:
+    if resp.is_success and not is_replayable(resp.request):
+        return ProviderResultUnknownError(resp.request.method, str(resp.request.url))
+    return ProviderError(message, status_code=resp.status_code if resp.is_error else 502)
+
+
 def response_json(resp: httpx.Response) -> dict:
-    """解析对象响应；错误正文保留有界、脱敏的文本或二进制元信息。"""
+    """成功必须有明确对象；非幂等请求的损坏回执不能触发重提。"""
+    if not resp.is_success and not resp.is_error:
+        raise ProviderError("Unexpected provider HTTP status", status_code=resp.status_code)
     try:
-        body = resp.json()
-    except ValueError:
-        return _non_json_error(resp) if resp.status_code >= 400 else {}
-    if isinstance(body, dict):
+        body = strict_json_loads(resp.content)
+        if not isinstance(body, dict):
+            raise ValueError("Expected a JSON object")
         return body
-    return {"raw": str(body)} if body else {}
+    except ValueError as exc:
+        if resp.is_error:
+            return _non_json_error(resp)
+        raise invalid_response(resp, "Invalid provider response") from exc
 
 
 def parse_stream_event(raw: str | bytes, *, channel: str) -> dict:
-    """解析供应商音频流的 WebSocket 事件对象。"""
     try:
-        value = json.loads(raw)
-    except (TypeError, ValueError, RecursionError) as exc:
+        value = strict_json_loads(raw)
+    except (TypeError, ValueError) as exc:
         raise ProviderError(f"{channel} returned invalid JSON", status_code=502) from exc
     if not isinstance(value, dict):
         raise ProviderError(f"{channel} returned an invalid event", status_code=502)
     return value
 
 
-def transcription_result(body: dict, *, family: str) -> STTResult:
-    text = body.get("text")
-    if not isinstance(text, str):
-        raise ProviderError(f"{family} transcription response has no text field", status_code=502)
+def transcription_result(text: object, *, family: str) -> STTResult:
+    if not isinstance(text, str) or not valid_db_text(text):
+        raise ProviderError(f"{family} transcription response has invalid text", status_code=502)
     return STTResult(text=text.strip())
 
 
 def _format_err(family: str, err: object) -> str:
-    """把供应商错误体渲染为单行字符串；容忍 dict/str/任意嵌套形态。"""
     if isinstance(err, str):
         return f"{family} error: {err}"
     if isinstance(err, dict):
@@ -106,7 +115,6 @@ def _format_err(family: str, err: object) -> str:
 
 
 def raise_for_provider_response(resp: httpx.Response, *, family: str) -> dict:
-    """OpenAI 形态错误信封（``{"error": {...}}``）：返回 dict 体或抛 ProviderError。"""
     body = response_json(resp)
     if err := body.get("error"):
         msg = _format_err(family, err)

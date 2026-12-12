@@ -1,8 +1,9 @@
 import json
 import logging
+import math
 import re
 from datetime import UTC, date, datetime
-from typing import Any, overload
+from typing import Any, TypeGuard, overload
 
 from pydantic import BaseModel
 
@@ -25,6 +26,45 @@ def apply_partial(obj: Any, payload: BaseModel, /, *, exclude: set[str] | None =
         setattr(obj, field, value)
 
 
+_INVALID_DB_TEXT = re.compile(r"[\x00\ud800-\udfff]")
+
+
+def valid_db_text(value: str) -> bool:
+    return "\x00" not in value if value.isascii() else _INVALID_DB_TEXT.search(value) is None
+
+
+def valid_identifier(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and bool(value) and not value.isspace() and value.isprintable()
+
+
+def _valid_json(value: object) -> bool:
+    if isinstance(value, dict):
+        return all(_valid_json(key) and _valid_json(item) for key, item in value.items())
+    if isinstance(value, list):
+        return all(map(_valid_json, value))
+    if isinstance(value, str):
+        return valid_db_text(value)
+    return not isinstance(value, float) or math.isfinite(value)
+
+
+def _unique_json_object(entries: list[tuple[str, object]]) -> dict[str, object]:
+    value = dict(entries)
+    if len(value) != len(entries):
+        raise ValueError("JSON 对象含重复字段")
+    return value
+
+
+def strict_json_loads(text: str | bytes) -> Any:
+    """协议和工具输入必须无重复键，数值和字符串可在 JSONB 与 UTF-8 间往返。"""
+    try:
+        value = json.loads(text, object_pairs_hook=_unique_json_object)
+        if not _valid_json(value):
+            raise ValueError("JSON 含非法字符或非有限数值")
+        return value
+    except RecursionError as exc:
+        raise ValueError("JSON 嵌套过深") from exc
+
+
 def safe_json_loads(text: str, default: Any = None) -> Any:
     try:
         return json.loads(text)
@@ -33,7 +73,7 @@ def safe_json_loads(text: str, default: Any = None) -> Any:
 
 
 def strip_outer_code_fence(raw: str) -> str:
-    """剥离最外层 ```...``` 包装；只匹配首个开 fence 与字符串末尾的闭 fence，避免破坏 JSON 内的 ``` 子串。"""
+    """只去掉完整的最外层围栏，保留正文中的反引号。"""
     cleaned = raw.strip()
     if cleaned.startswith("```"):
         first_newline = cleaned.find("\n")
@@ -53,31 +93,33 @@ def parse_llm_json(text: str | None) -> Any:
             lines = lines[:-1]
         s = "\n".join(lines).strip()
     try:
-        return json.loads(s)
+        return strict_json_loads(s)
     except json.JSONDecodeError:
         pass
+    except ValueError:
+        return None
     for opening, closing in (("{", "}"), ("[", "]")):
         start, end = s.find(opening), s.rfind(closing)
         if start != -1 and end > start:
             try:
-                return json.loads(s[start : end + 1])
+                return strict_json_loads(s[start : end + 1])
             except json.JSONDecodeError:
-                pass
+                continue
+            except ValueError:
+                return None
     return None
 
 
 def tool_error(msg: str) -> str:
-    """把工具侧失败序列化成 LLM 可读的 JSON 字符串。"""
     return json.dumps({"success": False, "error": msg}, ensure_ascii=False)
 
 
 def utc_now() -> datetime:
-    """带时区的 UTC datetime，与 DB 约定一致（timestamptz 列）。"""
     return datetime.now(UTC)
 
 
 def ensure_utc(dt: datetime) -> datetime:
-    """给失去 tzinfo 的 datetime 补 UTC（DB 约定 timestamptz，PG 自带 tzinfo；本函数是其他来源的兜底）。"""
+    """无时区值按 UTC 解释。"""
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
 
 
@@ -223,12 +265,20 @@ def coerce_int(value: Any, default: int | None) -> int | None:
         return default
 
 
+def cjk_count(text: str) -> int:
+    if text.isascii():
+        return 0
+    # 分段限制中西文交替时的临时对象数。
+    span = 2048
+    return sum(sum(map(len, _CJK_RUNS.findall(text, start, start + span))) for start in range(0, len(text), span))
+
+
+def tokens_from_counts(length: int, cjk: int) -> int:
+    """同一文本分段统计时只在最后取整。"""
+    return int(cjk * 1.3 + (length - cjk + 3) // 4)
+
+
 def approx_text_tokens(text: str) -> int:
-    """CJK 字符约 1.3 token/字、西文约 4 字符/token；空串返 0。"""
     if text.isascii():
         return (len(text) + 3) // 4
-    # 限制单次匹配分配，混排长文不会临时分配与字符数等量的对象。
-    span = 2048
-    cjk_count = sum(sum(map(len, _CJK_RUNS.findall(text, start, start + span))) for start in range(0, len(text), span))
-    other_count = len(text) - cjk_count
-    return max(1, int(cjk_count * 1.3 + (other_count + 3) // 4))
+    return tokens_from_counts(len(text), cjk_count(text))

@@ -6,6 +6,7 @@ from datetime import datetime
 from infrastructure.library_visibility import visible_library_work
 from infrastructure.models import id_in
 from infrastructure.pagination import decode_timestamp_cursor, encode_timestamp_cursor
+from infrastructure.search import term_match
 from infrastructure.text import utc_now
 from sqlalchemy import case, func, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -51,8 +52,6 @@ def state_view(row: LifeState) -> LifeStateView:
 
 
 async def active_pursuit_title(db: AsyncSession, user_id: int, pursuit_id: int | None) -> str:
-    """读取当前生活事项标题，供跨域呈现投影使用；不存在时保持空值。"""
-
     if pursuit_id is None:
         return ""
     return (
@@ -137,7 +136,7 @@ async def completed_personal_works(
             case({i: rank for rank, i in enumerate(preferred_events)}, value=LifeEvent.id, else_=len(preferred_events))
         )
     if terms:
-        query = query.order_by(or_(*(LifeStep.description.icontains(term, autoescape=True) for term in terms)).desc())
+        query = query.order_by(or_(*(term_match(LifeStep.description, term) for term in terms)).desc())
     rows = await db.execute(query.order_by(LifeEvent.occurred_at.desc(), LifeEvent.id.desc()).limit(limit))
     return [
         PersonalWorkView(
@@ -160,8 +159,6 @@ async def steps_by_id(db: AsyncSession, user_id: int, identifiers: Collection[in
 
 
 def empty_state_view(user_id: int) -> LifeStateView:
-    """返回尚未落库账户的初始生活状态。"""
-
     return LifeStateView(
         user_id=user_id,
         current_activity="",
@@ -298,7 +295,6 @@ async def get_life_state(db: AsyncSession, user_id: int) -> LifeState | None:
 
 
 async def get_life_mood(db: AsyncSession, user_id: int) -> str | None:
-    """读取当前心情，避免调用方依赖 Life ORM。"""
     return await db.scalar(select(LifeState.mood).where(LifeState.user_id == user_id))
 
 

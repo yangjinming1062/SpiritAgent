@@ -20,25 +20,23 @@ async def _private_response(response: Response) -> None:
 router = get_router(dependencies=[Depends(_private_response)])
 
 
-@router.post("/pairings", response_model=PairingResponse)
+@router.post("/pairings")
 async def create_pairing(session: CurrentSession, db: DbSession) -> PairingResponse:
     return await remote_use_cases.create_pairing(session[0].id, db)
 
 
-@router.get("/pairings/{pairing_id}", response_model=PairingResponse)
+@router.get("/pairings/{pairing_id}")
 async def pairing_status(pairing_id: ResourceId, session: CurrentSession, db: DbSession) -> PairingResponse:
     return await remote_use_cases.pairing_status(pairing_id, session[0].id, db)
 
 
-@router.delete("/pairings/{pairing_id}", response_model=MessageResponse)
+@router.delete("/pairings/{pairing_id}")
 async def cancel_pairing(pairing_id: ResourceId, session: CurrentSession, db: DbSession) -> MessageResponse:
     await remote_use_cases.cancel_pairing(pairing_id, session[0].id, db)
     return MessageResponse(message="二维码已取消。")
 
 
-@router.post(
-    "/session/exchange", response_model=RemoteSessionResponse, openapi_extra=operation_policy(identities=("remote",))
-)
+@router.post("/session/exchange", openapi_extra=operation_policy(identities=("remote",)))
 async def exchange_pairing(
     payload: ExchangeRequest, request: Request, response: Response, db: DbSession
 ) -> RemoteSessionResponse:
@@ -60,7 +58,7 @@ async def exchange_pairing(
     return exchange.response
 
 
-@router.get("/session", response_model=RemoteSessionResponse, openapi_extra=operation_policy(identities=("remote",)))
+@router.get("/session", openapi_extra=operation_policy(identities=("remote",)))
 async def current_remote_session(request: Request, session: CurrentRemoteSession) -> RemoteSessionResponse:
     user, device = session
     return remote_use_cases.session_response(
@@ -68,7 +66,7 @@ async def current_remote_session(request: Request, session: CurrentRemoteSession
     )
 
 
-@router.delete("/session", response_model=MessageResponse, openapi_extra=operation_policy(identities=("remote",)))
+@router.delete("/session", openapi_extra=operation_policy(identities=("remote",)))
 async def logout_remote_session(response: Response, session: CurrentRemoteSession, db: DbSession) -> MessageResponse:
     user, device = session
     await remote_use_cases.logout_remote_session(user.id, device.id, db)
@@ -78,19 +76,19 @@ async def logout_remote_session(response: Response, session: CurrentRemoteSessio
     return MessageResponse(message="已退出登录。")
 
 
-@router.get("/devices", response_model=DeviceListResponse)
+@router.get("/devices")
 async def list_remote_devices(session: CurrentSession, db: DbSession) -> DeviceListResponse:
     return await remote_use_cases.list_remote_devices(session[0].id, db)
 
 
-@router.delete("/devices/{device_id}", response_model=MessageResponse)
+@router.delete("/devices/{device_id}")
 async def revoke_remote_device(device_id: ResourceId, session: CurrentSession, db: DbSession) -> MessageResponse:
     await remote_use_cases.revoke_remote_device(device_id, session[0].id, db)
     await terminate_remote_sessions(session[0].id, {device_id})
     return MessageResponse(message="设备授权已撤销。")
 
 
-@router.delete("/devices", response_model=MessageResponse)
+@router.delete("/devices")
 async def revoke_all_remote_devices(session: CurrentSession, db: DbSession) -> MessageResponse:
     await remote_use_cases.revoke_all_remote_devices(session[0].id, db)
     await reconcile_revoked_channels(session[0].id, remote=True)

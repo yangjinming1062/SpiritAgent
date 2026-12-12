@@ -4,8 +4,6 @@ from infrastructure.ai.providers.base import ChatProvider
 
 
 class QwenChatProvider(ChatProvider):
-    """通过千问 OpenAI Responses 兼容端点提供模型卡指定的 chat。"""
-
     supports_audio: ClassVar[bool] = True
     supports_video: ClassVar[bool] = True
     provider_name = "qwen"

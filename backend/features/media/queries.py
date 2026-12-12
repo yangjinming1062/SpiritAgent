@@ -2,14 +2,18 @@
 
 from collections.abc import Collection
 
+from infrastructure.assets.references import asset_paths
+from infrastructure.models import id_in
 from infrastructure.request_errors import RequestError
 from infrastructure.text import utc_now
 from runtime.events.emit import emit_ws_event
-from sqlalchemy import or_, select, union_all
+from sqlalchemy import or_, select, union_all, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from features.jobs.service import mark_jobs_for_cleanup
+
 from .chain import MediaChainState, video_failure_message
-from .contracts import ReleasedVideoJobs, VideoJobAssetReferences, VideoJobSnapshot
+from .contracts import ReleasedVideoJobs, VideoJobSnapshot
 from .identity_contracts import VisualIdentitySnapshot
 from .models import ImageGenJob, VideoGenJob
 from .reference_reader import visual_identity_is_current
@@ -29,7 +33,7 @@ async def source_media_jobs(
             model.owner_id == user_id,
             model.conversation_id == conversation_id,
             model.source_message_id == source_id,
-            model.id.in_(job_ids),
+            id_in(model.id, job_ids),
         )
         for model in (ImageGenJob, VideoGenJob)
     ]
@@ -94,7 +98,7 @@ async def chat_video_by_media_id(
 async def get_video_jobs(db: AsyncSession, user_id: int, job_ids: Collection[int]) -> dict[int, VideoJobSnapshot]:
     if not job_ids:
         return {}
-    rows = await db.scalars(select(VideoGenJob).where(VideoGenJob.id.in_(job_ids), VideoGenJob.user_id == user_id))
+    rows = await db.scalars(select(VideoGenJob).where(id_in(VideoGenJob.id, job_ids), VideoGenJob.user_id == user_id))
     snapshots = await _video_job_snapshots(db, list(rows))
     return {snapshot.id: snapshot for snapshot in snapshots}
 
@@ -177,38 +181,41 @@ async def transfer_reply_videos(
         if row.user_id != user_id or row.conversation_id != int(session_id) or not row.structured_reply:
             raise ValueError("Video task does not belong to this reply")
         row.reply_message_id = to_message_id
-        await db.flush()
         transferred.append(row)
+    if transferred:
+        await db.flush()
     return await _video_job_snapshots(db, transferred)
-
-
-def _asset_references(row: VideoGenJob) -> VideoJobAssetReferences:
-    return VideoJobAssetReferences(
-        video_url=row.video_url,
-        candidate_video_url=row.candidate_video_url,
-        params_json=row.params_json,
-        generation_state_json=row.checkpoint or {},
-    )
 
 
 async def invalidate_conversation_video_jobs(
     db: AsyncSession, user_id: int, message_ids: Collection[int], session_ids: Collection[str] = ()
 ) -> ReleasedVideoJobs:
     """源用户消息先由会话所有者加锁；视频行依 ID 锁定，与终态交付保持相同顺序。"""
-    ownership = or_(VideoGenJob.source_message_id.in_(message_ids), VideoGenJob.reply_message_id.in_(message_ids))
+    ownership = or_(id_in(VideoGenJob.source_message_id, message_ids), id_in(VideoGenJob.reply_message_id, message_ids))
     if session_ids:
-        ownership = or_(ownership, VideoGenJob.conversation_id.in_([int(value) for value in session_ids]))
-    rows = list(
-        await db.scalars(
-            select(VideoGenJob)
-            .where(VideoGenJob.user_id == user_id, ownership)
-            .order_by(VideoGenJob.id)
-            .with_for_update()
+        ownership = or_(ownership, id_in(VideoGenJob.conversation_id, [int(value) for value in session_ids]))
+    rows = await db.execute(
+        select(
+            VideoGenJob.id,
+            VideoGenJob.video_url,
+            VideoGenJob.candidate_video_url,
+            VideoGenJob.params_json,
+            VideoGenJob.checkpoint,
         )
+        .where(VideoGenJob.user_id == user_id, ownership)
+        .order_by(VideoGenJob.id)
+        .with_for_update()
     )
-    for row in rows:
-        row.cleanup_requested_at = utc_now()
-        row.cleanup_pending = True
-    return ReleasedVideoJobs(
-        job_ids=frozenset(row.id for row in rows), references=tuple(_asset_references(row) for row in rows)
-    )
+    ids: set[int] = set()
+    paths: set[str] = set()
+    for job_id, *references in rows:
+        ids.add(job_id)
+        paths.update(asset_paths(references, user_id))
+    if ids:
+        await db.execute(
+            update(VideoGenJob.__table__)
+            .where(VideoGenJob.owner_id == user_id, id_in(VideoGenJob.id, ids))
+            .values(cleanup_requested_at=utc_now())
+        )
+        await mark_jobs_for_cleanup(db, user_id, ids, discard=False)
+    return ReleasedVideoJobs(job_ids=frozenset(ids), paths=frozenset(paths))

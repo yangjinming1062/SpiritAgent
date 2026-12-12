@@ -1,22 +1,23 @@
 import contextlib
-import json
-import math
 import re
 import secrets
 import shutil
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from infrastructure.async_io import run_blocking
 from infrastructure.config import SETTINGS
 from infrastructure.logger import get_logger
+from infrastructure.text import strict_json_loads
 
 logger = get_logger(__name__)
 
 _WORK_DIR_PREFIX = "media-work-"
-_FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_FILE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
 def _storage_dir() -> Path:
@@ -44,158 +45,111 @@ def purge_media_work(user_id: int | None = None) -> None:
             shutil.rmtree(path)
 
 
-def _meta_path(file_id: str) -> Path:
-    return _storage_dir() / f"{file_id}.json"
+class _Metadata(BaseModel):
+    model_config = ConfigDict(strict=True, allow_inf_nan=False, hide_input_in_errors=True)
+
+    path: str
+    user_id: int = Field(gt=0)
+    created_at: float
+    content_type: str = Field(min_length=1, pattern=r"^[a-zA-Z0-9.+-]+/[a-zA-Z0-9.+-]+$")
+    size: int = Field(gt=0)
+
+    def media(self, metadata: Path) -> Path | None:
+        # 数据目录可以迁移，只采信与元数据同名的媒体文件。
+        name = Path(self.path).name
+        if not name.startswith(metadata.stem + ".") or not _valid_extension(name[len(metadata.stem) + 1 :]):
+            return None
+        return metadata.with_name(name)
+
+    def expired(self, now: float) -> bool:
+        return now - self.created_at > SETTINGS.temp_file_ttl_hours * 3600
 
 
-def _media_path(file_id: str, ext: str) -> Path:
-    return _storage_dir() / f"{file_id}.{ext}"
+def _valid_extension(ext: str) -> bool:
+    return ext.isascii() and ext.isalnum() and ext.lower() != "json"
 
 
-def _valid_file_id(file_id: str) -> bool:
-    return _FILE_ID_RE.fullmatch(file_id) is not None
-
-
-def _read_metadata(path: Path) -> dict | None:
-    try:
-        value = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return None
-    return value if isinstance(value, dict) else None
-
-
-def _metadata_created_at(meta: dict) -> float | None:
-    try:
-        created_at = float(meta.get("created_at", 0))
-    except (TypeError, ValueError):
-        return None
-    return created_at if math.isfinite(created_at) else None
-
-
-def _metadata_path(meta: dict) -> Path | None:
-    value = meta.get("path")
-    if not isinstance(value, str) or not value:
-        return None
-    return Path(value)
-
-
-# meta["path"] 记录写入时的绝对路径；仅文件名存活，按名在当前目录定位，数据目录迁移后仍可用。
-def _media_file_for(meta_path: Path, meta: dict) -> Path | None:
-    recorded = _metadata_path(meta)
-    if recorded is None:
+def _read_metadata(path: Path) -> _Metadata | None:
+    if path.is_symlink():
         return None
     try:
-        return meta_path.with_name(recorded.name)
+        return _Metadata.model_validate(strict_json_loads(path.read_bytes()))
+    except FileNotFoundError:
+        return None
     except ValueError:
+        logger.warning("invalid temporary media metadata", extra={"file_id": path.stem})
         return None
-
-
-def owned_temp_files(file_id: str, user_id: int) -> list[Path]:
-    """返回该用户名下临时文件的元数据与数据文件路径（账户清理用）；ID 非法、元数据缺失或归属其他用户时为空。"""
-    if not _valid_file_id(file_id):
-        return []
-    meta_path = _meta_path(file_id)
-    meta = _read_metadata(meta_path)
-    if meta is None or meta.get("user_id") != user_id:
-        return []
-    media = _media_file_for(meta_path, meta)
-    if media is None:
-        return []
-    return [meta_path, media] if media.is_file() and media != meta_path else [meta_path]
 
 
 def save_file(data: bytes, content_type: str, ext: str, *, user_id: int) -> str:
-    """保存到 temp 存储，返回 file_id；``user_id`` 记录归属供删除用户时清理；写失败时清理半成品文件避免无 TTL 孤儿。"""
+    if not _valid_extension(ext):
+        raise ValueError("Invalid temporary media extension")
     file_id = secrets.token_urlsafe(16)
-    filepath = _media_path(file_id, ext)
-
-    meta = {
-        "path": str(filepath),
-        "user_id": user_id,
-        "created_at": time.time(),
-        "content_type": content_type,
-        "size": len(data),
-    }
+    media = _storage_dir() / f"{file_id}.{ext}"
+    meta = _Metadata(
+        path=media.name, user_id=user_id, created_at=time.time(), content_type=content_type, size=len(data)
+    )
+    output = media.open("xb")
     try:
-        with open(filepath, "wb") as f:
-            f.write(data)
-        with open(_meta_path(file_id), "w") as f:
-            json.dump(meta, f)
-    except OSError as exc:
-        _safe_unlink(filepath)
-        _safe_unlink(_meta_path(file_id))
-        logger.warning("temp file write failed; partial removed", extra={"file_id": file_id, "error": str(exc)})
+        with output:
+            output.write(data)
+        # 文件关闭后才一次性公开元数据，不覆盖已有 ID。
+        with NamedTemporaryFile(dir=media.parent, delete_on_close=False) as pending:
+            pending.write(meta.model_dump_json().encode())
+            pending.close()
+            media.with_suffix(".json").hardlink_to(pending.name)
+    except BaseException:
+        media.unlink(missing_ok=True)
         raise
-
-    logger.info("Temp file saved", extra={"file_id": file_id, "size": len(data), "user_id": user_id})
     return file_id
 
 
-def get_file_path(file_id: str) -> tuple[Path, str] | None:
-    """按 ID 取文件路径与 content_type；未找到/已过期返 None。"""
-    if not _valid_file_id(file_id):
+def get_file_path(file_id: str, *, user_id: int | None = None) -> tuple[Path, str] | None:
+    if not _FILE_ID_RE.fullmatch(file_id):
         return None
-    meta_path = _meta_path(file_id)
-    meta = _read_metadata(meta_path)
-    if meta is None:
+    path = _storage_dir() / f"{file_id}.json"
+    meta = _read_metadata(path)
+    if meta is None or (user_id is not None and meta.user_id != user_id) or meta.expired(time.time()):
         return None
-    created_at = _metadata_created_at(meta)
-    if created_at is None or time.time() - created_at > SETTINGS.temp_file_ttl_hours * 3600:
+    media = meta.media(path)
+    if media is None or media.is_symlink() or not media.is_file():
         return None
-    media = _media_file_for(meta_path, meta)
-    if media is None:
+    try:
+        if media.stat().st_size != meta.size:
+            logger.warning("temporary media size mismatch", extra={"file_id": file_id})
+            return None
+    except FileNotFoundError:
         return None
-    resolved_path = media.resolve()
-    if not resolved_path.is_relative_to(_storage_dir().resolve()) or not resolved_path.is_file():
-        return None
-    content_type = meta.get("content_type")
-    return resolved_path, content_type if isinstance(content_type, str) else "image/png"
+    return media, meta.content_type
 
 
-def _iter_meta_files() -> Iterator[tuple[Path, dict]]:
-    for mp in _storage_dir().glob("*.json"):
-        meta = _read_metadata(mp)
-        if meta is None:
-            _safe_unlink(mp)
+def _remove(path: Path, meta: _Metadata) -> None:
+    if media := meta.media(path):
+        media.unlink(missing_ok=True)
+    path.unlink(missing_ok=True)
+
+
+def delete_temp_file(file_id: str) -> None:
+    if _FILE_ID_RE.fullmatch(file_id):
+        path = _storage_dir() / f"{file_id}.json"
+        if meta := _read_metadata(path):
+            _remove(path, meta)
+
+
+def _purge(user_id: int | None) -> None:
+    now = time.time()
+    for path in _storage_dir().glob("*.json"):
+        if not _FILE_ID_RE.fullmatch(path.stem):
             continue
-        yield mp, meta
+        meta = _read_metadata(path)
+        if meta is not None and (meta.expired(now) if user_id is None else meta.user_id == user_id):
+            _remove(path, meta)
 
 
 def cleanup_expired() -> None:
-    ttl = SETTINGS.temp_file_ttl_hours * 3600
-    now = time.time()
-    count = 0
-    for mp, meta in _iter_meta_files():
-        created_at = _metadata_created_at(meta)
-        if created_at is None:
-            created_at = 0.0
-        if now - created_at > ttl:
-            media = _media_file_for(mp, meta)
-            if media is not None:
-                _safe_unlink(media)
-            _safe_unlink(mp)
-            count += 1
-    if count:
-        logger.info("Cleaned up expired temp files", extra={"count": count})
+    _purge(None)
 
 
 def purge_user(user_id: int) -> None:
-    """删除该用户名下的全部临时文件（被遗忘权）。"""
     purge_media_work(user_id)
-    count = 0
-    for mp, meta in _iter_meta_files():
-        if meta.get("user_id") == user_id:
-            media = _media_file_for(mp, meta)
-            if media is not None:
-                _safe_unlink(media)
-            _safe_unlink(mp)
-            count += 1
-    if count:
-        logger.info("Purged user temp files", extra={"user_id": user_id, "count": count})
-
-
-def _safe_unlink(path: Path) -> None:
-    with contextlib.suppress(OSError):
-        resolved_path = path.resolve()
-        if resolved_path.is_relative_to(_storage_dir().resolve()):
-            resolved_path.unlink(missing_ok=True)
+    _purge(user_id)

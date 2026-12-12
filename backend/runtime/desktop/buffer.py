@@ -13,7 +13,6 @@ class BufferedFrame:
     frame: dict[str, Any]
     event_id: int | None
     timestamp: float = 0.0
-    attempted: bool = False
 
 
 class ReplayBuffer:

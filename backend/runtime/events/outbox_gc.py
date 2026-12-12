@@ -25,7 +25,7 @@ async def run_outbox_gc() -> None:
     companion_cutoff = now - timedelta(seconds=COMPANION_TURN_MAX_AGE_SECONDS)
 
     async with SESSION_LOCAL() as db:
-        stmt = (
+        expired = (
             select(WSEvent.id)
             .where(
                 or_(
@@ -36,10 +36,11 @@ async def run_outbox_gc() -> None:
                 )
             )
             .limit(OUTBOX_GC_BATCH_SIZE)
+            .with_for_update(skip_locked=True)
         )
-        candidate_ids = (await db.execute(stmt)).scalars().all()
-        if not candidate_ids:
-            return
-        await db.execute(delete(WSEvent).where(WSEvent.id.in_(candidate_ids)))
+        result = await db.execute(
+            delete(WSEvent).where(WSEvent.id.in_(expired)).execution_options(synchronize_session=False)
+        )
         await db.commit()
-    logger.info("WS outbox GC reaped events", extra={"reaped": len(candidate_ids)})
+    if result.rowcount:
+        logger.info("WS outbox GC reaped events", extra={"reaped": result.rowcount})

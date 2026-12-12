@@ -1,6 +1,5 @@
 """只在说出口前校正回忆中的台词，媒体与已决定的表达方式沿用原交付。"""
 
-import json
 from collections.abc import Callable, Iterator, Sequence
 from typing import Any, Literal
 
@@ -24,6 +23,7 @@ from infrastructure.redact import redact_sensitive_text
 from infrastructure.text import safe_json_loads
 from pydantic import JsonValue
 
+from .message_sanitization import tool_result_calls
 from .reply_delivery import decode_companion_reply
 from .reply_links import ReplyReferences
 
@@ -207,51 +207,39 @@ async def _confirm_ordinary_lines(
     return frozenset(confirmed)
 
 
-def _current_tool_items(context: dict[str, Any]) -> list[dict[str, Any]]:
+def _current_tool_start(context: dict[str, Any]) -> int:
     start = context.get("turn_tool_start")
     if start is None:
         indices = context.get("user_input_indices", ())
         start = max(indices) + 1 if indices else len(context["input"])
-    return context["input"][start:]
+    return start
 
 
 def consulted_personal_archive(context: dict[str, Any]) -> bool:
     return any(
         item.get("type") == "function_call" and item.get("name") in _PERSONAL_ARCHIVES
-        for item in _current_tool_items(context)
+        for item in context["input"][_current_tool_start(context) :]
     )
 
 
 def recollection_evidence(context: dict[str, Any]) -> dict[str, Any]:
     items = context["input"]
-    current = _current_tool_items(context)
-    web_calls = {
-        item["call_id"]: item["name"]
-        for item in current
-        if item.get("type") == "function_call"
-        and item.get("call_id")
-        and item.get("name") in {"web_extract", "web_search"}
-    }
+    current_start = _current_tool_start(context)
     sources = []
-    for item in current:
-        if item.get("type") == "function_call_output" and (tool := web_calls.get(item.get("call_id"))):
-            output = item["output"]
+    excerpts = []
+    for result_index, call_index in tool_result_calls(items).items():
+        tool = items[call_index].get("name")
+        output = items[result_index]["output"]
+        if tool in _PERSONAL_ARCHIVES:
+            text = str(output)
+            excerpts.append({"text": text[:12000], "excerpted": len(text) > 12000})
+        elif call_index >= current_start and tool in {"web_extract", "web_search"}:
             result = safe_json_loads(output) if isinstance(output, str) else None
             sources.append(
                 {"tool": tool, "result": result}
                 if isinstance(result, dict)
                 else {"tool": tool, "partial_output": output}
             )
-    archives = {
-        item.get("call_id")
-        for item in items
-        if item.get("type") == "function_call" and item.get("name") in _PERSONAL_ARCHIVES
-    }
-    excerpts = [
-        {"text": str(item["output"])[:12000], "excerpted": len(str(item["output"])) > 12000}
-        for item in items
-        if item.get("type") == "function_call_output" and item.get("call_id") in archives
-    ]
     user_indices = set(context.get("user_input_indices", ()))
     exchange = [
         {"role": item["role"], "text": part["text"][:2000], "excerpted": len(part["text"]) > 2000}
@@ -403,9 +391,9 @@ def _replacement_bubbles(
     # 沿用交付校验的分句和链接边界，再绑定原语音演绎。
     if not ReplyReferences.from_texts((line,)).sources <= references.sources:
         raise ValueError("A correction must preserve the supplied links")
-    envelope = json.dumps({"kind": kind, "bubbles": [{"type": "text", "text": line}]}, ensure_ascii=False)
-    split, _, _ = decode_companion_reply(envelope, references=references)
-    parts = [TextBubble.model_validate(value) for value in json.loads(split)]
+    envelope = {"kind": kind, "bubbles": [{"type": "text", "text": line}]}
+    split, _ = decode_companion_reply(envelope, references=references)
+    parts = [TextBubble.model_validate(value) for value in split.bubbles]
     if isinstance(raw, TextBubble):
         return parts, parts
     assert isinstance(bubble, VoiceBubble)

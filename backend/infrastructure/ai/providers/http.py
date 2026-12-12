@@ -48,7 +48,6 @@ class ProviderResultUnknownError(OpenAIError):
 
 
 async def download_bytes(url: str) -> bytes:
-    """下载外部资产并限制大小。"""
     return await download_capped(url, max_bytes=REMOTE_ASSET_DOWNLOAD_MAX_BYTES)
 
 
@@ -65,21 +64,21 @@ class _RetryAsyncTransport(httpx.AsyncBaseTransport):
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         body = await request.aread()
-        last_exc: BaseException | None = None
-        for attempt in range(self._max_attempts):
+        replayable = is_replayable(request)
+        attempt = 0
+        while True:
             current = _clone_request(request, body) if attempt > 0 else request
             try:
                 response = await self._inner.handle_async_request(current)
             except _RETRYABLE_TRANSPORT_EXC as exc:
-                last_exc = exc
-                if not _can_retry(request, exc):
+                if not replayable and not isinstance(exc, _SAFE_BEFORE_SEND_EXC):
                     logger.warning(
                         "provider http result unknown; automatic retry suppressed",
-                        extra={"method": request.method, "url": str(request.url), "error": type(exc).__name__},
+                        extra={"method": request.method, "host": request.url.host, "error": type(exc).__name__},
                     )
                     raise ProviderResultUnknownError(request.method, str(request.url)) from exc
                 if attempt + 1 >= self._max_attempts:
-                    break
+                    raise
                 delay = min(self._base_delay * (2**attempt), self._max_delay)
                 # ±25% 抖动缓解 thundering herd；非负后下界 0
                 sleep_for = max(0.0, delay + delay * random.uniform(-0.25, 0.25))
@@ -90,34 +89,31 @@ class _RetryAsyncTransport(httpx.AsyncBaseTransport):
                         "max_attempts": self._max_attempts,
                         "delay_s": round(sleep_for, 2),
                         "method": request.method,
-                        "url": str(request.url),
+                        "host": request.url.host,
                         "error": type(exc).__name__,
                     },
                 )
+                attempt += 1
                 await asyncio.sleep(sleep_for)
             else:
                 # 响应头已到但响应体尚未读完：非幂等请求此时断线同样可能已生效。SSE 由流式调用方按是否已出首包处理
                 stream = response.stream
                 if (
                     isinstance(stream, httpx.AsyncByteStream)
-                    and not _is_replayable(request)
-                    and not response.headers.get("content-type", "").startswith("text/event-stream")
+                    and not replayable
+                    and response.headers.get("content-type", "").partition(";")[0].strip().lower()
+                    != "text/event-stream"
                 ):
                     response.stream = _ResultUnknownOnReadStream(stream, request)
                 return response
-        assert last_exc is not None  # loop entered only via except branch
-        raise last_exc
 
     async def aclose(self) -> None:
         await self._inner.aclose()
 
 
-def _is_replayable(request: httpx.Request) -> bool:
-    return request.method.upper() in _IDEMPOTENT_METHODS or "Idempotency-Key" in request.headers
-
-
-def _can_retry(request: httpx.Request, exc: BaseException) -> bool:
-    return _is_replayable(request) or isinstance(exc, _SAFE_BEFORE_SEND_EXC)
+def is_replayable(request: httpx.Request) -> bool:
+    keys = request.headers.get_list("Idempotency-Key")
+    return request.method in _IDEMPOTENT_METHODS or (len(keys) == 1 and bool(keys[0].strip()))
 
 
 class _ResultUnknownOnReadStream(httpx.AsyncByteStream):
@@ -131,10 +127,10 @@ class _ResultUnknownOnReadStream(httpx.AsyncByteStream):
         try:
             async for chunk in self._inner:
                 yield chunk
-        except _RETRYABLE_TRANSPORT_EXC as exc:
+        except (httpx.TransportError, httpx.DecodingError) as exc:
             logger.warning(
                 "provider http response lost while reading body; result unknown",
-                extra={"method": self._request.method, "url": str(self._request.url), "error": type(exc).__name__},
+                extra={"method": self._request.method, "host": self._request.url.host, "error": type(exc).__name__},
             )
             raise ProviderResultUnknownError(self._request.method, str(self._request.url)) from exc
 
@@ -414,7 +410,7 @@ async def aclose_all() -> None:
 
 
 class _RetryAwareAsyncOpenAI(AsyncOpenAI):
-    """在 SDK 默认 _should_retry 之外拦截 500/502 中的请求校验错误（畸形请求每次重试都失败），其余决策完全继承父类。"""
+    """部分网关用 500 或 502 表示参数错误，重复请求无法修复。"""
 
     def _should_retry(self, response: httpx.Response, *args: Any, **kwargs: Any) -> bool:  # type: ignore[override]
         if response.status_code in (500, 502):
@@ -472,7 +468,6 @@ def get_http(base_url: str, api_key: str, *, auth_header: dict[str, str] | None 
 
 
 def get_async_client(api_key: str, base_url: str) -> AsyncOpenAI:
-    """按 (api_key, base_url) 缓存 AsyncOpenAI 客户端。"""
     key = (api_key, base_url.rstrip("/"))
     with _cache_lock:
         if _closing:

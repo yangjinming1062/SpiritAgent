@@ -23,12 +23,12 @@ class OnboardingPatchRequest(BaseModel):
     value: str | None = None
 
 
-@router.get("", response_model=OnboardingStateResponse)
+@router.get("")
 async def get_onboarding(user: CurrentUser, db: DbSession) -> OnboardingStateResponse:
     return await get_onboarding_state(db, user.id)
 
 
-@router.patch("", response_model=OnboardingStateResponse)
+@router.patch("")
 async def patch_onboarding(user: CurrentUser, db: DbSession, body: OnboardingPatchRequest) -> OnboardingStateResponse:
     try:
         return await submit_onboarding_field(db, user.id, body.field, body.value)
@@ -36,7 +36,7 @@ async def patch_onboarding(user: CurrentUser, db: DbSession, body: OnboardingPat
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@router.put("/profile", response_model=OnboardingStateResponse)
+@router.put("/profile")
 async def put_onboarding_profile(
     user: CurrentUser, db: DbSession, body: OnboardingProfileRequest
 ) -> OnboardingStateResponse:

@@ -7,13 +7,27 @@ from infrastructure.ai.providers.base import EmbeddingProvider
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.domain_locks import transaction_owner, transaction_owns
 from infrastructure.logger import get_logger
-from infrastructure.search import QueryEmbedding, valid_vectors
+from infrastructure.models import vector_array
+from infrastructure.search import QueryEmbedding
 from infrastructure.text import utc_now
 from runtime.background import TaskScope
 from runtime.events.emit import emit_ws_event
 from runtime.memory_scope import EmbeddingItem, MemoryScope, MemorySource, validate_memory_scope
 from runtime.user_maintenance import is_user_in_maintenance
-from sqlalchemy import ColumnElement, and_, delete, exists, func, select, text
+from sqlalchemy import (
+    ARRAY,
+    BigInteger,
+    ColumnElement,
+    Integer,
+    Text,
+    and_,
+    delete,
+    exists,
+    func,
+    literal,
+    select,
+    text,
+)
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -70,8 +84,8 @@ async def _rebuild_embeddings(user_id: int) -> None:
                     matches.append(MemoryEmbeddingRow.dimensions == dimensions)
                 current = exists(select(MemoryEmbeddingRow.id).where(*matches))
                 rows = list(
-                    await db.scalars(
-                        select(Memory)
+                    await db.execute(
+                        select(Memory.id, Memory.system_preset_id, Memory.content, Memory.content_version)
                         .where(
                             Memory.user_id == user_id,
                             active_memory_filter(),
@@ -298,54 +312,66 @@ async def _backfill_embeddings(
     expected_dimensions: int | None = None,
 ) -> bool:
     try:
-        vectors = await generate_embeddings([row.content for row in rows], provider, user_id=scope.user_id)
-        if vectors is None:
-            return False
-        if not valid_vectors(vectors, len(rows), expected_dimensions):
-            logger.warning("Invalid memory embeddings", extra={"scope": str(scope)})
+        vectors = await generate_embeddings(
+            [row.content for row in rows], provider, user_id=scope.user_id, dimensions=expected_dimensions
+        )
+        if not vectors or is_user_in_maintenance(scope.user_id):
             return False
         dimensions = len(vectors[0])
         model_key = embedding_model_key(provider.config)
-        supplied = {row.id: (row, vector) for row, vector in zip(rows, vectors, strict=True)}
-        async with SESSION_LOCAL() as db:
-            # 与内容写入共用作用域锁；供应商等待发生在锁与事务之外。
-            await memory_write_lock(db, scope)
-            current = await db.execute(
-                select(Memory.id, Memory.content, Memory.content_version).where(
-                    scope_filter(scope), active_memory_filter(), Memory.id.in_(supplied)
-                )
+        batch = (
+            func.unnest(
+                literal([row.id for row in rows], ARRAY(BigInteger)),
+                literal([row.content for row in rows], ARRAY(Text)),
+                literal([row.version for row in rows], ARRAY(Integer)),
+                vector_array(vectors),
             )
-            values = [
-                {
-                    "user_id": scope.user_id,
-                    "memory_id": key,
-                    "model_key": model_key,
-                    "dimensions": dimensions,
-                    "content_version": version,
-                    "embedding": supplied[key][1],
-                }
-                for key, content, version in current
-                if supplied[key][0].content == content and supplied[key][0].version == version
-            ]
-            if values:
-                stmt = insert(MemoryEmbeddingRow).values(values)
-                await db.execute(
-                    stmt.on_conflict_do_update(
-                        constraint="uq_memory_embedding_model",
-                        set_={
-                            "embedding": stmt.excluded.embedding,
-                            "dimensions": stmt.excluded.dimensions,
-                            "content_version": stmt.excluded.content_version,
-                        },
-                    )
+            .table_valued("id", "content", "version", "embedding")
+            .render_derived()
+        )
+        current = (
+            select(
+                Memory.user_id,
+                Memory.id,
+                literal(model_key),
+                literal(dimensions),
+                Memory.content_version,
+                batch.c.embedding,
+            )
+            .join(batch, batch.c.id == Memory.id)
+            .where(
+                scope_filter(scope),
+                active_memory_filter(),
+                Memory.content == batch.c.content,
+                Memory.content_version == batch.c.version,
+            )
+        )
+        stmt = insert(MemoryEmbeddingRow).from_select(
+            ["user_id", "memory_id", "model_key", "dimensions", "content_version", "embedding"], current
+        )
+        written = (
+            stmt.on_conflict_do_update(
+                constraint="uq_memory_embedding_model",
+                set_={
+                    "embedding": stmt.excluded.embedding,
+                    "dimensions": stmt.excluded.dimensions,
+                    "content_version": stmt.excluded.content_version,
+                },
+            )
+            .returning(MemoryEmbeddingRow.memory_id)
+            .cte()
+        )
+        async with SESSION_LOCAL.begin() as db:
+            # 持锁复核内容与版本，仅删除本批已写入记录的旧向量。
+            await memory_write_lock(db, scope)
+            await db.execute(
+                delete(MemoryEmbeddingRow)
+                .where(
+                    MemoryEmbeddingRow.memory_id.in_(select(written.c.memory_id)),
+                    MemoryEmbeddingRow.model_key != model_key,
                 )
-                await db.execute(
-                    delete(MemoryEmbeddingRow).where(
-                        MemoryEmbeddingRow.memory_id.in_([v["memory_id"] for v in values]),
-                        MemoryEmbeddingRow.model_key != model_key,
-                    )
-                )
-            await db.commit()
+                .execution_options(synchronize_session=False)
+            )
         return True
     except Exception:
         logger.warning("memory embedding backfill failed", extra={"scope": str(scope)}, exc_info=True)

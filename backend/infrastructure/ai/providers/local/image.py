@@ -1,4 +1,4 @@
-"""本地 ComfyUI 图像生成供应商，固定使用 Qwen-Image-2.1-Turbo 工作流。ComfyUI 须能从 Backend 访问。"""
+"""本地 ComfyUI 的 Qwen-Image-2.1-Turbo 工作流。"""
 
 import asyncio
 import base64
@@ -12,6 +12,7 @@ import httpx
 from PIL import Image
 
 from infrastructure.ai.media_guidance import CHARACTER_ACTIVITY_POSE
+from infrastructure.ai.providers._provider_errors import response_json
 from infrastructure.ai.providers.base import (
     ImageAsset,
     ImageGenProvider,
@@ -21,7 +22,13 @@ from infrastructure.ai.providers.base import (
     ProviderError,
 )
 from infrastructure.ai.providers.http import ProviderResultUnknownError, get_http
-from infrastructure.ai.providers.local.comfyui import loader_options, supports_nodes, upload_references
+from infrastructure.ai.providers.local.comfyui import (
+    loader_options,
+    prompt_history,
+    submit_prompt,
+    supports_nodes,
+    upload_references,
+)
 from infrastructure.async_io import cancel_and_wait, settle_task
 from infrastructure.logger import get_logger
 
@@ -462,21 +469,15 @@ class LocalImageGenProvider(ImageGenProvider):
         return files
 
     async def _wait_and_fetch(self, prompt_id: str) -> list[ImageAsset]:
-        history: dict[str, Any] | None = None
-        while history is None:
-            resp = await self._read_job_response(prompt_id, f"/history/{prompt_id}")
-            payload = resp.json()
-            entry = payload.get(prompt_id)
-            if entry and (
-                entry.get("status", {}).get("completed")
-                or entry.get("status", {}).get("status_str") in {"success", "error"}
-            ):
-                history = entry
+        while True:
+            response = await self._read_job_response(prompt_id, f"/history/{prompt_id}")
+            state, history = prompt_history(response, prompt_id)
+            if state in ("succeeded", "failed"):
                 break
             await asyncio.sleep(_POLL_INTERVAL_S)
 
-        status = history.get("status") or {}
-        if status.get("status_str") == "error":
+        if state == "failed":
+            status = history["status"]
             messages = status.get("messages") or []
             detail = str(messages)[:500]
             raise ProviderError(f"local image_gen execution error: {detail}", status_code=422, body=status)
@@ -525,25 +526,12 @@ class LocalImageGenProvider(ImageGenProvider):
 
     async def _run_job(self, graph: dict[str, Any]) -> list[ImageAsset]:
         request_id = str(uuid4())
-        submission = asyncio.create_task(self._client.post("/prompt", json={"prompt": graph, "prompt_id": request_id}))
+        submission = asyncio.create_task(submit_prompt(self._client, graph, request_id))
         try:
-            resp = await asyncio.shield(submission)
+            prompt_id = await asyncio.shield(submission)
         except asyncio.CancelledError:
             await settle_task(asyncio.create_task(self._cancel_submission(submission, request_id)))
             raise
-        if resp.status_code >= 400:
-            raise ProviderError(
-                f"local image_gen submit failed: {resp.status_code} {resp.text[:400]}",
-                status_code=resp.status_code,
-                body={"text": resp.text[:500]},
-            )
-        try:
-            body = resp.json()
-        except ValueError as exc:
-            raise self._result_unknown(None, "successful submission returned unreadable JSON") from exc
-        prompt_id = body.get("prompt_id") if isinstance(body, dict) else None
-        if not isinstance(prompt_id, str) or not prompt_id.strip():
-            raise self._result_unknown(None, "successful submission returned no valid task handle")
         logger.info("local image_gen task accepted", extra={"prompt_id": prompt_id})
         try:
             assets = await self._wait_and_fetch(prompt_id)
@@ -559,16 +547,11 @@ class LocalImageGenProvider(ImageGenProvider):
             raise ProviderError(f"local image_gen returned no images for {prompt_id}")
         return assets
 
-    async def _cancel_submission(self, submission: asyncio.Task[httpx.Response], request_id: str) -> None:
+    async def _cancel_submission(self, submission: asyncio.Task[str], request_id: str) -> None:
         prompt_id = request_id
         try:
             async with asyncio.timeout(15):
-                response = await asyncio.shield(submission)
-            if response.is_success:
-                body = response.json()
-                returned_id = body.get("prompt_id") if isinstance(body, dict) else None
-                if isinstance(returned_id, str) and returned_id:
-                    prompt_id = returned_id
+                prompt_id = await asyncio.shield(submission)
         except Exception:
             logger.warning(
                 "Local image submission handle was not confirmed", extra={"prompt_id": request_id}, exc_info=True
@@ -587,8 +570,8 @@ class LocalImageGenProvider(ImageGenProvider):
                     logger.info("Local image queue cancellation requested", extra={"prompt_id": prompt_id})
                     return
                 response.raise_for_status()
-                body = response.json()
-                if not isinstance(body, dict) or type(body.get("cancelled")) is not bool:
+                body = response_json(response)
+                if type(body.get("cancelled")) is not bool:
                     raise ValueError("Local image cancellation response is invalid")
                 logger.info(
                     "Local image cancellation completed", extra={"prompt_id": prompt_id, "cancelled": body["cancelled"]}

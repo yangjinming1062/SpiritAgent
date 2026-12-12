@@ -3,13 +3,16 @@ import ipaddress
 import re
 import socket
 import unicodedata
+import zlib
 from collections.abc import AsyncIterator, Iterable
 from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
+from io import BytesIO
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import anyio
+import brotli
 import httpcore
 import httpx
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -319,6 +322,66 @@ async def connect_service_websocket(url: str, *, headers: dict[str, str], open_t
         raise errors[-1]
 
 
+class _DecodedStream(httpx.AsyncByteStream):
+    """按块解压，并核对压缩流尾。网络读到 EOF 并不表示压缩内容完整。"""
+
+    _BLOCK = 64 * 1024
+
+    def __init__(self, stream: httpx.AsyncByteStream, encoding: str) -> None:
+        self.stream = stream
+        self.encoding = encoding
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        try:
+            if self.encoding == "br":
+                decoder = brotli.Decompressor()
+                async for data in self.stream:
+                    while data or not decoder.can_accept_more_data():
+                        if block := decoder.process(data, output_buffer_limit=self._BLOCK):
+                            yield block
+                        data = b""
+                # 解码器即使能继续接受输入，也可能尚有输出未读。
+                while block := decoder.process(b"", output_buffer_limit=self._BLOCK):
+                    yield block
+                complete = decoder.is_finished()
+            elif self.encoding in {"gzip", "deflate"}:
+                gzip = self.encoding == "gzip"
+                inflater = None
+                prefix = b""
+                async for data in self.stream:
+                    if prefix:
+                        data, prefix = prefix + data, b""
+                    while data:
+                        if inflater is None or (gzip and inflater.eof):
+                            if gzip:
+                                inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                            else:
+                                # deflate 也有不带 zlib 头的响应，头两字节可能分属两个网络包。
+                                if len(data) < 2:
+                                    prefix = data
+                                    break
+                                wrapped = data[0] & 15 == 8 and int.from_bytes(data[:2]) % 31 == 0
+                                inflater = zlib.decompressobj(zlib.MAX_WBITS if wrapped else -zlib.MAX_WBITS)
+                        if block := inflater.decompress(data, self._BLOCK):
+                            yield block
+                        if inflater.unused_data and not gzip:
+                            raise httpx.DecodingError("Trailing data after deflate stream")
+                        data = inflater.unused_data or inflater.unconsumed_tail
+                if inflater is not None:
+                    while block := inflater.decompress(b"", self._BLOCK):
+                        yield block
+                complete = inflater is not None and inflater.eof
+            else:
+                raise httpx.DecodingError("Unsupported HTTP content encoding")
+        except (brotli.error, zlib.error) as exc:
+            raise httpx.DecodingError("Invalid compressed HTTP body") from exc
+        if not complete:
+            raise httpx.RemoteProtocolError("Incomplete compressed HTTP body")
+
+    async def aclose(self) -> None:
+        await self.stream.aclose()
+
+
 class _OutboundAsyncTransport(httpx.AsyncBaseTransport):
     """按环境代理和 NO_PROXY 路由，网段只匹配 URL 中的字面 IP。"""
 
@@ -353,7 +416,16 @@ class _OutboundAsyncTransport(httpx.AsyncBaseTransport):
         transport = self._direct
         if not self._bypass_proxy(url):
             transport = self._proxies.get(url.scheme) or self._proxies.get("all") or self._direct
-        return await transport.handle_async_request(request)
+        response = await transport.handle_async_request(request)
+        if request.method != "HEAD" and response.status_code not in {204, 304}:
+            encodings = response.headers.get_list("content-encoding", split_commas=True)
+            for encoding in reversed(encodings):
+                if encoding.lower() != "identity":
+                    response.stream = _DecodedStream(response.stream, encoding.lower())
+            if encodings:
+                del response.headers["content-encoding"]
+                response.headers.pop("content-length", None)
+        return response
 
     async def aclose(self) -> None:
         results = await asyncio.gather(
@@ -410,10 +482,10 @@ async def iter_capped_response(
 
 async def read_capped_response(response: httpx.Response, *, max_bytes: int, too_large: Exception) -> bytes:
     """有界读取响应体；响应的关闭与错误翻译由调用方负责。"""
-    body = bytearray()
-    async for chunk in iter_capped_response(response, max_bytes=max_bytes, too_large=too_large):
-        body.extend(chunk)
-    return bytes(body)
+    with BytesIO() as body:
+        async for chunk in iter_capped_response(response, max_bytes=max_bytes, too_large=too_large):
+            body.write(chunk)
+        return body.getvalue()
 
 
 @asynccontextmanager
@@ -441,6 +513,8 @@ async def open_download(
                     if response.status_code != 200 or "content-range" in response.headers:
                         raise ValueError(f"Expected a complete download response, got HTTP {response.status_code}")
                     yield response
+                    if not response.num_bytes_downloaded:
+                        raise ValueError("Download response was empty")
                     return
                 if hop == _MAX_REDIRECTS:
                     break

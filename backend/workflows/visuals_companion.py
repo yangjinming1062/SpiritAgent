@@ -20,9 +20,8 @@ from features.action_library.schemas import (
     ActionReviewRequest,
     ActionReviewSource,
 )
-from features.appearance.identity import VisualIdentityNotReadyError, require_visual_identity
+from features.appearance.identity import VisualIdentityNotReadyError, require_identity_reference
 from features.appearance.queries import (
-    avatar_snapshot,
     count_ready_outfits,
     outfit_identity_matches,
     ready_outfit_snapshot,
@@ -101,13 +100,10 @@ async def load_visual_snapshot(
     if asset_kind not in ("actor", "cinematic"):
         raise ComboAssemblyError("影像库当前只受理主体动画与完整场景影像的制作")
     try:
-        identity = await require_visual_identity(db, user_id)
+        avatar = await require_identity_reference(db, user_id)
     except VisualIdentityNotReadyError as exc:
         raise ComboAssemblyError(str(exc)) from exc
-    avatar = await avatar_snapshot(db, user_id, identity.avatar_id)
     persona = await persona_snapshot(db, user_id)
-    if avatar is None or not avatar.seed_fullbody_url or not avatar.asset_url:
-        raise ComboAssemblyError("伙伴的形象尚未准备好")
     outfit = await ready_outfit_snapshot(db, user_id, outfit_id)
     action = await action_queries.action_detail(db, user_id, action_id)
     if outfit is None or not outfit.fullbody_url:
@@ -128,7 +124,7 @@ async def load_visual_snapshot(
         width, height = DEFAULT_TARGET
     persona_definition = persona.performance_context if persona is not None else {}
     shared = {
-        "identity": identity,
+        "identity": avatar.identity,
         "identity_path": avatar.seed_fullbody_url,
         "identity_hash": identity_hash,
         "portrait_path": avatar.asset_url,
@@ -237,11 +233,8 @@ async def design_action_reference(
 
 
 async def load_action_review_source(db: AsyncSession, user_id: int) -> ActionReviewSource:
-    identity = await require_visual_identity(db, user_id)
-    avatar = await avatar_snapshot(db, user_id, identity.avatar_id)
+    avatar = await require_identity_reference(db, user_id)
     persona = await persona_snapshot(db, user_id)
-    if avatar is None or not avatar.seed_fullbody_url or not avatar.asset_url:
-        raise ComboAssemblyError("伙伴的形象尚未准备好")
     identity_hash, portrait_hash = await asyncio.gather(
         asyncio.to_thread(_asset_hash, avatar.seed_fullbody_url), asyncio.to_thread(_asset_hash, avatar.asset_url)
     )
@@ -250,7 +243,7 @@ async def load_action_review_source(db: AsyncSession, user_id: int) -> ActionRev
         identity_hash=identity_hash,
         portrait_path=avatar.asset_url,
         portrait_hash=portrait_hash,
-        identity=identity,
+        identity=avatar.identity,
         persona=visual_persona_definition(load_persona_definition(persona)) if persona is not None else {},
     )
 
@@ -424,8 +417,8 @@ async def generate_character_visual_reference(
 
 
 _CANDIDATE_LIMIT = 40
-_MAX_KEYWORDS = 12
-# 中英文停用词不参与候选检索；材料名称与场景词保留。
+_MAX_KEYWORDS = 8
+
 _STOP_WORDS = frozenset(
     [
         "的",
@@ -493,15 +486,14 @@ _WORD_PATTERN = re.compile(r"[\u4e00-\u9fff]|[A-Za-z][A-Za-z0-9_-]*|\d+")
 
 
 def _description_keywords(description: str) -> list[str]:
-    """提取候选检索关键词：CJK 单字与英文/数字词，去停用词、去重并保持出现顺序。"""
-
-    seen: set[str] = set()
-    words: list[str] = []
-    for word in _WORD_PATTERN.findall(description):
-        if word.lower() not in _STOP_WORDS and word not in seen:
-            seen.add(word)
-            words.append(word)
-    return words[:_MAX_KEYWORDS]
+    words: dict[str, None] = {}
+    for match in _WORD_PATTERN.finditer(description):
+        word = match.group()
+        if word.lower() not in _STOP_WORDS:
+            words[word] = None
+            if len(words) >= _MAX_KEYWORDS:
+                break
+    return list(words)
 
 
 def _outfit_view(item: OutfitSnapshot) -> dict[str, Any]:
@@ -534,11 +526,7 @@ def _action_view(item: ActionAssetView) -> dict[str, Any]:
 async def _load_visual_candidates(
     db: AsyncSession, user_id: int, description: str
 ) -> tuple[dict[str, list[dict[str, Any]]], bool]:
-    """按描述关键词先筛候选再交模型；每类候选至多两页 _CANDIDATE_LIMIT。
-
-    关键词命中还有更多，或命中未覆盖该类全部素材时补读最新一页并标记目录不完整，
-    由模型在 reason 里说明未列全，不把检索未命中误判成素材不存在。
-    """
+    """每类先查关键词，未覆盖全部时补最新一页并提示模型目录不完整。"""
 
     keywords = _description_keywords(description)
     outfits, outfits_more = await search_outfit_snapshots(db, user_id, keywords, limit=_CANDIDATE_LIMIT)

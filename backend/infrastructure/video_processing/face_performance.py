@@ -12,10 +12,10 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-from .desktop import video_scene_timeline
-from .face_detail import _MODEL, _face_box, _session, native_face_crops, review_model_path
+from .face_detail import _MODEL, _face_box, _session, native_face_crops
 from .face_timeline import FaceBox
-from .ffmpeg import VideoProcessError, probe_video, raw_video_frames, run_ffmpeg, video_frame_times
+from .ffmpeg import VideoProcessError, probe_video, raw_video_frames, run_ffmpeg, video_timeline
+from .inference import review_model_path
 
 _LOCAL_PROCESS_TIMEOUT = 600.0
 
@@ -92,7 +92,7 @@ def track_performance(path: Path, portrait: bytes, *, frame_count: int) -> FaceT
     probe = probe_video(path)
     if probe.has_alpha:
         return None
-    times, scene_changes = video_scene_timeline(path)
+    times, scene_changes = video_timeline(path, scene_changes=True)
     if scene_changes or len(times) != frame_count or not np.allclose(np.diff(times), 1 / 24, atol=0.001):
         return None
     size = probe.width, probe.height
@@ -187,7 +187,7 @@ def compose_face_performance(
 ) -> bytes:
     count = len(track.geometry)
     clip = probe_video(detail)
-    times = video_frame_times(detail)
+    times, _ = video_timeline(detail)
     if len(times) != count or not np.allclose(np.diff(times), 1 / 24, atol=0.001):
         raise VideoProcessError("局部与原镜头时间轴不一致")
     patch_size = clip.width, clip.height
@@ -273,6 +273,6 @@ def compose_face_performance(
             label="角色视频局部合成",
             timeout=_LOCAL_PROCESS_TIMEOUT,
         )
-        if len(video_frame_times(out)) != count:
+        if len(video_timeline(out)[0]) != count:
             raise VideoProcessError("局部合成未保留原帧数")
         return out.read_bytes()

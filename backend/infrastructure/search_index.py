@@ -3,7 +3,6 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     BigInteger,
     CheckConstraint,
@@ -26,8 +25,8 @@ from sqlalchemy.orm import Mapped, mapped_column
 from .ai.decision import DecisionOption, decision_enabled, rank_decision_options
 from .database import SESSION_LOCAL
 from .hashing import sha256_hex
-from .models import ModelBase
-from .search import QueryEmbedding, SearchStatus, extract_search_terms, fuse_rankings
+from .models import EmbeddingVector, ModelBase
+from .search import QueryEmbedding, SearchStatus, extract_search_terms, fuse_rankings, term_match
 
 
 class SearchIndexRow(ModelBase):
@@ -37,7 +36,7 @@ class SearchIndexRow(ModelBase):
     record_id: Mapped[int] = mapped_column(BigInteger)
     search_text: Mapped[str] = mapped_column(Text)
     content_hash: Mapped[str] = mapped_column(String(64))
-    embedding: Mapped[list[float] | None] = mapped_column(Vector(), nullable=True)
+    embedding: Mapped[list[float] | None] = mapped_column(EmbeddingVector(), nullable=True)
     model_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
     dimensions: Mapped[int | None] = mapped_column(Integer, nullable=True)
     embedded_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -107,11 +106,12 @@ async def search_documents(
     async with SESSION_LOCAL() as db:
         sparse: list[int] = []
         if keywords:
-            score = sum(case((model.search_text.icontains(term, autoescape=True), 1.0), else_=0.0) for term in keywords)
+            hits = [term_match(model.search_text, term) for term in keywords]
+            score = sum(case((hit, 1), else_=0) for hit in hits)
             sparse = list(
                 await db.scalars(
                     select(model.record_id)
-                    .where(*scope, or_(*(model.search_text.icontains(term, autoescape=True) for term in keywords)))
+                    .where(*scope, or_(*hits))
                     .order_by(score.desc(), model.record_id.desc())
                     .limit(limit * 2)
                 )
@@ -119,22 +119,15 @@ async def search_documents(
         dense: list[int] = []
         indexing = False
         if vector is not None:
-            current = (
-                (model.model_key == vector.model_key)
-                & (model.dimensions == len(vector.vector))
-                & (model.embedded_hash == model.content_hash)
-            )
-            # 先物化兼容空间，避免 PostgreSQL 重排谓词后对不同维度计算距离。
-            candidates = (
-                select(model.record_id, model.embedding)
-                .where(*scope, current)
-                .cte("search_vectors")
-                .prefix_with("MATERIALIZED")
-            )
+            same_size = model.dimensions == len(vector.vector)
+            current = (model.model_key == vector.model_key) & same_size & (model.embedded_hash == model.content_hash)
+            # CASE 让不同维度的向量即使在执行计划重排时也不会参与计算。
+            distance = case((same_size, model.embedding.cosine_distance(vector.vector)))
             dense = list(
                 await db.scalars(
-                    select(candidates.c.record_id)
-                    .order_by(candidates.c.embedding.cosine_distance(vector.vector), candidates.c.record_id.desc())
+                    select(model.record_id)
+                    .where(*scope, current)
+                    .order_by(distance, model.record_id.desc())
                     .limit(limit * 2)
                 )
             )

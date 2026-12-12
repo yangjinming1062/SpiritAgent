@@ -20,7 +20,7 @@ from entrypoints.http.routing import get_router
 router = get_router(prefix="/api/companion", tag="companion", remote=True)
 
 
-@router.get("/diary/search", response_model=DiarySearchResponse, openapi_extra=operation_policy(wait_for_model=True))
+@router.get("/diary/search", openapi_extra=operation_policy(wait_for_model=True))
 async def search_diary_entries(
     user: CurrentUser,
     q: str = Query(default="", max_length=1000),
@@ -34,7 +34,7 @@ async def search_diary_entries(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@router.get("/diary", response_model=DiaryListResponse)
+@router.get("/diary")
 async def get_diary(
     user: CurrentUser,
     db: DbSession,
@@ -47,11 +47,11 @@ async def get_diary(
     return DiaryListResponse(entries=rows, unread_diary_ids=unread_ids)
 
 
-@router.get("/diary/read-state", response_model=DiaryUnreadResponse)
+@router.get("/diary/read-state")
 async def get_diary_unread(user: CurrentUser, db: DbSession) -> DiaryUnreadResponse:
     return await diary_read_state(db, user.id)
 
 
-@router.patch("/diary/read-state", response_model=DiaryUnreadResponse)
+@router.patch("/diary/read-state")
 async def read_diary(user: CurrentUser, db: DbSession, body: DiaryReadRequest) -> DiaryUnreadResponse:
     return await mark_diary_read(db, user.id, body.diary_ids)

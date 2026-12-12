@@ -1,10 +1,10 @@
-from collections.abc import Collection, Sequence
+from collections.abc import Collection
 from datetime import timedelta
 
 from infrastructure.assets.references import asset_paths
 from infrastructure.models import id_in
 from infrastructure.text import utc_now
-from sqlalchemy import or_, select, update
+from sqlalchemy import Select, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.assets.references import scanned_asset_paths
@@ -112,9 +112,7 @@ async def cleanup_obsolete_assets(db: AsyncSession, user_id: int) -> set[str]:
     return released
 
 
-async def forget_deleted_assets(db: AsyncSession, user_id: int, paths: Sequence[str]) -> None:
-    if not paths:
-        return
+async def forget_deleted_assets(db: AsyncSession, user_id: int, paths: Select[tuple[str]]) -> None:
     await db.execute(
         update(CustomVoice)
         .where(CustomVoice.user_id == user_id, CustomVoice.reference_path.in_(paths))

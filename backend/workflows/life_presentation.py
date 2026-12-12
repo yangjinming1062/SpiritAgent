@@ -8,8 +8,7 @@ import asyncio
 from datetime import datetime, timedelta
 from uuid import uuid4
 
-from features.appearance.identity import VisualIdentityNotReadyError, require_visual_identity
-from features.appearance.queries import avatar_snapshot
+from features.appearance.identity import load_identity_reference
 from features.companion.proactive_runtime import get_presentation_snapshot
 from features.life.queries import active_pursuit_title
 from features.life.schemas import LifeStateView
@@ -101,13 +100,8 @@ async def _fresh_static_snapshot(
                 )
             ).scenes
         if not target.identity_path or not target.identity_hash:
-            try:
-                identity = await require_visual_identity(db, user_id)
-            except VisualIdentityNotReadyError:
-                avatar = None
-            else:
-                avatar = await avatar_snapshot(db, user_id, identity.avatar_id)
-            if avatar is not None and avatar.seed_fullbody_url:
+            avatar = await load_identity_reference(db, user_id)
+            if avatar is not None:
                 target.identity_path = avatar.seed_fullbody_url
                 target.identity_hash = await asyncio.to_thread(_hash, avatar.seed_fullbody_url)
     if scene_options:

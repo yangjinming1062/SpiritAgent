@@ -62,7 +62,6 @@ def configured_base_url(provider: str, base_url: str, service: ServiceType) -> s
 
 
 def providers_supporting(service_type: ServiceType | str) -> list[str]:
-    """按注册顺序排列、已注册该能力类的供应商名列表，供回退链筛选可尝试的供应商。"""
     svc = ServiceType(service_type)
     return [name for registered_svc, name in _REGISTRY if registered_svc == svc]
 
@@ -96,15 +95,10 @@ def provider_input_modalities(service: ServiceType | str, name: str) -> frozense
 
 
 def provider_supports_streaming(service: ServiceType | str, name: str, config: ProviderConfig | None = None) -> bool:
-    """返回供应商是否明确声明了可用于实时路径的增量能力。"""
     cls = try_resolve(ServiceType(service), name)
-    if cls is None:
+    if cls is None or not issubclass(cls, (STTProvider, TTSProvider)):
         return False
-    if issubclass(cls, STTProvider):
-        return cls.supports_streaming_config(config) if config is not None else cls.supports_streaming
-    if issubclass(cls, TTSProvider):
-        return cls.supports_streaming_config(config) if config is not None else cls.supports_streaming
-    return False
+    return cls.supports_streaming_config(config) if config is not None else cls.supports_streaming
 
 
 def effective_input_modalities(config: ProviderConfig) -> frozenset[ModelModality]:
@@ -135,7 +129,6 @@ def model_supports_service(
     input_modalities: Collection[ModelModality],
     output_modalities: Collection[ModelModality],
 ) -> bool:
-    """卡片与供应商在给定能力下可用：供应商注册该能力且协议、卡片的输入模态覆盖需求，卡片输出模态匹配能力输出。"""
     svc = ServiceType(service)
     if provider_name not in providers_supporting(svc):
         return False
@@ -185,7 +178,6 @@ def model_supports_task(
 
 
 def resolve_context_tokens(config: ProviderConfig) -> int:
-    """调用窗口以能力卡片为准。"""
     if config.context_window is None:
         raise ValueError("LLM 能力卡片缺少上下文窗口配置")
     return config.context_window

@@ -130,7 +130,7 @@ async def _execute_claimed_turn(user_id: int, trigger: CompanionTurnRequest) -> 
     message_id = 0
     reply = None
     reply_content = None
-    delivered = False
+    delivered: bool | None = False
     language = "zh"
     source = None
     try:
@@ -197,6 +197,7 @@ async def _execute_claimed_turn(user_id: int, trigger: CompanionTurnRequest) -> 
             reply_content = emitter.final_reply_content
             if reply and not emitter.error:
                 await prepare_reply_audio(user_id, reply)
+        delivered = None  # 提交结果未知时由持久资产引用决定是否回收。
         finish_task = asyncio.create_task(
             finish_companion_intent(
                 user_id,
@@ -240,5 +241,5 @@ async def _execute_claimed_turn(user_id: int, trigger: CompanionTurnRequest) -> 
             tools_started=emitter.tools_may_have_effects,
         )
     finally:
-        if reply and not delivered:
+        if reply and delivered is False:
             await discard_reply_audio(reply)

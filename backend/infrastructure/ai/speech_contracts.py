@@ -44,7 +44,23 @@ SpeechStyle = Annotated[MiMoSpeechStyle | MiniMaxSpeechStyle, Field(discriminato
 SPEECH_STYLE_ADAPTER = TypeAdapter(SpeechStyle)
 
 
-def join_transcript_sentences(parts: Iterable[str]) -> str:
+class Transcript:
+    """同一编号的终稿可更正，临时字幕只参与当前预览。"""
+
+    def __init__(self) -> None:
+        self._final: dict[int, str] = {}
+        self._next = 0
+
+    def commit(self, text: str, sentence_id: int | None) -> None:
+        key = self._next if sentence_id is None else sentence_id
+        self._next = max(self._next, key + 1)
+        self._final[key] = text.strip()
+
+    def text(self, partial: str = "") -> str:
+        return _join_sentences([*(self._final[key] for key in sorted(self._final)), partial.strip()])
+
+
+def _join_sentences(parts: Iterable[str]) -> str:
     """拼接识别段落，按语种与标点决定词间空格。"""
     result = ""
     punctuation = "，。！？；：,.!?;:)]}»、"

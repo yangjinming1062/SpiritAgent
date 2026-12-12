@@ -61,7 +61,7 @@ class MediaInspection:
     media_id: str
     verdict: Literal["pass", "revise", "stalled", "unavailable"]
     issues: tuple[str, ...]
-    parent_media_id: str | None
+    parent_media_id: str | None = None
 
 
 @dataclass

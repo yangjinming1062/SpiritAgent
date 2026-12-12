@@ -2,14 +2,16 @@
 
 import asyncio
 from collections.abc import Collection
+from contextlib import AsyncExitStack
 from functools import partial
+from itertools import batched
 from pathlib import Path
 from typing import Annotated, Literal
 
 from infrastructure.ai.error_classifier import LlmCallBlockedError, LLMRuntimeError
 from infrastructure.ai.llm_client import MissingLlmConfigError, build_provider, resolve_provider_chain
 from infrastructure.ai.providers._reference import resolve_reference_bytes
-from infrastructure.ai.providers.base import ProviderConfig, VideoGenProvider, VideoGenRequest
+from infrastructure.ai.providers.base import VideoGenProvider, VideoGenRequest
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.assets import asset_store
 from infrastructure.assets.asset_store import (
@@ -27,6 +29,7 @@ from infrastructure.database import SESSION_LOCAL
 from infrastructure.domain_locks import lock_domain
 from infrastructure.library_visibility import library_work
 from infrastructure.logger import get_logger
+from infrastructure.models import id_in
 from infrastructure.request_errors import RequestError
 from infrastructure.text import utc_now
 from infrastructure.video_processing.desktop import face_motion_comparison, sample_desktop_video_frames
@@ -40,11 +43,12 @@ from runtime.user_maintenance import is_user_in_maintenance
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from features.accounts.queries import user_is_active
 from features.assets.lifecycle import cleanup_user_assets, enqueue_asset_cleanup
 from features.configuration.settings.timezone import resolve_user_timezone
-from features.jobs.execution import Work, WorkResult, WorkTrigger, enqueue_work
+from features.jobs.execution import Work, WorkResult, WorkTrigger, cancel_job_work, enqueue_work
 from features.jobs.service import bind_job_assets
 from features.jobs.worker import cancel_running_work
 from features.media.chain import (
@@ -103,7 +107,7 @@ from features.media.video_queue.contracts import (
 )
 from features.media.video_queue.service import (
     acknowledge_video_attempt,
-    cancel_owner_video_attempts,
+    cancel_removed_video_attempts,
     enqueue_video_attempt,
     find_video_attempt,
     get_video_attempt_status,
@@ -203,12 +207,10 @@ class _VideoJobParams(BaseModel):
 
 
 def _abandoned(job: VideoGenJob) -> bool:
-    """已登记清理的任务不再推进状态。"""
     return job.cleanup_requested_at is not None
 
 
 def _settled(job: VideoGenJob) -> bool:
-    """已登记清理或已到终态的任务不再接受状态覆写。"""
     return _abandoned(job) or job.state in _TERMINAL_STATES
 
 
@@ -235,7 +237,6 @@ async def _require_not_abandoned(job_id: int) -> None:
 
 
 def _stored_asset_file(user_id: int, storage_path: str | None) -> Path | None:
-    """本用户裸资产路径对应的已存在文件。"""
     parsed = parse_companion_asset_path(storage_path)
     if parsed is None or parsed[0] != user_id:
         return None
@@ -256,7 +257,7 @@ async def _sync_changed_job_assets(db: AsyncSession) -> None:
 
 
 async def _update_job(job_id: int, **fields: object) -> None:
-    """用全新短会话更新任务行——后台任务比请求会话长寿，绝不复用调用方的 ``db``；行在读写之间被 GC（管理员 DELETE 等）则提前返回。终态保护：succeeded/failed 行不再被覆写，避免晚到的 poll 失败翻转已成功状态。"""
+    """独立事务写回，忽略已删除、暂停或结算的任务，防止迟到的轮询覆盖终态。"""
 
     async with SESSION_LOCAL() as db:
         job = await db.get(VideoGenJob, job_id, with_for_update=True)
@@ -277,25 +278,6 @@ async def _get_job(db: AsyncSession, job_id: int, user_id: int) -> VideoGenJob |
     return (await db.execute(stmt)).scalar_one_or_none()
 
 
-def _compatible_video_configs(
-    chain: list[ProviderConfig],
-    *,
-    reference_images: bool,
-    reference_image_count: int | None = None,
-    duration: int,
-    resolution: str,
-    include_upscaled: bool = True,
-) -> list[ProviderConfig]:
-    count = reference_image_count if reference_image_count is not None else int(reference_images)
-    return [
-        config
-        for config in chain
-        if _supports_video_output(
-            build_provider(config, VideoGenProvider), duration, resolution, count, include_upscaled=include_upscaled
-        )
-    ]
-
-
 def _supports_video_output(
     provider: VideoGenProvider, duration: int, resolution: str, reference_count: int, *, include_upscaled: bool = False
 ) -> bool:
@@ -305,7 +287,7 @@ def _supports_video_output(
     available = provider.available_resolutions(
         duration=duration, reference_images=bool(reference_count), include_upscaled=include_upscaled
     )
-    return bool(native and native.upper() in {item.upper() for item in available})
+    return native is not None and native in available
 
 
 async def video_output_options(
@@ -321,7 +303,7 @@ async def video_output_options(
     providers = [build_provider(config, VideoGenProvider) for config in chain]
     return {
         duration: resolution
-        for duration in sorted({value for provider in providers for value in provider.durations or ()})
+        for duration in sorted({value for provider in providers for value in provider.durations})
         if (
             resolution := next(
                 (
@@ -352,37 +334,32 @@ async def ensure_video_capability(
         chain = await resolve_provider_chain(db, user_id, "video_gen", task=task)
     if not chain:
         raise MissingLlmConfigError("视频生成服务未配置")
-    if _compatible_video_configs(
-        chain,
-        reference_images=reference_images,
-        reference_image_count=reference_image_count,
-        duration=duration,
-        resolution=resolution,
-    ):
-        return
-    providers = [build_provider(config, VideoGenProvider) for config in chain]
     count = reference_image_count if reference_image_count is not None else int(reference_images)
-    candidates = [p for p in providers if (p.supports_reference_image_count(count) if count else True)]
+    candidates = []
+    for config in chain:
+        provider = build_provider(config, VideoGenProvider)
+        if count and not provider.supports_reference_image_count(count):
+            continue
+        if _supports_video_output(provider, duration, resolution, count, include_upscaled=True):
+            return
+        candidates.append(provider)
     if not candidates:
         raise MissingLlmConfigError("已配置的视频供应商都不支持角色参考生视频")
     hints = []
-    if not any(p.durations is None or duration in p.durations for p in candidates):
-        options = sorted({d for p in candidates for d in p.durations or () if d in (allowed_durations or (d,))})
-        hints.append("可选时长（秒）：" + "、".join(map(str, options)))
+    durations = {d for provider in candidates for d in provider.durations}
+    if duration not in durations:
+        if allowed_durations:
+            durations.intersection_update(allowed_durations)
+        hints.append("可选时长（秒）：" + "、".join(map(str, sorted(durations))))
+    requested = {value.upper() for provider in candidates for value in provider.resolutions}
+    if allowed_resolutions:
+        requested.intersection_update(allowed_resolutions)
     options = sorted(
-        {
-            value.upper()
-            for provider in candidates
-            for value in provider.resolutions or ()
-            if value.upper() in (allowed_resolutions or (value.upper(),))
-            and _compatible_video_configs(
-                chain,
-                reference_images=reference_images,
-                reference_image_count=reference_image_count,
-                duration=duration,
-                resolution=value,
-            )
-        }
+        value
+        for value in requested
+        if any(
+            _supports_video_output(provider, duration, value, count, include_upscaled=True) for provider in candidates
+        )
     )
     if options and resolution.upper() not in options:
         hints.append("可选分辨率：" + "、".join(options))
@@ -416,14 +393,17 @@ async def prepare_video_job(
 ) -> VideoJobSnapshot:
     """冻结能力与请求，在调用方事务内创建任务；提交供应商之前必须提交事务。"""
     chain = await resolve_provider_chain(db, user_id, "video_gen", task=task)
-    compatible = _compatible_video_configs(
-        chain,
-        reference_images=bool(reference_images),
-        reference_image_count=len(reference_images),
-        duration=duration,
-        resolution=resolution,
-        include_upscaled=include_upscaled,
-    )
+    compatible = [
+        config
+        for config in chain
+        if _supports_video_output(
+            build_provider(config, VideoGenProvider),
+            duration,
+            resolution,
+            len(reference_images),
+            include_upscaled=include_upscaled,
+        )
+    ]
     if not compatible:
         raise MissingLlmConfigError("未配置支持本次参考输入、时长和分辨率的视频供应商")
     state = MediaChainState(
@@ -780,7 +760,7 @@ async def _evaluate_stored_video(job_id: int) -> str:
                     local,
                     probe.duration_seconds,
                     character=needs_identity,
-                    full_frames=samples.frames,
+                    samples=samples,
                 )
             except VideoToolUnavailableError:
                 raise
@@ -1349,46 +1329,66 @@ async def _download_and_store(
     )
 
 
-def _result_lock(job_id: int) -> asyncio.Lock:
-    return _RESULT_LOCKS[job_id]
+def _cleanup_paths(row: VideoGenJob) -> set[str]:
+    params = _VideoJobParams.model_validate(row.params_json)
+    state = MediaChainState.model_validate(row.checkpoint or {})
+    paths = asset_paths([row.params_json, row.video_url, row.candidate_video_url, row.checkpoint], row.user_id)
+    attempts = {state.current_attempt_index(), *(entry.attempt for entry in state.candidates)}
+    with library_work(row.library_work_id):
+        paths.update(
+            video_job_asset_path(
+                row.user_id, row.id, attempt, generation_id=params.asset_generation_id, directory=params.asset_directory
+            )
+            for attempt in attempts
+        )
+    return paths
 
 
 async def cleanup_user_video_jobs(user_id: int) -> None:
-    """处理已失去所属历史的作业；外部撤销失败保留任务供下一次补偿，绝不重新生成。"""
+    """撤销意向、资产回收和删除同事务提交，远端句柄由队列继续收尾。"""
+    job = VideoGenJob
+    pending = (job.user_id == user_id, job.owner_id == user_id, job.cleanup_requested_at.is_not(None))
     async with SESSION_LOCAL() as db:
-        ids = list(
-            await db.scalars(
-                select(VideoGenJob.id).where(
-                    VideoGenJob.user_id == user_id, VideoGenJob.cleanup_requested_at.is_not(None)
+        ids = (await db.scalars(select(job.id).where(*pending).order_by(job.id))).all()
+    invalid = []
+    for batch in batched(ids, 64):
+        for job_id in batch:
+            await cancel_running_work(VIDEO_WORK_KIND, user_id, job_id, message="discarded")
+        async with AsyncExitStack() as locks, SESSION_LOCAL.begin() as db:
+            for job_id in batch:
+                await locks.enter_async_context(_RESULT_LOCKS[job_id])
+            rows = await db.scalars(
+                select(job)
+                .options(
+                    load_only(
+                        job.user_id,
+                        job.library_work_id,
+                        job.params_json,
+                        job.video_url,
+                        job.candidate_video_url,
+                        job.checkpoint,
+                    )
                 )
+                .where(*pending, id_in(job.id, batch))
+                .order_by(job.id)
+                .with_for_update()
             )
-        )
-    for job_id in ids:
-        await cancel_running_work(VIDEO_WORK_KIND, user_id, job_id, message="discarded")
-        async with _result_lock(job_id):
-            async with SESSION_LOCAL() as db:
-                row = await db.get(VideoGenJob, job_id)
-                if row is None or row.user_id != user_id or row.cleanup_requested_at is None:
+            paths: set[str] = set()
+            removed = []
+            for row in rows:
+                try:
+                    paths.update(_cleanup_paths(row))
+                except ValueError:
+                    invalid.append(row.id)
                     continue
-                params = _VideoJobParams.model_validate(row.params_json)
-                state = MediaChainState.model_validate(row.checkpoint or {})
-            await cancel_owner_video_attempts("media", job_id, state.generation_id)
-            paths = asset_paths([row.video_url, row.candidate_video_url, row.checkpoint], user_id)
-            attempts = {state.current_attempt_index(), *(entry.attempt for entry in state.candidates)}
-            paths.update(
-                video_job_asset_path(
-                    user_id, job_id, attempt, generation_id=params.asset_generation_id, directory=params.asset_directory
-                )
-                for attempt in attempts
-            )
-            async with SESSION_LOCAL() as db:
-                current = await db.get(VideoGenJob, job_id, with_for_update=True)
-                if current is None or current.user_id != user_id or current.cleanup_requested_at is None:
-                    continue
+                removed.append(row.id)
+                await db.delete(row)
+            if removed:
+                await cancel_removed_video_attempts(db, user_id, removed)
+                await cancel_job_work(db, kind=VIDEO_WORK_KIND, user_id=user_id, job_ids=removed)
                 await enqueue_asset_cleanup(db, user_id, paths)
-                await db.delete(current)
-                await _sync_changed_job_assets(db)
-                await db.commit()
+    if invalid:
+        raise ValueError(f"视频任务清理参数损坏，共 {len(invalid)} 项，首个任务 {invalid[0]}")
 
 
 async def cleanup_user_media(user_id: int) -> None:
@@ -1399,7 +1399,6 @@ async def cleanup_user_media(user_id: int) -> None:
 
 
 async def _resnapshot_video(user_id: int, job_id: int) -> VideoJobSnapshot:
-    """短会话重取任务快照；任务行已被删除时按未找到处理。"""
     async with SESSION_LOCAL() as db:
         if (row := await _get_job(db, job_id, user_id)) is None:
             raise ValueError("找不到视频任务")
@@ -1408,7 +1407,7 @@ async def _resnapshot_video(user_id: int, job_id: int) -> VideoJobSnapshot:
 
 async def _receive_unknown_video_result(user_id: int, job_id: int) -> VideoJobSnapshot:
     """按原句柄接收已付费结果，再由原任务自动检查和交付。"""
-    async with _result_lock(job_id):
+    async with _RESULT_LOCKS[job_id]:
         async with SESSION_LOCAL() as db:
             row = await _get_job(db, job_id, user_id)
             if row is None:

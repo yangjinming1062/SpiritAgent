@@ -6,49 +6,47 @@ from functools import lru_cache
 from io import BytesIO
 from itertools import pairwise
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
-import onnxruntime as ort
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
-from infrastructure.config import SETTINGS
 from infrastructure.logger import get_logger
 from infrastructure.video_processing.face_timeline import FaceBox, FaceTransition, face_timeline_evidence
 from infrastructure.video_processing.ffmpeg import VideoProcessError, raw_video_frames
 from infrastructure.video_processing.image import visible_rgb
 
+from .inference import cpu_session, review_model_path
+
+if TYPE_CHECKING:
+    from onnxruntime import InferenceSession
+
 logger = get_logger(__name__)
 _MODEL = "face-detector-rfb-640.onnx"
 
 
-def review_model_path(name: str) -> Path:
-    configured = Path(SETTINGS.data_dir) / "models" / name
-    return configured if configured.is_file() else Path("/opt/spiritagent/models") / name
-
-
 @lru_cache(maxsize=1)
-def _session(path: Path, _modified_ns: int) -> ort.InferenceSession:
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = 2
-    options.log_severity_level = 3
-    return ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
+def _session(path: Path, _modified_ns: int) -> "InferenceSession":
+    return cpu_session(path, threads=2, quiet=True)
 
 
 def _face_box(
-    image: Image.Image, session: ort.InferenceSession, *, strict_single: bool = False
+    image: Image.Image, session: "InferenceSession", *, strict_single: bool = False
 ) -> tuple[int, int, int, int] | None:
     with visible_rgb(image) as visible, visible.resize((640, 480), Image.Resampling.BILINEAR) as resized:
-        rgb = (np.asarray(resized, dtype=np.float32) - 127) / 128
+        rgb = np.ascontiguousarray(np.asarray(resized).transpose(2, 0, 1), dtype=np.float32)
+        rgb -= 127
+        rgb /= 128
 
     def detect(pixels: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        scores, bounds = session.run(["scores", "boxes"], {"input": pixels.transpose(2, 0, 1)[None]})
+        scores, bounds = session.run(["scores", "boxes"], {"input": pixels[None]})
         confident = scores[0, :, 1] >= 0.9
         return scores[0, confident, 1], np.clip(bounds[0, confident], 0, 1)
 
     candidates, boxes = detect(rgb)
     if strict_single and not len(boxes):
         # 同一真实帧的另一方向可识别侧脸。原方向检出多脸时仍保留歧义。
-        candidates, boxes = detect(rgb[:, ::-1])
+        candidates, boxes = detect(rgb[:, :, ::-1])
         boxes[:, [0, 2]] = 1 - boxes[:, [2, 0]]
     if not len(boxes):
         return None
@@ -99,7 +97,6 @@ def subject_horizontal_span(frames: tuple[bytes, ...]) -> tuple[float, float]:
 
 
 def upper_body_region(x: float, y: float, width: float, height: float, size: tuple[int, int]) -> FaceBox:
-    """由已确认的面部区域确定头肩取景。"""
     image_width, image_height = size
     left = max(0, round(x - width * 0.45))
     top = max(0, round(y - height * 0.35))
@@ -283,7 +280,7 @@ def _face_rows(rows: list[list[tuple[str, bytes]]], *, tile_size: tuple[int, int
             return output.getvalue()
 
 
-def _single_face(data: bytes, session: ort.InferenceSession) -> bytes | None:
+def _single_face(data: bytes, session: "InferenceSession") -> bytes | None:
     with Image.open(BytesIO(data)) as image, BytesIO() as encoded:
         ImageOps.exif_transpose(image, in_place=True)
         box = _face_box(image, session, strict_single=True)

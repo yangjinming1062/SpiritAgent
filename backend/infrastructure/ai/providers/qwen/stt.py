@@ -3,13 +3,13 @@ import contextlib
 import io
 import json
 import re
-import struct
 import wave
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
 from typing import ClassVar
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+import numpy as np
 from websockets.asyncio.client import ClientConnection
 
 from infrastructure.ai.providers._provider_errors import parse_stream_event
@@ -23,20 +23,16 @@ from infrastructure.ai.providers.base import (
 )
 from infrastructure.ai.providers.http import ProviderResultUnknownError
 from infrastructure.ai.providers.openai_compat import transcribe_input_audio
-from infrastructure.ai.speech_contracts import join_transcript_sentences
+from infrastructure.ai.speech_contracts import Transcript
 from infrastructure.async_io import cancel_and_wait
 from infrastructure.network import connect_service_websocket
 
 
 class QwenSTTProvider(STTProvider):
-    """按模型协议经 chat.completions 或任务式 WebSocket 进行音频转写。"""
-
     provider_name = "qwen"
     DEFAULT_BASE_URL: ClassVar[str] = "https://maas.qianwenaiapi.com/compatible-mode/v1"
     supports_streaming: ClassVar[bool] = True
-    # This adapter implements the Qwen-Audio-ASR-Streaming task protocol only.
-    # Qwen-ASR-Realtime and Qwen-Audio-ASR-Message use different WebSocket
-    # event contracts and must not be routed here by a loose ``stream`` check.
+    # 只接受任务式流协议，Realtime 和 Message 的事件格式不同。
     STREAMING_MODELS: ClassVar[frozenset[str]] = frozenset(
         {
             "qwen-audio-3.1-asr-flash-streaming",
@@ -66,9 +62,12 @@ class QwenSTTProvider(STTProvider):
                     yield chunk
 
             events = self.transcribe_stream(chunks(), mime_type=f"audio/pcm;rate={sample_rate}", language=language)
+            transcript = Transcript()
             async with contextlib.aclosing(events) as stream:
-                sentences = [event.text.strip() async for event in stream if event.final]
-        return STTResult(join_transcript_sentences(sentences))
+                async for event in stream:
+                    if event.final and event.text.strip():
+                        transcript.commit(event.text, event.sentence_id)
+        return STTResult(transcript.text())
 
     @classmethod
     def supports_streaming_config(cls, config: ProviderConfig) -> bool:
@@ -76,9 +75,7 @@ class QwenSTTProvider(STTProvider):
         if model not in cls.STREAMING_MODELS:
             return False
         host = urlsplit(config.base_url).hostname or ""
-        # Workspace-specific DashScope endpoints identify the region and are the
-        # documented endpoint for this task protocol. The generic qianwen API
-        # endpoint and the /realtime protocol are intentionally not accepted.
+        # 任务式协议需要工作空间所在地域的 DashScope 端点。
         return host.endswith(".maas.aliyuncs.com") and host.count(".") >= 3
 
     def _stream_url(self) -> str:
@@ -92,53 +89,40 @@ class QwenSTTProvider(STTProvider):
 
     @staticmethod
     def _source_rate(mime_type: str) -> int:
-        match = re.search(r"(?:^|;)\s*rate\s*=\s*(\d+)", mime_type, re.IGNORECASE)
-        if match is None:
+        rates = re.findall(r"(?:^|;)\s*rate\s*=\s*([^;]*)", mime_type, re.IGNORECASE)
+        if not rates:
             return 24_000
-        rate = int(match.group(1))
-        if rate <= 0:
+        value = rates[0].strip()
+        if len(rates) != 1 or not re.fullmatch(r"[0-9]{1,10}", value) or not (rate := int(value)):
             raise ProviderCapabilityError("Qwen realtime STT requires a positive PCM sample rate")
         return rate
 
-    @classmethod
-    async def _resample_pcm(
-        cls, audio: AsyncIterable[bytes], source_rate: int, target_rate: int
-    ) -> AsyncIterator[bytes]:
-        """Convert little-endian mono PCM16 while retaining streaming boundaries."""
-        if source_rate == target_rate:
-            async for chunk in audio:
-                if len(chunk) % 2:
-                    raise ProviderCapabilityError("Qwen realtime STT requires complete PCM16 samples")
-                if chunk:
-                    yield chunk
-            return
-
-        samples: list[int] = []
-        position = 0.0
-        step = source_rate / target_rate
+    @staticmethod
+    async def _resample_pcm(audio: AsyncIterable[bytes], source_rate: int, target_rate: int) -> AsyncIterator[bytes]:
+        # 相位以目标采样率为分母。保留最后一个样本供跨块插值，避免小块丢帧和累积舍入误差。
+        tail = b""
+        phase = 0
         async for chunk in audio:
             if len(chunk) % 2:
                 raise ProviderCapabilityError("Qwen realtime STT requires complete PCM16 samples")
-            if chunk:
-                samples.extend(value[0] for value in struct.iter_unpack("<h", chunk))
-            output = bytearray()
-            while position + 1 < len(samples):
-                index = int(position)
-                fraction = position - index
-                value = round(samples[index] + (samples[index + 1] - samples[index]) * fraction)
-                output.extend(struct.pack("<h", max(-32768, min(32767, value))))
-                position += step
-            consumed = int(position)
-            if consumed:
-                del samples[:consumed]
-                position -= consumed
-            if output:
-                yield bytes(output)
-
-        # Flush the final sample so a short utterance is not truncated by the
-        # interpolation look-ahead used between chunks.
-        if samples:
-            yield struct.pack("<h", samples[-1])
+            if not chunk:
+                continue
+            if source_rate == target_rate:
+                yield chunk
+                continue
+            samples = np.frombuffer(tail + chunk, dtype="<i2")
+            span = (len(samples) - 1) * target_rate
+            tail = chunk[-2:]
+            if phase >= span:
+                phase -= span
+                continue
+            positions = np.arange(phase, span, source_rate, dtype=np.int64)
+            phase += len(positions) * source_rate - span
+            index, fraction = np.divmod(positions, target_rate)
+            values = samples[index] * (target_rate - fraction) + samples[index + 1] * fraction
+            yield np.rint(values / target_rate).astype("<i2").tobytes()
+        if tail and phase < target_rate:
+            yield tail
 
     async def _send_audio(
         self, websocket: ClientConnection, audio: AsyncIterable[bytes], task_id: str, input_drained: asyncio.Event
@@ -194,6 +178,7 @@ class QwenSTTProvider(STTProvider):
         sender: asyncio.Task[None] | None = None
         input_drained = asyncio.Event()
         request_pending = False
+        partial: set[int | None] = set()
         try:
             websocket = await connect_service_websocket(
                 stream_url,
@@ -219,7 +204,9 @@ class QwenSTTProvider(STTProvider):
             while True:
                 async with asyncio.timeout(30 if sender is None else 120):
                     event = parse_stream_event(await self._receive(websocket, sender), channel="Qwen streaming STT")
-                header = event.get("header") or {}
+                header = event.get("header")
+                if not isinstance(header, dict) or header.get("task_id", task_id) != task_id:
+                    raise ProviderError("Qwen STT task does not match the request")
                 event_type = header.get("event")
                 if event_type == "task-failed":
                     request_pending = False
@@ -236,29 +223,39 @@ class QwenSTTProvider(STTProvider):
                         name="qwen.stt.audio",
                     )
                 elif event_type == "result-generated":
-                    payload = event.get("payload") or {}
-                    output = payload.get("output") or {}
+                    payload = event.get("payload")
+                    output = payload.get("output") if isinstance(payload, dict) else None
                     sentence = output.get("sentence") if isinstance(output, dict) else None
-                    if not isinstance(sentence, dict) or sentence.get("heartbeat"):
+                    if not isinstance(sentence, dict) or type(sentence.get("heartbeat", False)) is not bool:
+                        raise ProviderError("Qwen STT returned an invalid sentence")
+                    if sentence.get("heartbeat"):
                         continue
                     text = sentence.get("text")
-                    if not isinstance(text, str):
-                        continue
-                    yield STTStreamEvent(
-                        text=text,
-                        final=sentence.get("sentence_end") is True,
-                        language=language or None,
-                        sentence_id=sentence.get("sentence_id")
-                        if isinstance(sentence.get("sentence_id"), int)
-                        else None,
-                    )
+                    sentence_id = sentence.get("sentence_id")
+                    final = sentence.get("sentence_end", False)
+                    if (
+                        not isinstance(text, str)
+                        or type(final) is not bool
+                        or sentence_id is not None
+                        and (type(sentence_id) is not int or sentence_id < 0)
+                    ):
+                        raise ProviderError("Qwen STT returned invalid sentence fields")
+                    if final:
+                        partial.discard(sentence_id)
+                    elif text.strip():
+                        partial.add(sentence_id)
+                    yield STTStreamEvent(text=text, final=final, language=language or None, sentence_id=sentence_id)
                 elif event_type == "task-finished":
+                    if partial:
+                        raise ProviderError("Qwen STT ended with unconfirmed sentences")
                     if not input_drained.is_set():
                         raise ProviderError(
                             "Qwen realtime STT finished before receiving the full input", status_code=502
                         )
                     await sender
                     break
+                else:
+                    raise ProviderError("Unexpected Qwen STT event")
         except Exception as exc:
             if request_pending:
                 raise ProviderResultUnknownError("WebSocket", stream_url) from exc

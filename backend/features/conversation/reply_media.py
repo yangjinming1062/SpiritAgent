@@ -1,23 +1,24 @@
 """媒体引用归属、视频回复绑定和异步原位更新。"""
 
 import contextlib
-import json
-from copy import deepcopy
 
 from infrastructure.assets.asset_store import client_asset_url, resolve_companion_asset_path
 from infrastructure.assets.asset_store import normalize_asset_reference as asset_store_path
 from infrastructure.assets.paths import parse_companion_asset_path
+from infrastructure.logger import get_logger
+from infrastructure.text import strict_json_loads
+from pydantic import TypeAdapter, ValidationError
 from runtime.events.contracts import CHAT_MEDIA_FOLLOWUP, emit_ws_event
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.conversation.asset_bindings import flush_conversation, sync_message_assets
-from features.conversation.context_window import load_context_messages
+from features.conversation.context_window import context_message_watermark, context_visible_subtype
 from features.conversation.main_conversation import MEDIA_FAILURE_SUBTYPE, MEDIA_STATUS_SUBTYPE
 from features.conversation.models import Conversation, Message
 from features.conversation.replies import CompanionReply, MediaBubble, MediaBubbleStatus, TextBubble
 from features.conversation.reply_audio import client_reply_bubbles
-from features.conversation.snapshots import ConversationSnapshot
+from features.conversation.snapshots import ConversationSnapshot, stored_tool_calls
 from features.media.chain import VIDEO_SUBMISSION_UNCONFIRMED
 from features.media.continuations import MediaWait
 from features.media.contracts import MediaDeliveryErrorCode, VideoJobSnapshot, video_delivery_error
@@ -31,6 +32,10 @@ from features.media.queries import bind_video_reply, get_video_jobs, pending_con
 from features.media.review_views import MediaJobView
 from features.media.turn_state import ImagePlan, MediaArtifact, MediaInspection, MediaTurnState
 from features.media.video_jobs import accept_checked_video
+
+logger = get_logger(__name__)
+_INSPECTION = TypeAdapter(MediaInspection)
+_MEDIA_TOOLS = {"image_generate", "image_regenerate", "video_generate", "video_generate_status", "media_inspect"}
 
 
 def _sync_bubble(
@@ -151,9 +156,25 @@ async def load_media_turn(
         state.request_scope = request_scope
     if not allow_media:
         return state
-    producer_calls: set[str] = set()
-    inspection_calls: set[str] = set()
-    for message in await load_context_messages(db, conv):
+    # 此时可能刚刚写入摘要。按最新水位恢复媒体，跳过纯对话和用户附件。
+    watermark = await context_message_watermark(db, conv)
+    messages = (
+        select(Message.id, Message.role, Message.content, Message.reply_json, Message.tool_calls, Message.tool_call_id)
+        .where(
+            Message.conversation_id == conv.id,
+            Message.id > watermark,
+            context_visible_subtype(),
+            or_(
+                Message.role == "tool",
+                Message.tool_calls.is_not(None),
+                Message.reply_json.contains({"bubbles": [{"type": "image"}]}),
+                Message.reply_json.contains({"bubbles": [{"type": "video"}]}),
+            ),
+        )
+        .order_by(Message.id)
+    )
+    pending: dict[str, str] = {}
+    for message in await db.execute(messages):
         if message.reply_json:
             reply = CompanionReply.from_saved_snapshot(message.reply_json, message.content or "")
             for bubble in reply.bubbles:
@@ -161,53 +182,47 @@ async def load_media_turn(
                     state.artifacts[bubble.media_id] = MediaArtifact(
                         **bubble.model_dump(exclude={"followup_source_id"})
                     )
-        if message.role == "assistant" and message.tool_calls:
-            for call in deepcopy(message.tool_calls):
-                if call.get("name") in {
-                    "image_generate",
-                    "image_regenerate",
-                    "video_generate",
-                    "video_generate_status",
-                }:
-                    producer_calls.add(call.get("call_id", ""))
-                if call.get("name") == "media_inspect":
-                    inspection_calls.add(call.get("call_id", ""))
-        if message.role == "tool" and message.tool_call_id in inspection_calls:
-            try:
-                inspected = json.loads(message.content or "")
-                if (
-                    isinstance(inspected, dict)
-                    and inspected.get("verdict") in {"pass", "revise", "stalled", "unavailable"}
-                    and isinstance(inspected.get("media_id"), str)
-                    and isinstance(inspected.get("inspection_id"), str)
-                    and isinstance(inspected.get("issues"), list)
-                ):
-                    state.inspections[inspected["media_id"]] = MediaInspection(
-                        inspected["inspection_id"],
-                        inspected["media_id"],
-                        inspected["verdict"],
-                        tuple(issue for issue in inspected["issues"] if isinstance(issue, str)),
-                        inspected.get("parent_media_id"),
-                    )
-            except ValueError:
-                pass
-        if message.role == "tool" and message.tool_call_id in producer_calls:
-            try:
-                result = json.loads(message.content or "")
-            except ValueError:
+        if message.role == "assistant":
+            for call in stored_tool_calls(message.id, message.tool_calls):
+                pending[call["call_id"]] = call["name"]
+            continue
+        tool = pending.pop(message.tool_call_id, None) if message.role == "tool" else None
+        if tool not in _MEDIA_TOOLS:
+            continue
+        try:
+            result = strict_json_loads(message.content or "")
+        except ValueError:
+            logger.warning("Invalid stored media tool result", extra={"message_id": message.id})
+            continue
+        if not isinstance(result, dict):
+            logger.warning("Invalid stored media result shape", extra={"message_id": message.id})
+            continue
+        if tool == "media_inspect":
+            if result.get("success") is False:
                 continue
-            if not isinstance(result, dict):
+            try:
+                inspection = _INSPECTION.validate_python(result)
+            except ValidationError:
+                logger.warning("Invalid stored media inspection", extra={"message_id": message.id})
+            else:
+                state.inspections[inspection.media_id] = inspection
+            continue
+        media = result.get("media", [])
+        if not isinstance(media, list):
+            logger.warning("Invalid stored media list", extra={"message_id": message.id})
+            continue
+        for entry in media:
+            if not isinstance(entry, dict) or not (artifact := _read_tool_artifact(entry)):
+                logger.warning("Invalid stored media artifact", extra={"message_id": message.id})
                 continue
-            for entry in result.get("media", []):
-                if isinstance(entry, dict) and (artifact := _read_tool_artifact(entry)):
-                    state.artifacts.setdefault(artifact.media_id, artifact)
-                    if (
-                        retry_after_message_id is not None
-                        and message.id > retry_after_message_id
-                        and (artifact.type == "video" or artifact.status == "ready")
-                    ):
-                        state.required_goals.add(artifact.goal_id)
-                        state.current_versions[artifact.goal_id] = artifact.media_id
+            state.artifacts.setdefault(artifact.media_id, artifact)
+            if (
+                retry_after_message_id is not None
+                and message.id > retry_after_message_id
+                and (artifact.type == "video" or artifact.status == "ready")
+            ):
+                state.required_goals.add(artifact.goal_id)
+                state.current_versions[artifact.goal_id] = artifact.media_id
     _restore_image_artifacts(
         state, await conversation_image_jobs(db, state.user_id, state.session_id), source_message_id
     )

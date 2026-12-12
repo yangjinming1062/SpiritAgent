@@ -16,7 +16,7 @@ from entrypoints.http.routing import get_router
 router = get_router(prefix="/api/companion/topics", tag="companion", remote=True)
 
 
-@router.get("/feedback", response_model=list[TopicFeedbackSnapshot])
+@router.get("/feedback")
 async def read_feedback(
     user: CurrentUser,
     db: DbSession,
@@ -27,7 +27,7 @@ async def read_feedback(
     return await topics.read_feedback(db, user.id, topic_ids)
 
 
-@router.put("/{topic_id}/feedback", response_model=TopicFeedbackSnapshot)
+@router.put("/{topic_id}/feedback")
 async def update_feedback(
     user: CurrentUser, db: DbSession, body: TopicFeedbackRequest, topic_id: ResourceId
 ) -> TopicFeedbackSnapshot:

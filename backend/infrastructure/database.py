@@ -2,9 +2,13 @@ from collections.abc import AsyncIterator
 from typing import Annotated
 
 from fastapi import Depends
-from sqlalchemy import make_url
+from pgvector.asyncpg import register_vector
+from sqlalchemy import AdaptedConnection, event, make_url
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import DBAPIError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import ConnectionPoolEntry
 
 from infrastructure.config import SETTINGS
 from infrastructure.models import ModelBase
@@ -24,7 +28,26 @@ ENGINE: AsyncEngine = create_async_engine(
     hide_parameters=True,
 )
 
+
+@event.listens_for(ENGINE.sync_engine, "connect")
+def _register_vector(connection: AdaptedConnection, _record: ConnectionPoolEntry) -> None:
+    connection.run_async(register_vector)
+
+
 SESSION_LOCAL = async_sessionmaker(ENGINE, autoflush=False, expire_on_commit=False)
+
+
+def transient_database_error(exc: Exception) -> bool:
+    """仅用于可重放的本地事务。数据和约束错误重试同一写入也无法恢复。"""
+    if isinstance(exc, DBAPIError):
+        if exc.connection_invalidated:
+            return True
+        # asyncpg 的数据错误也可能只包装成 DBAPIError。仅重试连接、事务冲突和暂时不可用。
+        code = getattr(exc.orig, "sqlstate", None)
+        if code:
+            return code.startswith(("08", "40", "53")) or code in {"55P03", "57014", "57P01", "57P02", "57P03"}
+        return isinstance(exc, OperationalError)
+    return isinstance(exc, (OSError, PoolTimeout)) and not isinstance(exc, (PermissionError, FileNotFoundError))
 
 
 async def get_or_create_user_row[T: ModelBase](

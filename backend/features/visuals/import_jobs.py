@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from features.appearance.queries import ready_outfit_snapshot
+from features.appearance.queries import ready_outfit_ids
 from features.assets.lifecycle import enqueue_asset_cleanup
 from features.jobs.service import RETAINED_JOB_ASSET_ROLE, replace_job_assets
 from features.media.character_images import ImageChainState
@@ -137,11 +137,7 @@ class ImportWork(BaseModel):
 
 
 def has_review_candidate(context: ImportContext, result: ImportAnalysisResult | None) -> bool:
-    """判断导入任务是否存在需要人工复核的真实生成或处理候选。
-
-    用户上传原件的呈现审核属于自动演出资格判断，不属于候选选择；只有处理后的
-    主体媒体和图片生成链才显示通用候选复核面板。
-    """
+    """原件审核只决定自动播出资格，人工选择只针对生成或处理过的候选。"""
 
     if result is None:
         return False
@@ -215,23 +211,28 @@ async def command_import_job(user_id: int, visual_id: int, body: ImportAnalysisR
                 entry.key not in components for entry in body.selections
             ):
                 raise VisualStateError("所选识别条目已变化")
+            outfit_ids = {
+                entry.material_id
+                for entry in body.selections
+                if entry.material_id is not None and components[entry.key].observation.kind == "outfit"
+            }
+            ready = await ready_outfit_ids(db, user_id, outfit_ids)
+            pending = {op.key: op for op in operations if op.state != "failed"}
+            submitted: dict[str, ImportOperation] = {}
             for selection in body.selections:
                 component = components[selection.key]
                 if (
-                    selection.command == "existing"
-                    and component.observation.kind == "outfit"
+                    component.observation.kind == "outfit"
                     and selection.material_id is not None
-                    and await ready_outfit_snapshot(db, user_id, selection.material_id) is None
+                    and selection.material_id not in ready
                 ):
                     raise VisualStateError("所选着装不存在或尚未就绪")
-                pending = next(
-                    (entry for entry in operations if entry.key == selection.key and entry.state != "failed"), None
-                )
-                if pending is not None:
-                    if (pending.command, pending.material_id, pending.notes) == (
+                notes = selection.notes.strip() or (body.notes or "").strip()
+                if current := pending.get(selection.key):
+                    if (current.command, current.material_id, current.notes) == (
                         selection.command,
                         selection.material_id,
-                        selection.notes.strip() or (body.notes or "").strip(),
+                        notes,
                     ):
                         continue
                     raise VisualStateError("这条素材已有待处理操作，请等待或取消")
@@ -240,13 +241,14 @@ async def command_import_job(user_id: int, visual_id: int, body: ImportAnalysisR
                         raise VisualStateError("这条素材已更新，请刷新后重试")
                 elif body.expected_revision is not None and job.revision != body.expected_revision:
                     raise VisualStateError("分析状态已更新，请刷新后重试")
-                operations = [entry for entry in operations if entry.key != selection.key]
                 operation = ImportOperation(**selection.model_dump())
-                operation.notes = selection.notes.strip() or (body.notes or "").strip()
+                operation.notes = notes
                 if suspended:
                     operation.state = "paused"
-                operations.append(operation)
+                submitted[selection.key] = operation
                 component.revision += 1
+            # 重试项追加至队尾，已排队且内容相同的操作保留原位置。
+            operations = [op for op in operations if op.key not in submitted] + list(submitted.values())
             job.selections_json = [entry.model_dump(mode="json") for entry in operations]
             job.result_json = result.model_dump(mode="json")
             if job.state != "running" and not suspended:

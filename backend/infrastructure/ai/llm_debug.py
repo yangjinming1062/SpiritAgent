@@ -9,16 +9,18 @@ from infrastructure.logger import get_logger
 _debug_logger = get_logger("llm.debug")
 
 
-def truncate_for_log(text: Any) -> tuple[str | None, int]:
-    """返回 ``(preview, original_len)``；非字符串输入被替换为简短类型标记，避免误导性的 repr。"""
-    cap = max(0, SETTINGS.llm_debug_max_chars)
+def truncate_for_log(text: Any, *, original_len: int | None = None) -> tuple[str | None, int]:
     if text is None:
         return None, 0
     if not isinstance(text, str):
         return f"<{type(text).__name__}>", 0
-    if cap and len(text) > cap:
-        return text[:cap] + f"...[truncated, +{len(text) - cap} chars]", len(text)
-    return text, len(text)
+    length = len(text) if original_len is None else original_len
+    cap = SETTINGS.llm_debug_max_chars
+    if cap > 0:
+        text = text[:cap]
+    if length > len(text):
+        text += f"...[truncated, +{length - len(text)} chars]"
+    return text, length
 
 
 def _summarize_content_part(part: Any) -> Any:
@@ -69,8 +71,12 @@ def summarize_llm_request(kwargs: dict[str, Any]) -> dict[str, Any] | None:
     if (instructions := kwargs.get("instructions")) is not None:
         out["instructions_preview"] = truncate_for_log(instructions)[0]
     if (items := kwargs.get("input")) is not None:
-        out["input"] = [_summarize_response_item(item) for item in items]
-        out["num_input_items"] = len(items)
+        if isinstance(items, str):
+            out["input"] = truncate_for_log(items)[0]
+            out["num_input_items"] = 1
+        else:
+            out["input"] = [_summarize_response_item(item) for item in items]
+            out["num_input_items"] = len(items)
     if tools := kwargs.get("tools"):
         out["tools"] = [
             {"type": tool.get("type"), "name": tool.get("name")} for tool in tools if isinstance(tool, dict)
@@ -92,7 +98,9 @@ def summarize_llm_response(response: Any) -> dict[str, Any] | None:
         "id": getattr(response, "id", None),
         "status": getattr(response, "status", None),
     }
-    output = getattr(response, "output", None) or []
+    output = getattr(response, "output", None)
+    if not isinstance(output, list):
+        output = []
     out["output"] = [_summarize_response_item(item) for item in output]
     out["num_output_items"] = len(output)
     if details := getattr(response, "incomplete_details", None):
@@ -129,32 +137,24 @@ def log_event(
     error: dict[str, Any] | None = None,
     **extras: Any,
 ) -> None:
-    """统一日志出口。``phase`` 用于还原时间线（request → response / error），``extras`` 直接透传层专属字段如 ``chain_index`` / ``next_provider``。"""
     # 独立于根日志级别：仅调 DEBUG 而未开此开关时不把用户 prompt 发到 stdout。
     if not SETTINGS.llm_debug_logging:
         return
-    fields: dict[str, Any] = {
+    fields = {
         "call_id": call_id,
         "service": service,
         "provider": provider,
         "model": model,
         "call_site": call_site,
         "phase": phase,
+        "latency_ms": latency_ms,
+        "status": status,
+        "request": request,
+        "response": response,
+        "error": error,
     }
-    if latency_ms is not None:
-        fields["latency_ms"] = latency_ms
-    if status is not None:
-        fields["status"] = status
-    if request is not None:
-        fields["request"] = request
-    if response is not None:
-        fields["response"] = response
-    if error is not None:
-        fields["error"] = error
-    fields.update(extras)
-    _debug_logger.debug("llm call", extra=fields)
+    _debug_logger.debug("llm call", extra={k: v for k, v in fields.items() if v is not None} | extras)
 
 
 def new_call_id() -> str:
-    # 12 位 hex：熵足以跨并发调用唯一且保持 grep 友好（uuid4 全 32 位太长）。
-    return uuid.uuid4().hex[:12]
+    return uuid.uuid4().hex

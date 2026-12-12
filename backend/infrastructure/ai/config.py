@@ -73,15 +73,8 @@ class AIConfig(BaseModel):
             for card in getattr(self.capabilities, service):
                 yield service, card
 
-    def find_provider(self, provider_id: UUID, system: Self | None = None) -> ProviderCard | None:
-        return next((card for card in self.providers if card.id == provider_id), None) or (
-            system.find_provider(provider_id) if system is not None else None
-        )
-
-    def find_model(self, model_id: UUID, system: Self | None = None) -> tuple[str, CapabilityCard, Self] | None:
-        return next(((service, card, self) for service, card in self.models() if card.id == model_id), None) or (
-            system.find_model(model_id) if system is not None else None
-        )
+    def find_provider(self, provider_id: UUID) -> ProviderCard | None:
+        return next((card for card in self.providers if card.id == provider_id), None)
 
     @model_validator(mode="after")
     def validate_cards(self) -> Self:

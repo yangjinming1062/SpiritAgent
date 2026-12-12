@@ -2,11 +2,12 @@
 
 import asyncio
 import io
-import struct
 import wave
 from collections.abc import AsyncGenerator, AsyncIterable, Callable
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
+
+import numpy as np
 
 from infrastructure.ai.error_classifier import LlmCallBlockedError, classify_api_error
 from infrastructure.ai.llm_client import MissingLlmConfigError, build_provider, resolve_provider_chain
@@ -39,7 +40,6 @@ class SpeechAudioSource:
 
 
 def _pcm_wav(pcm: bytes, sample_rate: int) -> bytes:
-    """把裸 PCM 包成 WAV，供只接受整段音频的供应商识别。"""
     output = io.BytesIO()
     with wave.open(output, "wb") as wav:
         wav.setnchannels(1)
@@ -49,18 +49,24 @@ def _pcm_wav(pcm: bytes, sample_rate: int) -> bytes:
     return output.getvalue()
 
 
-def _silent_tail(pcm: bytes, sample_rate: int) -> bool:
-    """快照之后的音频是否全是静音；按窗口取最大能量，避免短促语音被平均掉。"""
-    window = max(2, int(sample_rate * 2 * SNAPSHOT_SILENCE_WINDOW_SECONDS))
-    for start in range(0, len(pcm), window):
-        chunk = pcm[start : start + window]
-        samples = len(chunk) // 2
-        if samples == 0:
-            continue
-        total = sum(value * value for (value,) in struct.iter_unpack("<h", chunk[: samples * 2]))
-        if (total / samples) ** 0.5 / 32768 >= SNAPSHOT_SILENCE_RMS:
-            return False
-    return True
+def _silent_tail(pcm: bytes | memoryview, sample_rate: int) -> bool:
+    """每个窗口都须低于静音阈值，短促语音不能被整段平均掉。"""
+    samples = np.frombuffer(pcm, dtype="<i2")
+    window = max(1, int(sample_rate * SNAPSHOT_SILENCE_WINDOW_SECONDS))
+    threshold = (32768 * SNAPSHOT_SILENCE_RMS) ** 2
+    # 峰值是所有窗口 RMS 的上界。单个采样已耗尽整窗能量时也无需逐窗求和。
+    peak = max(int(samples.max(initial=0)), -int(samples.min(initial=0)))
+    if peak * peak < threshold:
+        return True
+    if peak * peak >= threshold * window:
+        return False
+    stop = len(samples) // window * window
+    blocks = samples[:stop].reshape(-1, window)
+    energy = np.einsum("ij,ij->i", blocks, blocks, dtype=np.int64)
+    if np.any(energy >= threshold * window):
+        return False
+    tail = samples[stop:]
+    return not len(tail) or int(np.einsum("i,i->", tail, tail, dtype=np.int64)) < threshold * len(tail)
 
 
 async def _transcribe_audio_chain(
@@ -134,7 +140,11 @@ async def _snapshot_recognize(
         final_pcm = source.snapshot()
         if not final_pcm:
             return
-        if last_text and len(final_pcm) >= last_bytes and _silent_tail(final_pcm[last_bytes:], source.sample_rate):
+        if (
+            last_text
+            and len(final_pcm) >= last_bytes
+            and _silent_tail(memoryview(final_pcm)[last_bytes:], source.sample_rate)
+        ):
             logger.info("STT snapshot reused", extra={"user_id": user_id, "requests": requests})
             yield STTStreamEvent(text=last_text, final=True)
             return

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import httpx
 
+from infrastructure.assets.asset_store import atomic_asset_writer
 from infrastructure.async_io import run_blocking
 from infrastructure.config import SETTINGS
 from infrastructure.logger import get_logger
@@ -41,8 +42,8 @@ async def download_media_result_file(url: str, target: Path, *, max_bytes: int, 
     """流式写入由调用方管理的临时文件，每次重试从头开始。"""
 
     async def download() -> None:
-        async with open_download(url, service_base_url=service_base_url) as response:
-            with target.open("wb") as dest:
+        with atomic_asset_writer(target) as dest:
+            async with open_download(url, service_base_url=service_base_url) as response:
                 async for chunk in iter_capped_response(
                     response,
                     max_bytes=max_bytes,

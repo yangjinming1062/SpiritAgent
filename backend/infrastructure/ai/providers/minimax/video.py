@@ -14,18 +14,14 @@ from infrastructure.ai.providers.base import (
     VideoJobStatus,
     VideoReferenceMetadata,
 )
-from infrastructure.ai.providers.http import ProviderResultUnknownError
 from infrastructure.ai.providers.minimax._errors import raise_for_minimax_response
-from infrastructure.logger import get_logger
-
-logger = get_logger(__name__)
+from infrastructure.ai.providers.video_protocol import submitted_video, video_poll_result
 
 _MODEL_CAPABILITIES: dict[str, tuple[tuple[int, ...], tuple[str, ...]]] = {
     "MiniMax-H3": (tuple(range(4, 16)), ("768P", "2K")),
     "MiniMax-H3-Max": (tuple(range(5, 16)), ("480P", "768P")),
 }
 
-# H3 v2 task.status 均为小写；running→processing 但保留 queued 区分「未开始」与「进行中」；cancelled→failed（后端生命周期无独立 cancelled）
 _STATUS_MAP: dict[str, VideoJobState] = {
     "queued": "queued",
     "running": "processing",
@@ -34,7 +30,6 @@ _STATUS_MAP: dict[str, VideoJobState] = {
     "cancelled": "failed",
 }
 
-# 文档对 ContentItem.text 的限制；API 以 bad_request_error 拒收更长提示词，客户端提前失败
 _MAX_PROMPT_CHARS = 7000
 _MAX_REQUEST_BYTES = 64 * 1024 * 1024
 _MAX_REFERENCE_VIDEO_BYTES = 50 * 1024 * 1024
@@ -59,11 +54,6 @@ def _validate_video_url(url: str) -> None:
 
 
 def _build_content(req: VideoGenRequest) -> list[dict]:
-    """组装文本与参考素材、首尾帧。"""
-    if len(req.reference_images) > 9:
-        raise ProviderError("MiniMax accepts at most nine reference images", status_code=400)
-    if len(req.reference_videos) > 3:
-        raise ProviderError("MiniMax accepts at most three reference videos", status_code=400)
     for video in req.reference_videos:
         _validate_video_url(video)
     if not req.prompt.strip():
@@ -86,18 +76,7 @@ def _build_content(req: VideoGenRequest) -> list[dict]:
     return content
 
 
-def _model_capabilities(model: str) -> tuple[tuple[int, ...], tuple[str, ...]]:
-    try:
-        return _MODEL_CAPABILITIES[model]
-    except KeyError as exc:
-        raise ProviderError(
-            f"MiniMax video model must be one of {tuple(_MODEL_CAPABILITIES)}, got {model!r}", status_code=400
-        ) from exc
-
-
 class MiniMaxVideoGenProvider(VideoGenProvider):
-    """通过 MiniMax-H3 v2 异步接口提供视频生成。"""
-
     provider_name = "minimax"
     DEFAULT_BASE_URL: ClassVar[str] = "https://api.minimaxi.com"
     supports_first_frame = True
@@ -115,26 +94,6 @@ class MiniMaxVideoGenProvider(VideoGenProvider):
         super().__init__(config)
         self.durations, self.resolutions = _MODEL_CAPABILITIES.get(config.model, ((), ()))
         self.supports_reference_videos = self.supports_reference_videos and config.model in _MODEL_CAPABILITIES
-
-    def available_resolutions(
-        self,
-        *,
-        duration: int,
-        first_frame: bool = False,
-        last_frame: bool = False,
-        reference_images: bool = False,
-        reference_videos: bool = False,
-        include_upscaled: bool = False,
-    ) -> tuple[str, ...]:
-        durations, resolutions = self.durations, self.resolutions
-        if duration not in durations or self._reject_reference_media(
-            first_frame=first_frame,
-            last_frame=last_frame,
-            reference_images=reference_images,
-            reference_videos=reference_videos,
-        ):
-            return ()
-        return resolutions
 
     def resolution_size(self, resolution: str, aspect_ratio: str) -> tuple[int, int]:
         native = self.native_resolution(resolution)
@@ -173,9 +132,9 @@ class MiniMaxVideoGenProvider(VideoGenProvider):
 
     def _request_body(self, req: VideoGenRequest) -> bytes:
         super().validate_request(req)
-        payload = json.dumps(
-            self._payload(req, self.config.model), ensure_ascii=False, separators=(",", ":"), allow_nan=False
-        ).encode("utf-8")
+        payload = json.dumps(self._payload(req), ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode(
+            "utf-8"
+        )
         if len(payload) > _MAX_REQUEST_BYTES:
             raise ProviderError(
                 "MiniMax video request exceeds 64 MB; use public URLs for reference media", status_code=400
@@ -188,22 +147,13 @@ class MiniMaxVideoGenProvider(VideoGenProvider):
             "/v2/video_generation", content=payload, headers={"Content-Type": "application/json"}
         )
         body = raise_for_minimax_response(resp)
-        task_id = body.get("task_id", "")
-        if not isinstance(task_id, str) or not task_id:
-            raise ProviderResultUnknownError("POST", self.config.base_url)
-        return VideoJobStatus(task_id=task_id, status="queued")
+        return submitted_video(body.get("task_id"), self.config.base_url)
 
-    @staticmethod
-    def _payload(req: VideoGenRequest, model: str) -> dict:
-        durations, resolutions = _model_capabilities(model)
-        if not isinstance(req.duration, int) or req.duration not in durations:
+    def _payload(self, req: VideoGenRequest) -> dict:
+        model = self.config.model
+        if req.resolution not in self.resolutions:
             raise ProviderError(
-                f"{model} requires an integer duration in [{durations[0]}, {durations[-1]}], got {req.duration!r}",
-                status_code=400,
-            )
-        if req.resolution not in resolutions:
-            raise ProviderError(
-                f"{model} requires resolution in {resolutions}, got {req.resolution!r}", status_code=400
+                f"{model} requires resolution in {self.resolutions}, got {req.resolution!r}", status_code=400
             )
         payload: dict = {
             "model": model,
@@ -245,29 +195,18 @@ class MiniMaxVideoGenProvider(VideoGenProvider):
             if exc.status_code in (400, 404) and await self._task_missing(task_id, exc):
                 return VideoJobStatus(task_id=task_id, status="unavailable", error="原视频任务已无法从供应商查询")
             raise
-        # 文档 GetVideoGenerationV2Resp = {task: VideoTask}（严格包装）；其他形态视为契约破坏，抛错由轮询方在时限内退避重试
-        if not isinstance(body, dict) or not isinstance(body.get("task"), dict):
-            raise RuntimeError(f"MiniMax poll returned unexpected body shape: {body!r}")
-        task = body["task"]
-        raw_status = str(task.get("status", "")).lower()
-        norm = _STATUS_MAP.get(raw_status)
-        if norm is None:
-            # 未知状态继续轮询，原值写入日志便于运维排查。
-            logger.warning(
-                "unknown video task status", extra={"provider": "minimax", "task_id": task_id, "status": raw_status}
-            )
-            norm = "processing"
-        content = task.get("content") or {}
-        download_url = content.get("url") if norm == "succeeded" else None
-        # VideoTaskError = {code, message}；非 dict 属契约漂移，写 repr 避免作为用户消息直接暴露
-        err = task.get("error")
-        if isinstance(err, dict):
-            error_message = err.get("message") or err.get("code")
-        elif err is None:
-            error_message = None
-        else:
-            error_message = f"provider returned non-standard error: {err!r}"
-        return VideoJobStatus(task_id=task_id, status=norm, download_url=download_url, error=error_message)
+        task = body.get("task")
+        if not isinstance(task, dict):
+            raise ProviderError("MiniMax video response has no task")
+        content = task.get("content")
+        return video_poll_result(
+            task_id,
+            _STATUS_MAP,
+            returned_id=task.get("task_id", task_id),
+            status=task.get("status"),
+            download_url=content.get("url") if isinstance(content, dict) else None,
+            error=task.get("error"),
+        )
 
     async def cancel(self, task_id: str) -> Literal["cancelled", "finished", "not_cancellable", "unsupported"]:
         resp = await self.http_client.delete(f"/v2/video_generation/{task_id}")

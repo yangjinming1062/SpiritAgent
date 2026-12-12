@@ -33,7 +33,6 @@ ATTACHMENT_TYPE_VIDEO: str = "video"  # 上传后以 input_video 消费。
 ATTACHMENT_TYPE_AUDIO: str = "audio"
 # data URL 字符上限：覆盖 base64 膨胀（4/3），守住 WS 单帧与 DB TEXT 行体量。
 ATTACHMENT_DATA_URL_MAX_CHARS: int = 12 * 1024 * 1024
-ATTACHMENT_VIDEO_EXTENSIONS: frozenset[str] = frozenset({".mp4", ".mov"})  # 供应商仅接受 mp4/mov。
 ATTACHMENT_VIDEO_MAX_BYTES: int = 50 * 1024 * 1024  # 本地模式（无 public_base_url）内联上限。
 VISUAL_REFERENCE_VIDEO_MAX_BYTES: int = 40 * 1024 * 1024  # Base64 后给请求中的画面参考留出空间。
 VIDEO_INLINE_MAX_PER_REQUEST: int = 2  # 更早回合视频降级 [video] 占位。
@@ -47,10 +46,8 @@ SCENE_DOWNLOAD_MAX_BYTES: int = 20 * 1024 * 1024  # 背景等小体积资产。
 # 会话展示与重连重水化。
 SESSION_PREVIEW_MAX_CHARS: int = 200
 SESSION_HISTORY_TRUNCATE_THRESHOLD: int = 5000  # 重连重水化防御性负载截断。
-SESSION_HISTORY_PRE_BUFFER: int = 200
 
 # 输入处理与脱敏防护。
-SQL_LIKE_ESCAPE_CHAR: str = "\\"  # 转义 %、_，避免字面输入放大为「全部」。
 SEARCH_INPUT_MAX_LEN: int = 100
 REDACT_PHONE_DIGIT_THRESHOLD: int = 8  # 至少 8 位数字才按手机号脱敏。
 SECRET_MASK_HEAD_CHARS: int = 6

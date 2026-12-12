@@ -24,9 +24,10 @@ from infrastructure.ai.responses import build_responses_kwargs
 from infrastructure.ai.structured_contracts import LlmSchemaContractError, validate_preserved_choices
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.ai.token_budget import request_output_budget
+from infrastructure.ai.usage import read_llm_usage
 from infrastructure.ai.user_config import UserLlmConfig, load_user_llm_config
 from infrastructure.logger import get_logger
-from infrastructure.text import parse_llm_json, strip_outer_code_fence
+from infrastructure.text import parse_llm_json, strict_json_loads, strip_outer_code_fence
 
 logger = get_logger(__name__)
 
@@ -347,15 +348,15 @@ async def call_llm_json[T](
                 if isinstance(exc, TimeoutError):
                     raise LLMRuntimeError(classified) from exc
                 raise
-            diagnostic.response_status = response.status
-            diagnostic.termination_reason = response.incomplete_details.reason if response.incomplete_details else None
-            diagnostic.output_chars = len(response.output_text)
-            if response.usage is not None:
-                diagnostic.input_tokens = response.usage.input_tokens
-                diagnostic.output_tokens = response.usage.output_tokens
-                diagnostic.reasoning_tokens = getattr(response.usage.output_tokens_details, "reasoning_tokens", None)
+            diagnostic.response_status = getattr(response, "status", None)
+            diagnostic.termination_reason = getattr(getattr(response, "incomplete_details", None), "reason", None)
+            usage = read_llm_usage(getattr(response, "usage", None))
+            diagnostic.input_tokens = usage.input_tokens
+            diagnostic.output_tokens = usage.output_tokens
+            diagnostic.reasoning_tokens = usage.reasoning_tokens
             try:
                 raw = _response_text(response, validate_text=False)
+                diagnostic.output_chars = len(raw)
             except IncompleteLlmResponseError:
                 diagnostic.validation = "incomplete"
                 record(diagnostic)
@@ -381,7 +382,7 @@ async def call_llm_json[T](
             parsed: Any = None
             try:
                 try:
-                    parsed = json.loads(strip_outer_code_fence(raw))
+                    parsed = strict_json_loads(strip_outer_code_fence(raw))
                 except json.JSONDecodeError as error:
                     parsed = parse_llm_json(raw)
                     if parsed is None:

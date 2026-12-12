@@ -1,11 +1,12 @@
 from itertools import batched
 
+from infrastructure.ai.configuration_reader import read_user_ai_config
 from infrastructure.ai.decision import DecisionOption, choose_decision, decision_enabled, rank_decision_options
-from infrastructure.ai.llm_client import resolve_provider_chain
+from infrastructure.ai.llm_client import configured_chain, resolve_provider_chain
 from infrastructure.ai.providers.base import ProviderConfig, ServiceType
 from infrastructure.ai.providers.registry import try_resolve
 from infrastructure.ai.tasks import AiTaskKey
-from infrastructure.ai.voice_catalog import voices_for_provider
+from infrastructure.ai.voice_catalog import builtin_voices
 from infrastructure.ai.voice_types import VoiceEntry
 from infrastructure.database import SESSION_LOCAL
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -61,22 +62,23 @@ def normalize_voice_language(value: object) -> str | None:
 
 def _chain_voices(chain: list[ProviderConfig], language: str | None) -> list[VoiceEntry]:
     """按能力链顺序汇总音色；指定语言时保留该语言与多语言音色。"""
-    voices_by_id: dict[tuple[str, str], VoiceEntry] = {}
+    voices: list[VoiceEntry] = []
+    seen: set[str] = set()
     for config in chain:
-        adapter = try_resolve(ServiceType.tts, config.provider_name)
-        if adapter is None or (adapter.BUILTIN_VOICE_MODEL is not None and config.model != adapter.BUILTIN_VOICE_MODEL):
+        name = config.provider_name
+        if name in seen:
             continue
-        for voice in voices_for_provider(config.provider_name):
-            voices_by_id.setdefault((voice.provider, voice.id), voice)
-    voices = list(voices_by_id.values())
-    return [voice for voice in voices if voice.language in {language, "multi"}] if language else voices
+        if (catalog := builtin_voices(config, language)) is not None:
+            seen.add(name)
+            voices.extend(catalog)
+    return voices
 
 
 async def list_tts_voices(db: AsyncSession, user_id: int, language: str | None = None) -> VoicesListResponse:
-    """返回全部已配置 TTS 供应商的音色目录，并按当前界面语言收敛。"""
-    chain = await resolve_provider_chain(db, user_id, "tts", task=AiTaskKey.companion_voice)
+    account = await read_user_ai_config(db, user_id)
+    chain = configured_chain(account, "tts", task=AiTaskKey.companion_voice)
     voices = sorted(_chain_voices(chain, language), key=lambda voice: _LANGUAGE_BUCKET.get(voice.language or "", 4))
-    design_chain = await resolve_provider_chain(db, user_id, "tts", task=AiTaskKey.voice_design)
+    design_chain = configured_chain(account, "tts", task=AiTaskKey.voice_design)
     design_cls = next(
         (
             cls
@@ -87,9 +89,9 @@ async def list_tts_voices(db: AsyncSession, user_id: int, language: str | None =
         None,
     )
     guide = design_cls.VOICE_DESIGN_GUIDE if design_cls else None
-    prompt_chain = await resolve_provider_chain(db, user_id, "llm", task=AiTaskKey.voice_design)
-    clone_chain = await resolve_provider_chain(db, user_id, "tts", task=AiTaskKey.voice_clone)
-    preview_chain = await resolve_provider_chain(db, user_id, "tts", task=AiTaskKey.speech_preview)
+    prompt_chain = configured_chain(account, "llm", task=AiTaskKey.voice_design)
+    clone_chain = configured_chain(account, "tts", task=AiTaskKey.voice_clone)
+    preview_chain = configured_chain(account, "tts", task=AiTaskKey.speech_preview)
     clone_cards = {str(config.model_card_id) for config in clone_chain}
     available_models = {
         (config.provider_name, config.model, str(config.model_card_id))
@@ -208,7 +210,6 @@ async def _semantic_voice_match(
 
 
 async def match_user_voice(user_id: int, preference: str, language: str | None = None) -> VoiceMatchResponse:
-    """按用户偏好文本在全部已配置 TTS 供应商的当前语言音色中挑选。"""
     async with SESSION_LOCAL() as db:
         voices = _chain_voices(
             await resolve_provider_chain(db, user_id, "tts", task=AiTaskKey.companion_voice), language

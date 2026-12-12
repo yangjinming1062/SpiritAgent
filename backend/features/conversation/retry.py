@@ -3,7 +3,7 @@
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from features.conversation.last_user_message import find_last_user_message
+from features.conversation.last_user_message import find_user_message
 from features.conversation.models import Message
 from features.conversation.submission_models import PromptSubmission, SubmissionMessage
 
@@ -14,7 +14,7 @@ class ReplyRetryNotAllowedError(ValueError):
 
 async def get_reply_retry_message(db: AsyncSession, user_id: int, session_id: str, source_message_id: int) -> Message:
     """只读核对原输入及终态。受理重试时在会话锁内复核，保留原消息、附件与工具历史。"""
-    conv, source = await find_last_user_message(db, user_id, session_id, source_message_id)
+    conv, source = await find_user_message(db, user_id, session_id, source_message_id, latest_only=True)
     if conv is None:
         raise ReplyRetryNotAllowedError("会话不存在或不支持重试回复")
     if source is None:

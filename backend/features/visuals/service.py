@@ -20,13 +20,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from features.appearance.identity import visual_identity_is_current
 from features.assets.lifecycle import enqueue_asset_cleanup
 from features.companion.proactive_runtime import get_presentation_snapshot
-from features.jobs.execution import cancel_work, hold_work
+from features.jobs.execution import cancel_job_work, hold_work
 from features.jobs.service import bind_job_assets, bind_job_request, requested_job_id
 from features.life.schemas import LifeStepRequest
 from features.life.use_cases import presentation_revision_matches, require_step_submission
 from features.media.review_evidence import asset_file_hash
 
-from .eligibility import automatic_media_blocks, existing_asset
+from .eligibility import existing_asset
 from .generation import (
     cancel_stored_video_attempt,
     cancel_visual_job,
@@ -42,7 +42,7 @@ from .policy import visual_autonomous_block_reason
 from .ports import scene_reference_exists
 from .publication import require_source_outfit
 from .queries import frozen_stage_reference as _frozen_stage_reference
-from .queries import image_upgrade_state, job_view, presentation_state, scene_reference_usable
+from .queries import image_upgrade_state, item_auto_play_blocks, job_view, presentation_state, scene_reference_usable
 from .repository import (
     VisualCapabilityError,
     VisualStateError,
@@ -64,7 +64,6 @@ from .repository import (
     stage_composition,
     touch_presentation,
     version_view,
-    visual_clip_kind,
     visual_is_short_action,
     visual_item,
     visual_job_row,
@@ -182,13 +181,7 @@ def _refresh_stage_composition(
     life_revision: int | None = None,
     life_activity_type: str | None = None,
 ) -> None:
-    """开播回执推进基础组合：actor 进入主体层、scene 进入环境层、cinematic 整片接管。
-
-    环境媒体替换环境层时保留主体层；主体媒体替换主体层时保留环境层；完整影像
-    同时清空分层引用，短动作结束后回退到 loop 指针恢复分层画面。持续画面的
-    选择来源随组合记录：生活驱动的整片记录当时生活修订与活动类别，用户/伙伴
-    点播记为 user，普通轮换与恢复回落 base；下一次生活意图变化据此重新核对。
-    """
+    """开播后替换对应图层。完整影像接管两层，短动作结束后回到循环画面。保留选择来源以便生活变更时复核。"""
 
     current = StageComposition.model_validate(state.composition_json) if state.composition_json else None
     static = StagePresentation.model_validate(state.current_static_json) if state.current_static_json else None
@@ -478,7 +471,7 @@ async def upgrade_image_to_video(user_id: int, visual_id: int, body: VisualImage
         analysis = await db.scalar(
             select(VisualImportJob).where(VisualImportJob.user_id == user_id, VisualImportJob.visual_id == visual_id)
         )
-        state = image_upgrade_state(item, snapshot, analysis)
+        state = await image_upgrade_state(item, snapshot, analysis)
         if state != "available" or source.kind not in {"cinematic", "scene"} or item.current_version_id is None:
             reason = {
                 "analysis_required": "请先完成图片的素材分析与确认",
@@ -565,8 +558,8 @@ async def regenerate_visual(
             raise VisualStateError("作品已更新，请刷新后重试")
         snapshot = visual_snapshot(item)
         await require_source_outfit(db, user_id, snapshot)
-        if not visual_playable(item) and snapshot.source.image_upgrade is None:
-            raise VisualStateError("影像文件缺失，无法重做")
+        if snapshot.source.image_upgrade is None and not await visual_playable(item):
+            raise VisualStateError("影像文件缺失或内容已变化，无法重做")
         if snapshot.source.analysis_pending:
             raise VisualStateError("影像内容尚未整理完成，请先完成分析")
         if snapshot.source.kind == "scene" and item.media_kind == "image":
@@ -694,8 +687,8 @@ async def play_visual(
         version_id = item.current_version_id
         if version is not None and version != item.version:
             raise VisualStateError("作品已更新，请刷新后重试")
-        if not visual_playable(item):
-            raise VisualStateError("影像文件缺失，请重新制作")
+        if not await visual_playable(item):
+            raise VisualStateError("影像文件缺失或内容已变化，请重新制作")
         snapshot = visual_snapshot(item)
         if not snapshot.source.presentation_approved:
             raise VisualStateError("影像尚未通过呈现审核，可在影像库中预览")
@@ -732,21 +725,7 @@ async def play_visual(
             semantics = getattr(media_source, "media_semantics", None)
             if item.asset_kind == "cinematic" and semantics is not None and "waking" in semantics.semantic_tags:
                 raise VisualStateError("起身视频需要接续本次实际显示的安睡画面")
-            action = getattr(media_source, "action", None)
-            if automatic_media_blocks(
-                media_kind=item.media_kind,
-                asset_kind=item.asset_kind,
-                media_path=item.media_path,
-                auto_selectable=semantics.auto_selectable if semantics is not None else None,
-                clip_kind=visual_clip_kind(item, snapshot),
-                body=item.body_json,
-                presentation_approved=media_source.presentation_approved,
-                review_result=snapshot.review_result,
-                reference_source=media_source.model_dump(mode="json"),
-                media_content_hash=item.content_hash,
-                scene_reference=getattr(media_source, "scene", None) is not None,
-                action_clip_kind=action.clip_kind if action else None,
-            ):
+            if await item_auto_play_blocks(item, snapshot):
                 raise VisualStateError("这份影像暂不支持自动演出，可以在作品库预览")
         _play, command = await dispatch_play_command(
             db,
@@ -771,8 +750,8 @@ async def _validate_default_wallpaper(db: AsyncSession, state: VisualPresentatio
         raise VisualStateError("作品尚未就绪")
     if item.asset_kind not in {"scene", "cinematic"}:
         raise VisualStateError("只有环境或完整场景影像可以作为默认壁纸")
-    if not visual_playable(item):
-        raise VisualStateError("影像文件缺失，请重新制作")
+    if not await visual_playable(item):
+        raise VisualStateError("影像文件缺失或内容已变化，请重新制作")
 
     snapshot = visual_snapshot(item)
     source = snapshot.source
@@ -832,6 +811,8 @@ async def _playback_is_current(
         and visual_surface_accepts(presentation.surface, item.asset_kind)
         and bool(play.snapshot_json)
         and play.snapshot_json.get("target_surface") == presentation.surface
+        and play.snapshot_json.get("content_hash") == item.content_hash
+        and await visual_playable(item)
         and (presentation.surface != "desktop" or state.default_visual_id is None or play.source != "restore")
         and await _life_playback_is_current(db, state.user_id, state, play)
     )
@@ -1004,7 +985,7 @@ async def restore_presentation(user_id: int) -> VisualPlayCommand | None:
             restored_selection = composition.selection_source
             restored_life_revision = composition.life_revision if composition.selection_source == "life" else None
             restored_life_activity = composition.life_activity_type if composition.selection_source == "life" else None
-        if not visual_playable(item):
+        if not await visual_playable(item):
             await db.commit()
             return None
         _play, command = await dispatch_play_command(
@@ -1203,7 +1184,7 @@ async def _local_visual(
             raise VisualStateError("起身视频缺少本次实际显示的安睡画面")
     if (
         shown.asset_kind not in {"cinematic", "scene"}
-        or (body.receipt_kind == shown.media_kind and not visual_playable(shown))
+        or (body.receipt_kind == shown.media_kind and not await visual_playable(shown))
         or (body.receipt_kind == "video" and shown.media_kind != "video")
         or (body.receipt_kind == "image" and shown.media_kind == "video" and not existing_asset(shown.poster_path))
     ):
@@ -1295,7 +1276,7 @@ async def cancel_job(user_id: int, job_id: int) -> VisualJobView:
         await db.flush()
         await db.refresh(job)
         view = await job_view(db, job)
-        await cancel_work(db, kind=VISUAL_WORK_KIND, user_id=user_id, subject_id=job_id, key=str(job_id))
+        await cancel_job_work(db, kind=VISUAL_WORK_KIND, user_id=user_id, job_ids=(job_id,))
         await db.commit()
     await cancel_visual_job(user_id, job_id)
     if progress is not None:

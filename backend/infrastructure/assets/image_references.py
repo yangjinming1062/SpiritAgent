@@ -16,7 +16,7 @@ from infrastructure.assets.asset_store import (
 from infrastructure.assets.paths import parse_companion_asset_path
 from infrastructure.constants import REMOTE_ASSET_DOWNLOAD_MAX_BYTES
 from infrastructure.network import download_capped
-from infrastructure.temp_files import get_file_path, owned_temp_files
+from infrastructure.temp_files import get_file_path
 
 
 def owned_image_path(reference: str, user_id: int) -> str:
@@ -30,9 +30,7 @@ def owned_image_path(reference: str, user_id: int) -> str:
 def _local_image_bytes(path: str, user_id: int, max_bytes: int) -> tuple[bytes, str]:
     if path.startswith("temp-media/"):
         file_id = PurePosixPath(path).stem
-        if not owned_temp_files(file_id, user_id):
-            raise ValueError("参考图片必须属于当前账户")
-        resolved = get_file_path(file_id)
+        resolved = get_file_path(file_id, user_id=user_id)
     else:
         resolved = resolve_asset_reference(owned_image_path(path, user_id))
     if resolved is None:

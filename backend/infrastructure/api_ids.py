@@ -4,7 +4,7 @@ from typing import Annotated
 
 from pydantic import BeforeValidator, PlainSerializer, WithJsonSchema
 
-POSTGRES_BIGINT_MAX = (1 << 63) - 1
+from infrastructure.constants import POSTGRES_INT8_MAX
 
 
 def parse_resource_id(value: object) -> int:
@@ -15,7 +15,7 @@ def parse_resource_id(value: object) -> int:
     ):
         raise ValueError("资源标识必须是规范十进制字符串")
     result = int(value)
-    if result <= 0 or result > POSTGRES_BIGINT_MAX:
+    if result <= 0 or result > POSTGRES_INT8_MAX:
         raise ValueError("资源标识超出数据库范围")
     return result
 

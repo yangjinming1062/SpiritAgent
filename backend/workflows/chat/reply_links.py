@@ -76,7 +76,7 @@ def validate_reply_links(
 ) -> None:
     sources = references.sources
     for index, bubble in enumerate(bubbles):
-        if bubble.get("type") not in {"text", "voice"} or not isinstance(text := bubble.get("text"), str):
+        if bubble.get("type") not in ("text", "voice") or not isinstance(text := bubble.get("text"), str):
             continue
         error = None
         for reference in _references(text):

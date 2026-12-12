@@ -15,8 +15,6 @@ from infrastructure.ai.providers.http import get_http
 
 
 class GeminiImageGenProvider(ImageGenProvider):
-    """通过 Gemini generateContent 生成 2K 图像；参考图以内联部件置于文本前。不支持原生透明背景。"""
-
     provider_name = "gemini"
     DEFAULT_BASE_URL: ClassVar[str] = "https://generativelanguage.googleapis.com"
     supports_reference_image: ClassVar[bool] = True

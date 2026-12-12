@@ -44,17 +44,8 @@ class VideoJobSnapshot(BaseModel):
     video_queue: VideoQueueInfo | None = None
 
 
-class VideoJobAssetReferences(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    video_url: str | None
-    candidate_video_url: str | None
-    params_json: dict
-    generation_state_json: dict
-
-
 class ReleasedVideoJobs(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     job_ids: frozenset[ResourceId]
-    references: tuple[VideoJobAssetReferences, ...]
+    paths: frozenset[str]

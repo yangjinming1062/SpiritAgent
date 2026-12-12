@@ -1,8 +1,7 @@
 """领域检索共用的分词、向量空间与排名，不持有业务数据。"""
 
-import math
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from itertools import zip_longest
@@ -10,19 +9,16 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel
+from sqlalchemy import ColumnElement, SQLColumnExpression, or_
 
-from .ai.llm_client import embedding_model_key, generate_embedding, resolve_embedding_provider
+from .ai.llm_client import embedding_model_key, generate_embeddings, resolve_embedding_provider
 from .database import SESSION_LOCAL
-from .logger import get_logger
 
-logger = get_logger(__name__)
 RRF_K = 60
 SEARCH_TERM_MAX = 16
 _CJK_RUN = re.compile(r"[一-鿿㐀-䶿]+")
 _WORD = re.compile(r"[^\s一-鿿㐀-䶿,，。！？!?；;：、\-—_()\[\]【】（）…“”\"《》〈〉「」『』～~/·]+")
 _WORD_CHAR = re.compile(r"[^\W_]")
-_MIN_VECTOR_NORM = 2.0**-63
-_MAX_VECTOR_NORM = 2.0**63
 
 
 @dataclass(frozen=True)
@@ -68,19 +64,19 @@ def extract_search_terms(query: str, *, limit: int = SEARCH_TERM_MAX) -> list[st
     return list(terms)
 
 
-def valid_vectors(vectors: list[list[float]], count: int, dimensions: int | None = None) -> bool:
-    if len(vectors) != count or not vectors or not vectors[0]:
-        return False
-    size = dimensions or len(vectors[0])
-    # pgvector 以 float32 计算余弦距离。范数过小或过大会在平方求和时归零或溢出。
-    if not 1 <= size <= 16_000:
-        return False
-    try:
-        return all(
-            len(vector) == size and _MIN_VECTOR_NORM <= math.hypot(*vector) <= _MAX_VECTOR_NORM for vector in vectors
-        )
-    except (TypeError, OverflowError):
-        return False
+def term_match(field: SQLColumnExpression[str], term: str) -> ColumnElement[bool]:
+    # 汉字没有大小写，使用 LIKE 保留三元组索引并避免逐词对全文转小写。
+    if _CJK_RUN.fullmatch(term):
+        return field.like(f"%{term}%")
+    return field.icontains(term, autoescape=True)
+
+
+def any_term_match(terms: Sequence[str], *fields: SQLColumnExpression[str]) -> ColumnElement[bool]:
+    # 单字和短汉字词可合并成一次扫描。只允许汉字拼入表达式，其他输入按字面量匹配。
+    if 3 <= len(terms) <= SEARCH_TERM_MAX and all(len(word) <= 3 and _CJK_RUN.fullmatch(word) for word in terms):
+        pattern = f"[{''.join(terms)}]" if all(len(word) == 1 for word in terms) else "|".join(terms)
+        return or_(*(field.regexp_match(pattern) for field in fields))
+    return or_(*(term_match(field, word) for word in terms for field in fields))
 
 
 def fuse_rankings(*rankings: list[int]) -> dict[int, float]:
@@ -96,16 +92,10 @@ async def embed_search_query(user_id: int, query: str) -> QueryEmbedding | None:
         return None
     async with SESSION_LOCAL() as db:
         provider = await resolve_embedding_provider(db, user_id)
-    vector = await generate_embedding(query, provider, user_id=user_id, purpose="query")
-    if provider is None or vector is None:
+    vectors = await generate_embeddings([query], provider, user_id=user_id, purpose="query")
+    if provider is None or not vectors:
         return None
-    if not valid_vectors([vector], 1):
-        logger.warning(
-            "Invalid query embedding; using keyword retrieval",
-            extra={"user_id": user_id, "provider": provider.config.provider_name, "dimensions": len(vector)},
-        )
-        return None
-    return QueryEmbedding(vector, embedding_model_key(provider.config))
+    return QueryEmbedding(vectors[0], embedding_model_key(provider.config))
 
 
 def local_date_bounds(

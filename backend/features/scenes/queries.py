@@ -6,6 +6,7 @@ from typing import Any
 from infrastructure.assets import asset_store
 from infrastructure.domain_locks import lock_domain, try_lock_domain
 from infrastructure.models import id_in
+from infrastructure.search import any_term_match
 from sqlalchemy import ColumnElement, Select, and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -183,39 +184,24 @@ async def list_scenes(
                 CompanionScene.media_path != "",
             ]
         )
+
+    fields = CompanionScene.title, CompanionScene.description
     if keywords:
-        # 多关键词任一命中即召回；供候选预筛使用。
-        conditions.append(
-            or_(
-                *[
-                    or_(
-                        CompanionScene.title.icontains(word, autoescape=True),
-                        CompanionScene.description.icontains(word, autoescape=True),
-                    )
-                    for word in keywords[:8]
-                ]
-            )
-        )
+        conditions.append(any_term_match(keywords[:8], *fields))
     if needle := query.strip():
-        conditions.append(
-            or_(
-                CompanionScene.title.icontains(needle, autoescape=True),
-                CompanionScene.description.icontains(needle, autoescape=True),
-            )
-        )
-    total = (
-        int(await db.scalar(select(func.count()).select_from(CompanionScene).where(*conditions)) or 0)
-        if include_total
-        else None
-    )
+        conditions.append(any_term_match([needle], *fields))
+    page = _snapshot_statement(conditions)
     if cursor is not None:
-        conditions.append(CompanionScene.id < cursor)
+        page = page.where(CompanionScene.id < cursor)
     limit = min(100, max(1, limit))
-    rows = list(
-        (
-            await db.execute(_snapshot_statement(conditions).order_by(CompanionScene.id.desc()).limit(limit + 1))
-        ).mappings()
-    )
+    rows = (await db.execute(page.order_by(CompanionScene.id.desc()).limit(limit + 1))).mappings().all()
+    total = None
+    if include_total:
+        total = (
+            len(rows)
+            if cursor is None and len(rows) <= limit
+            else await db.scalar(select(func.count()).select_from(CompanionScene).where(*conditions))
+        )
     items = [SceneSnapshot.model_validate(dict(row)) for row in rows[:limit]]
     return items, total, str(items[-1].id) if len(rows) > limit else None
 

@@ -3,7 +3,7 @@
 import asyncio
 import contextlib
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
@@ -12,11 +12,11 @@ from features.conversation.http_contracts import PromptSubmitRequest
 from features.conversation.replies import CompanionReply, LinkBubble, MediaBubble, TextBubble, VoiceBubble
 from features.conversation.reply_audio import client_reply_bubbles
 from features.media.speech import stream_synthesize_speech, synthesize_speech
-from features.realtime_voice.contracts import MAX_INPUT_BYTES, SAMPLE_RATE, TurnVersion
+from features.realtime_voice.contracts import MAX_AUDIO_FRAME_BYTES, MAX_INPUT_BYTES, SAMPLE_RATE, TurnVersion
 from features.realtime_voice.session import CallSession
 from infrastructure.ai.error_classifier import classify_api_error
 from infrastructure.ai.providers.base import ProviderCapabilityError
-from infrastructure.ai.speech_contracts import join_transcript_sentences
+from infrastructure.ai.speech_contracts import Transcript
 from infrastructure.ai.stt_service import SpeechAudioSource, stream_transcribe_audio
 from infrastructure.ai.tasks import AiTaskKey
 from infrastructure.async_io import cancel_and_wait, run_blocking, wait_for_task
@@ -34,10 +34,6 @@ logger = get_logger(__name__)
 class CallTurn:
     request_id: str
     version: TurnVersion
-
-
-class _PartialAudioError(RuntimeError):
-    """流式 TTS 已经发出部分声音，不能再回退到另一份音频。"""
 
 
 class CallInputOverflowError(ValueError):
@@ -95,9 +91,7 @@ class RealtimeVoicePipeline:
         self._input = recording = _CallInput()
         self._latency = {"input": time.monotonic()}
         self._latency_logged = False
-        # Stop the previous turn without holding the websocket receive loop.  The
-        # next recognition task waits for this settlement before admission, so
-        # audio capture remains full duplex while chat history stays serialized.
+        # 接收新音频不等旧回合结束，下一次识别受理前再等待历史结算。
         if self._turn is not None or self._finish_task is not None:
             finish_task, turn = self._finish_task, self._turn
             if finish_task is not None:
@@ -177,11 +171,7 @@ class RealtimeVoicePipeline:
             self._cancel_task = None
 
     async def _stream_text(self, source: SpeechAudioSource, version: TurnVersion) -> str:
-        final_sentences: dict[int, str] = {}
-        current_sentence = ""
-        current_sentence_id: int | None = None
-        next_sentence_id = 0
-
+        transcript = Transcript()
         events = stream_transcribe_audio(self.actor.user_id, source)
         try:
             async for event in events:
@@ -189,27 +179,13 @@ class RealtimeVoicePipeline:
                     raise asyncio.CancelledError
                 if not event.text.strip():
                     continue
-                sentence_id = event.sentence_id
-                if sentence_id is None:
-                    if current_sentence_id is None:
-                        next_sentence_id += 1
-                        current_sentence_id = next_sentence_id
-                    sentence_id = current_sentence_id
                 if event.final:
-                    final_sentences[sentence_id] = event.text.strip()
-                    current_sentence = ""
-                    current_sentence_id = None
-                else:
-                    current_sentence = event.text.strip()
-                latest = join_transcript_sentences(
-                    [*(final_sentences[index] for index in sorted(final_sentences)), current_sentence]
-                )
+                    transcript.commit(event.text, event.sentence_id)
+                latest = transcript.text("" if event.final else event.text)
                 await self.session.emit("transcript.partial", {"text": latest, "final": event.final}, version=version)
         finally:
             await events.aclose()
-        # Interim recognition is UI feedback only. A sentence without a final
-        # event must not become a user message when the stream closes.
-        return join_transcript_sentences(final_sentences[index] for index in sorted(final_sentences))
+        return transcript.text()
 
     async def _recognize(self, version: TurnVersion, recording: _CallInput) -> None:
         try:
@@ -268,9 +244,7 @@ class RealtimeVoicePipeline:
             await self.stop_partial_delivery()
 
     def _start_partial_worker(self, turn: CallTurn) -> None:
-        # The confirmation ledger belongs to the submitted turn. Reset it
-        # before the new worker can fail, so persistence cannot observe indices
-        # left by the previous turn.
+        # 任务启动前清空上一轮回执，避免启动失败时误用旧下标。
         self.confirmed_indices = []
         self._confirmed_turn_id = turn.request_id
         self._partial_delivered.clear()
@@ -390,8 +364,7 @@ class RealtimeVoicePipeline:
         bubbles_by_index = {**self._partial_started, **self._partial_delivered}
         if request_id != self._confirmed_turn_id or not bubbles_by_index:
             return None
-        # Earlier confirmed bubbles may already have been persisted and
-        # removed. Remaining indices retain their original identity and order.
+        # 已持久化的气泡可能已移除，剩余气泡保留原始位置。
         bubbles = [bubbles_by_index[index] for index in sorted(bubbles_by_index)]
         if self._terminal_reply is None:
             reply = CompanionReply(bubbles=bubbles)
@@ -416,69 +389,38 @@ class RealtimeVoicePipeline:
             return []
         return sorted({*self._partial_delivered, *self.confirmed_indices, *self._partial_started})
 
-    async def _deliver_stream_voice(
-        self,
-        bubble: VoiceBubble,
-        version: TurnVersion,
-        on_played: Callable[[], None],
-        on_started: Callable[[], None],
-    ) -> None:
-        sent = False
-        last_sequence: int | None = None
+    async def _voice_audio(self, bubble: VoiceBubble) -> AsyncGenerator[bytes]:
+        emitted = final = False
+        chunks = stream_synthesize_speech(
+            self.actor.user_id,
+            bubble.text,
+            bubble.voice_id,
+            bubble.language,
+            bubble.speech,
+            task=AiTaskKey.companion_voice,
+            preserve_performance=True,
+        )
         try:
-            await self.session.set_state("speaking", version)
-            chunks = stream_synthesize_speech(
-                self.actor.user_id,
-                bubble.text,
-                voice=bubble.voice_id,
-                language=bubble.language,
-                speech_style=bubble.speech,
-                task=AiTaskKey.companion_voice,
-                preserve_performance=True,
-            )
             async with contextlib.aclosing(chunks):
                 async for chunk in chunks:
-                    if not chunk.audio:
-                        if chunk.final:
-                            continue
-                        raise ValueError("Streaming TTS returned an empty non-terminal PCM chunk")
-                    if chunk.mime != f"audio/pcm;rate={SAMPLE_RATE}" or len(chunk.audio) % 2:
-                        raise ValueError("Streaming TTS returned invalid PCM")
-                    self._mark("tts")
-                    for offset in range(0, len(chunk.audio), 9600):
-                        last_sequence = await self.session.send_audio(chunk.audio[offset : offset + 9600], version)
-                        if not sent:
-                            on_started()
-                            self._mark("audio")
-                            self._log_turn_latency()
-                        sent = True
-            if last_sequence is None:
-                raise ProviderCapabilityError("Streaming TTS returned no audio")
-            # 播放确认由会话按序号结算；投递立即返回，让下一句合成与当前播放重叠。
-            await self.session.confirm_when_played(last_sequence, version, on_played)
-        except asyncio.CancelledError:
-            raise
-        except ProviderCapabilityError as exc:
-            # A provider may discover an unsupported mode after opening the
-            # stream.  Once bytes crossed the transport boundary, replaying via
-            # the full TTS path would make the user hear the same bubble twice.
-            if sent:
-                raise _PartialAudioError("Streaming TTS became unavailable after audio was sent") from exc
-            raise
+                    if final or not (chunk.audio or chunk.final):
+                        raise ValueError("Streaming TTS returned an invalid chunk sequence")
+                    final = chunk.final
+                    if chunk.audio:
+                        if chunk.mime != f"audio/pcm;rate={SAMPLE_RATE}" or len(chunk.audio) % 2:
+                            raise ValueError("Streaming TTS returned invalid PCM")
+                        self._mark("tts")
+                        emitted = True
+                        yield chunk.audio
+            if not emitted or not final:
+                raise ProviderCapabilityError("Streaming TTS returned no complete audio")
+            return
         except Exception as exc:
-            if sent:
-                raise _PartialAudioError("Streaming TTS stopped after audio was sent") from exc
-            if not classify_api_error(exc).should_fallback:
+            # 发出首段后只能回退到文字，整段重合成会重复播放。
+            if emitted or not classify_api_error(exc).should_fallback:
                 raise
-            raise ProviderCapabilityError("Streaming TTS unavailable") from exc
+            logger.info("Streaming TTS unavailable, using full synthesis", extra={"error_type": type(exc).__name__})
 
-    async def _deliver_full_voice(
-        self,
-        bubble: VoiceBubble,
-        version: TurnVersion,
-        on_played: Callable[[], None],
-        on_started: Callable[[], None],
-    ) -> None:
         audio = await synthesize_speech(
             self.actor.user_id,
             bubble.text,
@@ -513,26 +455,7 @@ class RealtimeVoicePipeline:
         )
         if not pcm or len(pcm) >= SAMPLE_RATE * 2 * 300:
             raise ValueError("Voice output is empty or exceeds the playback budget")
-        await self.session.set_state("speaking", version)
-        last_sequence: int | None = None
-        sent = False
-        try:
-            for offset in range(0, len(pcm), 9600):
-                last_sequence = await self.session.send_audio(pcm[offset : offset + 9600], version)
-                if not sent:
-                    on_started()
-                    self._mark("audio")
-                    self._log_turn_latency()
-                sent = True
-            if last_sequence is None:
-                raise RuntimeError("Voice output is empty")
-            await self.session.confirm_when_played(last_sequence, version, on_played)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            if sent:
-                raise _PartialAudioError("Full voice playback was not confirmed") from exc
-            raise
+        yield pcm
 
     async def _deliver_voice(
         self,
@@ -543,10 +466,21 @@ class RealtimeVoicePipeline:
         on_started: Callable[[], None],
     ) -> None:
         try:
-            try:
-                await self._deliver_stream_voice(bubble, version, on_played=confirm, on_started=on_started)
-            except ProviderCapabilityError:
-                await self._deliver_full_voice(bubble, version, confirm, on_started)
+            await self.session.set_state("speaking", version)
+            last_sequence = None
+            async with contextlib.aclosing(self._voice_audio(bubble)) as chunks:
+                async for pcm in chunks:
+                    for offset in range(0, len(pcm), MAX_AUDIO_FRAME_BYTES):
+                        frame = pcm[offset : offset + MAX_AUDIO_FRAME_BYTES]
+                        sequence = await self.session.send_audio(frame, version)
+                        if last_sequence is None:
+                            on_started()
+                            self._mark("audio")
+                            self._log_turn_latency()
+                        last_sequence = sequence
+            if last_sequence is None:
+                raise RuntimeError("Voice output is empty")
+            await self.session.confirm_when_played(last_sequence, version, confirm)
         except Exception:
             if not self.session.current(version):
                 raise asyncio.CancelledError

@@ -1,5 +1,6 @@
 import hashlib
 import json
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -7,17 +8,18 @@ from typing import Any
 from infrastructure.api_ids import ResourceId
 from infrastructure.constants import DEFAULT_LANGUAGE
 from infrastructure.database import SESSION_LOCAL
-from infrastructure.search import extract_search_terms
+from infrastructure.models import id_in, text_in
+from infrastructure.search import extract_search_terms, term_match
 from infrastructure.text import resolve_language, utc_now
+from infrastructure.timezone import parse_timezone
 from pydantic import BaseModel
 from runtime.memory_scope import MemoryScope, MemorySource
-from sqlalchemy import ColumnElement, LargeBinary, and_, delete, func, literal, or_, select, update
+from sqlalchemy import ColumnElement, LargeBinary, and_, func, literal, or_, select
 from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from features.accounts.queries import active_account_ids
-from features.configuration.settings.timezone import resolve_user_timezone
-from features.configuration.settings.values import get_user_setting
+from features.configuration.settings.values import load_user_settings
 from features.conversation.evidence import (
     OriginalMessageSnapshot,
     advance_memory_review_cursors,
@@ -36,8 +38,8 @@ from features.memory.memory_store import (
     schedule_embedding_rebuild,
     scope_filter,
 )
-from features.memory.models import Memory, MemoryEmbeddingRow, MemoryFingerprint
-from features.memory.records import clear_memory_details, load_evidence, memory_record, replace_evidence, save_revisions
+from features.memory.models import Memory, MemoryFingerprint
+from features.memory.records import load_evidence, memory_record, replace_evidence, save_revisions
 
 MESSAGE_LIMIT = 80
 REVIEW_MEMORY_LIMIT = 100
@@ -89,17 +91,34 @@ async def list_memory_review_scopes(db: AsyncSession) -> list[MemoryScope]:
     return [MemoryScope(user_id, preset) for user_id, preset in rows]
 
 
-async def forgotten_source_fingerprints(db: AsyncSession, scope: MemoryScope) -> set[str]:
-    """已遗忘记录保留的原始事件指纹；对应消息不得再作为证据。"""
+def _source_fingerprints(messages: Collection[OriginalMessageSnapshot]) -> dict[int, str]:
+    # 分叉保留原文和时间，不能按新的 message_id 重新学习同一事件。
+    return {m.id: hashlib.sha256(f"{m.created_at.isoformat()}\n{m.content}".encode()).hexdigest() for m in messages}
+
+
+async def _suppressed(db: AsyncSession, scope: MemoryScope, fingerprints: Collection[str]) -> set[str]:
+    if not fingerprints:
+        return set()
     return set(
         await db.scalars(
-            select(MemoryFingerprint.fingerprint).where(
+            select(MemoryFingerprint.fingerprint)
+            .where(
                 MemoryFingerprint.user_id == scope.user_id,
                 MemoryFingerprint.system_preset_id == scope.system_preset_id,
-                MemoryFingerprint.suppressed.is_(True),
+                MemoryFingerprint.suppressed,  # 与部分索引的 WHERE 条件一致。
+                text_in(MemoryFingerprint.fingerprint, fingerprints),
             )
+            .distinct()
         )
     )
+
+
+async def forgotten_message_ids(
+    db: AsyncSession, scope: MemoryScope, messages: Collection[OriginalMessageSnapshot]
+) -> set[int]:
+    fingerprints = _source_fingerprints(messages)
+    blocked = await _suppressed(db, scope, fingerprints.values())
+    return {mid for mid, fingerprint in fingerprints.items() if fingerprint in blocked}
 
 
 async def memory_version_digest(db: AsyncSession, scope: MemoryScope) -> bytes:
@@ -133,7 +152,7 @@ async def load_review_context(
         query=query,
         limit=MESSAGE_LIMIT,
     )
-    blocked = await forgotten_source_fingerprints(db, scope)
+    blocked = await forgotten_message_ids(db, scope, rows)
     messages: list[ReviewMessage] = []
     message_chars = 0
     for row in rows:
@@ -141,7 +160,7 @@ async def load_review_context(
         if messages and message_chars + len(content) > REVIEW_MESSAGE_CHARS:
             break
         message_chars += len(content)
-        suppressed = evidence_fingerprint(content, row.created_at.isoformat()) in blocked
+        suppressed = row.id in blocked
         messages.append(
             ReviewMessage(
                 message_id=row.id,
@@ -158,9 +177,7 @@ async def load_review_context(
     if reviewed_before is not None:
         memory_stmt = memory_stmt.where(or_(Memory.reviewed_at.is_(None), Memory.reviewed_at < reviewed_before))
     if query:
-        memory_stmt = memory_stmt.where(
-            or_(Memory.content.icontains(query, autoescape=True), Memory.context.icontains(query, autoescape=True))
-        )
+        memory_stmt = memory_stmt.where(or_(term_match(Memory.content, query), term_match(Memory.context, query)))
     if before_memory_id is not None:
         memory_stmt = memory_stmt.where(Memory.id < before_memory_id)
     # 显式翻页按 ID；后台轮转先审阅最久未检查的记录，避免候选长期饥饿。
@@ -180,7 +197,7 @@ async def load_review_context(
             keyword_matches = list(
                 (
                     await db.scalars(
-                        scoped_memories.where(or_(*(Memory.content.icontains(term, autoescape=True) for term in terms)))
+                        scoped_memories.where(or_(*(term_match(Memory.content, term) for term in terms)))
                         .order_by(keyword_match_score(terms).desc(), Memory.updated_at.desc(), Memory.id.desc())
                         .limit(REVIEW_MEMORY_LIMIT)
                     )
@@ -189,7 +206,7 @@ async def load_review_context(
     ranked_matches: list[Memory] = []
     if prioritized_memory_ids:
         related = {
-            row.id: row for row in await db.scalars(scoped_memories.where(Memory.id.in_(prioritized_memory_ids)))
+            row.id: row for row in await db.scalars(scoped_memories.where(id_in(Memory.id, prioritized_memory_ids)))
         }
         ranked_matches = [related[identifier] for identifier in prioritized_memory_ids if identifier in related]
     memories = list({row.id: row for row in (*keyword_matches, *ranked_matches, *memories)}.values())
@@ -203,19 +220,46 @@ async def load_review_context(
             break
         records.append(record)
         record_chars += size
-    language = await get_user_setting(db, scope.user_id, "language")
+    settings = await load_user_settings(db, scope.user_id, ("language", "timezone"))
+    zone = parse_timezone(settings.get("timezone"))
     return MemoryReviewContext(
         messages,
         records,
         await memory_version_digest(db, scope),
-        timezone=await resolve_user_timezone(db, scope.user_id),
-        language=resolve_language(language),
+        timezone=zone.key if zone else None,
+        language=resolve_language(settings.get("language")),
     )
 
 
-def evidence_fingerprint(content: str, created_at: str) -> str:
-    # 指纹含发送时间：分叉复制保留 created_at，同一原始事件的不同 message_id 不能成为独立证据。
-    return hashlib.sha256(f"{created_at}\n{content}".encode()).hexdigest()
+async def _check_sources(
+    db: AsyncSession, scope: MemoryScope, decisions: list[MemoryDecision], originals: dict[int, OriginalMessageSnapshot]
+) -> dict[int, str]:
+    fingerprints = _source_fingerprints(originals.values())
+    if await _suppressed(db, scope, fingerprints.values()):
+        raise ValueError("This original event was forgotten; do not reconstruct it")
+    erased = {d.memory_id for d in decisions if d.status == "forgotten" and d.memory_id is not None}
+    if erased:
+        # 同批新增和修订不能引用将要遗忘的历史证据或遗忘请求，顺序不影响判定。
+        retained: set[str] = set()
+        requests: set[str] = set()
+        for decision in decisions:
+            target = requests if decision.status == "forgotten" else retained
+            target.update(fingerprints[q.message_id] for q in decision.evidence if q.message_id in fingerprints)
+        if retained and (
+            retained & requests
+            or await db.scalar(
+                select(MemoryFingerprint.id)
+                .where(
+                    MemoryFingerprint.user_id == scope.user_id,
+                    MemoryFingerprint.system_preset_id == scope.system_preset_id,
+                    id_in(MemoryFingerprint.memory_id, erased),
+                    text_in(MemoryFingerprint.fingerprint, retained),
+                )
+                .limit(1)
+            )
+        ):
+            raise ValueError("Cannot retain evidence being forgotten in this batch")
+    return fingerprints
 
 
 async def apply_memory_decisions(
@@ -245,14 +289,15 @@ async def apply_memory_decisions(
         await memory_write_lock(db, scope)
         if await memory_version_digest(db, scope) != context.version_digest:
             raise MemoryConflictError("Memory changed during review; inspect again before writing")
-        blocked = await forgotten_source_fingerprints(db, scope)
         originals: dict[int, OriginalMessageSnapshot] = {}
         if quoted_ids:
             originals = await original_user_messages(db, scope.user_id, scope.system_preset_id, quoted_ids)
+        fingerprints = await _check_sources(db, scope, decisions, originals)
         targets: dict[int, Memory] = {}
         if ids:
             targets = {
-                row.id: row for row in await db.scalars(select(Memory).where(scope_filter(scope), Memory.id.in_(ids)))
+                row.id: row
+                for row in await db.scalars(select(Memory).where(scope_filter(scope), id_in(Memory.id, ids)))
             }
         evidence_by_id = await load_evidence(db, list(targets))
         candidate_contents = {decision.content.strip() for decision in decisions if decision.memory_id is None}
@@ -288,9 +333,7 @@ async def apply_memory_decisions(
                     raise MemoryConflictError("Original message changed after inspection")
                 if msg is None or quote.quote not in original:
                     raise ValueError("Evidence quote is missing, altered, hidden, or not an original user message")
-                fingerprint = evidence_fingerprint(original, msg.created_at.isoformat())
-                if fingerprint in blocked:
-                    raise ValueError("This original event was forgotten; do not reconstruct it")
+                fingerprint = fingerprints[msg.id]
                 key = (fingerprint, quote.quote, quote.stance)
                 if key in seen:
                     continue
@@ -344,8 +387,6 @@ async def apply_memory_decisions(
                     system_preset_id=scope.system_preset_id,
                     kind="recall",
                     content_version=1,
-                    source_kind=source.kind,
-                    source_batch_id=source.batch_id,
                 )
                 db.add(row)
             else:
@@ -360,46 +401,30 @@ async def apply_memory_decisions(
                             "replaced_at": now,
                         }
                     )
-                row.content_version += 1
+                    row.content_version += 1
+            row.basis, row.importance, row.source_kind = decision.basis, 1.0, source.kind
+            row.reviewed_at = now
             if decision.status == "forgotten":
-                # 指纹稍后整批抑制；只推进一次内容版本。
                 forget_record(row)
-                row.content_version -= 1
-                row.basis, row.importance, row.source_kind = decision.basis, 1.0, source.kind
-                row.reviewed_at = now
             else:
                 row.content = decision.content.strip()
                 if row.kind != "user_profile":
                     row.context = decision.topic.strip()
                     row.category = decision.category
                 row.tags = [decision.category]
-                row.basis, row.status, row.usage = decision.basis, decision.status, decision.usage
+                row.status, row.usage = decision.status, decision.usage
                 row.reason, row.expires_at = decision.reason.strip(), expiry
-                row.reviewed_at, row.updated_at = now, now
-                row.importance = 1.0
-                row.source_kind = source.kind
+                row.updated_at = now
                 row.source_conversation_id, row.source_batch_id = source.session_id, source.batch_id
             changed.append((row, evidence))
         await db.flush()
         if changed:
-            changed_rows = [row for row, _ in changed]
-            await replace_evidence(db, changed_rows, {row.id: evidence for row, evidence in changed})
+            await replace_evidence(db, changed)
             await save_revisions(db, revisions)
-            forgotten_ids = [row.id for row in changed_rows if row.status == "forgotten"]
-            await clear_memory_details(db, forgotten_ids, suppress=True)
-            await db.execute(
-                delete(MemoryEmbeddingRow).where(MemoryEmbeddingRow.memory_id.in_([row.id for row in changed_rows]))
-            )
             for row, evidence in changed:
                 results.append(memory_record(row, evidence if row.status != "forgotten" else []))
         if existing_fact_changed:
             await clear_derived_companion_reflection(db, scope)
-        if unchanged_ids:
-            await db.execute(
-                update(Memory)
-                .where(scope_filter(scope), Memory.id.in_(unchanged_ids))
-                .values(reviewed_at=now, updated_at=Memory.updated_at)
-            )
         if advance_review:
             reviewed_through: dict[int, int] = {}
             for message in context.messages:
@@ -407,12 +432,13 @@ async def apply_memory_decisions(
                     reviewed_through.get(message.session_id, 0), message.message_id
                 )
             await advance_memory_review_cursors(db, scope.user_id, scope.system_preset_id, reviewed_through)
-            if supplied:
-                await db.execute(
-                    Memory.__table__.update()
-                    .where(scope_filter(scope), Memory.id.in_(supplied))
-                    .values(reviewed_at=now, updated_at=Memory.updated_at)
-                )
+        reviewed = supplied.keys() if advance_review else unchanged_ids
+        if reviewed:
+            await db.execute(
+                Memory.__table__.update()
+                .where(scope_filter(scope), id_in(Memory.id, reviewed))
+                .values(reviewed_at=now, updated_at=Memory.updated_at)
+            )
         await db.commit()
     if any(row.status == "active" and participates_in_recall(row.kind) for row, _ in changed):
         schedule_embedding_rebuild(scope.user_id)

@@ -8,7 +8,9 @@ from typing import Literal, Protocol, TypedDict
 
 from infrastructure.ai.decision import decision_enabled
 from infrastructure.assets.asset_store import client_asset_url
+from infrastructure.async_io import run_blocking
 from infrastructure.database import SESSION_LOCAL
+from infrastructure.search import term_match
 from infrastructure.text import utc_now
 from pydantic import ValidationError
 from runtime.presentation import visual_surface_accepts
@@ -24,7 +26,6 @@ from features.companion.rhythm import RhythmView, read_rhythm
 from features.jobs.service import requested_job_id
 from features.life.queries import active_pursuit_title, get_life_state_view
 from features.media.chain import MediaChainState
-from features.media.video_queue.contracts import VideoQueueInfo
 from features.media.video_queue.service import video_attempt_queue_info
 from features.media.visual_semantics import ActionPerformanceRole, ActivityType, DayPhase
 
@@ -45,7 +46,6 @@ from .repository import (
     stage_composition,
     version_view,
     visual_clip_kind,
-    visual_job_row,
     visual_playable,
     visual_plays_as_loop,
     visual_snapshot,
@@ -92,7 +92,6 @@ from .schemas import (
     VisualPresentationMarkers,
     VisualPresentationView,
     VisualSnapshot,
-    VisualSource,
     carries_character,
     carries_scene,
 )
@@ -161,13 +160,6 @@ def _source_matches_stage(source: dict, *, outfit: ComboMaterialRef | None, iden
         and str(frozen.get("material_id")) == str(outfit.material_id)
         and frozen.get("content_hash") == outfit.content_hash
     )
-
-
-def _frozen_auto_selectable(source: VisualSource) -> bool | None:
-    """冻结输入里的自动可播结论；环境媒体与未知语义为 None。"""
-
-    semantics = getattr(source, "media_semantics", None)
-    return semantics.auto_selectable if semantics is not None else None
 
 
 def _fits_target_area(
@@ -361,18 +353,16 @@ async def reusable_actor_clip(
                 and frozen.identity_reference_role == source.identity_reference_role
                 and frozen.outfit.content_hash == source.outfit.content_hash
                 and frozen.action.media_basis() == source.action.media_basis()
-                and not automatic_media_blocks(
+                and not await run_blocking(
+                    automatic_media_blocks,
                     media_kind="video",
                     asset_kind="actor",
                     media_path=path,
-                    auto_selectable=_frozen_auto_selectable(frozen),
                     clip_kind=frozen.clip_kind if frozen.kind == "analysis" else frozen.action.clip_kind,
                     body=body,
-                    presentation_approved=frozen.presentation_approved,
                     review_result=snapshot.review_result,
                     reference_source=frozen.model_dump(mode="json"),
                     media_content_hash=content_hash,
-                    action_clip_kind=frozen.action.clip_kind,
                 )
             ):
                 return visual_id, number, ActorClipBody.model_validate(body)
@@ -389,22 +379,20 @@ def version_body(item: VisualItem | PresentedVisual) -> ActorClipBody | None:
     return client_body(body)
 
 
-def _item_auto_play_blocks(item: VisualItem | PresentedVisual, snapshot: VisualSnapshot) -> list[VisualAutoPlayBlock]:
+async def item_auto_play_blocks(
+    item: VisualItem | PresentedVisual, snapshot: VisualSnapshot
+) -> list[VisualAutoPlayBlock]:
     source = snapshot.source
-    action = source.action if source.kind in ("actor", "cinematic", "analysis") else None
-    return automatic_media_blocks(
+    return await run_blocking(
+        automatic_media_blocks,
         media_kind=item.media_kind,
         asset_kind=item.asset_kind,
         media_path=item.media_path,
-        auto_selectable=_frozen_auto_selectable(source),
         clip_kind=visual_clip_kind(item, snapshot),
         body=item.body_json,
-        presentation_approved=source.presentation_approved,
         review_result=snapshot.review_result,
         reference_source=source.model_dump(mode="json"),
         media_content_hash=item.content_hash,
-        scene_reference=getattr(source, "scene", None) is not None,
-        action_clip_kind=action.clip_kind if action else None,
     )
 
 
@@ -491,7 +479,7 @@ def _import_auto_play_blocks(analysis: ImportAnalysisView) -> list[VisualAutoPla
     return []
 
 
-def item_view(
+async def item_view(
     item: VisualItem | PresentedVisual,
     snapshot: VisualSnapshot | None = None,
     *,
@@ -502,7 +490,7 @@ def item_view(
     outfit = source.outfit if source.kind in ("actor", "cinematic", "analysis") else None
     scene = source.scene if source.kind in ("scene", "cinematic", "analysis") else None
     action = source.action if source.kind in ("actor", "cinematic", "analysis") else None
-    auto_play_blocks = auto_play_blocks if auto_play_blocks is not None else _item_auto_play_blocks(item, snapshot)
+    auto_play_blocks = auto_play_blocks if auto_play_blocks is not None else await item_auto_play_blocks(item, snapshot)
     return VisualItemView(
         id=item.id,
         media_kind=item.media_kind,
@@ -571,8 +559,22 @@ def _queue_request(raw: str | None) -> str | None:
         return None
 
 
-def _job_view(job: VisualJob, queue_info: VideoQueueInfo | None, result_id: int | None) -> VisualJobView:
+async def job_view(db: AsyncSession, job: VisualJob) -> VisualJobView:
+    """写事务中直接使用尚未提交的任务状态。"""
     checkpoint = job.checkpoint if isinstance(job.checkpoint, dict) else {}
+    request = (
+        _queue_request(checkpoint.get("video_chain_json")) if job.state in ("queued", "running", "unknown") else None
+    )
+    info = (await video_attempt_queue_info(db, [request])).get(request) if request else None
+    result = (
+        await db.scalar(
+            select(VisualItem.id).where(
+                VisualItem.user_id == job.user_id, VisualItem.id == job.result_visual_id, VisualItem.status == "ready"
+            )
+        )
+        if job.result_visual_id
+        else None
+    )
     return VisualJobView(
         id=job.id,
         target_kind=job.target_kind,
@@ -581,50 +583,85 @@ def _job_view(job: VisualJob, queue_info: VideoQueueInfo | None, result_id: int 
         request_source=job.request_source,
         target_visual_id=job.target_visual_id,
         image_upgrade=job.purpose == "upgrade",
-        state=job.state,  # type: ignore[arg-type]
+        state=job.state,
         stage=job.stage,
         error=job.error,
         failure_reason=checkpoint.get("failure_reason") or None,
         **_job_activity(
             job.state, checkpoint.get("paused_by_user") is True, checkpoint.get("recovery"), job.not_before
         ),
-        video_queue=queue_info,
-        result_visual_id=result_id,
+        video_queue=info,
+        result_visual_id=result,
         updated_at=job.updated_at,
     )
 
 
-async def job_views(db: AsyncSession, jobs: list[VisualJob]) -> list[VisualJobView]:
-    requests = {
-        job.id: _queue_request(job.checkpoint.get("video_chain_json"))
-        for job in jobs
-        if job.state in {"queued", "running", "unknown"} and isinstance(job.checkpoint, dict)
-    }
-    info = await video_attempt_queue_info(db, {request for request in requests.values() if request})
-    ready_outputs = await _ready_visuals(db, {job.result_visual_id for job in jobs if job.result_visual_id is not None})
-    return [
-        _job_view(
-            job, info.get(requests.get(job.id)), job.result_visual_id if job.result_visual_id in ready_outputs else None
-        )
-        for job in jobs
-    ]
+def _recent_jobs() -> ColumnElement[bool]:
+    return or_(VisualJob.finished_at.is_(None), VisualJob.finished_at >= utc_now() - timedelta(days=90))
 
 
-async def _ready_visuals(db: AsyncSession, visual_ids: set[int]) -> set[int]:
-    if not visual_ids:
-        return set()
-    return set(
-        await db.scalars(select(VisualItem.id).where(VisualItem.id.in_(visual_ids), VisualItem.status == "ready"))
+async def _read_job_views(
+    db: AsyncSession, user_id: int, *filters: ColumnElement[bool], limit: int | None = None
+) -> list[VisualJobView]:
+    """详情与任务列表共用展示投影，不传输完整检查点和制作快照。"""
+    fields = (
+        VisualJob.id,
+        VisualJob.target_kind,
+        VisualJob.asset_kind,
+        func.coalesce(VisualJob.snapshot_json["source"]["action"]["name"].astext, "").label("action_name"),
+        VisualJob.request_source,
+        VisualJob.target_visual_id,
+        (VisualJob.purpose == "upgrade").label("image_upgrade"),
+        VisualJob.state,
+        VisualJob.stage,
+        VisualJob.error,
+        func.nullif(VisualJob.checkpoint["failure_reason"].as_string(), "").label("failure_reason"),
+        VisualJob.checkpoint["paused_by_user"].as_boolean().label("paused_by_user"),
+        VisualJob.checkpoint["recovery"].as_string().label("recovery"),
+        VisualJob.not_before.label("next_retry_at"),
+        case(
+            (
+                VisualJob.state.in_({"queued", "running", "unknown"}),
+                VisualJob.checkpoint["video_chain_json"].as_string(),
+            )
+        ).label("video_chain_json"),
+        VisualItem.id.label("result_visual_id"),
+        VisualJob.updated_at,
     )
-
-
-async def job_view(db: AsyncSession, job: VisualJob) -> VisualJobView:
-    return (await job_views(db, [job]))[0]
+    query = (
+        select(*fields)
+        .select_from(VisualJob)
+        .outerjoin(
+            VisualItem,
+            and_(
+                VisualItem.id == VisualJob.result_visual_id,
+                VisualItem.user_id == user_id,
+                VisualItem.status == "ready",
+            ),
+        )
+        .where(VisualJob.user_id == user_id, *filters)
+        .order_by(VisualJob.id.desc())
+        .limit(limit)
+    )
+    rows = [dict(row) for row in (await db.execute(query)).mappings()]
+    requests = [_queue_request(row.pop("video_chain_json")) for row in rows]
+    queues = await video_attempt_queue_info(db, {key for key in requests if key})
+    jobs = []
+    for row, request in zip(rows, requests, strict=True):
+        row.update(
+            _job_activity(row["state"], row.pop("paused_by_user") is True, row["recovery"], row["next_retry_at"])
+        )
+        row["video_queue"] = queues.get(request) if request else None
+        jobs.append(VisualJobView.model_validate(row))
+    return jobs
 
 
 async def visual_job_detail(user_id: int, job_id: int) -> VisualJobView:
     async with SESSION_LOCAL() as db:
-        return await job_view(db, await visual_job_row(db, user_id, job_id))
+        jobs = await _read_job_views(db, user_id, VisualJob.id == job_id)
+        if not jobs:
+            raise VisualNotFoundError("找不到对应的制作工作项")
+        return jobs[0]
 
 
 async def list_visuals(
@@ -658,16 +695,14 @@ async def list_visuals(
         if query and (phrase := query.strip()):
             if activity_search:
                 for term in dict.fromkeys(phrase.split()):
-                    filters.append(
-                        or_(title.icontains(term, autoescape=True), description.icontains(term, autoescape=True))
-                    )
+                    filters.append(or_(term_match(title, term), term_match(description, term)))
             else:
                 original_filename = frozen["original_filename"].astext
                 filters.append(
                     or_(
-                        title.icontains(phrase, autoescape=True),
-                        description.icontains(phrase, autoescape=True),
-                        original_filename.icontains(phrase, autoescape=True),
+                        term_match(title, phrase),
+                        term_match(description, phrase),
+                        term_match(original_filename, phrase),
                     )
                 )
         if media_kind is not None:
@@ -676,31 +711,19 @@ async def list_visuals(
             name = source.strip()
             filters.append(
                 or_(
-                    frozen["outfit"]["name"].astext.icontains(name, autoescape=True),
-                    frozen["scene"]["title"].astext.icontains(name, autoescape=True),
-                    frozen["action"]["name"].astext.icontains(name, autoescape=True),
+                    term_match(frozen["outfit"]["name"].astext, name),
+                    term_match(frozen["scene"]["title"].astext, name),
+                    term_match(frozen["action"]["name"].astext, name),
                 )
             )
-        total = (
-            (
-                await db.scalar(
-                    select(func.count())
-                    .select_from(VisualItem)
-                    .join(VisualVersion, VisualVersion.id == VisualItem.current_version_id)
-                    .where(*filters)
-                )
-                or 0
-            )
-            if include_total
-            else None
+        current = (
+            select(VisualItem.id).join(VisualVersion, VisualVersion.id == VisualItem.current_version_id).where(*filters)
         )
-        if cursor is not None:
-            filters.append(VisualItem.id < cursor)
         fields = (
             VisualItem.id,
             VisualItem.media_kind,
             VisualItem.asset_kind,
-            _frozen_clip_kind().label("clip_kind"),
+            VisualItem.clip_kind,
             title.label("title"),
             VisualItem.status,
             description.label("description"),
@@ -716,82 +739,77 @@ async def list_visuals(
             VisualVersion.height,
             VisualVersion.duration_ms,
             VisualVersion.input_image_hash,
-            func.coalesce(VisualVersion.snapshot_json["source"]["outfit"]["name"].astext, "").label("outfit_name"),
-            func.coalesce(VisualVersion.snapshot_json["source"]["scene"]["title"].astext, "").label("scene_title"),
-            VisualVersion.snapshot_json["source"]["action"]["name"].astext.label("action_name"),
-            VisualVersion.snapshot_json["source"]["kind"].astext.label("source_kind"),
-            VisualVersion.snapshot_json["review_result"].label("review_result"),
+            VisualVersion.snapshot_json,
             VisualVersion.content_hash.label("media_content_hash"),
-            VisualVersion.snapshot_json["source"].label("reference_source"),
-            VisualVersion.snapshot_json["source"]["media_semantics"]["auto_selectable"]
-            .as_boolean()
-            .label("auto_selectable"),
             VisualVersion.body_json,
-            VisualVersion.snapshot_json["source"]["presentation_approved"].as_boolean().label("presentation_approved"),
-            frozen["original_path"].astext.is_not(None).label("has_original"),
-            VisualVersion.snapshot_json["source"]["scene"].astext.label("scene_reference"),
-            VisualVersion.snapshot_json["source"]["action"]["clip_kind"].astext.label("action_clip_kind"),
+            VisualImportJob.state.label("analysis_status"),
+            VisualImportJob.stage.label("analysis_stage"),
         )
-        rows = list(
-            (
-                await db.execute(
-                    select(*fields)
-                    .select_from(VisualItem)
-                    .join(VisualVersion, VisualVersion.id == VisualItem.current_version_id)
-                    .where(*filters)
-                    .order_by(VisualItem.id.desc())
-                    .limit(limit + 1)
-                )
-            ).mappings()
+        query = (
+            current.with_only_columns(*fields)
+            .outerjoin(
+                VisualImportJob,
+                and_(
+                    VisualImportJob.visual_id == VisualItem.id,
+                    VisualImportJob.user_id == user_id,
+                    VisualImportJob.owner_id == user_id,
+                ),
+            )
+            .order_by(VisualItem.id.desc())
+            .limit(limit + 1)
         )
-        analysis_states = {
-            visual_id: import_analysis_state(state, stage)
-            for visual_id, state, stage in (
-                await db.execute(
-                    select(VisualImportJob.visual_id, VisualImportJob.state, VisualImportJob.stage).where(
-                        VisualImportJob.user_id == user_id,
-                        VisualImportJob.visual_id.in_([row["id"] for row in rows[:limit]]),
-                    )
-                )
-            ).all()
-        }
-        views = []
+        if cursor is not None:
+            query = query.where(VisualItem.id < cursor)
+        rows = (await db.execute(query)).mappings().all()
+        total = None
+        if include_total:
+            total = (
+                len(rows)
+                if cursor is None and len(rows) <= limit
+                else await db.scalar(current.with_only_columns(func.count(), maintain_column_froms=True))
+            )
+
+    # 校验成品与证据文件时不占用数据库连接和事件循环。
+    def views() -> list[VisualItemView]:
+        result = []
         for row in rows[:limit]:
             values = dict(row)
-            if not (values["reference_source"] or {}).get("image_upgrade"):
-                values["analysis_state"] = analysis_states.get(values["id"])
-            values["media_url"] = client_asset_url(values.pop("media_path"))
+            snapshot = values.pop("snapshot_json")
+            ref = snapshot.get("source") or {}
+            values["outfit_name"] = (ref.get("outfit") or {}).get("name") or ""
+            values["scene_title"] = (ref.get("scene") or {}).get("title") or ""
+            values["action_name"] = (ref.get("action") or {}).get("name")
+            values["has_original"] = ref.get("original_path") is not None
+            status, stage = values.pop("analysis_status"), values.pop("analysis_stage")
+            if status and not ref.get("image_upgrade"):
+                values["analysis_state"] = import_analysis_state(status, stage)
+            path = values.pop("media_path")
+            values["media_url"] = client_asset_url(path)
             poster = values.pop("poster_path")
             values["poster_url"] = client_asset_url(poster) if poster else None
-            scene_reference = values.pop("scene_reference")
-            action_clip_kind = values.pop("action_clip_kind")
-            values.pop("source_kind")
-            approved = values.pop("presentation_approved")
             values["auto_playable"] = not automatic_media_blocks(
                 media_kind=values["media_kind"],
                 asset_kind=values["asset_kind"],
-                media_path=row["media_path"],
-                auto_selectable=values.pop("auto_selectable"),
+                media_path=path,
                 clip_kind=values["clip_kind"],
                 body=values.pop("body_json"),
-                presentation_approved=approved,
-                review_result=values.pop("review_result"),
-                reference_source=values.pop("reference_source"),
+                review_result=snapshot.get("review_result"),
+                reference_source=ref,
                 media_content_hash=values.pop("media_content_hash"),
-                scene_reference=bool(scene_reference and scene_reference != "null"),
-                action_clip_kind=action_clip_kind,
             )
-            views.append(VisualItemView.model_validate(values))
-        return VisualListResponse(
-            visuals=views,
-            total=total,
-            has_more=len(rows) > limit,
-            next_cursor=str(rows[limit - 1]["id"]) if len(rows) > limit else None,
-            limit=limit,
-        )
+            result.append(VisualItemView.model_validate(values))
+        return result
+
+    return VisualListResponse(
+        visuals=await run_blocking(views) if rows else [],
+        total=total,
+        has_more=len(rows) > limit,
+        next_cursor=str(rows[limit - 1]["id"]) if len(rows) > limit else None,
+        limit=limit,
+    )
 
 
-def image_upgrade_state(
+async def image_upgrade_state(
     item: VisualItem, snapshot: VisualSnapshot, analysis: VisualImportJob | None
 ) -> VisualImageUpgradeState | None:
     if item.media_kind != "image" or item.status != "ready":
@@ -804,7 +822,7 @@ def image_upgrade_state(
         return "analysis_required"
     if (analysis is not None and analysis.context_json.get("animated_image")) or item.duration_ms is not None:
         return "animated"
-    return "available" if visual_playable(item) else "image_unavailable"
+    return "available" if await visual_playable(item) else "image_unavailable"
 
 
 async def visual_detail(user_id: int, visual_id: int) -> VisualDetailView:
@@ -816,19 +834,11 @@ async def visual_detail(user_id: int, visual_id: int) -> VisualDetailView:
         )
         if item is None:
             raise VisualNotFoundError("找不到对应的成品")
-        jobs = list(
-            await db.scalars(
-                select(VisualJob)
-                .where(
-                    VisualJob.user_id == user_id,
-                    or_(VisualJob.finished_at.is_(None), VisualJob.finished_at >= utc_now() - timedelta(days=90)),
-                    or_(
-                        VisualJob.target_visual_id == visual_id,
-                        VisualJob.result_visual_id == visual_id,
-                    ),
-                )
-                .order_by(VisualJob.id.desc())
-            )
+        jobs = await _read_job_views(
+            db,
+            user_id,
+            _recent_jobs(),
+            or_(VisualJob.target_visual_id == visual_id, VisualJob.result_visual_id == visual_id),
         )
         snapshot = visual_snapshot(item)
         analysis_job = await db.scalar(
@@ -854,8 +864,8 @@ async def visual_detail(user_id: int, visual_id: int) -> VisualDetailView:
                     )
                 }
             )
-        auto_play_blocks = _item_auto_play_blocks(item, snapshot)
-        view = item_view(item, snapshot, auto_play_blocks=auto_play_blocks)
+        auto_play_blocks = await item_auto_play_blocks(item, snapshot)
+        view = await item_view(item, snapshot, auto_play_blocks=auto_play_blocks)
         if analysis is not None and snapshot.source.image_upgrade is None and not view.auto_playable:
             import_blocks = _import_auto_play_blocks(analysis)
             if import_blocks:
@@ -863,8 +873,8 @@ async def visual_detail(user_id: int, visual_id: int) -> VisualDetailView:
         return VisualDetailView(
             **view.model_dump(),
             snapshot=snapshot,
-            image_upgrade_state=image_upgrade_state(item, snapshot, analysis_job),
-            jobs=await job_views(db, jobs),
+            image_upgrade_state=await image_upgrade_state(item, snapshot, analysis_job),
+            jobs=jobs,
             analysis=analysis,
             auto_play_blocks=auto_play_blocks,
         )
@@ -880,10 +890,7 @@ async def list_jobs(
     include_system_history: bool = True,
 ) -> VisualJobListResponse:
     async with SESSION_LOCAL() as db:
-        filters = [
-            VisualJob.user_id == user_id,
-            or_(VisualJob.finished_at.is_(None), VisualJob.finished_at >= utc_now() - timedelta(days=90)),
-        ]
+        filters = [_recent_jobs()]
         if not include_system_history:
             filters.append(
                 or_(
@@ -897,62 +904,11 @@ async def list_jobs(
             filters.append(VisualJob.state.in_(states))
         if cursor is not None:
             filters.append(VisualJob.id < cursor)
-        fields = (
-            VisualJob.id,
-            VisualJob.target_kind,
-            VisualJob.asset_kind,
-            func.coalesce(VisualJob.snapshot_json["source"]["action"]["name"].astext, "").label("action_name"),
-            VisualJob.request_source,
-            VisualJob.target_visual_id,
-            (VisualJob.purpose == "upgrade").label("image_upgrade"),
-            VisualJob.state,
-            VisualJob.stage,
-            VisualJob.error,
-            func.nullif(VisualJob.checkpoint["failure_reason"].as_string(), "").label("failure_reason"),
-            VisualJob.checkpoint["paused_by_user"].as_boolean().label("paused_by_user"),
-            VisualJob.checkpoint["recovery"].as_string().label("recovery"),
-            VisualJob.not_before.label("next_retry_at"),
-            case(
-                (
-                    VisualJob.state.in_({"queued", "running", "unknown"}),
-                    VisualJob.checkpoint["video_chain_json"].as_string(),
-                )
-            ).label("video_chain_json"),
-            VisualJob.result_visual_id,
-            VisualJob.updated_at,
-        )
-        rows = list(
-            (
-                await db.execute(
-                    select(*fields)
-                    .select_from(VisualJob)
-                    .where(*filters)
-                    .order_by(VisualJob.id.desc())
-                    .limit(limit + 1)
-                )
-            ).mappings()
-        )
-        requests = {
-            row["id"]: _queue_request(row["video_chain_json"]) for row in rows[:limit] if row["video_chain_json"]
-        }
-        queue_info = await video_attempt_queue_info(db, {request for request in requests.values() if request})
-        ready_outputs = await _ready_visuals(
-            db, {row["result_visual_id"] for row in rows[:limit] if row["result_visual_id"]}
-        )
-        jobs = []
-        for row in rows[:limit]:
-            values = dict(row)
-            values.pop("video_chain_json")
-            paused_by_user = values.pop("paused_by_user") is True
-            values.update(_job_activity(values["state"], paused_by_user, values["recovery"], values["next_retry_at"]))
-            values["video_queue"] = queue_info.get(requests.get(row["id"]))
-            if values["result_visual_id"] not in ready_outputs:
-                values["result_visual_id"] = None
-            jobs.append(VisualJobView.model_validate(values))
+        jobs = await _read_job_views(db, user_id, *filters, limit=limit + 1)
         return VisualJobListResponse(
-            jobs=jobs,
-            has_more=len(rows) > limit,
-            next_cursor=str(rows[limit - 1]["id"]) if len(rows) > limit else None,
+            jobs=jobs[:limit],
+            has_more=len(jobs) > limit,
+            next_cursor=str(jobs[limit - 1].id) if len(jobs) > limit else None,
             limit=limit,
         )
 
@@ -1065,7 +1021,7 @@ async def _default_wallpaper(
     media = projected.media.cinematic if projected.mode == "cinematic" else projected.media.scene
     if media is None:
         return None
-    return DefaultWallpaperView(visual=item_view(item, snapshot), composition=projected)
+    return DefaultWallpaperView(visual=await item_view(item, snapshot), composition=projected)
 
 
 @dataclass(frozen=True)
@@ -1187,8 +1143,8 @@ async def presentation_state(user_id: int) -> VisualPresentationView:
             intent=intent,
             rhythm=rhythm,
             stage_plan=plan,
-            current_visual=item_view(shown) if shown is not None else None,
-            loop_visual=item_view(loop) if loop is not None and loop.user_id == user_id else None,
+            current_visual=await item_view(shown) if shown is not None else None,
+            loop_visual=await item_view(loop) if loop is not None and loop.user_id == user_id else None,
             current_outfit_id=current_outfit_id,
             default_visual_id=row.default_visual_id,
             default_wallpaper=wallpaper,
@@ -1277,9 +1233,9 @@ def _presentation_catalog(
     return [*actors, *[*reserved.values(), *remaining][:_STAGE_REACTION_LIMIT]]
 
 
-def _layer_media(item: VisualItem, version_row: VisualVersion) -> StageLayerMedia | None:
+async def _layer_media(item: VisualItem, version_row: VisualVersion) -> StageLayerMedia | None:
     """从当前成品得到可播媒体。完整视频缺失时可显示其封面。"""
-    media_path = existing_asset(version_row.media_path)
+    media_path = version_row.media_path if await visual_playable(version_row) else None
     poster = existing_asset(version_row.poster_path)
     show_poster = media_path is None and poster is not None and item.asset_kind in ("scene", "cinematic")
     if show_poster:
@@ -1476,19 +1432,16 @@ async def ambient_catalog(
                     loop_tags = scene_tags if category != "sleeping" and actual.activity_type == activity else set()
                     if not cinematic_loop_allowed(actual, role, triggers, loop_tags):
                         continue
-                if automatic_media_blocks(
+                if await run_blocking(
+                    automatic_media_blocks,
                     media_kind=row.media_kind,
                     asset_kind=row.asset_kind,
                     media_path=row.media_path,
-                    auto_selectable=actual.auto_selectable,
                     clip_kind=row.clip_kind,
                     body=row.body_json,
-                    presentation_approved=source.get("presentation_approved"),
                     review_result=row.review_result,
                     reference_source=source,
                     media_content_hash=row.media_content_hash,
-                    scene_reference=bool(source.get("scene")),
-                    action_clip_kind=frozen_action.get("clip_kind"),
                 ):
                     continue
                 action = ActionMaterialRef.model_validate(frozen_action) if frozen_action else None
@@ -1557,8 +1510,6 @@ async def ambient_catalog(
 
 
 async def _has_idle_actor(db: AsyncSession, state: VisualPresentation) -> bool:
-    """当前冻结造型是否有可自动播放的待机成品。"""
-
     outfit, identity_hash = frozen_stage_reference(state)
     if outfit is None or identity_hash is None:
         return False
@@ -1594,18 +1545,16 @@ async def _has_idle_actor(db: AsyncSession, state: VisualPresentation) -> bool:
                 and frozen.identity_hash == identity_hash
                 and frozen.outfit.content_hash == outfit.content_hash
                 and (frozen.clip_kind if frozen.kind == "analysis" else frozen.action.clip_kind) == "loop"
-                and not automatic_media_blocks(
+                and not await run_blocking(
+                    automatic_media_blocks,
                     media_kind="video",
                     asset_kind="actor",
                     media_path=version.media_path,
-                    auto_selectable=_frozen_auto_selectable(frozen),
                     clip_kind="loop",
                     body=version.body_json,
-                    presentation_approved=frozen.presentation_approved,
                     review_result=snapshot.review_result,
                     reference_source=frozen.model_dump(mode="json"),
                     media_content_hash=version.content_hash,
-                    action_clip_kind=frozen.action.clip_kind,
                 )
             ):
                 return True
@@ -1654,18 +1603,16 @@ async def ambient_scene_catalog(db: AsyncSession, user_id: int, scene: SceneMedi
         async for row in rows:
             if row.day_phase in phases:
                 continue
-            if automatic_media_blocks(
+            if await run_blocking(
+                automatic_media_blocks,
                 media_kind="video",
                 asset_kind="scene",
                 media_path=row.media_path,
-                auto_selectable=None,
                 clip_kind="loop",
                 body=None,
-                presentation_approved=(row.source or {}).get("presentation_approved"),
                 review_result=row.review_result,
                 reference_source=row.source,
                 media_content_hash=row.media_content_hash,
-                scene_reference=True,
             ):
                 continue
             entries.append(
@@ -2018,7 +1965,7 @@ async def composition_with_media(
             )
             .options(lazyload(VisualItem.current_version))
         )
-        media_by_ref = {(item.id, version.number): _layer_media(item, version) for item, version in rows}
+        media_by_ref = {(item.id, version.number): await _layer_media(item, version) for item, version in rows}
     media = StageCompositionMedia(
         mode=composition.mode,
         scene=media_by_ref.get(scene) if scene else None,
@@ -2081,7 +2028,7 @@ async def actual_presentation_snapshot(user_id: int) -> ActualPresentationDetail
         source = snapshot.source
         show_full_visual = item.receipt_kind != "window_static"
         if item.media_kind == "image":
-            visual_path = existing_asset(item.media_path)
+            visual_path = item.media_path if await visual_playable(item) else None
         elif item.receipt_kind == "image":
             visual_path = existing_asset(item.poster_path)
         elif item.asset_kind == "cinematic":
@@ -2103,7 +2050,7 @@ async def actual_presentation_snapshot(user_id: int) -> ActualPresentationDetail
         ready = show_full_visual and (
             visual_path is not None
             if item.receipt_kind == "image"
-            else item.receipt_kind == "video" and visual_playable(item)
+            else item.receipt_kind == "video" and await visual_playable(item)
         )
         displayed_outfit = None
         if not show_full_visual and outfit and outfit_path:
@@ -2197,19 +2144,16 @@ async def visual_play_catalog(user_id: int, trigger: str) -> list[VisualPlayOpti
                 if source["kind"] in ("actor", "cinematic", "analysis") and source.get("action")
                 else None
             )
-            if automatic_media_blocks(
+            if await run_blocking(
+                automatic_media_blocks,
                 media_kind=row.media_kind,
                 asset_kind=row.asset_kind,
                 media_path=row.media_path,
-                auto_selectable=semantics.get("auto_selectable"),
                 clip_kind=row.clip_kind,
                 body=row.body_json,
-                presentation_approved=source.get("presentation_approved"),
                 review_result=row.review_result,
                 reference_source=source,
                 media_content_hash=row.media_content_hash,
-                scene_reference=bool(source.get("scene")),
-                action_clip_kind=action.clip_kind if action else None,
             ):
                 continue
             outfit_source = source.get("outfit")

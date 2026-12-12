@@ -1,7 +1,6 @@
 """进程内后台任务容器：单个常驻循环与 owner 作用域的任务集合；业务持久状态由任务所属模块管理。"""
 
 import asyncio
-import logging
 from collections.abc import Callable, Coroutine, Hashable, Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -13,19 +12,16 @@ from .user_maintenance import track_user_task
 
 
 class BackgroundTask:
-    """封装单个长生命周期 asyncio.Task 与 done 回调；统一各后台循环（scheduler、ws_event_loop）的 start/stop 形态。"""
-
     def __init__(self, name: str) -> None:
         self._name = name
         self._task: asyncio.Task | None = None
-        self._logger = logging.getLogger(name)
 
     def start(self, coro: Coroutine[Any, Any, Any]) -> None:
         if self._task and not self._task.done():
             coro.close()
             return
         self._task = asyncio.create_task(coro, name=self._name)
-        TASK_SUPERVISOR.register(self._task, owner=self._name, on_error=self._log_exception)
+        TASK_SUPERVISOR.register(self._task, owner=self._name)
 
     async def stop(self) -> None:
         task = self._task
@@ -36,11 +32,6 @@ class BackgroundTask:
                     task.result()
         finally:
             self._task = None
-
-    def _log_exception(self, task: asyncio.Task) -> None:
-        if task.cancelled() or task.exception() is None:
-            return
-        self._logger.error("Task exited with error", extra={"task_name": self._name}, exc_info=task.exception())
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,11 +45,7 @@ class _ScheduledTask:
 
 
 class TaskScope[Key: Hashable = Hashable]:
-    """owner 作用域内的后台任务集合：统一登记、按 key 单飞、错误回调与停机收敛。
-
-    `add` 接收调用方已创建的 task；`spawn` 以 key 保证同键在途时不重复启动，结束后释放。
-    任务调度、持久状态与续跑语义仍归各业务模块。
-    """
+    """按键限制同一时刻的在途任务并统一收尾。持久状态和恢复归业务模块。"""
 
     def __init__(self, owner: str) -> None:
         self._owner = owner

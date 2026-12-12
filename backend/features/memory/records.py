@@ -4,11 +4,12 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
+from infrastructure.models import id_in
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .contracts import MemoryEvidence, MemoryListItem, MemoryRecord, MemorySummary
+from .contracts import MemoryEvidence, MemoryRecord, MemorySummary
 from .models import (
     MEMORY_REVISION_LIMIT,
     Memory,
@@ -19,38 +20,8 @@ from .models import (
 )
 
 
-def memory_summary(row: Memory) -> MemorySummary:
-    return MemorySummary(
-        id=row.id,
-        content_version=row.content_version,
-        content=row.content,
-        context=row.context,
-        kind=row.kind,
-        slot_key=row.slot_key,
-        category=row.category,
-        tags=row.tags,
-        basis=row.basis,
-        status=row.status,
-        usage=row.usage,
-        reason=row.reason,
-        source_kind=row.source_kind,
-        updated_at=row.updated_at.isoformat(),
-        expires_at=row.expires_at.isoformat() if row.expires_at else None,
-        reviewed_at=row.reviewed_at.isoformat() if row.reviewed_at else None,
-    )
-
-
-def memory_list_item(row: Memory) -> MemoryListItem:
-    return MemoryListItem(
-        **memory_summary(row).model_dump(),
-        system_preset_id=row.system_preset_id,
-        importance=row.importance,
-        created_at=row.created_at.isoformat(),
-    )
-
-
 def memory_record(row: Memory, evidence: Sequence[MemoryEvidence] = ()) -> MemoryRecord:
-    return MemoryRecord(**memory_summary(row).model_dump(), evidence=list(evidence))
+    return MemoryRecord(**MemorySummary.model_validate(row).model_dump(), evidence=list(evidence))
 
 
 async def load_evidence(db: AsyncSession, memory_ids: Sequence[int]) -> dict[int, list[MemoryEvidence]]:
@@ -58,7 +29,7 @@ async def load_evidence(db: AsyncSession, memory_ids: Sequence[int]) -> dict[int
     if not memory_ids:
         return result
     rows = await db.scalars(
-        select(MemoryEvidenceRow).where(MemoryEvidenceRow.memory_id.in_(memory_ids)).order_by(MemoryEvidenceRow.id)
+        select(MemoryEvidenceRow).where(id_in(MemoryEvidenceRow.memory_id, memory_ids)).order_by(MemoryEvidenceRow.id)
     )
     for row in rows:
         result[row.memory_id].append(
@@ -74,19 +45,28 @@ async def load_evidence(db: AsyncSession, memory_ids: Sequence[int]) -> dict[int
     return result
 
 
-async def replace_evidence(
-    db: AsyncSession, memories: Sequence[Memory], evidence: dict[int, list[MemoryEvidence]]
-) -> None:
-    ids = [row.id for row in memories]
-    if not ids:
-        return
-    await db.execute(delete(MemoryEvidenceRow).where(MemoryEvidenceRow.memory_id.in_(ids)))
+async def replace_evidence(db: AsyncSession, changes: Sequence[tuple[Memory, list[MemoryEvidence]]]) -> None:
+    forgotten = [row.id for row, _ in changes if row.status == "forgotten"]
+    retained = [row.id for row, _ in changes if row.status != "forgotten"]
+    await clear_memory_details(db, forgotten, suppress=True)
+    await clear_memory_details(db, retained, suppress=False, keep_revisions=True)
     rows = []
     fingerprints = []
-    for memory in memories:
-        for item in evidence.get(memory.id, []):
+    for memory, evidence in changes:
+        for item in evidence:
             if item.quote is None or item.stance is None or item.created_at is None:
                 raise ValueError("Original memory evidence is incomplete")
+            fingerprints.append(
+                {
+                    "user_id": memory.user_id,
+                    "system_preset_id": memory.system_preset_id,
+                    "memory_id": memory.id,
+                    "fingerprint": item.fingerprint,
+                    "suppressed": memory.status == "forgotten",
+                }
+            )
+            if memory.status == "forgotten":
+                continue
             rows.append(
                 {
                     "user_id": memory.user_id,
@@ -98,30 +78,19 @@ async def replace_evidence(
                     "source_created_at": datetime.fromisoformat(item.created_at),
                 }
             )
-            fingerprints.append(
-                {
-                    "user_id": memory.user_id,
-                    "system_preset_id": memory.system_preset_id,
-                    "memory_id": memory.id,
-                    "fingerprint": item.fingerprint,
-                    "suppressed": False,
-                }
-            )
     if rows:
         await db.execute(insert(MemoryEvidenceRow), rows)
+    if fingerprints:
         await db.execute(
-            insert(MemoryFingerprint)
-            .values(fingerprints)
-            .on_conflict_do_nothing(constraint="uq_memory_fingerprint_source")
+            insert(MemoryFingerprint).on_conflict_do_nothing(constraint="uq_memory_fingerprint_source"),
+            fingerprints,
         )
 
 
 async def save_revisions(db: AsyncSession, revisions: list[dict[str, Any]]) -> None:
     if not revisions:
         return
-    await db.execute(
-        insert(MemoryRevision).values(revisions).on_conflict_do_nothing(constraint="uq_memory_revision_version")
-    )
+    await db.execute(insert(MemoryRevision).on_conflict_do_nothing(constraint="uq_memory_revision_version"), revisions)
     ids = {revision["memory_id"] for revision in revisions}
     ranked = (
         select(
@@ -130,7 +99,7 @@ async def save_revisions(db: AsyncSession, revisions: list[dict[str, Any]]) -> N
             .over(partition_by=MemoryRevision.memory_id, order_by=MemoryRevision.content_version.desc())
             .label("position"),
         )
-        .where(MemoryRevision.memory_id.in_(ids))
+        .where(id_in(MemoryRevision.memory_id, ids))
         .subquery()
     )
     await db.execute(
@@ -147,7 +116,7 @@ async def clear_memory_details(
         return
     if suppress:
         await db.execute(
-            update(MemoryFingerprint).where(MemoryFingerprint.memory_id.in_(memory_ids)).values(suppressed=True)
+            update(MemoryFingerprint).where(id_in(MemoryFingerprint.memory_id, memory_ids)).values(suppressed=True)
         )
     models = (
         (MemoryEvidenceRow, MemoryEmbeddingRow)
@@ -155,4 +124,4 @@ async def clear_memory_details(
         else (MemoryEvidenceRow, MemoryRevision, MemoryEmbeddingRow)
     )
     for model in models:
-        await db.execute(delete(model).where(model.memory_id.in_(memory_ids)))
+        await db.execute(delete(model).where(id_in(model.memory_id, memory_ids)))

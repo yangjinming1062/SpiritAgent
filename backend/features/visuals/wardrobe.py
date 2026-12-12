@@ -10,9 +10,8 @@ from runtime.events.emit import emit_ws_event
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from features.appearance.identity import load_visual_identity
+from features.appearance.identity import load_identity_reference
 from features.appearance.queries import (
-    avatar_snapshot,
     default_outfit_snapshots,
     outfit_asset_available,
     ready_outfit_snapshot,
@@ -93,8 +92,7 @@ async def change_outfit(
     if not changed and not sync_stage:
         return None
 
-    identity = await load_visual_identity(db, user_id)
-    avatar = await avatar_snapshot(db, user_id, identity.avatar_id) if identity else None
+    avatar = await load_identity_reference(db, user_id)
     identity_path = avatar.seed_fullbody_url if avatar else None
     identity_hash = await asyncio.to_thread(asset_file_hash, identity_path) if identity_path else None
     existing, existing_identity = confirmed_stage_reference(state)

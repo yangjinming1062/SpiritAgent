@@ -1,5 +1,6 @@
 from typing import ClassVar, Literal
 
+from infrastructure.ai.providers._provider_errors import response_json
 from infrastructure.ai.providers.base import (
     ProviderError,
     VideoGenProvider,
@@ -7,11 +8,8 @@ from infrastructure.ai.providers.base import (
     VideoJobState,
     VideoJobStatus,
 )
-from infrastructure.ai.providers.http import ProviderResultUnknownError
 from infrastructure.ai.providers.qwen._errors import raise_for_qwen_response
-from infrastructure.logger import get_logger
-
-logger = get_logger(__name__)
+from infrastructure.ai.providers.video_protocol import submitted_video, video_poll_result
 
 # 工具层枚举（512P/768P/1080P/2K）与 wan3.0 原生档位（480P/720P/1080P）对齐；大小写不敏感。
 _RESOLUTION_TO_API: dict[str, str] = {
@@ -24,17 +22,15 @@ _RESOLUTION_TO_API: dict[str, str] = {
 }
 _DURATIONS = tuple(range(2, 31))
 _STATUS_MAP: dict[str, VideoJobState] = {
-    "PENDING": "queued",
-    "RUNNING": "processing",
-    "SUCCEEDED": "succeeded",
-    "FAILED": "failed",
-    "CANCELED": "failed",
+    "pending": "queued",
+    "running": "processing",
+    "succeeded": "succeeded",
+    "failed": "failed",
+    "canceled": "failed",
 }
 
 
 class QwenVideoGenProvider(VideoGenProvider):
-    """通过千问 wan3.0-video 异步 video-synthesis 提供视频生成。"""
-
     provider_name = "qwen"
     DEFAULT_BASE_URL: ClassVar[str] = "https://maas.qianwenaiapi.com/api/v1"
     durations = _DURATIONS
@@ -42,6 +38,7 @@ class QwenVideoGenProvider(VideoGenProvider):
     supports_first_frame = True
     supports_loop_frames = True
     supports_reference_images = True
+    max_reference_images = 10
     supports_adaptive_aspect_ratio = True
     aspect_ratios = ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9")
     adaptive_aspect_ratio_range = (1 / 8, 8.0)
@@ -50,34 +47,11 @@ class QwenVideoGenProvider(VideoGenProvider):
     def native_resolution(self, resolution: str) -> str | None:
         return _RESOLUTION_TO_API.get(resolution.upper())
 
-    def available_resolutions(
-        self,
-        *,
-        duration: int,
-        first_frame: bool = False,
-        last_frame: bool = False,
-        reference_images: bool = False,
-        reference_videos: bool = False,
-        include_upscaled: bool = False,
-    ) -> tuple[str, ...]:
-        if (
-            self._reject_reference_media(
-                first_frame=first_frame,
-                last_frame=last_frame,
-                reference_images=reference_images,
-                reference_videos=reference_videos,
-            )
-            or duration not in _DURATIONS
-        ):
-            return ()
+    def _mode_resolutions(self, *, last_frame: bool, reference_images: bool, include_upscaled: bool) -> tuple[str, ...]:
         return "480P", "720P", "1080P"
 
     async def submit(self, req: VideoGenRequest) -> VideoJobStatus:
         self.validate_request(req)
-        if req.reference_images and len(req.reference_images) > 10:
-            raise ProviderError("qwen accepts at most ten reference images", status_code=400)
-        if req.duration not in _DURATIONS:
-            raise ProviderError(f"qwen video_gen requires duration in 2..30, got {req.duration!r}", status_code=400)
         api_resolution = self.native_resolution(req.resolution or "")
         if not api_resolution:
             raise ProviderError(
@@ -107,39 +81,36 @@ class QwenVideoGenProvider(VideoGenProvider):
         )
         body = raise_for_qwen_response(resp)
         output = body.get("output")
-        if not isinstance(output, dict):
-            raise ProviderResultUnknownError("POST", self.config.base_url)
-        task_id = output.get("task_id") or ""
-        if not isinstance(task_id, str) or not task_id.strip():
-            raise ProviderResultUnknownError("POST", self.config.base_url)
-        return VideoJobStatus(task_id=task_id, status="queued")
+        return submitted_video(output.get("task_id") if isinstance(output, dict) else None, self.config.base_url)
 
     async def poll(self, task_id: str) -> VideoJobStatus:
-        resp = await self.http_client.get(f"/tasks/{task_id}")
-        body = raise_for_qwen_response(resp)
-        output = body.get("output") or {}
-        raw_status = str(output.get("task_status") or "").upper()
-        norm = _STATUS_MAP.get(raw_status)
-        if norm is None:
-            # 未知状态继续轮询，原值写入日志便于运维排查。
-            logger.warning(
-                "unknown video task status", extra={"provider": "qwen", "task_id": task_id, "status": raw_status}
-            )
-            norm = "processing"
-        download_url = output.get("video_url") if norm == "succeeded" else None
-        return VideoJobStatus(
-            task_id=task_id,
-            status=norm,
-            download_url=download_url,
-            error=output.get("message") or (body.get("message") or None),
+        body = raise_for_qwen_response(await self.http_client.get(f"/tasks/{task_id}"))
+        output = body.get("output")
+        if not isinstance(output, dict):
+            raise ProviderError("Qwen video response has no task output")
+        return video_poll_result(
+            task_id,
+            _STATUS_MAP,
+            returned_id=output.get("task_id", task_id),
+            status=output.get("task_status"),
+            download_url=output.get("video_url"),
+            error=output.get("message") or body.get("message"),
         )
 
     async def cancel(self, task_id: str) -> Literal["cancelled", "finished", "not_cancellable", "unsupported"]:
         resp = await self.http_client.post(f"/tasks/{task_id}/cancel")
         if resp.status_code == 404:
             return "finished"
-        if resp.status_code == 400 and resp.json().get("code") == "UnsupportedOperation":
+        if resp.status_code == 400 and response_json(resp).get("code") == "UnsupportedOperation":
             latest = await self.poll(task_id)
             return "finished" if latest.status in {"succeeded", "failed"} else "not_cancellable"
-        raise_for_qwen_response(resp)
-        return "cancelled"
+        if resp.status_code == 204:
+            return "cancelled"
+        output = raise_for_qwen_response(resp).get("output")
+        if not isinstance(output, dict) or output.get("task_id", task_id) != task_id:
+            raise ProviderError("Qwen cancellation response does not identify the task")
+        if output.get("task_status") == "CANCELED":
+            return "cancelled"
+        if output.get("task_status") in ("FAILED", "SUCCEEDED"):
+            return "finished"
+        return "not_cancellable"

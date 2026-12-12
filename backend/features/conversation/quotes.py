@@ -11,6 +11,7 @@ from functools import cached_property
 
 from infrastructure.assets import asset_store
 from infrastructure.assets.paths import parse_companion_asset_path
+from infrastructure.models import id_in
 from infrastructure.text import safe_json_loads
 from PIL import Image, ImageOps, UnidentifiedImageError
 from sqlalchemy import select
@@ -204,7 +205,7 @@ async def resolve_quotes(
         row.id: _Source.read(row)
         for row in await db.scalars(
             select(Message).where(
-                Message.conversation_id == conversation_id, Message.id.in_(ids), Message.call_record_id.is_(None)
+                Message.conversation_id == conversation_id, id_in(Message.id, ids), Message.call_record_id.is_(None)
             )
         )
     }

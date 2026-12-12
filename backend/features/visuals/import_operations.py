@@ -70,7 +70,8 @@ def import_result_view(
             )
         components.append(
             ImportComponentView(
-                **{**component.model_dump(), "failure_code": failure_code},
+                **component.model_dump(exclude={"failure_code"}),
+                failure_code=failure_code,
                 operation_state=operation_state,
                 operation_stage=operation.stage if operation is not None else "",
                 can_extract=component.material_id is None
@@ -78,7 +79,7 @@ def import_result_view(
                 extract_command=extraction_command(component, chain),
             )
         )
-    return ImportAnalysisResultView(**{**result.model_dump(), "components": components})
+    return ImportAnalysisResultView(**result.model_dump(exclude={"components"}), components=components)
 
 
 def extraction_command(

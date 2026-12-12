@@ -15,6 +15,7 @@ from infrastructure.correlation import begin_local_scope
 from infrastructure.database import SESSION_LOCAL
 from infrastructure.library_visibility import library_work
 from infrastructure.logger import get_logger
+from infrastructure.models import id_in
 from infrastructure.redact import storage_diagnostic
 from infrastructure.text import utc_now
 from sqlalchemy import Row, and_, func, or_, select, update
@@ -84,13 +85,12 @@ def compute_backoff(retry_count: int) -> timedelta:
 
 
 async def _recover_stale_locks() -> None:
-    """恢复超过 STALE_LOCK_TIMEOUT_SECONDS 仍处于 PROCESSING 的僵尸锁行。"""
     cutoff = utc_now() - timedelta(seconds=STALE_LOCK_TIMEOUT_SECONDS)
     stale = select(WSEvent.id).where(WSEvent.status == "PROCESSING", WSEvent.locked_at < cutoff)
     # 当前单实例持有的任务可能仍在等待模型；重启后新进程会回收原 worker 的认领。
     running = [key[2] for key in _EVENT_TASKS if key[0] in _durable_handlers and _EVENT_TASKS.running(key)]
     if running:
-        stale = stale.where(~and_(WSEvent.locked_by == WORKER_ID, WSEvent.id.in_(running)))
+        stale = stale.where(~and_(WSEvent.locked_by == WORKER_ID, id_in(WSEvent.id, running)))
     async with SESSION_LOCAL() as db:
         await db.execute(
             update(WSEvent)
@@ -103,8 +103,8 @@ async def _recover_stale_locks() -> None:
 def _dispatchable(user_ids: list[int]) -> ColumnElement[bool]:
     return or_(
         WSEvent.event_type.in_((*_handlers, *_durable_handlers)),
-        WSEvent.user_id.in_(MANAGER.local_user_ids()),
-        and_(WSEvent.user_id.in_(user_ids), WSEvent.event_type.in_(remote_event_types())),
+        id_in(WSEvent.user_id, MANAGER.local_user_ids()),
+        and_(id_in(WSEvent.user_id, user_ids), WSEvent.event_type.in_(remote_event_types())),
     )
 
 
@@ -168,8 +168,8 @@ async def _mark_events_delivered(event_ids: list[int]) -> None:
     async with SESSION_LOCAL() as db:
         await db.execute(
             update(WSEvent)
-            .where(WSEvent.id.in_(event_ids), WSEvent.status != "DELIVERED")
-            .values(status="DELIVERED", delivered_at=now, locked_by=None, error_message=None)
+            .where(id_in(WSEvent.id, event_ids), WSEvent.status != "DELIVERED")
+            .values(status="DELIVERED", delivered_at=now, locked_by=None, locked_at=None, error_message=None)
         )
         await db.commit()
 
@@ -226,7 +226,7 @@ async def _defer_backpressure(event_ids: list[int]) -> None:
     async with SESSION_LOCAL() as db:
         await db.execute(
             update(WSEvent)
-            .where(WSEvent.id.in_(event_ids), WSEvent.status == "PROCESSING", WSEvent.locked_by == WORKER_ID)
+            .where(id_in(WSEvent.id, event_ids), WSEvent.status == "PROCESSING", WSEvent.locked_by == WORKER_ID)
             .values(
                 status="PENDING",
                 next_retry_at=utc_now() + compute_backoff(0),
@@ -269,7 +269,6 @@ async def _consume_durable(
 
 
 async def _flush_gateway_delivered() -> None:
-    """将所有已由 writer 成功送达客户端的 Outbox 事件批量标记为 DELIVERED。"""
     for user_id in MANAGER.event_user_ids():
         for dispatcher in MANAGER.event_dispatchers(user_id):
             _GATEWAY_ACKS.update(dispatcher.drain_delivered_ids())
@@ -315,7 +314,7 @@ async def _listen_heartbeat(conn: asyncpg.Connection) -> None:
 
 
 async def ws_event_loop(dsn: str) -> None:
-    """基于 PostgreSQL LISTEN/NOTIFY 的 outbox 派发：进程持有专用 asyncpg 连接（被 LISTEN pin 住）；连接出错或被服务端断开后 5s 重连，避免 PG 重启/网络抖动让派发器失聪。"""
+    """LISTEN 专线在断线后重连，重连时先补扫待投递事件。"""
     logger.info("Starting background WS event loop with PG LISTEN/NOTIFY.")
 
     def _listener(_conn: asyncpg.Connection, _pid: int, _channel: str, _payload: str) -> None:
@@ -363,8 +362,12 @@ async def ws_event_loop(dsn: str) -> None:
             await asyncio.sleep(_RECONNECT_DELAY_SECONDS)
     finally:
         await cancel_and_wait((flusher_task,))
-        with contextlib.suppress(Exception):
+        try:
             await _flush_gateway_delivered()
+        except Exception:
+            logger.warning(
+                "outbox acknowledgements pending at shutdown", extra={"pending_acks": len(_GATEWAY_ACKS)}, exc_info=True
+            )
 
 
 async def _process_events() -> None:
@@ -438,11 +441,9 @@ async def _dispatch_claimed_batch() -> tuple[int, bool]:
 
 
 def start_event_loop(dsn: str) -> None:
-    """装配传输层事件回路钩子并启动派发循环。"""
     set_event_loop_hooks(notify=_WAKEUP.set, deliver_ack=_persist_gateway_acks)
     _EVENT_LOOP.start(ws_event_loop(dsn))
 
 
 async def stop_event_loop() -> None:
-    """取消事件循环 task 并等待其退出；await 可避免晚到的派发与关闭拆除竞速。"""
     await _EVENT_LOOP.stop()

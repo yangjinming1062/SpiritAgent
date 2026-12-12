@@ -5,8 +5,8 @@ from dataclasses import dataclass
 from datetime import timedelta
 from uuid import uuid4
 
-from infrastructure.assets.asset_store import resolve_asset_reference
 from infrastructure.assets.references import asset_paths
+from infrastructure.async_io import run_blocking
 from infrastructure.database import get_or_create_user_row
 from infrastructure.models import id_in
 from infrastructure.text import ensure_utc, utc_now
@@ -21,6 +21,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 
 from features.assets.lifecycle import enqueue_asset_cleanup
 from features.companion.proactive_runtime import PresentationSnapshot, get_presentation_snapshot
+from features.media.review_evidence import asset_file_hash
 
 from .asset_references import live_asset_paths, release_visual_assets
 from .client_assets import client_play_command
@@ -137,8 +138,8 @@ def visual_is_short_action(item: VisualItem | PresentedVisual, snapshot: VisualS
     return visual_clip_kind(item, snapshot or visual_snapshot(item)) == "once"
 
 
-def visual_playable(item: VisualItem | PresentedVisual) -> bool:
-    return resolve_asset_reference(item.media_path) is not None
+async def visual_playable(item: VisualItem | VisualVersion | PresentedVisual) -> bool:
+    return await run_blocking(asset_file_hash, item.media_path) == item.content_hash
 
 
 def presented_item(state: VisualPresentation, *, loop: bool = False) -> PresentedVisual | None:

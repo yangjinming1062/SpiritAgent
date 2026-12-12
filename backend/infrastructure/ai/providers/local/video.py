@@ -1,8 +1,4 @@
-"""本地 ComfyUI MiniMax H3 视频供应商。
-
-该适配器使用 ComfyUI 标准 ``/prompt``、``/history`` 和 ``/view`` 接口，
-固定装配已在本地部署验证过的 MiniMax H3 工作流。支持文生视频、首帧/首尾帧、参考图和参考视频。
-"""
+"""本地 ComfyUI 的 MiniMax H3 视频工作流。"""
 
 import asyncio
 import math
@@ -16,6 +12,7 @@ import httpx
 from PIL import Image, ImageOps
 
 from infrastructure.ai.media_guidance import CHARACTER_FACE_MOTION
+from infrastructure.ai.providers._provider_errors import response_json
 from infrastructure.ai.providers._reference import resolve_reference_bytes
 from infrastructure.ai.providers.base import (
     ProviderConfig,
@@ -24,8 +21,14 @@ from infrastructure.ai.providers.base import (
     VideoGenRequest,
     VideoJobStatus,
 )
-from infrastructure.ai.providers.http import ProviderResultUnknownError, get_http
-from infrastructure.ai.providers.local.comfyui import loader_options, supports_nodes, upload_references
+from infrastructure.ai.providers.http import get_http
+from infrastructure.ai.providers.local.comfyui import (
+    loader_options,
+    prompt_history,
+    submit_prompt,
+    supports_nodes,
+    upload_references,
+)
 from infrastructure.ai.providers.local.image import (
     POSE_PLANNING_NODES,
     qwen_face_anchor,
@@ -80,7 +83,7 @@ def _h3_weights(
 
 
 def local_video_frame_count(duration: int) -> int:
-    """复现 H3 工作流的 ``max(5, round(seconds * 24))`` 帧网格表达式。"""
+    """对齐 H3 的 17 帧分组和 5 帧偏移。"""
     target = max(5, round(duration * 24))
     return target + (5 - target % 17) % 17
 
@@ -170,8 +173,6 @@ async def _adaptive_request(req: VideoGenRequest) -> VideoGenRequest:
 
 
 class LocalVideoGenProvider(VideoGenProvider):
-    """通过 ComfyUI 的 MiniMax H3 工作流生成文生视频。"""
-
     provider_name = "local"
     DEFAULT_BASE_URL: ClassVar[str] = "http://127.0.0.1:8188"
     requires_api_key: ClassVar[bool] = False
@@ -265,25 +266,6 @@ class LocalVideoGenProvider(VideoGenProvider):
         )
         return files, opening
 
-    def available_resolutions(
-        self,
-        *,
-        duration: int,
-        first_frame: bool = False,
-        last_frame: bool = False,
-        reference_images: bool = False,
-        reference_videos: bool = False,
-        include_upscaled: bool = False,
-    ) -> tuple[str, ...]:
-        if duration not in self.durations or self._reject_reference_media(
-            first_frame=first_frame,
-            last_frame=last_frame,
-            reference_images=reference_images,
-            reference_videos=reference_videos,
-        ):
-            return ()
-        return self.resolutions
-
     def resolution_size(self, resolution: str, aspect_ratio: str) -> tuple[int, int]:
         native = self.native_resolution(resolution)
         if native is None:
@@ -309,18 +291,10 @@ class LocalVideoGenProvider(VideoGenProvider):
                 or req.reference_videos
             ):
                 raise ProviderError("面部导引图与原片时间轴不一致", status_code=400)
-        if len(req.reference_images) > 9:
-            raise ProviderError("local video_gen accepts at most nine reference images", status_code=400)
-        if len(req.reference_videos) > 3:
-            raise ProviderError("local video_gen accepts at most three reference videos", status_code=400)
-        if (req.reference_images or req.reference_videos) and (req.first_frame_image or req.last_frame_image):
-            raise ProviderError("local video_gen cannot mix reference media with first/last frames", status_code=400)
         if not req.prompt.strip() or len(req.prompt) > _MAX_PROMPT_CHARS:
             raise ProviderError(
                 f"local video_gen prompt must contain 1..{_MAX_PROMPT_CHARS} characters", status_code=400
             )
-        if type(req.duration) is not int or req.duration not in self.durations:
-            raise ProviderError("local video_gen duration must be between 4 and 15 seconds", status_code=400)
         if self.native_resolution(req.resolution) is None:
             raise ProviderError(f"local video_gen resolution must be one of {self.resolutions}", status_code=400)
         if req.aspect_ratio is not None:
@@ -601,53 +575,29 @@ class LocalVideoGenProvider(VideoGenProvider):
         last_frame_name = uploaded.get(req.last_frame_image or "")
         reference_image_names = tuple(uploaded[reference] for reference in req.reference_images)
         videos = await upload_references(self._client, req.reference_videos, video=True)
-        prompt_id = str(uuid4())
-        try:
-            response = await self._client.post(
-                "/prompt",
-                json={
-                    "prompt": self._graph(
-                        req,
-                        files,
-                        first_frame_name=first_frame_name,
-                        last_frame_name=last_frame_name,
-                        reference_image_names=reference_image_names,
-                        reference_video_names=tuple(videos[reference] for reference in req.reference_videos),
-                        opening_files=opening,
-                        hold_names=(uploaded[hold_sources[0]], uploaded[hold_sources[1]]) if hold_sources else None,
-                        upscale=upscale,
-                        plan_pose=plan_pose,
-                    ),
-                    "prompt_id": prompt_id,
-                },
-            )
-        except (httpx.TransportError, httpx.TimeoutException) as exc:
-            raise ProviderResultUnknownError("POST", self.config.base_url.rstrip("/") + "/prompt") from exc
-        if response.status_code >= 400:
-            raise ProviderError(
-                f"local video_gen submit failed: {response.status_code} {response.text[:400]}",
-                status_code=response.status_code,
-                body={"text": response.text[:500]},
-            )
-        try:
-            body = response.json()
-        except ValueError as exc:
-            raise ProviderResultUnknownError("POST", self.config.base_url.rstrip("/") + "/prompt") from exc
-        task_id = body.get("prompt_id") if isinstance(body, dict) else None
-        if not isinstance(task_id, str) or not task_id.strip():
-            raise ProviderResultUnknownError("POST", self.config.base_url.rstrip("/") + "/prompt")
+        graph = self._graph(
+            req,
+            files,
+            first_frame_name=first_frame_name,
+            last_frame_name=last_frame_name,
+            reference_image_names=reference_image_names,
+            reference_video_names=tuple(videos[reference] for reference in req.reference_videos),
+            opening_files=opening,
+            hold_names=(uploaded[hold_sources[0]], uploaded[hold_sources[1]]) if hold_sources else None,
+            upscale=upscale,
+            plan_pose=plan_pose,
+        )
+        task_id = await submit_prompt(self._client, graph, str(uuid4()))
         return VideoJobStatus(task_id=task_id, status="queued")
 
     async def poll(self, task_id: str) -> VideoJobStatus:
         response = await self._client.get(f"/history/{task_id}")
         response.raise_for_status()
-        payload = response.json()
-        entry = payload.get(task_id) if isinstance(payload, dict) else None
-        if not isinstance(entry, dict):
-            return VideoJobStatus(task_id=task_id, status="queued")
-        status = entry.get("status") or {}
-        status_str = str(status.get("status_str") or "").lower()
-        if status_str == "error":
+        state, entry = prompt_history(response, task_id)
+        if state in ("queued", "processing"):
+            return VideoJobStatus(task_id=task_id, status=state)
+        if state == "failed":
+            status = entry["status"]
             messages = status.get("messages") or []
             for event in reversed(messages) if isinstance(messages, list) else ():
                 if not isinstance(event, (tuple, list)) or len(event) != 2:
@@ -658,11 +608,6 @@ class LocalVideoGenProvider(VideoGenProvider):
                         task_id=task_id, status="failed", error=str(detail["exception_message"])[:500]
                     )
             return VideoJobStatus(task_id=task_id, status="failed", error=str(messages)[:500])
-        if not status.get("completed") and status_str not in {"success", "error"}:
-            return VideoJobStatus(
-                task_id=task_id,
-                status="queued" if status_str in {"", "pending", "queued"} else "processing",
-            )
         recorded = entry.get("prompt")
         graph = (
             recorded[2] if isinstance(recorded, list) and len(recorded) > 2 and isinstance(recorded[2], dict) else {}
@@ -690,14 +635,14 @@ class LocalVideoGenProvider(VideoGenProvider):
             if response.status_code not in (404, 405):
                 if response.status_code >= 400:
                     response.raise_for_status()
-                body = response.json()
-                if isinstance(body, dict) and body.get("cancelled") is True:
+                body = response_json(response)
+                if body.get("cancelled") is True and body.get("prompt_id", task_id) == task_id:
                     return "cancelled"
                 return "not_cancellable"
             response = await self._client.post("/queue", json={"delete": [task_id]})
             response.raise_for_status()
-            body = response.json()
-            if isinstance(body, dict) and task_id in (body.get("deleted") or []):
+            deleted = response_json(response).get("deleted") if response.content else None
+            if isinstance(deleted, list) and task_id in deleted:
                 return "cancelled"
             latest = await self.poll(task_id)
             return "finished" if latest.status in {"succeeded", "failed"} else "not_cancellable"

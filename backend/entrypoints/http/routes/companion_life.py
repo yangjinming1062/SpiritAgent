@@ -3,7 +3,7 @@
 from datetime import date
 from typing import Annotated
 
-from fastapi import HTTPException, Path, Query
+from fastapi import HTTPException, Query
 from features.life.schemas import (
     LifePursuitPublicDetail,
     LifePursuitPublicListResponse,
@@ -18,21 +18,20 @@ from features.life.use_cases import (
     read_public_trajectory,
 )
 from infrastructure.api_ids import ResourceId
-from infrastructure.constants import POSTGRES_INT8_MAX
 from infrastructure.http_contracts import operation_policy
 
 from entrypoints.http.auth import CurrentUser
-from entrypoints.http.routing import get_router
+from entrypoints.http.routing import OptionalQueryId, get_router
 
 router = get_router(prefix="/api/companion/life", tag="companion-life", remote=True)
 _IDENTITIES = operation_policy(identities=("desktop", "remote"))
 
 
-@router.get("/trajectory", response_model=LifeTrajectoryListResponse, openapi_extra=_IDENTITIES)
+@router.get("/trajectory", openapi_extra=_IDENTITIES)
 async def get_life_trajectory(
     user: CurrentUser,
-    pursuit_id: Annotated[ResourceId | None, Query(gt=0, le=POSTGRES_INT8_MAX)] = None,
-    topic_id: Annotated[ResourceId | None, Query(gt=0, le=POSTGRES_INT8_MAX)] = None,
+    pursuit_id: OptionalQueryId = None,
+    topic_id: OptionalQueryId = None,
     cursor: Annotated[str | None, Query(max_length=512)] = None,
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
 ) -> LifeTrajectoryListResponse:
@@ -46,7 +45,6 @@ async def get_life_trajectory(
 
 @router.get(
     "/trajectory/search",
-    response_model=LifeTrajectorySearchResponse,
     openapi_extra=operation_policy(identities=("desktop", "remote"), wait_for_model=True),
 )
 async def search_life_trajectory(
@@ -54,8 +52,8 @@ async def search_life_trajectory(
     q: Annotated[str, Query(max_length=1000)] = "",
     date_from: date | None = None,
     date_to: date | None = None,
-    pursuit_id: Annotated[ResourceId | None, Query(gt=0, le=POSTGRES_INT8_MAX)] = None,
-    topic_id: Annotated[ResourceId | None, Query(gt=0, le=POSTGRES_INT8_MAX)] = None,
+    pursuit_id: OptionalQueryId = None,
+    topic_id: OptionalQueryId = None,
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
 ) -> LifeTrajectorySearchResponse:
     try:
@@ -72,12 +70,12 @@ async def search_life_trajectory(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@router.get("", response_model=LifeStatePublicView, openapi_extra=_IDENTITIES)
+@router.get("", openapi_extra=_IDENTITIES)
 async def get_life(user: CurrentUser) -> LifeStatePublicView:
     return await read_public_state(user.id)
 
 
-@router.get("/pursuits", response_model=LifePursuitPublicListResponse, openapi_extra=_IDENTITIES)
+@router.get("/pursuits", openapi_extra=_IDENTITIES)
 async def get_life_pursuits(
     user: CurrentUser,
     status: Annotated[str | None, Query(max_length=16)] = None,
@@ -90,10 +88,8 @@ async def get_life_pursuits(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@router.get("/pursuits/{pursuit_id}", response_model=LifePursuitPublicDetail, openapi_extra=_IDENTITIES)
-async def get_life_pursuit(
-    user: CurrentUser, pursuit_id: Annotated[ResourceId, Path(gt=0, le=POSTGRES_INT8_MAX)]
-) -> LifePursuitPublicDetail:
+@router.get("/pursuits/{pursuit_id}", openapi_extra=_IDENTITIES)
+async def get_life_pursuit(user: CurrentUser, pursuit_id: ResourceId) -> LifePursuitPublicDetail:
     result = await read_public_pursuit(user.id, pursuit_id)
     if result is None:
         raise HTTPException(status_code=404, detail="未找到持续事项")

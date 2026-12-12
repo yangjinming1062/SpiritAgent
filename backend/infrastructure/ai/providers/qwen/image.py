@@ -31,8 +31,6 @@ def _resolve_size(req: ImageGenRequest) -> str | None:
 
 
 class QwenImageGenProvider(ImageGenProvider):
-    """通过千问 MultiModalConversation 文生图/图像编辑，默认 qwen-image-3.0-pro。"""
-
     provider_name = "qwen"
     DEFAULT_BASE_URL: ClassVar[str] = "https://maas.qianwenaiapi.com/api/v1"
     supports_reference_image: ClassVar[bool] = True

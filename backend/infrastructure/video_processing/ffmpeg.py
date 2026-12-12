@@ -1,23 +1,18 @@
-"""FFmpeg / ffprobe 受控进程封装：固定二进制名与受限参数。
-
-媒体解码、编码及全片扫描不设耗时上限，仅元信息探测设置独立预算。
-不执行任意脚本或用户字符串参数，输出文件落在调用方给定的 data 目录内。
-"""
+"""固定 FFmpeg 工具和参数，元信息探测有独立时间预算。"""
 
 import json
+import math
+import re
 import shutil
 import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from heapq import nlargest
 from pathlib import Path
 from tempfile import TemporaryFile
 from threading import Event, Timer
 from typing import BinaryIO, Literal
-
-from infrastructure.logger import get_logger
-
-logger = get_logger(__name__)
 
 # 有透明通道的常见像素格式（ffprobe pix_fmt）
 _ALPHA_PIX_FMTS: frozenset[str] = frozenset(
@@ -115,22 +110,21 @@ def probe_video(path: Path) -> VideoProbe:
     proc = _run(args, timeout=FFPROBE_TIMEOUT_SECONDS)
     if proc.returncode != 0:
         raise VideoProcessError("视频元信息读取失败", internal=proc.stderr.decode("utf-8", "replace")[:2000])
-    payload = json.loads(proc.stdout.decode("utf-8", "replace"))
-    streams = payload.get("streams") or []
-    if not streams:
-        raise VideoProcessError("视频文件中没有视频流")
-    stream = next((item for item in streams if item.get("codec_type") == "video"), None)
-    if stream is None:
-        raise VideoProcessError("视频文件中没有视频流")
-    width = int(stream.get("width") or 0)
-    height = int(stream.get("height") or 0)
+    try:
+        payload = json.loads(proc.stdout)
+        streams = payload["streams"]
+        stream = next((item for item in streams if item.get("codec_type") == "video"), None)
+        if stream is None:
+            raise VideoProcessError("视频文件中没有视频流")
+        width, height = int(stream["width"]), int(stream["height"])
+        num, _, den = stream["avg_frame_rate"].partition("/")
+        fps = float(num) / float(den or 1)
+        duration = float(payload["format"]["duration"])
+    except (ValueError, TypeError, KeyError, AttributeError, ZeroDivisionError, OverflowError) as exc:
+        raise VideoProcessError("视频元信息无效") from exc
     if width <= 0 or height <= 0:
         raise VideoProcessError("视频分辨率无效")
-    # avg_frame_rate 形如 "30000/1001"
-    num, _, den = (stream.get("avg_frame_rate") or "0/1").partition("/")
-    fps = float(num) / float(den or 1) if float(den or 1) else 0.0
-    duration = float(payload.get("format", {}).get("duration") or 0.0)
-    if fps <= 0 or duration <= 0:
+    if not (0 < fps < math.inf and 0 < duration < math.inf):
         raise VideoProcessError("视频帧率或时长无效")
     return VideoProbe(
         width=width,
@@ -172,19 +166,13 @@ def _alpha_mode(stream: dict) -> int:
     return 0
 
 
-def ffmpeg_output(
-    args: list[str], *, failure_message: str, input_bytes: bytes | None = None, timeout: float | None = None
-) -> subprocess.CompletedProcess[bytes]:
-    proc = _run([_binary("ffmpeg"), "-v", "error", *args], input_bytes=input_bytes, timeout=timeout)
-    if proc.returncode != 0:
-        raise VideoProcessError(failure_message, internal=proc.stderr.decode("utf-8", "replace")[:2000])
-    return proc
-
-
 def ffmpeg_stdout(
     args: list[str], *, failure_message: str, input_bytes: bytes | None = None, timeout: float | None = None
 ) -> bytes:
-    return ffmpeg_output(args, failure_message=failure_message, input_bytes=input_bytes, timeout=timeout).stdout
+    proc = _run([_binary("ffmpeg"), "-nostdin", "-v", "error", *args], input_bytes=input_bytes, timeout=timeout)
+    if proc.returncode:
+        raise VideoProcessError(failure_message, internal=proc.stderr.decode("utf-8", "replace")[:2000])
+    return proc.stdout
 
 
 @contextmanager
@@ -306,41 +294,46 @@ def ffmpeg_stdin(args: list[str], *, failure_message: str) -> Iterator[BinaryIO]
                     stream.close()
 
 
-def video_frame_times(path: Path) -> tuple[float, ...]:
-    """读取实际解码帧时间；循环采样不能用平均帧率推算 VFR 视频的尾帧。"""
-    proc = _run(
-        [
-            _binary("ffprobe"),
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_frames",
-            "-show_entries",
-            "frame=best_effort_timestamp_time",
-            "-of",
-            "json",
-            str(path),
-        ],
-        timeout=FFPROBE_TIMEOUT_SECONDS,
+def video_timeline(path: Path, *, scene_changes: bool = False) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    """按实际解码顺序读取微秒时间，检查转场时在同一遍解码中取得最强两处。"""
+    analysis = (
+        "scale=96:64,select='gte(scene,0)'" if scene_changes else "metadata=mode=add:key=lavfi.scene_score:value=0"
     )
-    if proc.returncode != 0:
-        raise VideoProcessError("视频帧时间读取失败", internal=proc.stderr.decode("utf-8", "replace")[:2000])
-    payload = json.loads(proc.stdout)
-    try:
-        times = tuple(float(frame["best_effort_timestamp_time"]) for frame in payload.get("frames", ()))
-    except (KeyError, ValueError) as exc:
-        raise VideoProcessError("视频缺少有效帧时间") from exc
-    if not times:
-        raise VideoProcessError("视频没有可解码画面")
-    return times
+    metadata = ffmpeg_stdout(
+        [
+            "-copyts",
+            "-xerror",
+            "-i",
+            str(path),
+            "-map",
+            "0:v:0",
+            "-vf",
+            f"settb=1/1000000,{analysis},metadata=mode=print:key=lavfi.scene_score:file=-",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "null",
+            "-",
+        ],
+        failure_message="视频帧时间读取失败",
+    )
+    times: list[float] = []
+    changes: list[tuple[float, float]] = []
+    end = 0
+    for match in re.finditer(rb"frame:(\d+)\s+pts:(-?\d+)\s+pts_time:\S+\s+lavfi\.scene_score=(\S+)\s*", metadata):
+        if match.start() != end or int(match[1]) != len(times):
+            raise VideoProcessError("视频帧时间读取不完整")
+        end = match.end()
+        time = int(match[2]) / 1_000_000
+        if times and time < times[-1]:
+            raise VideoProcessError("视频帧时间顺序无效")
+        times.append(time)
+        if scene_changes and (score := float(match[3])) > 0.25:
+            changes.append((time, score))
+    if end != len(metadata) or not times:
+        raise VideoProcessError("视频缺少有效帧时间")
+    return tuple(times), tuple(t for t, _ in nlargest(2, changes, key=lambda item: item[1]))
 
 
 def run_ffmpeg(args: list[str], *, label: str, timeout: float | None = None) -> None:
-    """执行一次 ffmpeg；非零退出码统一转 VideoProcessError（stderr 摘要进 internal）。"""
-    full = [_binary("ffmpeg"), "-v", "error", "-y", *args]
-    proc = _run(full, timeout=timeout)
-    if proc.returncode != 0:
-        stderr = proc.stderr.decode("utf-8", "replace")
-        logger.warning("ffmpeg %s failed", label, extra={"stderr": stderr[:2000]})
-        raise VideoProcessError(f"视频{label}失败", internal=stderr[:2000])
+    ffmpeg_stdout(["-y", *args], failure_message=f"视频{label}失败", timeout=timeout)

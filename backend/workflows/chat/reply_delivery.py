@@ -3,7 +3,6 @@ import re
 from collections import Counter
 from collections.abc import Collection, Iterable, Mapping
 from contextlib import suppress
-from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated, Literal
@@ -18,14 +17,15 @@ from features.conversation.replies import (
     MediaBubbleInput,
     TextBubble,
     VoiceBubble,
+    VoiceBubbleInput,
 )
 from features.conversation.reply_media import resolve_reply_media
-from features.media.turn_state import MediaArtifact, MediaTurnState
+from features.media.turn_state import MediaTurnState
 from infrastructure.ai.providers.base import ProviderConfig
 from infrastructure.ai.providers.speech_style import speech_performance_schema, validate_speech_style
-from infrastructure.ai.speech_contracts import SpeechSegment
+from infrastructure.ai.speech_contracts import SpeechSegment, SpeechStyle
 from infrastructure.api_ids import ResourceId, parse_resource_id
-from infrastructure.text import resolve_prompt_text
+from infrastructure.text import resolve_prompt_text, strict_json_loads
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 
 from workflows.chat.prompts import (
@@ -37,19 +37,15 @@ from workflows.chat.reply_links import ReplyReferences, reference_spans, validat
 from workflows.chat.turn_errors import CompanionReplyFormatError
 
 
-class OmittedMediaError(ValueError):
-    """回复遗漏了本回合已生成的媒体；``missing`` 是按生成顺序排列的 (类型, media_id)。"""
-
-    def __init__(self, missing: list[tuple[str, str]]) -> None:
-        super().__init__("Reply omits generated media or an accepted video task")
-        self.missing = missing
-
-
 class _ReplyEnvelope(BaseModel):
     model_config = ConfigDict(extra="forbid")
     kind: Literal["dialogue", "written", "recollection"]
     bubbles: list[dict[str, JsonValue]]
     used_topic_ids: list[Annotated[ResourceId, Field(gt=0, strict=True)]] = Field(default_factory=list)
+
+    @property
+    def delivery_kind(self) -> Literal["dialogue", "written"]:
+        return "written" if self.kind == "written" else "dialogue"
 
 
 class _QuietReply(BaseModel):
@@ -75,7 +71,9 @@ _END_DECORATION = _ENDING_CHARACTERS + "*"
 _ENDING_SUFFIX = re.compile(_END_DECORATION)
 _DIALOGUE_TEXT_PATTERN = r"^[^\r\n\\（）()*。！？!?]*[。！？!?]*" + _END_DECORATION + "$"
 _SENTENCE_END = re.compile(r"[。！？!?]+|(?<!\.)\.(?!\.)(?=" + _ENDING_CHARACTERS + r"|\s|$)")
-_ABBREVIATION = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e|(?:[A-Z]\.)+[A-Z])\.$", re.IGNORECASE)
+# 最长为 Prof.；多字母缩写只需识别末两段（如 U.S.A. 的 S.A.）。
+_ABBREVIATION = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|[A-Z]\.[A-Z])\.$", re.IGNORECASE)
+_NEXT_OBJECT = re.compile(r"\s*\{")
 _SPEECH_SEGMENTS_ADAPTER = TypeAdapter(list[SpeechSegment])
 
 
@@ -91,57 +89,49 @@ def unwrap_companion_reply_fence(raw: str, *, partial: bool = False) -> str:
     return body if partial else raw
 
 
-def normalize_companion_reply_content(raw: str) -> str:
-    """只恢复完整响应的 JSON 外层与闭合符，不改字符串内容或抽取夹在正文中的 JSON。"""
+def _read_reply(raw: str) -> tuple[str, object]:
     content = unwrap_companion_reply_fence(raw)
     try:
-        json.loads(content)
-    except RecursionError:
-        return content
-    except ValueError:
-        stripped = content.strip()
-        if not stripped.startswith("{") or not stripped.endswith("}"):
-            return content
-        closers: list[str] = []
-        output: list[str] = []
-        in_string = escaped = False
-        for index, char in enumerate(stripped):
-            if in_string:
-                output.append(char)
-                if escaped:
-                    escaped = False
-                elif char == "\\":
-                    escaped = True
-                elif char == '"':
-                    in_string = False
+        return content, strict_json_loads(content)
+    except json.JSONDecodeError:
+        repaired = _repair_closers(content.strip())
+        if repaired is None:
+            raise
+        return repaired, strict_json_loads(repaired)
+
+
+def _repair_closers(text: str) -> str | None:
+    """只补对象和数组之间缺失的闭合符，不改字符串或补截断的结尾。"""
+    if not text.startswith("{") or not text.endswith("}"):
+        return None
+    closers: list[str] = []
+    output: list[str] = []
+    in_string = escaped = False
+    for index, char in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
             elif char == '"':
-                in_string = True
-                output.append(char)
-            elif char in "{[":
-                closers.append("}" if char == "{" else "]")
-                output.append(char)
-            elif char == "," and closers and closers[-1] == "}" and "]" in closers:
-                if stripped[index + 1 :].lstrip().startswith("{"):
-                    while closers[-1] != "]":
-                        output.append(closers.pop())
-                output.append(char)
-            elif char in "}]":
-                if not closers or char not in closers:
-                    return content
-                while closers[-1] != char:
-                    output.append(closers.pop())
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "{[":
+            closers.append("}" if char == "{" else "]")
+        elif char == "," and closers and closers[-1] == "}" and _NEXT_OBJECT.match(text, index + 1):
+            while closers and closers[-1] != "]":
                 output.append(closers.pop())
-            else:
-                output.append(char)
-        if in_string or closers:
-            return content
-        repaired = "".join(output)
-        try:
-            json.loads(repaired)
-        except (ValueError, RecursionError):
-            return content
-        return repaired
-    return content
+            if not closers:
+                return None
+        elif char in "}]":
+            while closers and closers[-1] != char:
+                output.append(closers.pop())
+            if not closers:
+                return None
+            closers.pop()
+        output.append(char)
+    return None if in_string or closers else "".join(output)
 
 
 def _invalid_performance(index: int, path: tuple[str | int, ...], message: str) -> ValidationError:
@@ -220,8 +210,8 @@ def companion_reply_schema(
 def reply_draft_parts(raw: str, topic_ids: Collection[int]) -> tuple[list[dict] | None, list[int], set[int]]:
     """提取可修复气泡、须保留顺序的原文卡，以及草稿已使用的获准来源。"""
     try:
-        values = json.loads(normalize_companion_reply_content(raw))
-    except (ValueError, RecursionError):
+        _, values = _read_reply(raw)
+    except ValueError:
         return None, [], set()
 
     def authorized(ids: Iterable[object]) -> list[int]:
@@ -262,13 +252,18 @@ def _sentence_parts(text: str) -> list[str]:
 
 
 def _sentence_endings(text: str) -> list[re.Match[str]]:
-    references = reference_spans(text)
-    return [
-        match
-        for match in _SENTENCE_END.finditer(text)
-        if not any(start <= match.start() < end for start, end in references)
-        and (match[0] != "." or not _ABBREVIATION.search(text[: match.end()]))
-    ]
+    references = iter(reference_spans(text))
+    span = next(references, None)
+    endings = []
+    for match in _SENTENCE_END.finditer(text):
+        while span and span[1] <= match.start():
+            span = next(references, None)
+        if span and span[0] <= match.start():
+            continue
+        if match[0] == "." and _ABBREVIATION.search(text, max(0, match.end() - 5), match.end()):
+            continue
+        endings.append(match)
+    return endings
 
 
 def _sentence_positions(text: str, parts: list[str]) -> list[tuple[int, int]]:
@@ -336,7 +331,7 @@ def _split_segments_by_sentence(
 
 
 def _split_dialogue_bubble(bubble: dict[str, JsonValue], index: int) -> list[dict[str, JsonValue]]:
-    if bubble.get("type") not in {"text", "voice"} or not isinstance(bubble.get("text"), str):
+    if bubble.get("type") not in ("text", "voice") or not isinstance(bubble.get("text"), str):
         return [bubble]
     parts = _sentence_parts(bubble["text"])
     if len(parts) == 1:
@@ -353,7 +348,7 @@ def _split_dialogue_bubble(bubble: dict[str, JsonValue], index: int) -> list[dic
             )
     bubbles = []
     for position, part in enumerate(parts):
-        child = {**deepcopy(bubble), "text": part}
+        child = {**bubble, "text": part}
         if grouped is not None:
             performance = {key: value for key, value in speech.items() if key != "segments"}
             performance["segments"] = grouped[position] or [{"text": part}]
@@ -362,34 +357,48 @@ def _split_dialogue_bubble(bubble: dict[str, JsonValue], index: int) -> list[dic
     return bubbles
 
 
-def _fallback_speech_bubbles(values: object, error: ValidationError) -> list[dict]:
-    paths = [item["loc"] for item in error.errors()]
-    if (
-        not isinstance(values, list)
-        or not paths
-        or not all(len(path) >= 3 and isinstance(path[0], int) and path[1:3] == ("voice", "speech") for path in paths)
+def _fallback_speech_bubbles(values: list[dict[str, JsonValue]], error: ValidationError) -> None:
+    paths = [item["loc"] for item in error.errors(include_input=False)]
+    if not paths or not all(
+        len(path) >= 3 and isinstance(path[0], int) and path[1:3] == ("voice", "speech") for path in paths
     ):
         raise error
-    values = list(values)
     for index in {path[0] for path in paths}:
         bubble = values[index]
-        if not isinstance(bubble, dict) or bubble.get("type") != "voice":
+        if bubble.get("type") != "voice":
             raise error
         values[index] = {"type": "text", "text": bubble.get("text")}
-    return values
+
+
+def _validated_envelope(value: object) -> _ReplyEnvelope:
+    draft = _ReplyEnvelope.model_validate(value)
+    if len(set(draft.used_topic_ids)) != len(draft.used_topic_ids):
+        raise ValueError("Topic references must be unique")
+    return draft
+
+
+def incremental_dialogue(raw: str, *, open_array: bool) -> list[dict[str, JsonValue]] | None:
+    """仅当本次开启的是顶层气泡数组且类型已知时提前交付，否则等到对象结束。"""
+    content = unwrap_companion_reply_fence(raw, partial=True)
+    value = strict_json_loads(content + ("]}" if open_array else ""))
+    if not isinstance(value, dict) or value.keys() - _ReplyEnvelope.model_fields.keys():
+        raise ValueError("Invalid dialogue fields")
+    if open_array and ("kind" not in value or next(reversed(value)) != "bubbles"):
+        return None
+    draft = _validated_envelope(value)
+    if draft.kind != "dialogue":
+        raise ValueError("Only dialogue can be delivered incrementally")
+    return draft.bubbles
 
 
 def decode_companion_reply(
-    raw: str, *, allow_voice_fallback: bool = False, references: ReplyReferences = ReplyReferences()
-) -> tuple[str, Literal["dialogue", "written"], list[int]]:
-    """模型类型标记只用于交付校验；持久化继续使用原气泡数组契约。"""
-    # 演绎与媒体在数组协议中校验，保留按 speech 字段降级的边界。
-    draft = _ReplyEnvelope.model_validate_json(raw)
-    if len(set(draft.used_topic_ids)) != len(draft.used_topic_ids):
-        raise ValueError("Topic references must be unique")
+    envelope: object, *, references: ReplyReferences, allow_voice_fallback: bool = False
+) -> tuple[_ReplyEnvelope, bool]:
+    """分句后仍须按气泡协议校验演绎与媒体。"""
+    draft = _validated_envelope(envelope)
+    degraded = False
     # 分句前核对完整地址，防止查询串中的问号被拆开后丢失校验依据。
-    delivery_kind: Literal["dialogue", "written"] = "written" if draft.kind == "written" else "dialogue"
-    validate_reply_links(draft.bubbles, kind=delivery_kind, references=references)
+    validate_reply_links(draft.bubbles, kind=draft.delivery_kind, references=references)
     values = draft.bubbles
     if draft.kind == "written":
         if not values:
@@ -407,12 +416,13 @@ def decode_companion_reply(
             except ValidationError as exc:
                 if not allow_voice_fallback:
                     raise
-                fallback = _fallback_speech_bubbles(draft.bubbles, exc)
-                parts = _split_dialogue_bubble(fallback[index], index)
+                _fallback_speech_bubbles(draft.bubbles, exc)
+                degraded = True
+                parts = _split_dialogue_bubble(draft.bubbles[index], index)
             values.extend(parts)
         errors = []
         for index, bubble in enumerate(values):
-            if bubble.get("type") not in {"text", "voice"} or not isinstance(bubble.get("text"), str):
+            if bubble.get("type") not in ("text", "voice") or not isinstance(bubble.get("text"), str):
                 continue
             text = bubble["text"]
             plain_text = text
@@ -441,11 +451,12 @@ def decode_companion_reply(
         for bubble in values:
             if bubble.get("type") == "text" and isinstance(bubble.get("text"), str):
                 bubble["text"] = bubble["text"].strip()
-    return json.dumps(values, ensure_ascii=False), delivery_kind, draft.used_topic_ids
+    draft.bubbles = values
+    return draft, degraded
 
 
-def validate_companion_reply_repair(
-    content: str,
+def _validate_repair(
+    values: list[dict[str, JsonValue]],
     kind: Literal["dialogue", "written"],
     draft: str,
     *,
@@ -460,7 +471,6 @@ def validate_companion_reply_repair(
         raise ValueError("A reply repair must preserve authorized topic usage")
     if original is None and not required_topics:
         return
-    values = json.loads(content)
     repaired_topics = [parse_resource_id(b["topic_id"]) for b in values if b.get("type") == "link"]
     missing_cards = (required_ids & first_archived_mentions) - set(required_topics)
     if [topic_id for topic_id in repaired_topics if topic_id not in missing_cards] != required_topics:
@@ -485,7 +495,7 @@ def validate_companion_reply_repair(
         raise ValueError("A written repair must preserve the draft's text, whitespace, and punctuation exactly")
     media_goals: dict[tuple[str, str], str] = {}
     for bubble in original:
-        if bubble.get("type") not in {"image", "video"} or not isinstance(bubble.get("media_id"), str):
+        if bubble.get("type") not in ("image", "video") or not isinstance(bubble.get("media_id"), str):
             continue
         try:
             media = resolve_reply_media(media_turn, bubble["media_id"], bubble["type"])
@@ -500,14 +510,14 @@ def validate_companion_reply_repair(
         raise ValueError("A reply repair must preserve valid media references and order")
 
 
-def _deliverable_media(media_turn: MediaTurnState, goals: set[str]) -> list[tuple[str, str]]:
+def _deliverable_media(media_turn: MediaTurnState, goals: set[str]) -> list[MediaBubble]:
     """每个目标当前可交付的版本（图片取最新就绪版本）；无法解析的目标由后续校验照常报告。"""
-    latest: dict[str, MediaArtifact] = {}
+    latest: dict[str, MediaBubble] = {}
     for artifact in media_turn.artifacts.values():
         if artifact.goal_id not in goals:
             continue
         try:
-            resolve_reply_media(media_turn, artifact.media_id, artifact.type)
+            delivered = resolve_reply_media(media_turn, artifact.media_id, artifact.type)
         except ValueError:
             continue
         prior = latest.get(artifact.goal_id)
@@ -518,37 +528,77 @@ def _deliverable_media(media_turn: MediaTurnState, goals: set[str]) -> list[tupl
             and prior.status == "ready"
         ):
             continue
-        latest[artifact.goal_id] = artifact
-    return [(artifact.type, artifact.media_id) for artifact in latest.values()]
+        latest[artifact.goal_id] = delivered
+    if latest.keys() != goals:
+        raise ValueError("Reply omits generated media or an accepted video task")
+    return list(latest.values())
 
 
-def parse_companion_reply(
-    raw: str,
+def _bind_speech(bubble: VoiceBubbleInput, index: int, speech_config: ProviderConfig | None) -> SpeechStyle:
+    if speech_config is None:
+        raise _invalid_performance(index, (), "Voice is unavailable; deliver this dialogue as text")
+    try:
+        style = bubble.speech.bind(speech_config.provider_name, speech_config.model)
+        validate_speech_style(style, speech_config.provider_name, speech_config.model)
+    except ValidationError as exc:
+        raise ValidationError.from_exception_data(
+            "CompanionReplyInput",
+            [
+                {**error, "loc": (index, "voice", "speech", *error["loc"][1:])}
+                for error in exc.errors(include_url=False)
+            ],
+        ) from exc
+    if style.segments and "".join(segment.text for segment in style.segments) != bubble.text:
+        raise _invalid_performance(
+            index,
+            ("segments",),
+            "Segment texts must concatenate in order to exactly this bubble's text; keep the spoken words verbatim "
+            "and omit markers you cannot place",
+        )
+    if style.provider == "minimax":
+        spoken = False
+        for segment_index, segment in enumerate(style.segments):
+            if segment.pause is not None and (not spoken or (segment.tag is not None and not segment.text)):
+                raise _invalid_performance(
+                    index,
+                    ("segments", segment_index, "pause"),
+                    "A pause must follow spoken words, never the opening word; omit it when punctuation already "
+                    "separates the words",
+                )
+            spoken = spoken or bool(segment.text.strip())
+    return style
+
+
+def _parse_bubbles(
+    draft: _ReplyEnvelope,
     *,
     speech_config: ProviderConfig | None,
     voice_id: str,
     language: str,
-    allow_silence: bool,
     media_turn: MediaTurnState,
-    references: ReplyReferences = ReplyReferences(),
-    kind: Literal["dialogue", "written"] = "dialogue",
-    topic_cards: Mapping[int, LinkBubble] | None = None,
-    used_topic_ids: list[int] | None = None,
-) -> CompanionReply | None:
+    references: ReplyReferences,
+    topic_cards: Mapping[int, LinkBubble] | None,
+    allow_fallback: bool = False,
+) -> tuple[CompanionReply, bool]:
+    values = draft.bubbles
+    degraded = False
     topic_cards = topic_cards or {}
-    selected_topics = set(used_topic_ids or ())
+    selected_topics = set(draft.used_topic_ids)
     if selected_topics - topic_cards.keys():
         raise ValueError("A topic reference must come from supplied, authorized source material")
-    source = CompanionReplyInput.model_validate_json(raw)
+    try:
+        source = CompanionReplyInput.model_validate(values)
+    except ValidationError as exc:
+        if not allow_fallback:
+            raise
+        _fallback_speech_bubbles(values, exc)
+        source = CompanionReplyInput.model_validate(values)
+        degraded = True
     validate_reply_links(
-        [bubble.model_dump(include={"type", "text"}) for bubble in source.root], kind=kind, references=references
+        [bubble.model_dump(include={"type", "text"}) for bubble in source.root],
+        kind=draft.delivery_kind,
+        references=references,
     )
-    if not source.root:
-        if allow_silence and not media_turn.required_goals:
-            return None
-        if media_turn.required_goals and (missing := _deliverable_media(media_turn, media_turn.required_goals)):
-            raise OmittedMediaError(missing)
-        raise ValueError("A user reply requires at least one bubble")
     bubbles: list[TextBubble | VoiceBubble | MediaBubble | LinkBubble] = []
     linked_topics: set[int] = set()
     selected_goals: set[str] = set()
@@ -572,42 +622,27 @@ def parse_companion_reply(
         if bubble.type == "text":
             bubbles.append(bubble)
             continue
-        if speech_config is None:
-            raise _invalid_performance(index, (), "Voice is unavailable; deliver this dialogue as text")
         try:
-            style = bubble.speech.bind(speech_config.provider_name, speech_config.model)
-            validate_speech_style(style, speech_config.provider_name, speech_config.model)
-        except ValidationError as exc:
-            raise ValidationError.from_exception_data(
-                "CompanionReplyInput",
-                [
-                    {**error, "loc": (index, "voice", "speech", *error["loc"][1:])}
-                    for error in exc.errors(include_url=False)
-                ],
-            ) from exc
-        if style.segments and "".join(segment.text for segment in style.segments) != bubble.text:
-            raise _invalid_performance(
-                index,
-                ("segments",),
-                "Segment texts must concatenate in order to exactly this bubble's text; keep the spoken words verbatim "
-                "and omit markers you cannot place",
-            )
-        if style.provider == "minimax":
-            for segment_index, segment in enumerate(style.segments):
-                if segment.pause is not None and (
-                    not "".join(s.text for s in style.segments[:segment_index]).strip()
-                    or (segment.tag is not None and segment.text == "")
-                ):
-                    raise _invalid_performance(
-                        index,
-                        ("segments", segment_index, "pause"),
-                        "A pause must follow spoken words, never the opening word; omit it when punctuation already "
-                        "separates the words",
-                    )
+            style = _bind_speech(bubble, index, speech_config)
+        except ValidationError:
+            if not allow_fallback:
+                raise
+            # 语音输入已经通过结构校验，仅此气泡的演绎不可用。
+            values[index] = {"type": "text", "text": values[index]["text"]}
+            bubbles.append(TextBubble.model_validate(values[index]))
+            degraded = True
+            continue
         bubbles.append(VoiceBubble(type="voice", text=bubble.text, speech=style, voice_id=voice_id, language=language))
     if missing_goals := media_turn.required_goals - selected_goals:
-        raise OmittedMediaError(_deliverable_media(media_turn, missing_goals))
-    return CompanionReply(bubbles=bubbles, used_topic_ids=sorted(selected_topics))
+        if not allow_fallback:
+            raise ValueError("Reply omits generated media or an accepted video task")
+        for media in _deliverable_media(media_turn, missing_goals):
+            values.append({"type": media.type, "media_id": media.media_id})
+            bubbles.append(media)
+        degraded = True
+    if not bubbles:
+        raise ValueError("A user reply requires at least one bubble")
+    return CompanionReply(bubbles=bubbles, used_topic_ids=sorted(selected_topics)), degraded
 
 
 def normalize_incremental_dialogue_bubble(
@@ -620,30 +655,23 @@ def normalize_incremental_dialogue_bubble(
     references: ReplyReferences = ReplyReferences(),
     topic_cards: Mapping[int, LinkBubble] | None = None,
 ) -> list[dict[str, JsonValue]]:
-    """Normalize one closed dialogue bubble with the same rules as terminal delivery."""
-    if bubble.get("type") not in {"text", "voice"}:
+    if bubble.get("type") not in ("text", "voice"):
         raise ValueError("Only dialogue bubbles can be normalized incrementally")
-    raw = json.dumps({"kind": "dialogue", "bubbles": [bubble]}, ensure_ascii=False)
-    content, kind, used_topic_ids = decode_companion_reply(raw, references=references)
-    reply = parse_companion_reply(
-        content,
+    draft, _ = decode_companion_reply({"kind": "dialogue", "bubbles": [bubble]}, references=references)
+    reply, _ = _parse_bubbles(
+        draft,
         speech_config=speech_config,
         voice_id=voice_id,
         language=language,
-        allow_silence=False,
         media_turn=media_turn,
         references=references,
-        kind=kind,
         topic_cards=topic_cards,
-        used_topic_ids=used_topic_ids,
     )
-    if reply is None:
-        return []
     return [item.model_dump(mode="json") for item in reply.bubbles]
 
 
 def companion_reply_source(reply: CompanionReply) -> str:
-    """Serialize the legal model-input form of a validated delivery reply."""
+    """从已交付的气泡还原模型输入，剔除服务端绑定的字段。"""
     values: list[dict[str, JsonValue]] = []
     for bubble in reply.bubbles:
         value = bubble.model_dump(mode="json")
@@ -661,45 +689,6 @@ def companion_reply_source(reply: CompanionReply) -> str:
     content = json.dumps(values, ensure_ascii=False)
     reply.validate_content(content)
     return content
-
-
-def fallback_companion_voice_reply(
-    raw: str,
-    *,
-    speech_config: ProviderConfig | None,
-    voice_id: str,
-    language: str,
-    allow_silence: bool,
-    media_turn: MediaTurnState,
-    references: ReplyReferences = ReplyReferences(),
-    kind: Literal["dialogue", "written"] = "dialogue",
-    topic_cards: Mapping[int, LinkBubble] | None = None,
-    used_topic_ids: list[int] | None = None,
-) -> tuple[str, CompanionReply | None]:
-    """恢复预算耗尽后的最后降级：演绎无效的气泡转为原台词，遗漏的已生成媒体按生成顺序补在末尾；其余内容仍须通过完整校验。"""
-    values = json.loads(raw)
-    while True:
-        try:
-            return raw, parse_companion_reply(
-                raw,
-                speech_config=speech_config,
-                voice_id=voice_id,
-                language=language,
-                allow_silence=allow_silence,
-                media_turn=media_turn,
-                references=references,
-                kind=kind,
-                topic_cards=topic_cards,
-                used_topic_ids=used_topic_ids,
-            )
-        except ValidationError as exc:
-            values = _fallback_speech_bubbles(values, exc)
-            raw = json.dumps(values, ensure_ascii=False)
-        except OmittedMediaError as exc:
-            if not exc.missing or not isinstance(values, list):
-                raise
-            values = [*values, *({"type": media_type, "media_id": media_id} for media_type, media_id in exc.missing)]
-            raw = json.dumps(values, ensure_ascii=False)
 
 
 @dataclass(frozen=True)
@@ -730,134 +719,97 @@ def resolve_companion_reply(
     allow_voice_fallback: bool = False,
     repair: CompanionReplyFormatError | None = None,
 ) -> ResolvedCompanionReply:
-    """结构化回复的唯一校验阶梯：解码 → 演绎降级重解码 → 完整解析 → 恢复预算后降级 → 修正保护校验。
-
-    修正轮（``repair`` 非空）只在原草稿的失败局限于演绎字段时保留完整台词；正文、媒体与修正保护
-    仍按同一路径校验。任一级失败统一抛 CompanionReplyFormatError，调用方只负责记录诊断与决定重试。
-    """
-    raw_reply = normalize_companion_reply_content(text)
-    draft = None
-    with suppress(ValueError, RecursionError):
-        draft = json.loads(raw_reply)
-    kind_value = draft.get("kind") if isinstance(draft, dict) else None
+    """交付前保留话题、媒体和修正约束。演绎降级只替换失败气泡，随后重做完整校验。"""
+    raw_reply = text
     original: dict = {}
     if repair is not None:
-        with suppress(ValueError, RecursionError):
-            parsed = json.loads(normalize_companion_reply_content(repair.raw_reply))
+        with suppress(ValueError):
+            _, parsed = _read_reply(repair.raw_reply)
             if isinstance(parsed, dict):
                 original = parsed
-        original_kind = original.get("kind")
-        if kind_value != original_kind and (
-            original_kind in ("dialogue", "written", "recollection", "quiet", "defer")
-            or (kind_value in ("quiet", "defer") and not media_turn.required_goals)
-        ):
-            raise CompanionReplyFormatError(
-                ValueError("Reply repair must preserve the chosen outcome"), raw_reply, repair_attempt=True
-            )
-    if kind_value in ("quiet", "defer"):
+    try:
         try:
-            if media_turn.required_goals:
-                # 已受理的媒体仍须交付。静默决定不能生成额外台词。
-                content, media_reply = fallback_companion_voice_reply(
-                    "[]",
-                    speech_config=speech_config,
-                    voice_id=voice_id,
-                    language=language,
-                    allow_silence=False,
-                    media_turn=media_turn,
-                )
-                return ResolvedCompanionReply(text=content, reply=media_reply, degraded=True)
-            if kind_value == "quiet" and allow_silence:
+            raw_reply, draft = _read_reply(text)
+        except ValueError:
+            if repair is None or not allow_voice_fallback or not repair.speech_only:
+                raise
+            draft = original
+        outcome = draft.get("kind") if isinstance(draft, dict) else None
+        original_kind = original.get("kind")
+        if (
+            repair is not None
+            and outcome != original_kind
+            and (
+                original_kind in ("dialogue", "written", "recollection", "quiet", "defer")
+                or (outcome in ("quiet", "defer") and not media_turn.required_goals)
+            )
+        ):
+            raise ValueError("Reply repair must preserve the chosen outcome")
+        if outcome in ("quiet", "defer"):
+            if outcome == "quiet":
                 _QuietReply.model_validate(draft)
-                return ResolvedCompanionReply(text="", reply=None, degraded=False, decision="silent")
-            if kind_value == "defer" and allow_deferral:
+                if allow_silence and not media_turn.required_goals:
+                    return ResolvedCompanionReply(text="", reply=None, degraded=False, decision="silent")
+            else:
                 followup = _DeferredReply.model_validate(draft).followup
                 if repair is not None:
-                    # 容许可还原的格式差异，目的和等待时长都必须来自原稿。
                     planned = DeferredReply.model_validate(original.get("followup"), strict=False, extra="ignore")
                     if followup != planned:
                         raise ValueError("Reply repair must preserve the original follow-up purpose and delay")
-                return ResolvedCompanionReply(
-                    text="", reply=None, degraded=False, decision="deferred", followup=followup
+                if allow_deferral and not media_turn.required_goals:
+                    return ResolvedCompanionReply(
+                        text="", reply=None, degraded=False, decision="deferred", followup=followup
+                    )
+            if not media_turn.required_goals:
+                raise ValueError("The selected outcome is unavailable in this turn")
+            # 已受理的媒体仍须交付，不能补写台词。
+            envelope = _ReplyEnvelope(kind="dialogue", bubbles=[])
+            degraded = True
+        else:
+            try:
+                envelope, degraded = decode_companion_reply(
+                    draft, allow_voice_fallback=allow_voice_fallback, references=references
                 )
-            raise ValueError("The selected outcome is unavailable in this turn")
-        except ValueError as exc:
-            raise CompanionReplyFormatError(exc, raw_reply, repair_attempt=repair is not None) from exc
-    try:
-        text, kind, used_topic_ids = decode_companion_reply(
-            raw_reply, allow_voice_fallback=allow_voice_fallback, references=references
-        )
-    except ValueError as exc:
-        if repair is None or not allow_voice_fallback or not repair.speech_only:
-            raise CompanionReplyFormatError(exc, raw_reply, repair_attempt=repair is not None) from exc
-        # 原草稿仅演绎无效时可保留完整台词；正文、媒体与修正保护仍走同一路径。
-        try:
-            text, kind, used_topic_ids = decode_companion_reply(
-                normalize_companion_reply_content(repair.raw_reply),
-                allow_voice_fallback=True,
-                references=references,
-            )
-        except ValueError:
-            raise CompanionReplyFormatError(exc, raw_reply, repair_attempt=True) from exc
-    degraded = False
-    try:
-        reply = parse_companion_reply(
-            text,
+            except ValueError:
+                if repair is None or not allow_voice_fallback or not repair.speech_only:
+                    raise
+                envelope, degraded = decode_companion_reply(original, allow_voice_fallback=True, references=references)
+
+        reply, recovered = _parse_bubbles(
+            envelope,
             speech_config=speech_config,
             voice_id=voice_id,
             language=language,
-            allow_silence=False,
             media_turn=media_turn,
             references=references,
-            kind=kind,
             topic_cards=topic_cards,
-            used_topic_ids=used_topic_ids,
+            allow_fallback=allow_voice_fallback or outcome in ("quiet", "defer"),
         )
-    except ValueError as exc:
-        if not allow_voice_fallback:
-            raise CompanionReplyFormatError(exc, raw_reply, repair_attempt=repair is not None) from exc
-        try:
-            text, reply = fallback_companion_voice_reply(
-                text,
-                speech_config=speech_config,
-                voice_id=voice_id,
-                language=language,
-                allow_silence=False,
-                media_turn=media_turn,
-                references=references,
-                kind=kind,
-                topic_cards=topic_cards,
-                used_topic_ids=used_topic_ids,
-            )
-        except ValueError:
-            raise CompanionReplyFormatError(exc, raw_reply, repair_attempt=repair is not None) from exc
-        degraded = True
-    if reply is not None and reply.used_topic_ids:
-        linked = {bubble.topic_id for bubble in reply.bubbles if isinstance(bubble, LinkBubble)}
-        missing = (first_archived_mentions & set(reply.used_topic_ids)) - linked
-        if kind == "dialogue" and missing:
-            raise CompanionReplyFormatError(
-                ValueError(
+        kind = envelope.delivery_kind
+        if reply.used_topic_ids:
+            linked = {bubble.topic_id for bubble in reply.bubbles if isinstance(bubble, LinkBubble)}
+            missing = (first_archived_mentions & set(reply.used_topic_ids)) - linked
+            if kind == "dialogue" and missing:
+                raise ValueError(
                     f"Include a link bubble for each of these older topics used here: {sorted(map(str, missing))}"
-                ),
-                raw_reply,
-                repair_attempt=repair is not None,
-            )
-        reply.topic_context_at = topic_context_at
-    if repair is not None:
-        try:
-            validate_companion_reply_repair(
-                text,
+                )
+            reply.topic_context_at = topic_context_at
+        if repair is not None:
+            _validate_repair(
+                envelope.bubbles,
                 kind,
                 repair.raw_reply,
                 media_turn=media_turn,
                 references=references,
                 topic_cards=topic_cards,
-                used_topic_ids=reply.used_topic_ids if reply else [],
+                used_topic_ids=reply.used_topic_ids,
                 first_archived_mentions=first_archived_mentions,
             )
-        except ValueError as exc:
-            raise CompanionReplyFormatError(exc, raw_reply, repair_attempt=True) from exc
-    return ResolvedCompanionReply(
-        text=text, reply=reply, degraded=degraded, source_kind="recollection" if kind_value == "recollection" else kind
-    )
+        return ResolvedCompanionReply(
+            text=json.dumps(envelope.bubbles, ensure_ascii=False),
+            reply=reply,
+            degraded=degraded or recovered,
+            source_kind=None if outcome in ("quiet", "defer") else envelope.kind,
+        )
+    except ValueError as exc:
+        raise CompanionReplyFormatError(exc, raw_reply, repair_attempt=repair is not None) from exc

@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict
 from runtime.paid_work import require_new_generation_call
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from features.appearance.identity import load_visual_identity
+from features.appearance.identity import load_identity_reference
 from features.appearance.queries import available_outfit_snapshots
 from features.appearance.query_contracts import OutfitSnapshot
 from features.companion.planning_queries import planning_persona
@@ -135,8 +135,8 @@ async def _context(db: AsyncSession, state: VisualPresentation, *, now: datetime
     rhythm = await read_rhythm(db, user_id, now=now)
     if rhythm.state == "asleep" or rhythm.interacting or (rhythm.wake and rhythm.wake.expires_at > now):
         return None
-    identity = await load_visual_identity(db, user_id)
-    if identity is None:
+    avatar = await load_identity_reference(db, user_id)
+    if avatar is None:
         return None
     intent = StageIntent.model_validate(state.intent_json)
     static = StagePresentation.model_validate(state.current_static_json) if state.current_static_json else None
@@ -146,7 +146,7 @@ async def _context(db: AsyncSession, state: VisualPresentation, *, now: datetime
     activity = stage_activity(intent, rhythm)
     phase, next_phase = stage_day_phase(now, rhythm.timezone)
     key = _digest(
-        [intent.life_revision, activity, phase, str(next_phase), scene_title, identity.model_dump(mode="json")]
+        [intent.life_revision, activity, phase, str(next_phase), scene_title, avatar.identity.model_dump(mode="json")]
     )
     return _Context(key, presence, state.current_outfit_id, scene_title, activity, phase, intent)
 

@@ -1,8 +1,4 @@
-"""用户影像分析、分类型查重、受控提取和呈现复核的跨业务编排。
-
-按原件保存、内容分析、素材匹配/补全、关联采纳推进：整理队列逐条执行，单条失败
-只记录结论并保留原件与进度；队列清空后才复核呈现并尝试发布。
-"""
+"""逐项整理导入素材。失败保留原件和进度，队列清空后复核呈现并尝试发布。"""
 
 import asyncio
 import json
@@ -16,9 +12,9 @@ from features.action_library.review import review_action
 from features.action_library.schemas import ActionAssetView
 from features.action_library.service import create_action, retry_review, update_action
 from features.appearance.avatar_service import FULLBODY_SIZE
-from features.appearance.identity import load_visual_identity
+from features.appearance.identity import load_identity_reference
 from features.appearance.import_materials import accept_imported_outfit, undo_imported_outfit
-from features.appearance.queries import avatar_snapshot, ready_outfit_snapshot, ready_outfit_snapshots
+from features.appearance.queries import ready_outfit_snapshot, ready_outfit_snapshots
 from features.appearance.query_contracts import OutfitSnapshot
 from features.assets.lifecycle import cleanup_asset_directories_after_task
 from features.configuration.settings.values import get_user_setting
@@ -149,11 +145,10 @@ async def _load_context(work: ImportWork) -> None:
     if context.identity is None:
         async with SESSION_LOCAL() as db:
             context.language = resolve_language(await get_user_setting(db, work.user_id, "language"))
-            identity = await load_visual_identity(db, work.user_id)
-            avatar = await avatar_snapshot(db, work.user_id, identity.avatar_id) if identity is not None else None
+            avatar = await load_identity_reference(db, work.user_id)
             await db.commit()
         if avatar and resolve_asset_reference(avatar.seed_fullbody_url) and resolve_asset_reference(avatar.asset_url):
-            context.identity = identity
+            context.identity = avatar.identity
             context.identity_path, context.portrait_path = avatar.seed_fullbody_url, avatar.asset_url
             context.identity_hash, context.portrait_hash = (
                 await _hash(avatar.seed_fullbody_url),

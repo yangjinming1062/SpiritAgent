@@ -6,18 +6,15 @@ from infrastructure.ai.providers.base import STTProvider, STTResult
 
 
 class GrokSTTProvider(STTProvider):
-    """通过 xAI 的单次 POST /v1/stt 提供 STT（multipart 形态，file 字段为音频字节，url 字段为服务端下载替代）；xAI 无 model 选择器，底层固定 grok-transcribe；language 由 xAI 自动识别故不生效，仅为符合 STTProvider ABC 契约保留；响应 {"text","language","duration","words"?}。"""
+    """单次转写固定模型，自动识别语言。"""
 
     provider_name = "grok"
     DEFAULT_BASE_URL: ClassVar[str] = "https://api.x.ai/v1"
-    # grok-transcribe 是底层模型（见流式 STT 文档）；单次端点不接受选择器，此默认值只作展示，不随请求发出。
 
     async def transcribe(self, audio: bytes, *, mime_type: str = "audio/wav", language: str = "auto") -> STTResult:
-        # xAI 通过文件头自动识别容器格式，multipart 文件名只需看起来合理。
         ext = audio_extension_for_mime(mime_type)
         files = {"file": (f"audio.{ext}", audio, mime_type)}
 
         resp = await self.http_client.post("/stt", files=files)
-        return transcription_result(
-            raise_for_provider_response(resp, family=self.provider_name), family=self.provider_name
-        )
+        body = raise_for_provider_response(resp, family=self.provider_name)
+        return transcription_result(body.get("text"), family=self.provider_name)

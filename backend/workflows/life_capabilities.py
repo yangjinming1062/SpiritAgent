@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from features.accounts.queries import user_is_active
 from features.action_library.queries import action_planning_materials, count_library_actions
-from features.appearance.identity import IDENTITY_NOT_CONFIRMED, load_visual_identity
+from features.appearance.identity import IDENTITY_NOT_CONFIRMED, load_identity_reference
 from features.appearance.queries import count_ready_outfits, outfit_planning_materials
 from features.companion.persona_service import onboarded_user_ids
 from features.configuration.settings.values import load_user_settings
@@ -134,7 +134,7 @@ async def capability_blocks(
     async with SESSION_LOCAL() as db:
         if not await user_is_active(db, user_id) or user_id not in await onboarded_user_ids(db, (user_id,)):
             return dict.fromkeys(targets, CapabilityBlock("unavailable", "账户未激活或伙伴引导尚未完成"))
-        identity_ready = await load_visual_identity(db, user_id) is not None
+        identity_ready = await load_identity_reference(db, user_id) is not None
     planning_task = AiTaskKey.nightly if source == "nightly" else AiTaskKey.proactive
     if not (await load_user_llm_config(user_id, planning_task)).is_configured:
         return dict.fromkeys(targets, CapabilityBlock("unavailable", "生活判断模型尚未配置"))

@@ -35,8 +35,8 @@ from features.media.image_generation import ImageResultDownloadError, image_gene
 from features.media.review_contracts import review_passes
 from features.media.review_evidence import review_media_intact
 
-from .identity import require_visual_identity
-from .models import AvatarAsset, CompanionOutfit, OutfitCreationJob
+from .identity import require_identity_reference
+from .models import CompanionOutfit, OutfitCreationJob
 from .outfit_progress import complete_outfit_creation
 from .outfit_service import (
     OutfitContinuationBlocked,
@@ -119,11 +119,8 @@ async def create_outfit_job(
             return _view(row)
         if reason := await outfit_creation_block_reason(db, user_id):
             raise ValueError(reason)
-        identity = await require_visual_identity(db, user_id)
-        avatar = await db.get(AvatarAsset, identity.avatar_id)
-        if avatar is None:
-            raise ValueError("确认形象已失效")
-        checkpoint = {"identity": identity.model_dump(mode="json"), "identity_path": avatar.seed_fullbody_url}
+        avatar = await require_identity_reference(db, user_id)
+        checkpoint = {"identity": avatar.identity.model_dump(mode="json"), "identity_path": avatar.seed_fullbody_url}
         paths = {avatar.seed_fullbody_url}
         if reference:
             parsed = parse_companion_asset_path(reference.path)

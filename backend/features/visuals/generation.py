@@ -12,9 +12,10 @@ from pathlib import Path
 from typing import Literal, NamedTuple
 from uuid import uuid4
 
+from infrastructure.ai.configuration_reader import read_user_ai_config
 from infrastructure.ai.decision import DecisionOption, choose_decision, decision_enabled
 from infrastructure.ai.error_classifier import FailoverReason, LlmCallBlockedError, classify_api_error
-from infrastructure.ai.llm_client import build_provider, resolve_provider_chain, resolve_vision_chain
+from infrastructure.ai.llm_client import VISION_INPUT, build_provider, configured_chain, resolve_vision_chain
 from infrastructure.ai.model_discovery import configured_model_ready
 from infrastructure.ai.prompt_engineer import VisualReasoningError, vision_chat_json
 from infrastructure.ai.providers.base import ProviderConfig, VideoGenProvider, VideoGenRequest, VideoReferenceMetadata
@@ -746,10 +747,11 @@ async def resolve_visual_video_plan(
     reference_video: VideoReferenceMetadata | None = None,
 ) -> tuple[int, list[FrozenMediaProvider]]:
     needs_last_frame = clip_kind == "loop" and reference_video is None
-    chain = await resolve_provider_chain(db, user_id, "video_gen", task=AiTaskKey.visuals)
+    account = await read_user_ai_config(db, user_id)
+    chain = configured_chain(account, "video_gen", task=AiTaskKey.visuals)
     if not chain:
         raise VisualCapabilityError("请先配置视频制作模型")
-    if not await resolve_vision_chain(db, user_id, task=AiTaskKey.visuals):
+    if not configured_chain(account, "llm", task=AiTaskKey.visuals, required_modalities=VISION_INPUT):
         raise VisualCapabilityError("请先配置视觉模型")
 
     providers = (
@@ -767,10 +769,9 @@ async def resolve_visual_video_plan(
         ratio = _provider_ratio(provider, aspect_ratio)
         if ratio is None:
             continue
-        durations = provider.durations if provider.durations is not None else range(duration_seconds, 16)
         resolutions = {
             seconds: resolution
-            for seconds in durations
+            for seconds in provider.durations
             if duration_seconds <= seconds <= 15
             and (
                 resolution := nearest_visual_video_resolution(
@@ -3041,11 +3042,10 @@ async def _recovery_basis(db: AsyncSession, job: VisualJob, progress: VisualJobP
     inputs: list[object] = []
     video_success_id = 0
     to_probe = []
+    account = await read_user_ai_config(db, job.user_id)
     for service in services:
-        providers = (
-            await resolve_vision_chain(db, job.user_id, task=AiTaskKey.visuals)
-            if service == "llm"
-            else await resolve_provider_chain(db, job.user_id, service, task=AiTaskKey.visuals)
+        providers = configured_chain(
+            account, service, task=AiTaskKey.visuals, required_modalities=VISION_INPUT if service == "llm" else None
         )
         inputs.append((service, [_provider_basis(config) for config in providers]))
         if service == failed_service:
