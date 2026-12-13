@@ -1,72 +1,103 @@
-import type { IpcMain } from 'electron'
+import { type DesktopServerVoiceSelection, normalizeUiTheme, type SpiritAgentUiTheme } from '@ipc/contracts'
 
-import { type DesktopServerVoiceSelection, IPC } from '@ipc/contracts'
-import { errorMessage } from '@runtime'
-
-import { buildPrefsHydratedFromConfig } from '../shared/lib/config-sync'
+import { isRecord } from '../../../shared/is-record'
+import type { MainIpc } from '../shared/ipc'
 import * as store from '../shared/lib/runner-config-store'
-import { broadcastToAllWindows } from '../shared/utils'
+import { broadcastToRenderers } from '../shared/utils'
 
 interface PrefsIpcDeps {
   applyServerVoice: (payload: DesktopServerVoiceSelection) => Promise<boolean>
-  ipcMain: IpcMain
+  currentSessionId: () => string | null
+  ipcMain: MainIpc
   log: (chunk: string) => void
+  publishTheme: (theme: SpiritAgentUiTheme) => void
 }
 
-// 伙伴偏好写穿透终点：点键合入配置镜像，乘既有管道（镜像原子写 + runner 推送 + 云端防抖上云，见 shared/lib/config-sync.ts）。只放行 companion.*；主题、快捷键与语言走各自带校验的通道，terminal 等本机节不允许经此写入。
-const ALLOWED_KEY_PREFIX = 'companion.'
+function validPref(key: string, value: unknown): boolean {
+  switch (key) {
+    case 'ui.theme':
+      return normalizeUiTheme(value) === value
 
-export function registerPrefsIpc({ applyServerVoice, ipcMain, log }: PrefsIpcDeps): void {
-  ipcMain.handle(IPC.invoke.prefsApplyServerVoice, (_event, payload: unknown) => {
-    if (!payload || typeof payload !== 'object') {
+    case 'companion.voice_id':
+      return typeof value === 'string'
+
+    case 'companion.autoplay_voice':
+
+    case 'companion.reduce_transparency':
+      return typeof value === 'boolean'
+
+    case 'companion.response_preference':
+      return value === 'voice' || value === 'text'
+
+    case 'companion.disturbance_preference':
+
+    case 'companion.disturbance_tier':
+      return value === 'still' || value === 'normal' || value === 'autonomous'
+
+    default:
+      return false
+  }
+}
+
+export function registerPrefsIpc({
+  applyServerVoice,
+  currentSessionId,
+  ipcMain,
+  log,
+  publishTheme
+}: PrefsIpcDeps): void {
+  ipcMain.handle('spiritagent:prefs:apply-server-voice', (_event, payload: unknown) => {
+    if (!isRecord(payload)) {
       return false
     }
 
-    const { accountId, authSessionId, voiceId } = payload as Partial<DesktopServerVoiceSelection>
+    const { accountId, authSessionId, voiceId } = payload
 
-    if (typeof accountId !== 'string' || typeof authSessionId !== 'string' || typeof voiceId !== 'string') {
-      return false
-    }
-
-    return applyServerVoice({ accountId, authSessionId, voiceId })
+    return (
+      typeof accountId === 'string' &&
+      typeof authSessionId === 'string' &&
+      typeof voiceId === 'string' &&
+      applyServerVoice({ accountId, authSessionId, voiceId })
+    )
   })
 
-  ipcMain.on(IPC.send.prefsSet, (_event, payload: unknown) => {
-    if (!payload || typeof payload !== 'object') {
-      return
+  ipcMain.handle('spiritagent:prefs:set', async (_event, payload: unknown) => {
+    if (!isRecord(payload)) {
+      return false
     }
 
-    const { key, value } = payload as { key?: unknown; value?: unknown }
+    const { key, value, authSessionId } = payload
 
-    if (typeof key !== 'string' || !key.startsWith(ALLOWED_KEY_PREFIX)) {
-      return
+    if (!authSessionId || currentSessionId() !== authSessionId || typeof key !== 'string' || !validPref(key, value)) {
+      return false
     }
 
-    const keyPath = key.split('.')
+    const result = await store.patch(key.split('.'), value, {
+      pushRunner: false,
+      isCurrent: () => currentSessionId() === authSessionId
+    })
 
-    if (keyPath.some(part => part.length === 0)) {
-      return
+    if (!result.ok) {
+      log(`[prefs] set ${key} failed: ${result.error || 'unknown'}`)
+
+      return false
     }
 
-    void store
-      .patch(keyPath, value)
-      .then(result => {
-        if (!result.ok) {
-          log(`[prefs] set ${key} failed: ${result.error || 'unknown'}`)
+    if (currentSessionId() !== authSessionId) {
+      return false
+    }
 
-          return
-        }
+    if (key === 'ui.theme') {
+      publishTheme(normalizeUiTheme(value))
+    }
 
-        // 降低透明度须所有窗口即时生效：沿用水合广播的形状，只带该字段与当前语言。
-        if (key === 'companion.reduce_transparency' && typeof value === 'boolean') {
-          const { accountId, language } = buildPrefsHydratedFromConfig(store.read())
-          broadcastToAllWindows(IPC.event.prefsHydrated, {
-            accountId,
-            companion: { reduce_transparency: value },
-            language
-          })
-        }
+    if (key === 'companion.reduce_transparency') {
+      broadcastToRenderers('spiritagent:prefs-hydrated', {
+        accountId: store.mirrorAccountId(),
+        companion: { reduce_transparency: value }
       })
-      .catch(error => log(`[prefs] set ${key} failed: ${errorMessage(error)}`))
+    }
+
+    return true
   })
 }

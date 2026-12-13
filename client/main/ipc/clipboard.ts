@@ -1,96 +1,113 @@
-import type { BrowserWindow, Clipboard, Dialog, IpcMain, NativeImage } from 'electron'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-import { IPC } from '@ipc/contracts'
+import type { BrowserWindow, Clipboard, Dialog, NativeImage } from 'electron'
 
-import { assertUserSelectedPath } from '../security/user-selected-paths'
-import { createImageOperations } from '../shared/lib/image-operations'
-import { dataOrFileBufferFromUrl, extensionForMimeType } from '../shared/mime'
+import { DATA_URL_READ_MAX_BYTES, readUserSelectedFile } from '../security/hardening'
+import type { MainIpc } from '../shared/ipc'
+import { extensionForMimeType, mimeTypeForPath, parseDataUrl } from '../shared/mime'
 
 interface ClipboardIpcDeps {
+  authIdentity: () => string | null
   electron: {
     clipboard: Clipboard
     dialog: Dialog
     getMainWindow: () => BrowserWindow | null
     nativeImage: { createFromBuffer: (buffer: Buffer) => NativeImage }
   }
-  ipcMain: IpcMain
+  ipcMain: MainIpc
 }
 
-// copyImage/saveImage 共用解析路径：仅接受 data: 图片或经对话框/拖拽注册过的 file: 路径（与 readFileDataUrl 同一白名单，防 XSS/IPC 任意读盘外传）；不接受任意 http(s)。
-async function imageBufferFromUrl(rawUrl: string): Promise<{ buffer: Buffer; mimeType: string }> {
-  const parsed = await dataOrFileBufferFromUrl(rawUrl, {
-    assertPath: filePath => assertUserSelectedPath(filePath, 'Image clipboard')
-  })
+async function readImage(url: unknown, authSessionId: string | null) {
+  if (typeof url === 'string') {
+    if (url.startsWith('data:')) {
+      const image = parseDataUrl(url)
 
-  if (!parsed) {
-    throw new Error('Unsupported image URL scheme')
+      if (image.mime.startsWith('image/')) {
+        return { ...image, name: 'reference' }
+      }
+    } else if (url.startsWith('file:')) {
+      const { data, resolvedPath } = await readUserSelectedFile(fileURLToPath(url), {
+        authSessionId,
+        purpose: 'Image',
+        maxBytes: DATA_URL_READ_MAX_BYTES
+      })
+
+      const mime = mimeTypeForPath(resolvedPath)
+
+      if (mime.startsWith('image/') && data.length) {
+        return { data, mime, name: path.basename(resolvedPath) }
+      }
+    }
   }
 
-  if (parsed.kind === 'data' && !parsed.mimeType.startsWith('image/')) {
-    throw new Error(`Not an image data URL (${parsed.mimeType})`)
-  }
-
-  return { buffer: parsed.buffer, mimeType: parsed.mimeType }
+  throw new Error('Invalid image source')
 }
 
-function defaultFileName(rawUrl: string, mimeType: string): string {
-  if (rawUrl.startsWith('data:')) {
-    const ext = extensionForMimeType(mimeType) || '.png'
+function suggestedName(name: string, mime: string) {
+  const safe = name.replace(/[\\/:*?"<>|\p{Cc}]/gu, '_').trim() || 'image'
+  const suffix = extensionForMimeType(mime)
+  const stem = mimeTypeForPath(safe) === mime ? path.parse(safe).name : safe
+  const short = Buffer.byteLength(stem) > 230 ? Array.from(stem).slice(0, 56).join('') : stem
 
-    return `reference${ext}`
-  }
-
-  try {
-    const parsed = new URL(rawUrl)
-
-    const base =
-      decodeURIComponent(parsed.pathname || '')
-        .split(/[\\/]/)
-        .pop() || ''
-
-    return base && base.includes('.') ? base : `image${extensionForMimeType(mimeType) || '.png'}`
-  } catch {
-    return `image${extensionForMimeType(mimeType) || '.png'}`
-  }
+  return `${short}${suffix || '.png'}`
 }
 
-function ensureImageExtension(name: string, mimeType: string): string {
-  const safeName = name.replace(/[\\/]/g, '_').trim() || 'image'
+export function registerClipboardIpc({ electron, ipcMain, authIdentity }: ClipboardIpcDeps) {
+  const { clipboard, dialog, getMainWindow, nativeImage } = electron
 
-  if (safeName.includes('.')) {
-    return safeName
+  async function image(url?: string) {
+    const session = authIdentity()
+    const result = await readImage(url, session)
+
+    if (session !== authIdentity()) {
+      throw new Error('Image session changed')
+    }
+
+    return result
   }
 
-  return `${safeName}${extensionForMimeType(mimeType) || '.png'}`
-}
+  ipcMain.handle('spiritagent:writeClipboard', (_event, text: unknown) => {
+    if (typeof text !== 'string') {
+      throw new Error('Expected clipboard text')
+    }
 
-export function registerClipboardIpc({ electron, ipcMain }: ClipboardIpcDeps): void {
-  const { clipboard, getMainWindow } = electron
-  const { copyImage, saveImage } = createImageOperations(electron)
-
-  ipcMain.handle(IPC.invoke.writeClipboard, (_event, text) => {
-    clipboard.writeText(String(text || ''))
+    clipboard.writeText(text)
 
     return true
   })
 
-  ipcMain.handle(IPC.invoke.copyImage, async (_event, payload?: { url?: string }) => {
-    const { buffer, mimeType } = await imageBufferFromUrl(String(payload?.url || ''))
+  ipcMain.handle('spiritagent:copyImage', async (_event, payload?: { url?: string }) => {
+    const { data, mime } = await image(payload?.url)
+    const decoded = nativeImage.createFromBuffer(data)
 
-    copyImage(buffer, mimeType)
+    if (decoded.isEmpty()) {
+      throw new Error(`Could not read image (${mime})`)
+    }
+
+    clipboard.writeImage(decoded)
 
     return true
   })
 
-  ipcMain.handle(IPC.invoke.saveImage, async (_event, payload?: { defaultName?: string; url?: string }) => {
-    const rawUrl = String(payload?.url || '')
-    const { buffer, mimeType } = await imageBufferFromUrl(rawUrl)
+  ipcMain.handle('spiritagent:saveImage', async (_event, payload?: { url?: string; defaultName?: string }) => {
+    const session = authIdentity()
+    const { data, mime, name } = await image(payload?.url)
+    const options = { title: 'Save Image', defaultPath: suggestedName(payload?.defaultName || name, mime) }
     const parent = getMainWindow()
+    const result = await (parent ? dialog.showSaveDialog(parent, options) : dialog.showSaveDialog(options))
 
-    const defaultPath = payload?.defaultName?.trim()
-      ? ensureImageExtension(payload.defaultName.trim(), mimeType)
-      : defaultFileName(rawUrl, mimeType)
+    if (result.canceled || !result.filePath) {
+      return false
+    }
 
-    return saveImage(buffer, defaultPath, parent)
+    if (session !== authIdentity()) {
+      throw new Error('Image session changed')
+    }
+
+    await fs.writeFile(result.filePath, data)
+
+    return true
   })
 }

@@ -26,6 +26,7 @@ export function useRealtimeCall({ sessionId, eligible }: { sessionId: string | n
   const authId = auth.kind === 'authenticated' ? auth.snapshot.sessionId : null
 
   const call = useCallConnection({
+    sessionId,
     scope: eligible && authId && sessionId ? `${authId}:${sessionId}` : null,
     prepareOutput,
     startupError,

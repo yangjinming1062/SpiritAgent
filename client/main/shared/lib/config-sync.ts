@@ -1,26 +1,28 @@
+import { isDeepStrictEqual } from 'node:util'
+
 import { type DesktopPrefsHydrated, normalizeUiTheme, type SpiritAgentUiTheme } from '@ipc/contracts'
 import { errorMessage } from '@runtime'
 
+import type { ApiTransport } from '../../../../shared/api'
 import { ApiError } from '../../../../shared/errors'
 import { isRecord } from '../../../../shared/is-record'
-import type { BackendClientPort, BackendConnection } from '../backend-port'
+import type { GetCurrentAuth } from '../backend-port'
 import { createSerialQueue } from '../utils'
 
 import * as store from './runner-config-store'
-import { pickSyncedFields } from './synced-config'
+import { cloudFields } from './synced-config'
 
 const FLUSH_DEBOUNCE_MS = 1500
 const RETRY_BACKOFF_INITIAL_MS = 5000
 const RETRY_BACKOFF_MAX_MS = 60000
 
 export interface ConfigSyncDeps {
-  createBackendClient: (options: { baseUrl: string }) => BackendClientPort
-  ensureBackend: () => Promise<BackendConnection>
-  getCurrentAccountId: () => string | null
-  getCurrentToken: () => string | null
+  createBackendClient: (options: { baseUrl: string; token: string }) => ApiTransport
+  getCurrentAuth: GetCurrentAuth
   isRetryableError: (error: unknown) => boolean
   log: (chunk: string) => void
   onHydrated: (payload: DesktopPrefsHydrated) => void
+  onSyncError: (accountId: string) => void
 }
 
 export interface ConfigSync {
@@ -38,6 +40,7 @@ interface AccountSync {
   backoffMs: number
   controller: AbortController
   needsHydration: boolean
+  failed: boolean
   ready: boolean
   serverRevision: number
   task?: Promise<void>
@@ -63,18 +66,9 @@ export function uiThemeFromConfig(config: Record<string, unknown>): SpiritAgentU
 export function createConfigSync(deps: ConfigSyncDeps): ConfigSync {
   const enqueueSync = createSerialQueue()
   let active: AccountSync | null = null
-  let client: BackendClientPort | null = null
-
-  function backendClient(baseUrl: string): BackendClientPort {
-    if (!client || client.baseUrl !== baseUrl) {
-      client = deps.createBackendClient({ baseUrl })
-    }
-
-    return client
-  }
 
   function isCurrent(scope: AccountSync): boolean {
-    return scope === active && scope.accountId === deps.getCurrentAccountId()
+    return scope === active && scope.accountId === deps.getCurrentAuth()?.accountId
   }
 
   function schedule(scope: AccountSync, delay: number): void {
@@ -89,8 +83,30 @@ export function createConfigSync(deps: ConfigSyncDeps): ConfigSync {
     scope.timer.unref()
   }
 
-  function retry(scope: AccountSync): void {
-    schedule(scope, scope.backoffMs)
+  function failed(scope: AccountSync, error: unknown) {
+    if (!isCurrent(scope)) {
+      return
+    }
+
+    deps.log(`[config-sync] Settings not confirmed: ${errorMessage(error)}`)
+
+    if (!scope.failed) {
+      scope.failed = true
+      deps.onSyncError(scope.accountId)
+    }
+
+    if (
+      error instanceof ApiError &&
+      !deps.isRetryableError(error) &&
+      error.status !== 408 &&
+      error.status !== 429 &&
+      error.code !== 'invalid_response'
+    ) {
+      return
+    }
+
+    const after = error instanceof ApiError ? (error.retryAfterMs ?? 0) : 0
+    schedule(scope, Math.min(2 ** 31 - 1, Math.max(scope.backoffMs, after)))
     scope.backoffMs = Math.min(scope.backoffMs * 2, RETRY_BACKOFF_MAX_MS)
   }
 
@@ -102,54 +118,52 @@ export function createConfigSync(deps: ConfigSyncDeps): ConfigSync {
         return
       }
 
-      let conn: BackendConnection
+      const conn = deps.getCurrentAuth()
 
-      try {
-        conn = await deps.ensureBackend()
-      } catch (error) {
-        if (isCurrent(scope)) {
-          deps.log(`[config-sync] reaching backend failed: ${errorMessage(error)}`)
-          retry(scope)
-        }
-
+      if (conn?.accountId !== scope.accountId) {
         return
       }
 
-      if (!isCurrent(scope) || !conn.token) {
-        return
-      }
+      const backend = deps.createBackendClient(conn)
 
-      const backend = backendClient(conn.baseUrl)
-      const headers = { Authorization: `Bearer ${conn.token}` }
+      const readCloud = async () =>
+        cloudFields((await backend.invoke('config.get_config', {}, { signal: scope.controller.signal }))?.config)
 
       try {
         if (upload) {
-          await backend.invoke('config.put_config', { body: { config: upload.fields } }, { headers })
+          const matches = (cloud: ReturnType<typeof cloudFields>) =>
+            Object.entries(upload.fields).every(([key, value]) => isDeepStrictEqual(cloud[key], value))
 
           try {
-            await upload.confirm()
-          } catch (error) {
-            deps.log(`[config-sync] saving upload confirmation failed: ${errorMessage(error)}`)
-            retry(scope)
+            const result = await backend.invoke('config.put_config', { body: { config: upload.fields } })
 
-            return
-          }
-        } else {
-          const revision = scope.serverRevision
-          const currentRead = (): boolean => isCurrent(scope) && revision === scope.serverRevision
-          const res = await backend.invoke('config.get_config', {}, { headers, signal: scope.controller.signal })
-          const cloud = pickSyncedFields(res.config ?? {})
-
-          try {
-            await store.applyCloudMirror(scope.accountId, cloud, currentRead)
+            if (!matches(cloudFields(result?.config))) {
+              throw new Error('Settings not confirmed by the server')
+            }
           } catch (error) {
-            if (isCurrent(scope)) {
-              deps.log(`[config-sync] saving preferences mirror failed: ${errorMessage(error)}`)
-              retry(scope)
+            // 请求可能已经落库。只读回核对，不能凭 HTTP 成功就清掉本机队列。
+            if (
+              !isCurrent(scope) ||
+              (error instanceof ApiError &&
+                error.status !== 408 &&
+                error.status !== null &&
+                error.status >= 400 &&
+                error.status < 500)
+            ) {
+              throw error
             }
 
-            return
+            if (!matches(await readCloud())) {
+              throw error
+            }
           }
+
+          await upload.confirm()
+        } else {
+          const revision = scope.serverRevision
+          const currentRead = () => isCurrent(scope) && revision === scope.serverRevision
+          const cloud = await readCloud()
+          await store.applyCloudMirror(scope.accountId, cloud, currentRead)
 
           if (!currentRead()) {
             continue
@@ -165,7 +179,7 @@ export function createConfigSync(deps: ConfigSyncDeps): ConfigSync {
           deps.onHydrated(buildPrefsHydratedFromConfig(store.read()))
         }
       } catch (error) {
-        const token = deps.getCurrentToken()
+        const token = deps.getCurrentAuth()?.token
 
         if (error instanceof ApiError && error.isLoginExpired && token && token !== conn.token && isCurrent(scope)) {
           continue
@@ -174,6 +188,7 @@ export function createConfigSync(deps: ConfigSyncDeps): ConfigSync {
         throw error
       }
 
+      scope.failed = false
       scope.backoffMs = RETRY_BACKOFF_INITIAL_MS
     }
   }
@@ -191,15 +206,7 @@ export function createConfigSync(deps: ConfigSyncDeps): ConfigSync {
     scope.timer = undefined
     // 串行提交后再取云端基线，换号时已发出的旧请求先结算，未确认的修改保留在原账户。
     scope.task = enqueueSync(() => syncAccount(scope))
-      .catch(error => {
-        if (isCurrent(scope)) {
-          deps.log(`[config-sync] synchronizing preferences failed: ${errorMessage(error)}`)
-
-          if (deps.isRetryableError(error)) {
-            retry(scope)
-          }
-        }
-      })
+      .catch(error => failed(scope, error))
       .finally(() => {
         scope.task = undefined
       })
@@ -247,9 +254,8 @@ export function createConfigSync(deps: ConfigSyncDeps): ConfigSync {
       },
       error => {
         scope.acceptedServerVoices.delete(voiceId)
-        deps.log(`[config-sync] server voice persistence failed: ${errorMessage(error)}`)
         scope.needsHydration = true
-        retry(scope)
+        failed(scope, error)
 
         return false
       }
@@ -287,6 +293,7 @@ export function createConfigSync(deps: ConfigSyncDeps): ConfigSync {
       backoffMs: RETRY_BACKOFF_INITIAL_MS,
       controller: new AbortController(),
       needsHydration: true,
+      failed: false,
       ready: false,
       serverRevision: 0
     }
@@ -296,7 +303,7 @@ export function createConfigSync(deps: ConfigSyncDeps): ConfigSync {
     try {
       await store.selectSyncedAccount(accountId, () => isCurrent(scope))
     } catch (error) {
-      deps.log(`[config-sync] account isolation persistence failed: ${errorMessage(error)}`)
+      failed(scope, error)
     }
 
     scope.ready = true
@@ -305,7 +312,7 @@ export function createConfigSync(deps: ConfigSyncDeps): ConfigSync {
 
   return {
     applyServerVoice,
-    currentAccount: deps.getCurrentAccountId,
+    currentAccount: () => deps.getCurrentAuth()?.accountId ?? null,
     onLocalChange: () => {
       if (active) {
         schedule(active, FLUSH_DEBOUNCE_MS)

@@ -1,7 +1,7 @@
 import { useStore } from '@nanostores/react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
-import { isCharacterMediaVisible, observeCharacterStageVisibility } from '@/features/character'
+import { observeCharacterStageVisibility } from '@/features/character'
 import {
   $ambientLoopChoice,
   $failedStageMedia,
@@ -26,13 +26,14 @@ import { captureAuthScope } from '@/shared/lib/authed-api'
 import { log } from '@/shared/lib/log'
 import { $auth } from '@/shared/store/auth'
 import { $presentation } from '@/shared/store/presentation'
-import { visualSurface } from '@/shared/store/surfaces'
+import { isCompanionStageVisible, visualSurface } from '@/shared/store/surfaces'
 import { $lifeStageMedia, type LifeFrameStatus } from '@/shared/store/window-stage'
+import { assetKey } from '@client-shared/asset-url'
 
 import { createCompletePlaybackAttempt, deriveFullPresentationTarget, reportStageFrame } from './visual-presentation'
 
 function visibleLifeStage(): boolean {
-  return visualSurface() === 'life' && isCharacterMediaVisible()
+  return visualSurface() === 'life' && isCompanionStageVisible()
 }
 
 /** 主窗口只在可见生活区认领整景指令，正式回执由实际展示的首帧驱动。 */
@@ -125,7 +126,8 @@ export function useLifeVisualPresentation(): void {
     [projection, command, staticTarget, visible, failedMedia, ambient, wake]
   )
 
-  const url = (target.video ?? target.poster)?.split('?')[0] ?? null
+  const mediaUrl = target.video ?? target.poster
+  const url = mediaUrl ? assetKey(mediaUrl) : null
   const mediaKind = target.video ? 'video' : 'image'
   const visualKey = target.visualId && target.visualVersion ? `${target.visualId}:${target.visualVersion}` : null
   const targetKey = target.playId ?? url

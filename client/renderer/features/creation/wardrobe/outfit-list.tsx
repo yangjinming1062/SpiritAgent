@@ -1,6 +1,8 @@
 import type React from 'react'
 
-import { ImageIcon, Pencil, Trash2 } from '@/shared/lib/icons'
+import { openMediaViewer, useMediaViewId } from '@/features/media'
+import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
+import { ImageIcon, Trash2 } from '@/shared/lib/icons'
 import { cn } from '@/shared/lib/utils'
 import {
   AssetLibraryCard,
@@ -10,14 +12,18 @@ import {
   confirmAction,
   CreationFeedback,
   Disclosure,
+  ErrorBanner,
   LibraryToolbar,
   SettingCard,
   SettingsContent
 } from '@/ui'
 
+import { LibraryImage } from '../library-image'
+
 import { selectAppearanceDraft } from './appearance-ui-state'
 import { OutfitUnknownActions } from './outfit-feedback'
 import type { OutfitSectionModel } from './use-outfit-section'
+import { hydrateWardrobe } from './wardrobe-store'
 
 const CARD_ACTION_CLASS =
   'inline-flex h-6 items-center justify-center rounded-lg bg-fill-faint px-1.5 text-muted transition hover:bg-fill-hover hover:text-strong disabled:pointer-events-none disabled:opacity-40'
@@ -38,11 +44,13 @@ export function OutfitList({ model }: { model: OutfitSectionModel }): React.JSX.
     completeDescription,
     currentOutfitId,
     removeOutfit,
-    setZoomUrl,
     setDesigning,
     onSelectOutfit,
     libraryRef
   } = model
+
+  const viewId = useMediaViewId()
+  const begin = useAsyncGuard()
 
   return (
     <SettingsContent scrollRef={libraryRef}>
@@ -76,6 +84,9 @@ export function OutfitList({ model }: { model: OutfitSectionModel }): React.JSX.
           query={search.query}
           searchLabel={t.search}
         />
+        {wardrobeStatus === 'error' && (
+          <ErrorBanner message={t.loadFailed} onRetry={() => void hydrateWardrobe()} retryLabel={common.retry} />
+        )}
         {wardrobeStatus === 'loaded' && currentOutfitId === null ? (
           <p className="text-xs text-muted">{t.noCurrentOutfit}</p>
         ) : null}
@@ -114,13 +125,13 @@ export function OutfitList({ model }: { model: OutfitSectionModel }): React.JSX.
                 description={
                   outfit.description ||
                   (outfit.status === 'ready' &&
-                  (outfit.descriptionStatus === 'pending' || outfit.descriptionStatus === 'processing')
+                  (outfit.description_status === 'pending' || outfit.description_status === 'processing')
                     ? t.descriptionPending
                     : t.noDescription)
                 }
                 footer={
                   <>
-                    <div className="min-w-0 flex-1">
+                    <div className="flex w-full items-center">
                       {current ? (
                         <Badge tone="accent">{t.currentOutfit}</Badge>
                       ) : (
@@ -132,7 +143,7 @@ export function OutfitList({ model }: { model: OutfitSectionModel }): React.JSX.
                     <button className={BTN_SUBTLE} disabled={busyId === outfit.id} onClick={openOutfit} type="button">
                       {canEdit ? t.actions.continueDesign : t.openDetails}
                     </button>
-                    {!current && outfit.status === 'ready' && outfit.fullbodyPath ? (
+                    {!current && outfit.status === 'ready' && outfit.fullbody_url ? (
                       <button
                         className={BTN_SUBTLE}
                         disabled={busyId !== null || wardrobeStatus !== 'loaded'}
@@ -151,35 +162,24 @@ export function OutfitList({ model }: { model: OutfitSectionModel }): React.JSX.
                       variant="inline"
                     >
                       <div className="mt-2 flex flex-wrap gap-1">
-                        {outfit.fullbodyUrl ? (
+                        {outfit.fullbody_url ? (
                           <button
                             aria-label={t.zoomOutfit(outfit.name)}
                             className={CARD_ACTION_CLASS}
-                            onClick={() => setZoomUrl(outfit.fullbodyUrl)}
+                            onClick={() => openMediaViewer({ type: 'image', url: outfit.fullbody_url }, viewId)}
                             title={t.imageAlt}
                             type="button"
                           >
                             <ImageIcon className="size-3.5" />
                           </button>
                         ) : null}
-                        {canEdit && (
-                          <button
-                            aria-label={t.actions.continueDesign}
-                            className={CARD_ACTION_CLASS}
-                            onClick={continueDesign}
-                            title={t.actions.continueDesignTitle}
-                            type="button"
-                          >
-                            <Pencil className="size-3.5" />
-                          </button>
-                        )}
-                        {outfit.status === 'ready' && outfit.descriptionStatus === 'failed' && (
+                        {outfit.status === 'ready' && outfit.description_status === 'failed' && (
                           <button
                             aria-label={t.retryDescription}
                             className={CARD_ACTION_CLASS}
-                            disabled={busyId === outfit.id}
+                            disabled={busyId !== null || wardrobeStatus !== 'loaded'}
                             onClick={() => completeDescription(outfit.id)}
-                            title={outfit.descriptionError ?? t.retryDescription}
+                            title={outfit.description_error ?? t.retryDescription}
                             type="button"
                           >
                             {t.retryDescription}
@@ -188,15 +188,16 @@ export function OutfitList({ model }: { model: OutfitSectionModel }): React.JSX.
                         <button
                           aria-label={t.actions.delete}
                           className={cn(CARD_ACTION_CLASS, 'hover:text-danger-fg')}
-                          disabled={busyId === outfit.id || Boolean(task)}
+                          disabled={busyId !== null || Boolean(task) || wardrobeStatus !== 'loaded'}
                           onClick={() => {
+                            const current = begin()
                             void confirmAction({
                               title: t.actions.deleteTitle,
                               description: outfit.status === 'ready' ? t.deleteLinkedVisuals(outfit.name) : outfit.name,
                               confirmLabel: t.actions.delete,
                               variant: 'destructive'
                             }).then(confirmed => {
-                              if (confirmed) {
+                              if (confirmed && current()) {
                                 removeOutfit(outfit.id)
                               }
                             })
@@ -214,29 +215,14 @@ export function OutfitList({ model }: { model: OutfitSectionModel }): React.JSX.
                 key={outfit.id}
                 onOpen={openOutfit}
                 openLabel={`${t.openDetails}: ${outfit.name}`}
-                preview={
-                  <>
-                    {outfit.fullbodyUrl ? (
-                      <img
-                        alt={outfit.name}
-                        className="absolute inset-0 h-full w-full object-contain"
-                        loading="lazy"
-                        src={outfit.fullbodyUrl}
-                      />
-                    ) : (
-                      <div className="grid h-full place-items-center text-faint">
-                        <ImageIcon className="size-5" />
-                      </div>
-                    )}
-                  </>
-                }
+                preview={<LibraryImage alt={outfit.name} url={outfit.fullbody_url} />}
                 previewRatio="portrait"
                 title={outfit.name}
               />
             )
           })}
         </AssetLibraryGrid>
-        {visibleOutfits.length === 0 ? (
+        {visibleOutfits.length === 0 && wardrobeStatus !== 'error' ? (
           <SettingCard>
             <p className="p-6 text-center text-xs text-muted">
               {wardrobeStatus === 'loading' || wardrobeStatus === 'idle'

@@ -1,4 +1,4 @@
-import { atom, map } from 'nanostores'
+import { atom } from 'nanostores'
 
 import { log } from '@/shared/lib/log'
 import { registerStorageClearHandler } from '@/shared/lib/storage'
@@ -7,66 +7,89 @@ import { $auth } from '@/shared/store/auth'
 import { notifyError } from '@/shared/store/notifications'
 import { getStrings } from '@/shared/strings'
 import {
+  parseVoicePlaybackPatch,
+  parseVoicePlaybackSnapshot,
+  sameVoicePlayback,
+  type VoicePlaybackChanged,
   voicePlaybackKey,
+  type VoicePlaybackPatch,
   type VoicePlaybackRecord,
   type VoicePlaybackScope,
   type VoicePlaybackSnapshot
 } from '@ipc/contracts'
+import { awaitLocalIpc, retryLocalIpc } from '@runtime'
 
 interface PendingPlaybackWrite {
   record: VoicePlaybackRecord
+  kind: 'read' | 'progress'
   saving: boolean
 }
 
 function createPlaybackStore() {
-  const $voicePlaybackRecords = map<Record<string, VoicePlaybackRecord>>({})
+  const $revision = atom(0)
+  const $readRevision = atom(0)
   const $voicePlaybackLoaded = atom(false)
   let scope: VoicePlaybackScope | null = null
   let confirmed: VoicePlaybackSnapshot = { records: {}, revision: -1 }
-  let loading: Promise<void> = Promise.resolve()
+  let minimumRevision = 0
+  let loading: Promise<void> | undefined
   let reportedFailure = false
   const pending = new Map<string, PendingPlaybackWrite>()
 
+  const recordFor = (key: string): VoicePlaybackRecord | undefined => pending.get(key)?.record ?? confirmed.records[key]
+
+  function publish(readChanged = true) {
+    if (readChanged) {
+      $readRevision.set($readRevision.get() + 1)
+    }
+
+    $revision.set($revision.get() + 1)
+  }
+
+  function changed(key: string, previous: VoicePlaybackRecord | undefined) {
+    const record = recordFor(key)
+
+    if (previous !== record) {
+      publish(!!(previous?.read || previous?.listened) !== !!(record?.read || record?.listened))
+    }
+  }
+
+  // 尚未落盘的播放位置归播放中的语音条，已读和已听则合并所有窗口的确认。
+  function reconcile(key: string, write: PendingPlaybackWrite) {
+    const saved = confirmed.records[key]
+
+    if (!saved) {
+      return
+    }
+
+    const local = write.record
+
+    const merged = {
+      listened: local.listened || saved.listened,
+      read: local.read || saved.read,
+      positionSeconds: write.kind === 'progress' ? local.positionSeconds : saved.positionSeconds
+    }
+
+    if (sameVoicePlayback(saved, merged)) {
+      write.record = saved
+    } else if (!sameVoicePlayback(local, merged)) {
+      write.record = merged
+    }
+  }
+
   function applySnapshot(snapshot: VoicePlaybackSnapshot): void {
-    if (snapshot.revision < confirmed.revision) {
+    if (snapshot.revision <= confirmed.revision) {
       return
     }
 
     confirmed = snapshot
-    const records = { ...snapshot.records }
 
-    for (const [key, { record }] of pending) {
-      records[key] = {
-        ...record,
-        listened: record.listened || records[key]?.listened === true,
-        read: record.read || records[key]?.read === true
-      }
-    }
-
-    const previous = $voicePlaybackRecords.get()
-    const previousKeys = Object.keys(previous)
-
-    if (previousKeys.length === 0) {
-      $voicePlaybackRecords.set(records)
-      $voicePlaybackLoaded.set(true)
-
-      return
-    }
-
-    // 全量 IPC 快照按键应用，避免每秒进度广播使所有语音条重新渲染。
-    for (const key of new Set([...previousKeys, ...Object.keys(records)])) {
-      const record = records[key]
-
-      if (
-        previous[key]?.listened !== record?.listened ||
-        previous[key]?.positionSeconds !== record?.positionSeconds ||
-        previous[key]?.read !== record?.read
-      ) {
-        $voicePlaybackRecords.setKey(key, record)
-      }
+    for (const [key, write] of pending) {
+      reconcile(key, write)
     }
 
     $voicePlaybackLoaded.set(true)
+    publish()
   }
 
   function reportFailure(error: unknown): void {
@@ -89,31 +112,81 @@ function createPlaybackStore() {
     }
 
     scope = next
-    const owner = scope
+    loading = undefined
+    minimumRevision = 0
     confirmed = { records: {}, revision: -1 }
     pending.clear()
     reportedFailure = false
     $voicePlaybackLoaded.set(false)
-    $voicePlaybackRecords.set({})
-    loading = owner
-      ? mediaApi()
-          .voicePlayback.get(owner)
-          .then(snapshot => {
-            if (owner === scope && snapshot) {
-              applySnapshot(snapshot)
-            }
-          })
-          .catch(error => {
-            if (owner === scope) {
-              $voicePlaybackLoaded.set(true)
-              reportFailure(error)
-            }
-          })
-      : Promise.resolve()
+    publish()
+    void voicePlaybackReady()
+  }
+
+  async function reload(owner: VoicePlaybackScope) {
+    const current = () => scope === owner && confirmed.revision < minimumRevision
+
+    try {
+      while (current()) {
+        const snapshot = await retryLocalIpc(async () => {
+          const saved = parseVoicePlaybackSnapshot(await mediaApi().voicePlayback.get(owner))
+
+          if (saved.revision < minimumRevision) {
+            throw new Error('Playback snapshot is behind confirmed updates')
+          }
+
+          return saved
+        }, current)
+
+        if (!snapshot || scope !== owner) {
+          return
+        }
+
+        applySnapshot(snapshot)
+        reportedFailure = false
+      }
+    } catch (error) {
+      if (current()) {
+        minimumRevision = confirmed.revision + 1
+        reportFailure(error)
+      }
+    } finally {
+      if (scope === owner) {
+        loading = undefined
+      }
+    }
   }
 
   function voicePlaybackReady(): Promise<void> {
-    return loading
+    if (!scope || confirmed.revision >= minimumRevision) {
+      return Promise.resolve()
+    }
+
+    return (loading ??= reload(scope))
+  }
+
+  function applyPatch({ revision, key, record }: VoicePlaybackPatch) {
+    if (revision <= confirmed.revision) {
+      return
+    }
+
+    // 首读可能仍在途中，漏收任意一版也必须重新取全量。
+    if (confirmed.revision < 0 || revision !== confirmed.revision + 1) {
+      minimumRevision = Math.max(minimumRevision, revision)
+      void voicePlaybackReady()
+
+      return
+    }
+
+    const previous = recordFor(key)
+    confirmed.records[key] = previous && sameVoicePlayback(previous, record) ? previous : record
+    confirmed.revision = revision
+    const write = pending.get(key)
+
+    if (write) {
+      reconcile(key, write)
+    }
+
+    changed(key, previous)
   }
 
   function persist(
@@ -123,25 +196,49 @@ function createPlaybackStore() {
     write: PendingPlaybackWrite
   ): void {
     const key = voicePlaybackKey(messageId, bubbleIndex)
+    const { kind, record } = write
+    const before = confirmed.revision
     write.saving = true
+    const target = { ...owner, messageId, bubbleIndex }
+    const update = kind === 'read' ? { ...target, kind } : { ...target, kind, ...record }
 
-    void mediaApi()
-      .voicePlayback.update({ ...owner, messageId, bubbleIndex, ...write.record })
-      .then(snapshot => {
+    void awaitLocalIpc(mediaApi().voicePlayback.update(update))
+      .then(async reply => {
         if (owner !== scope) {
           return
         }
 
-        write.saving = false
+        const patch = parseVoicePlaybackPatch(reply)
+        const saved = patch.record
 
-        if (snapshot) {
-          if (pending.get(key) === write) {
-            pending.delete(key)
-          }
-
-          reportedFailure = false
-          applySnapshot(snapshot.revision >= confirmed.revision ? snapshot : confirmed)
+        if (
+          patch.key !== key ||
+          patch.revision < before ||
+          (patch.revision === confirmed.revision && !sameVoicePlayback(confirmed.records[key], saved)) ||
+          (kind === 'progress' && saved.positionSeconds !== record.positionSeconds) ||
+          (record.read && !saved.read) ||
+          (record.listened && !saved.listened)
+        ) {
+          throw new Error('Playback update was not confirmed')
         }
+
+        applyPatch(patch)
+
+        if (confirmed.revision < patch.revision) {
+          await voicePlaybackReady()
+        }
+
+        if (owner !== scope || pending.get(key) !== write) {
+          return
+        }
+
+        if (confirmed.revision < patch.revision) {
+          throw new Error('Playback synchronization missing')
+        }
+
+        pending.delete(key)
+        changed(key, write.record)
+        reportedFailure = false
       })
       .catch(error => {
         write.saving = false
@@ -158,11 +255,17 @@ function createPlaybackStore() {
     let lastSaved = 0
 
     return (positionSeconds: number, completed: boolean, flush: boolean): void => {
-      if (!owner || owner !== scope) {
+      if (!owner || owner !== scope || !$voicePlaybackLoaded.get()) {
         return
       }
 
-      const previous = $voicePlaybackRecords.get()[key]
+      if (!completed && !Number.isFinite(positionSeconds)) {
+        reportFailure(new Error('Invalid playback time'))
+
+        return
+      }
+
+      const previous = recordFor(key)
 
       const record = {
         listened: completed || previous?.listened === true,
@@ -170,9 +273,9 @@ function createPlaybackStore() {
         read: previous?.read === true
       }
 
-      const write = { record, saving: false }
+      const write: PendingPlaybackWrite = { record, kind: 'progress', saving: false }
       pending.set(key, write)
-      $voicePlaybackRecords.setKey(key, record)
+      changed(key, previous)
 
       if (!flush && Date.now() - lastSaved < 1000) {
         return
@@ -192,14 +295,12 @@ function createPlaybackStore() {
 
     const key = voicePlaybackKey(messageId, bubbleIndex)
 
-    // 快照未载入时断点未知，先等载入结束再写，避免把 0 覆盖到已保存位置。
     const apply = (): void => {
-      if (owner !== scope) {
+      if (owner !== scope || !$voicePlaybackLoaded.get()) {
         return
       }
 
-      const previous = $voicePlaybackRecords.get()[key]
-
+      const previous = recordFor(key)
       const write = pending.get(key)
 
       if (confirmed.records[key]?.read === true || (write?.record.read && write.saving)) {
@@ -212,19 +313,22 @@ function createPlaybackStore() {
         read: true
       }
 
-      const next = { record, saving: false }
+      const next: PendingPlaybackWrite = {
+        record,
+        kind: write?.kind === 'progress' && !write.saving ? 'progress' : 'read',
+        saving: false
+      }
+
       pending.set(key, next)
-      $voicePlaybackRecords.setKey(key, record)
+      changed(key, previous)
       persist(owner, messageId, bubbleIndex, next)
     }
 
     if ($voicePlaybackLoaded.get()) {
       apply()
-
-      return
+    } else {
+      void voicePlaybackReady().then(apply)
     }
-
-    void loading.then(apply)
   }
 
   function removeVoicePlayback(sessionId: string, messageIds?: string[]): void {
@@ -238,36 +342,61 @@ function createPlaybackStore() {
     const removed = messageIds && new Set(messageIds)
 
     if (scope?.sessionId === sessionId) {
-      for (const key of pending.keys()) {
+      for (const [key, write] of pending) {
         if (!removed || removed.has(key.split(':')[0])) {
           pending.delete(key)
+          changed(key, write.record)
         }
       }
     }
 
-    void mediaApi()
-      .voicePlayback.remove({ ...owner, messageIds })
-      .then(snapshot => {
-        if (snapshot && scope?.sessionId === sessionId && scope.authSessionId === owner.authSessionId) {
-          applySnapshot(snapshot)
+    const current = () => scope?.sessionId === sessionId && scope.authSessionId === owner.authSessionId
+    const before = confirmed.revision
+    void awaitLocalIpc(mediaApi().voicePlayback.remove({ ...owner, messageIds }))
+      .then(reply => {
+        if (!current()) {
+          return
         }
+
+        const snapshot = parseVoicePlaybackSnapshot(reply)
+
+        if (
+          snapshot.revision < before ||
+          Object.keys(snapshot.records).some(key => !removed || removed.has(key.split(':')[0]))
+        ) {
+          throw new Error('Playback removal was not confirmed')
+        }
+
+        applySnapshot(snapshot)
       })
       .catch(error => {
-        if (scope?.sessionId === sessionId && scope.authSessionId === owner.authSessionId) {
+        if (current()) {
           reportFailure(error)
         }
       })
   }
 
-  const receive = (event: { sessionId: string; authSessionId: string; snapshot: VoicePlaybackSnapshot }): void => {
-    if (scope?.sessionId === event.sessionId && scope.authSessionId === event.authSessionId) {
-      applySnapshot(event.snapshot)
+  function receive(event: VoicePlaybackChanged) {
+    if (scope?.sessionId !== event.sessionId || scope.authSessionId !== event.authSessionId) {
+      return
+    }
+
+    try {
+      if ('records' in event.change) {
+        applySnapshot(parseVoicePlaybackSnapshot(event.change))
+      } else {
+        applyPatch(parseVoicePlaybackPatch(event.change))
+      }
+    } catch (error) {
+      reportFailure(error)
     }
   }
 
   return {
     $voicePlaybackLoaded,
-    $voicePlaybackRecords,
+    $revision,
+    $readRevision,
+    recordFor,
     loadVoicePlayback,
     voicePlaybackReady,
     captureVoiceProgress,
@@ -320,7 +449,7 @@ export function removeVoicePlayback(sessionId: string, messageIds?: string[]): v
 
 export function bindVoicePlaybackUpdates(): () => void {
   return mediaApi().voicePlayback.onChanged(event => {
-    playbackStores.get(event.sessionId)?.receive(event)
+    playbackStores.get(event?.sessionId)?.receive(event)
   })
 }
 

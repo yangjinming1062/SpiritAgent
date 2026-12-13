@@ -1,34 +1,28 @@
-import { app, type IpcMain, net, powerMonitor, type WebContents } from 'electron'
+import { app, net, powerMonitor, type WebContents } from 'electron'
 
-import { IPC, type VoiceConnectionRequest } from '@ipc/contracts'
+import type { VoiceConnectionRequest } from '@ipc/contracts'
 
+import { MAX_BUFFERED_BYTES, validAudioBytes } from '../../../shared/realtime-pcm'
+import { isResourceId } from '../../../shared/resource-id'
 import type { DesktopGateway } from '../backend/gateway'
-import { broadcastToAllWindows, sendToSender } from '../shared/utils'
+import type { MainIpc } from '../shared/ipc'
+import { broadcastToRenderers, sendToSender } from '../shared/utils'
 
 interface OwnedCall extends VoiceConnectionRequest {
   owner: WebContents
-  socket: VoiceSocket | null
+  socket?: Electron.WebSocket
   timer: ReturnType<typeof setInterval>
-  destroyed: () => void
   reject: (error: Error) => void
+  dispose: () => void
 }
 
-interface VoiceSocket {
-  readyState: number
-  bufferedAmount: number
-  binaryType: string
-  send(data: string | Uint8Array): void
-  close(code?: number): void
-  addEventListener(type: string, listener: (event: { data?: unknown }) => void): void
-}
-
-/** 主进程独占媒体连接；票据不离开主进程，帧只交给创建它的窗口。 */
+/** 票据不离开主进程，音频只交给拨号的文档。 */
 export function registerVoiceCallIpc({
   ipcMain,
   gateway,
   isSender
 }: {
-  ipcMain: IpcMain
+  ipcMain: MainIpc
   gateway: DesktopGateway
   isSender: (sender: WebContents) => boolean
 }): void {
@@ -43,23 +37,40 @@ export function registerVoiceCallIpc({
 
     active = null
     clearInterval(call.timer)
-    call.owner.removeListener('destroyed', call.destroyed)
-    call.socket?.close(1000)
+    call.owner.removeListener('destroyed', call.dispose)
+    call.owner.removeListener('render-process-gone', call.dispose)
+    call.owner.removeListener('did-navigate', call.dispose)
     call.reject(new Error('Voice connection closed'))
-    sendToSender(call.owner, IPC.event.voiceEvent, { kind: 'closed', callKey: call.callKey, failed })
-    broadcastToAllWindows(IPC.event.voiceEvent, { kind: 'busy', busy: false })
+    call.socket?.close(1000)
+    sendToSender(call.owner, 'spiritagent:voice:event', { kind: 'closed', callKey: call.callKey, failed })
+    broadcastToRenderers('spiritagent:voice:event', { kind: 'busy', busy: false })
   }
 
-  ipcMain.handle(IPC.invoke.voiceBusy, () => active !== null)
-  ipcMain.handle(IPC.invoke.voiceConnect, async (event, request: VoiceConnectionRequest) => {
+  function current(call: OwnedCall): boolean {
+    if (call !== active) {
+      return false
+    }
+
+    if (!call.owner.isDestroyed() && gateway.matchesAuth(call.authSessionId)) {
+      return true
+    }
+
+    close()
+
+    return false
+  }
+
+  ipcMain.handle('spiritagent:voice:busy', () => active !== null)
+  ipcMain.handle('spiritagent:voice:connect', async (event, request) => {
+    const owner = event.sender
+
     if (
-      !isSender(event.sender) ||
-      event.senderFrame !== event.sender.mainFrame ||
+      !isSender(owner) ||
+      event.senderFrame !== owner.mainFrame ||
       typeof request?.authSessionId !== 'string' ||
       !gateway.matchesAuth(request.authSessionId) ||
-      typeof request?.sessionId !== 'string' ||
-      !/^[1-9]\d{0,18}$/.test(request.sessionId) ||
-      typeof request?.callKey !== 'string' ||
+      !isResourceId(request.sessionId) ||
+      typeof request.callKey !== 'string' ||
       !/^[a-f0-9-]{36}$/.test(request.callKey)
     ) {
       throw new Error('Voice connection is not authorized')
@@ -69,102 +80,84 @@ export function registerVoiceCallIpc({
       throw new Error('A voice call is already active')
     }
 
-    let resolve!: () => void
-    let reject!: (error: Error) => void
+    return new Promise<void>((resolve, reject) => {
+      const started = Date.now()
 
-    const connected = new Promise<void>((yes, no) => {
-      resolve = yes
-      reject = no
-    })
-
-    const started = Date.now()
-
-    const call: OwnedCall = {
-      ...request,
-      owner: event.sender,
-      socket: null,
-      reject,
-      destroyed: () => close(),
-      timer: setInterval(() => {
-        if (!gateway.matchesAuth(request.authSessionId) || call.owner.isDestroyed()) {
-          close()
-
-          return
-        }
-
-        if ((!call.socket || call.socket.readyState === 0) && Date.now() - started > 15000) {
-          close(true)
-        }
-      }, 1000)
-    }
-
-    active = call
-    event.sender.once('destroyed', call.destroyed)
-    broadcastToAllWindows(IPC.event.voiceEvent, { kind: 'busy', busy: true })
-
-    async function openSocket(): Promise<void> {
-      const url = await gateway.realtimeUrl(request.authSessionId, request.sessionId)
-
-      if (active !== call || !gateway.matchesAuth(request.authSessionId)) {
-        throw new Error('Voice connection cancelled')
+      const call: OwnedCall = {
+        ...request,
+        owner,
+        reject,
+        dispose: () => {
+          if (active === call) {
+            close()
+          }
+        },
+        timer: setInterval(() => {
+          if (current(call) && (!call.socket || !call.socket.readyState) && Date.now() - started > 15000) {
+            close(true)
+          }
+        }, 1000)
       }
 
-      const socket = new net.WebSocket(url) as unknown as VoiceSocket
-      call.socket = socket
-      socket.binaryType = 'arraybuffer'
-      socket.addEventListener('open', () => {
-        if (active === call) {
-          resolve()
-        }
-      })
-      socket.addEventListener('error', () => {
-        if (active === call) {
-          close(true)
-        }
-      })
-      socket.addEventListener('close', () => {
-        if (active === call) {
-          close()
-        }
-      })
-      socket.addEventListener('message', event => {
-        if (active !== call || !gateway.matchesAuth(call.authSessionId)) {
-          return
-        }
+      active = call
+      owner.once('destroyed', call.dispose)
+      owner.once('render-process-gone', call.dispose)
+      owner.once('did-navigate', call.dispose)
+      broadcastToRenderers('spiritagent:voice:event', { kind: 'busy', busy: true })
 
-        const data: unknown = event.data
+      void gateway
+        .realtimeUrl(request.authSessionId, request.sessionId)
+        .then(url => {
+          if (!current(call)) {
+            return
+          }
 
-        if (typeof data !== 'string' && !(data instanceof ArrayBuffer)) {
-          close(true)
+          const socket = new net.WebSocket(url)
+          call.socket = socket
+          socket.binaryType = 'arraybuffer'
+          socket.addEventListener('open', () => {
+            if (current(call)) {
+              resolve()
+            }
+          })
+          socket.addEventListener('error', () => {
+            if (active === call) {
+              close(true)
+            }
+          })
+          socket.addEventListener('close', call.dispose)
+          socket.addEventListener('message', event => {
+            if (!current(call)) {
+              return
+            }
 
-          return
-        }
+            const data = 'data' in event ? event.data : null
 
-        if ((typeof data === 'string' ? data.length : data.byteLength) > 65536) {
-          close(true)
+            if (
+              !(typeof data === 'string' && data.length > 0 && data.length <= 65536) &&
+              !(data instanceof ArrayBuffer && validAudioBytes(data.byteLength))
+            ) {
+              close(true)
 
-          return
-        }
+              return
+            }
 
-        sendToSender(call.owner, IPC.event.voiceEvent, {
-          kind: 'message',
-          callKey: call.callKey,
-          data: typeof data === 'string' ? data : new Uint8Array(data)
+            sendToSender(owner, 'spiritagent:voice:event', {
+              kind: 'message',
+              callKey: call.callKey,
+              data: typeof data === 'string' ? data : new Uint8Array(data)
+            })
+          })
         })
-      })
-    }
-
-    try {
-      await Promise.all([openSocket(), connected])
-    } catch (error) {
-      if (active === call) {
-        close(true)
-      }
-
-      throw error
-    }
+        .catch(error => {
+          if (active === call) {
+            reject(error)
+            close(true)
+          }
+        })
+    })
   })
-  ipcMain.handle(IPC.invoke.voiceSend, (event, callKey: string, data: string | Uint8Array) => {
+  ipcMain.handle('spiritagent:voice:send', (event, callKey, data) => {
     const call = active
 
     if (
@@ -172,25 +165,34 @@ export function registerVoiceCallIpc({
       call.owner !== event.sender ||
       event.senderFrame !== event.sender.mainFrame ||
       call.callKey !== callKey ||
-      !gateway.matchesAuth(call.authSessionId)
+      !current(call)
     ) {
       throw new Error('Voice owner changed')
     }
 
+    const socket = call.socket
+
     if (
-      (typeof data !== 'string' && !(data instanceof Uint8Array)) ||
-      (typeof data === 'string' ? data.length > 4096 : !data.length || data.length > 9600 || data.length % 2 !== 0) ||
-      !call.socket ||
-      call.socket.readyState !== 1 ||
-      call.socket.bufferedAmount > 96000
+      !socket ||
+      socket.readyState !== 1 ||
+      (typeof data === 'string'
+        ? !data.length || data.length > 4096
+        : !(data instanceof Uint8Array) || !validAudioBytes(data.length)) ||
+      socket.bufferedAmount + (typeof data === 'string' ? Buffer.byteLength(data) : data.byteLength) >
+        MAX_BUFFERED_BYTES
     ) {
       close(true)
       throw new Error('Voice transport unavailable or overloaded')
     }
 
-    call.socket.send(data)
+    try {
+      socket.send(data)
+    } catch (error) {
+      close(true)
+      throw error
+    }
   })
-  ipcMain.handle(IPC.invoke.voiceClose, (event, callKey: string) => {
+  ipcMain.handle('spiritagent:voice:close', (event, callKey) => {
     if (
       isSender(event.sender) &&
       event.senderFrame === event.sender.mainFrame &&

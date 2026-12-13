@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useId, useLayoutEffect, useState } from 'react'
 
-import { useEscapeKey } from '@/shared/hooks/use-escape-key'
+import { useButtonPopup } from '@/shared/hooks/use-anchored-menu'
 import { ChevronDown } from '@/shared/lib/icons'
 import { cn } from '@/shared/lib/utils'
 
@@ -23,73 +23,54 @@ export function PanelSelect<T extends string>({
   widthClass?: string
   ariaLabel?: string
 }): React.JSX.Element {
-  const [open, setOpen] = useState(false)
+  const {
+    open,
+    setExpanded: setOpen,
+    close,
+    rootRef,
+    triggerRef,
+    menuRef: listRef
+  } = useButtonPopup(!disabled && options.length > 0)
+
   const [activeIndex, setActiveIndex] = useState(0)
-  const [dropUp, setDropUp] = useState(false)
-  const rootRef = useRef<HTMLDivElement>(null)
-  const triggerRef = useRef<HTMLButtonElement>(null)
-  const listRef = useRef<HTMLDivElement>(null)
   const listId = useId()
 
   const selected = options.find(o => o.value === value)
 
-  // 打开时把活动项定位到当前选中值，焦点交给列表框承接方向键；贴近窗口下缘时向上展开，避免弹层被窗口底边截断。
   useLayoutEffect(() => {
-    if (!open) {
-      return
+    if (open) {
+      listRef.current?.focus({ preventScroll: true })
     }
+  }, [open, listRef])
 
-    const root = rootRef.current
+  useLayoutEffect(() => {
     const list = listRef.current
 
-    if (root && list) {
-      const rect = root.getBoundingClientRect()
-      const spaceBelow = window.innerHeight - rect.bottom
-      setDropUp(spaceBelow < list.offsetHeight + 8 && rect.top > spaceBelow)
-      list.focus({ preventScroll: true })
-    }
-  }, [open])
-
-  // 指针悬停与键盘导航共用 activeIndex，滚动时保持活动项可见。
-  useEffect(() => {
-    if (!open) {
+    if (!open || !list) {
       return
     }
 
-    listRef.current?.querySelector(`[data-index='${activeIndex}']`)?.scrollIntoView({ block: 'nearest' })
-  }, [activeIndex, open])
+    const index = Math.min(activeIndex, options.length - 1)
 
-  const close = useCallback((): void => {
-    setOpen(false)
-    triggerRef.current?.focus()
-  }, [])
-
-  useEscapeKey(close, { enabled: open })
-
-  useEffect(() => {
-    if (!open) {
-      return
+    if (index !== activeIndex) {
+      setActiveIndex(index)
     }
 
-    const onPointerDown = (e: PointerEvent): void => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
-        setOpen(false)
+    const option = list.children[index] as HTMLElement | undefined
+
+    if (option) {
+      if (option.offsetTop < list.scrollTop) {
+        list.scrollTo({ top: option.offsetTop })
+      } else if (option.offsetTop + option.offsetHeight > list.scrollTop + list.clientHeight) {
+        list.scrollTo({ top: option.offsetTop + option.offsetHeight - list.clientHeight })
       }
     }
-
-    document.addEventListener('pointerdown', onPointerDown, true)
-    window.addEventListener('resize', close)
-
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown, true)
-      window.removeEventListener('resize', close)
-    }
-  }, [close, open])
+  }, [activeIndex, open, options.length, listRef])
 
   const commit = (index: number): void => {
     const option = options[index]
 
-    if (!option) {
+    if (!open || !option) {
       return
     }
 
@@ -119,7 +100,6 @@ export function PanelSelect<T extends string>({
 
   const onListKeyDown = (e: React.KeyboardEvent): void => {
     if (e.key === 'Tab') {
-      e.preventDefault()
       close()
 
       return
@@ -168,12 +148,12 @@ export function PanelSelect<T extends string>({
           aria-activedescendant={`${listId}-opt-${activeIndex}`}
           aria-label={ariaLabel}
           className={cn(
-            'absolute right-0 z-50 max-h-64 min-w-full overflow-y-auto rounded-xl p-1',
-            SURFACE_OVERLAY,
-            dropUp ? 'bottom-full mb-1' : 'mt-1'
+            'fixed inset-auto m-0 overflow-y-auto overscroll-contain rounded-xl p-1 outline-none',
+            SURFACE_OVERLAY
           )}
           id={listId}
           onKeyDown={onListKeyDown}
+          popover="manual"
           ref={listRef}
           role="listbox"
           tabIndex={-1}
@@ -186,7 +166,6 @@ export function PanelSelect<T extends string>({
                 o.value === value ? 'bg-accent-soft font-medium text-accent' : 'text-muted',
                 index === activeIndex && o.value !== value && 'bg-fill-hover text-strong'
               )}
-              data-index={index}
               id={`${listId}-opt-${index}`}
               key={o.value}
               onClick={() => commit(index)}

@@ -773,9 +773,10 @@
 
 /* 底板单独模糊，弹层以视口定位，不受底栏滚动裁切；尖角随触发钮水平偏移。 */
 .dockPicker {
+  --picker-bottom: max(var(--dock-picker-bottom, 98px), var(--desktop-popup-bottom, 0px));
   position: fixed;
   left: 50%;
-  bottom: 98px;
+  bottom: var(--picker-bottom);
   transform: translateX(-50%);
   transform-origin: var(--dock-picker-arrow-x, 50%) 100%;
   z-index: 60;
@@ -783,7 +784,7 @@
   display: flex;
   flex-direction: column;
   width: min(640px, calc(var(--desktop-safe-width, 100vw) - 32px));
-  max-height: min(70vh, 620px);
+  max-height: min(620px, calc(100vh - var(--picker-bottom) - var(--desktop-safe-top, 0px) - 16px));
   padding: 14px;
   gap: 10px;
   border: 1px solid var(--ui-line-standard);
@@ -859,6 +860,9 @@
   color: var(--ui-text-strong);
 }
 .dockPickerRepairHint {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   margin: -2px 0 0;
   font-size: 11px;
   color: var(--ui-text-muted);
@@ -908,7 +912,8 @@
 }
 .dockPickerNote {
   display: flex;
-  align-items: center;
+  align-items: baseline;
+  overflow-wrap: anywhere;
   gap: 5px;
   margin: 0;
   font-size: 11px;
@@ -1072,8 +1077,8 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 26px;
+  height: 26px;
   padding: 0;
   border: 0;
   border-radius: 50%;
@@ -1105,4 +1110,28 @@
 .dockPickerEmptyHint {
   font-size: 11px;
   color: var(--ui-text-faint);
+}
+
+@media (max-height: 480px) {
+  .dockPicker {
+    gap: 5px;
+    padding: 8px 10px;
+  }
+  .dockPickerSearch {
+    height: 32px;
+  }
+  .dockPickerTile .dockPickerLaunch {
+    gap: 4px;
+    padding: 4px;
+  }
+  .dockPickerTile .dockPickerIcon {
+    width: 36px;
+    height: 36px;
+    flex-basis: 36px;
+    border-radius: 10px;
+  }
+  .dockPickerTile .dockPickerIcon img {
+    width: 28px;
+    height: 28px;
+  }
 }

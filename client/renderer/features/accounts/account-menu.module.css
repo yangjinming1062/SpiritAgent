@@ -84,14 +84,19 @@
   font-size: 13px;
   font-weight: 600;
 }
+.accountSummaryName > span,
+.accountOptionText > span,
 .accountSummaryName small,
 .accountOptionText small {
   overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.accountSummaryName small,
+.accountOptionText small {
   color: var(--ui-text-muted);
   font-size: 10px;
   font-weight: 400;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .accountSwitch {
   position: relative;

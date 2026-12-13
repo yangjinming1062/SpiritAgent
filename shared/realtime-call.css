@@ -13,14 +13,15 @@
 }
 
 .sa-call-live {
+  container-type: size;
   padding: 0;
   overflow: hidden;
 }
 
 .sa-call-portrait {
   position: relative;
-  flex: 2 1 0;
-  min-height: 38%;
+  flex: 1 1 0;
+  min-height: 0;
   overflow: hidden;
   background: var(--sa-call-fill);
 }
@@ -62,15 +63,19 @@
 
 .sa-call-captions {
   position: absolute;
-  inset: auto 0 0;
+  inset: auto 12px 10px;
   z-index: 2;
-  max-height: 46%;
+  max-height: max(46%, min(4.5em, 80%));
   overflow: auto;
-  padding: clamp(18px, 6vmin, 32px) clamp(16px, 4vmin, 24px) 14px;
-  color: #fff;
+  overscroll-behavior: contain;
+  padding: 8px 12px;
+  border-radius: 12px;
+  color: white;
+  font-size: clamp(13px, 3.8cqw, 16px);
+  line-height: 1.48;
   text-align: start;
   white-space: pre-wrap;
-  background: linear-gradient(rgb(0 0 0 / 0%), rgb(0 0 0 / 62%));
+  background: rgb(9 15 24 / 78%);
 }
 
 .sa-call-captions p {
@@ -83,26 +88,36 @@
 
 .sa-call-captions strong {
   margin-right: 4px;
-  color: rgb(255 255 255 / 72%);
+  color: rgb(255 255 255 / 90%);
   font-weight: 600;
 }
 
 .sa-call-console {
   display: flex;
-  flex: 1 1 0;
+  flex: none;
   flex-direction: column;
   align-items: center;
   gap: 6px;
-  min-height: 0;
+  max-height: 44cqh;
   overflow: auto;
-  padding: 8px max(16px, env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom))
-    max(16px, env(safe-area-inset-left));
+  padding: clamp(6px, 2cqh, 18px) 16px 4px;
 }
 
 .sa-call-identity {
   display: grid;
+  flex: none;
+  grid-template-columns: minmax(0, 1fr);
+  width: 100%;
   gap: 2px;
   justify-items: center;
+}
+
+.sa-call-identity h2 {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  outline: none;
 }
 
 .sa-call-identity time {
@@ -164,8 +179,8 @@
   flex-wrap: wrap;
   justify-content: center;
   gap: 8px;
-  margin-top: auto;
-  padding-top: 2px;
+  padding: 8px max(12px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom))
+    max(12px, env(safe-area-inset-left));
 }
 
 .sa-call-page button,
@@ -208,6 +223,10 @@
   color: white;
 }
 
+.sa-call-transcript {
+  overflow: hidden;
+}
+
 .sa-call-transcript header {
   display: grid;
   gap: 8px;
@@ -223,9 +242,12 @@
 .sa-call-transcript-lines {
   display: grid;
   width: min(100%, 40rem);
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
   margin: 0 auto;
   gap: 12px;
-  padding: 16px 0;
+  padding: 16px 4px;
   text-align: start;
   white-space: pre-wrap;
 }
@@ -235,18 +257,43 @@
   margin-bottom: 3px;
 }
 
-@media (max-height: 560px) {
+@container (max-width:370px) {
+  .sa-call-controls button:has(svg) {
+    flex-direction: column;
+    flex: 1;
+    max-width: 94px;
+    padding: 5px 2px;
+    gap: 2px;
+    font-size: 12px;
+  }
+}
+
+@container (max-height:400px) {
   .sa-call-console {
-    gap: 6px;
-    padding-top: 8px;
+    padding-block: 4px 0;
+    gap: 2px;
   }
 
-  .sa-call-page h2 {
-    font-size: 18px;
+  .sa-call-identity {
+    gap: 1px;
+  }
+
+  .sa-call-identity h2 {
+    font-size: 16px;
   }
 
   .sa-call-wave {
-    height: 20px;
+    display: none;
+  }
+
+  .sa-call-controls {
+    padding-block: 6px max(6px, env(safe-area-inset-bottom));
+  }
+}
+
+@container (max-width:290px) {
+  .sa-call-controls button:has(svg) span {
+    display: none;
   }
 }
 

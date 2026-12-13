@@ -26,7 +26,7 @@ export function computeHomePosition(viewport: ViewportSize, content: SpriteRect,
   const box = spriteContentBox(viewport, content, scale)
 
   return {
-    x: Math.max(REST_MARGIN, viewport.width - box.right - REST_MARGIN),
+    x: Math.max(-box.left, viewport.width - box.right - REST_MARGIN),
     y: Math.max(-box.top, viewport.height - box.bottom)
   }
 }
@@ -59,13 +59,11 @@ export function computeOverlayAnchorBesideSprite(opts: {
   verticalRatio?: number
 }): { left: number; top: number; side: 'left' | 'right' } {
   const { pos, scale, anchorRect, gap, overlayW, overlayH = 0, vw, vh, verticalRatio = 0 } = opts
-  const base = baseSpriteSize(vh)
-  const width = base.width * scale
-  const height = base.height * scale
-  const visibleLeft = pos.x + (anchorRect?.left ?? 0) * width
-  const visibleRight = pos.x + (anchorRect?.right ?? 1) * width
-  const visibleTop = pos.y + (anchorRect?.top ?? 0) * height
-  const visibleBottom = pos.y + (anchorRect?.bottom ?? 1) * height
+  const box = spriteContentBox({ width: vw, height: vh }, anchorRect ?? { left: 0, top: 0, right: 1, bottom: 1 }, scale)
+  const visibleLeft = pos.x + box.left
+  const visibleRight = pos.x + box.right
+  const visibleTop = pos.y + box.top
+  const visibleBottom = pos.y + box.bottom
 
   const rightSpace = vw - visibleRight - gap
   const leftSpace = visibleLeft - gap

@@ -1,6 +1,6 @@
 import { useStore } from '@nanostores/react'
 import type React from 'react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import { ActivationOverlay, BootFailureOverlay, OnboardingFlow } from '@/app/onboarding'
 import { useAccountLifecycle } from '@/app/workflows/account-lifecycle'
@@ -9,20 +9,20 @@ import {
   $companionLifecycle,
   $companionVoiceId,
   ensureCompanionHydrated,
-  hydratePortraitHistory,
   initSpatial,
   openContextMenu,
   reportUserActivity,
   resetToHomePosition,
   setCompanionLifecycle,
   setCompanionVoiceId,
+  SpriteStage,
   startActivityMonitor
 } from '@/features/character'
-import { SpriteStage } from '@/features/character'
 import { CharacterStage } from '@/features/character/rendering'
 import { enqueueTap } from '@/features/creation/visuals'
 import { MediaViewerOverlay } from '@/features/media'
 import { checkVoiceValidity } from '@/features/speech'
+import { PanelActivityProvider } from '@/shared/context/panel-activity'
 import { useMainProcessListener } from '@/shared/hooks/use-main-process-listener'
 import { useWindowMouseCapture } from '@/shared/lib/interactive-regions'
 import { log } from '@/shared/lib/log'
@@ -33,8 +33,7 @@ import { notify } from '@/shared/store/notifications'
 import { hydrateRunnerStatus } from '@/shared/store/runner-status'
 import { $surfaceOpen, requestOpenSurface } from '@/shared/store/surfaces'
 import { getStrings } from '@/shared/strings'
-import { NotificationStack } from '@/ui'
-import { ConfirmHost } from '@/ui'
+import { ConfirmHost, NotificationStack } from '@/ui'
 
 import { SpriteContextMenu } from './context-menu'
 import { DeveloperOverlay } from './developer-overlay'
@@ -49,7 +48,8 @@ export function SpriteWindow(): React.JSX.Element {
   const lifecycle = useStore($companionLifecycle)
   const [activationOpen, setActivationOpen] = useState(false)
 
-  const validityCheckedRef = useRef(false)
+  const voiceId = useStore($companionVoiceId)
+  const sessionId = auth.kind === 'authenticated' ? auth.snapshot.sessionId : null
 
   useAccountLifecycle()
   useWindowPresentation()
@@ -94,7 +94,6 @@ export function SpriteWindow(): React.JSX.Element {
       .catch(error => log.warn('desktop', error))
 
     void ensureCompanionHydrated()
-    void hydratePortraitHistory()
 
     return () => {
       window.removeEventListener('keydown', onKey)
@@ -104,14 +103,14 @@ export function SpriteWindow(): React.JSX.Element {
 
   // 供应商目录变化会使已选音色失效，提示用户重新选择。
   useEffect(() => {
-    if (lifecycle !== 'ready' || gatewayState !== 'open' || validityCheckedRef.current) {
+    if (!sessionId || !voiceId || lifecycle !== 'ready' || gatewayState !== 'open') {
       return
     }
 
-    validityCheckedRef.current = true
+    let active = true
 
-    void checkVoiceValidity($companionVoiceId.get()).then(result => {
-      if (result.valid) {
+    void checkVoiceValidity(voiceId).then(valid => {
+      if (valid !== false || !active || $companionVoiceId.get() !== voiceId) {
         return
       }
 
@@ -122,7 +121,7 @@ export function SpriteWindow(): React.JSX.Element {
       notify({
         kind: 'warning',
         title: voice.invalidTitle,
-        message: voice.invalidMessage(result.name),
+        message: voice.invalidMessage(voiceId),
         action: {
           label: voice.invalidAction,
           onClick: () => {
@@ -131,7 +130,11 @@ export function SpriteWindow(): React.JSX.Element {
         }
       })
     })
-  }, [lifecycle, gatewayState])
+
+    return () => {
+      active = false
+    }
+  }, [sessionId, voiceId, lifecycle, gatewayState])
 
   const onOnboardingComplete = (): void => {
     setCompanionLifecycle('ready')
@@ -140,7 +143,13 @@ export function SpriteWindow(): React.JSX.Element {
   return (
     <>
       {activationOpen && <ActivationOverlay onClose={() => setActivationOpen(false)} />}
-      {showOnboarding && <OnboardingFlow key={auth.snapshot.accountId} onCompleted={onOnboardingComplete} />}
+      {showOnboarding && (
+        <PanelActivityProvider active={!activationOpen}>
+          <div hidden={activationOpen} inert={activationOpen}>
+            <OnboardingFlow key={auth.snapshot.accountId} onCompleted={onOnboardingComplete} />
+          </div>
+        </PanelActivityProvider>
+      )}
       <SpriteStage
         hidden={!showCompanion || surfaceOpen}
         onContextMenu={e => {

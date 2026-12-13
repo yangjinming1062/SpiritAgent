@@ -19,11 +19,14 @@ import { appearanceUiHandoff, wardrobeDesignUiHandoff } from '@/features/creatio
 import { diaryUiHandoff, lifeUiHandoff } from '@/features/life'
 import { log } from '@/shared/lib/log'
 import { shellApi } from '@/shared/platform/desktop'
-import { $auth } from '@/shared/store/auth'
+import { $auth, currentAuthSessionId } from '@/shared/store/auth'
+import { $notifications, notify } from '@/shared/store/notifications'
 import { $surfaceRole } from '@/shared/store/surfaces'
 import { $uiStateError, $uiStateReady, $uiStateRetry } from '@/shared/store/ui-state'
-import { type MainUiStateData, type MainUiStateSnapshot, type UiStateRequest } from '@ipc/contracts'
-import { errorMessage } from '@runtime'
+import { getStrings } from '@/shared/strings'
+import type { PendingAttachment } from '@client-shared/ipc/ui-state'
+import { type MainUiStateData, type MainUiStateSnapshot, type UiStateReply, type UiStateRequest } from '@ipc/contracts'
+import { awaitLocalIpc, errorMessage, retryLocalIpc } from '@runtime'
 
 const UI_STATE_HANDOFFS = [
   conversationUiHandoff,
@@ -45,6 +48,9 @@ export function installAppUiStateSync(): () => void {
   let authSessionId: string | null = null
   let appliedRevision = -1
   let generation = 0
+  let saveSequence = 0
+  let ownershipRevision = 0
+  let lastFiles = new WeakMap<PendingAttachment[], { sessionId: string | null; revision: number }>()
   let loading: Promise<void> = Promise.resolve()
   let responding: Promise<void> = Promise.resolve()
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -66,9 +72,7 @@ export function installAppUiStateSync(): () => void {
   }
 
   function isLive(identity: string): boolean {
-    const auth = $auth.get()
-
-    return !disposed && auth.kind === 'authenticated' && auth.snapshot.sessionId === identity
+    return !disposed && currentAuthSessionId() === identity
   }
 
   function assertLive(identity: string, token: number): void {
@@ -128,42 +132,102 @@ export function installAppUiStateSync(): () => void {
     appliedRevision = snapshot.revision
   }
 
+  async function save(authSessionId: string) {
+    const state = data()
+
+    const drafts = state.conversation.drafts.map(draft => {
+      const saved = lastFiles.get(draft.pending)
+
+      return saved?.sessionId === draft.sessionId ? { ...draft, pending: saved.revision } : draft
+    })
+
+    // 未收到回执前一律发完整附件。迟到的回执只能写入它自己那一轮的索引。
+    lastFiles = new WeakMap()
+    const files = lastFiles
+    const revision = await bridge.update({ ...state, conversation: { ...state.conversation, drafts }, authSessionId })
+
+    if (!Number.isSafeInteger(revision) || revision <= 0) {
+      throw new Error('界面保存回执无效。')
+    }
+
+    for (const { sessionId, pending } of state.conversation.drafts) {
+      if (pending.length) {
+        files.set(pending, { sessionId, revision })
+      }
+    }
+  }
+
+  function warn(error: unknown, message: string, retry: () => void): void {
+    log.warn('ui-state', error)
+
+    if (!$notifications.get().some(item => item.message === message)) {
+      notify({ kind: 'warning', message, action: { label: getStrings().common.retry, onClick: retry } })
+    }
+  }
+
+  function cancelPublish(): void {
+    clearTimeout(timer)
+    saveSequence++
+    lastFiles = new WeakMap()
+  }
+
   function schedulePublish(): void {
     clearTimeout(timer)
+    const identity = authSessionId
 
-    if (!mainView || !$uiStateReady.get() || !authSessionId) {
+    if (!mainView || !$uiStateReady.get() || !identity) {
       return
     }
 
-    const identity = authSessionId
+    const sequence = ++saveSequence
+    const current = () => sequence === saveSequence && isLive(identity) && $uiStateReady.get()
     timer = setTimeout(() => {
-      if (isLive(identity)) {
-        void bridge.update({ ...data(), authSessionId: identity }).catch(error => {
-          if (isLive(identity)) {
-            log.warn('ui-state', 'snapshot save failed', error)
-          }
-        })
-      }
+      void retryLocalIpc(() => save(identity), current).catch(error => {
+        if (current()) {
+          warn(error, getStrings().common.pageSaveFailed, schedulePublish)
+        }
+      })
     }, 200)
   }
 
   function publishBusy(): void {
-    if (!authSessionId) {
+    const identity = authSessionId
+
+    if (!identity) {
       return
     }
 
-    const identity = authSessionId
-    void bridge.inputBusy(identity, $conversationInputBusy.get()).catch(error => {
-      if (isLive(identity)) {
-        log.warn('ui-state', 'input state failed', error)
+    const token = generation
+    const state = $conversationInputBusy.get()
+    const current = () => isLive(identity) && generation === token && state === $conversationInputBusy.get()
+    void retryLocalIpc(() => bridge.inputBusy(identity, state), current).catch(error => {
+      if (current()) {
+        warn(error, getStrings().common.inputSyncFailed, publishBusy)
       }
     })
+  }
+
+  function ownerChanged({ authSessionId: identity, owned }: { authSessionId: string; owned: boolean }): void {
+    if (!mainView || !isLive(identity)) {
+      return
+    }
+
+    ownershipRevision++
+    cancelPublish()
+
+    if (owned) {
+      initialTarget = null
+      $uiStateError.set(null)
+    }
+
+    $uiStateReady.set(owned)
+    schedulePublish()
   }
 
   function initialize(): void {
     const identity = authSessionId
     const token = ++generation
-    clearTimeout(timer)
+    cancelPublish()
     $uiStateReady.set(false)
     $uiStateError.set(null)
 
@@ -174,7 +238,7 @@ export function installAppUiStateSync(): () => void {
     publishBusy()
     loading = (async () => {
       if (mainView) {
-        const snapshot = await bridge.get(identity)
+        const snapshot = await awaitLocalIpc(bridge.get(identity))
         assertLive(identity, token)
         const explicitTarget = initialTarget
 
@@ -198,11 +262,16 @@ export function installAppUiStateSync(): () => void {
         }
 
         assertLive(identity, token)
-        const ready = await bridge.ready(identity, snapshot?.revision ?? 0)
+        const before = ownershipRevision
+        const ready = await awaitLocalIpc(bridge.ready(identity, snapshot?.revision ?? 0))
         assertLive(identity, token)
 
-        if (!ready) {
-          throw new Error('当前界面尚未取得状态交接资格，请重试。')
+        if (before === ownershipRevision) {
+          if (!ready) {
+            throw new Error('当前界面尚未取得状态交接资格，请重试。')
+          }
+
+          ownerChanged({ authSessionId: identity, owned: true })
         }
 
         return
@@ -210,21 +279,11 @@ export function installAppUiStateSync(): () => void {
 
       assertLive(identity, token)
       $uiStateReady.set(true)
-      schedulePublish()
-    })()
-      .catch(error => fail(error, identity, token))
-      .finally(() => {
-        const requests = pendingRequests.splice(0)
-
-        for (const request of requests) {
-          enqueue(request)
-        }
-      })
+    })().catch(error => fail(error, identity, token))
   }
 
   function authChanged(): void {
-    const auth = $auth.get()
-    const identity = auth.kind === 'authenticated' ? auth.snapshot.sessionId : null
+    const identity = currentAuthSessionId()
 
     if (authSessionId !== identity) {
       if (authSessionId) {
@@ -234,6 +293,10 @@ export function installAppUiStateSync(): () => void {
       authSessionId = identity
       appliedRevision = -1
       initialize()
+    }
+
+    if (identity || $auth.get().kind === 'unauthenticated') {
+      pendingRequests.splice(0).forEach(enqueue)
     }
   }
 
@@ -251,40 +314,27 @@ export function installAppUiStateSync(): () => void {
       return
     }
 
-    if (auth.kind !== 'authenticated') {
+    if (auth.kind === 'pending' || auth.kind === 'switching') {
       pendingRequests.push(request)
 
       return
     }
 
-    const identity = auth.snapshot.sessionId
+    const { kind, requestId, authSessionId: identity } = request
     const token = generation
+    let reply: UiStateReply
 
-    if (request.authSessionId !== identity) {
-      const failure = {
-        requestId: request.requestId,
-        authSessionId: request.authSessionId,
-        error: '界面交接账户已变化。'
-      }
+    try {
+      assertLive(identity, token)
+      cancelPublish()
 
-      await bridge.reply(request.kind === 'capture' ? { ...failure, kind: 'capture' } : { ...failure, kind: 'restore' })
+      if (kind === 'capture') {
+        if (!$uiStateReady.get()) {
+          throw new Error($uiStateError.get() ?? '界面状态尚未恢复。')
+        }
 
-      return
-    }
-
-    if (request.kind === 'capture') {
-      clearTimeout(timer)
-      await bridge.reply({
-        kind: 'capture',
-        requestId: request.requestId,
-        authSessionId: identity,
-        ...($uiStateReady.get()
-          ? { data: data(), inputBusy: $conversationInputBusy.get() }
-          : { error: $uiStateError.get() ?? '界面状态尚未恢复。' })
-      })
-    } else {
-      try {
-        clearTimeout(timer)
+        reply = { kind, requestId, authSessionId: identity, data: data(), inputBusy: $conversationInputBusy.get() }
+      } else {
         $uiStateReady.set(false)
         $uiStateError.set(null)
 
@@ -292,17 +342,20 @@ export function installAppUiStateSync(): () => void {
           await apply(request.snapshot, identity, token)
         }
 
-        await bridge.reply({ kind: 'restore', requestId: request.requestId, authSessionId: identity })
-      } catch (error) {
-        fail(error, identity, token)
-        await bridge.reply({
-          kind: 'restore',
-          requestId: request.requestId,
-          authSessionId: identity,
-          error: errorMessage(error)
-        })
+        reply = { kind, requestId, authSessionId: identity }
       }
+    } catch (error) {
+      if (kind === 'restore') {
+        fail(error, identity, token)
+      }
+
+      reply = { kind, requestId, authSessionId: identity, error: errorMessage(error) }
     }
+
+    await retryLocalIpc(
+      () => bridge.reply(reply),
+      () => !disposed
+    )
   }
 
   function enqueue(request: UiStateRequest): void {
@@ -317,19 +370,7 @@ export function installAppUiStateSync(): () => void {
     $chatSessionId.listen(schedulePublish),
     ...UI_STATE_HANDOFFS.map(handoff => handoff.revision.listen(schedulePublish)),
     bridge.onRequest(enqueue),
-    bridge.onOwnerChanged(({ authSessionId: identity, owned }) => {
-      if (!mainView || !isLive(identity)) {
-        return
-      }
-
-      if (owned) {
-        initialTarget = null
-        $uiStateError.set(null)
-      }
-
-      $uiStateReady.set(owned)
-      schedulePublish()
-    })
+    bridge.onOwnerChanged(ownerChanged)
   ]
 
   authChanged()
@@ -337,7 +378,7 @@ export function installAppUiStateSync(): () => void {
   return () => {
     disposed = true
     generation++
-    clearTimeout(timer)
+    cancelPublish()
     pendingRequests.length = 0
     stop.forEach(dispose => dispose())
   }

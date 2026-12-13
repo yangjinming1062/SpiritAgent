@@ -42,7 +42,6 @@ export interface HttpClientOptions {
   defaultTimeoutMs?: number
   credentials?: RequestInit['credentials']
   headers?: () => NonNullable<RequestInit['headers']> | Promise<NonNullable<RequestInit['headers']>>
-  onResponse?: (response: Response) => void | Promise<void>
 }
 
 export interface ResolvedApiRequest {
@@ -121,12 +120,15 @@ function retryAfterMs(value: string | null): number | undefined {
 }
 
 export async function apiErrorFromResponse(response: Response): Promise<ApiError> {
-  const text = await response.text()
   let payload: unknown
+  let cause: unknown
   try {
-    payload = JSON.parse(text)
-  } catch {
-    payload = null
+    payload = await response.json()
+  } catch (error) {
+    // 错误正文损坏时保留 HTTP 状态，不能把拒绝访问或已删除误作可重试的断网。
+    if (!(error instanceof SyntaxError)) {
+      cause = error
+    }
   }
   return new ApiError(
     response.status,
@@ -136,7 +138,7 @@ export async function apiErrorFromResponse(response: Response): Promise<ApiError
       details: null,
       request_id: response.headers.get('X-Request-ID') ?? ''
     },
-    { retryAfterMs: retryAfterMs(response.headers.get('Retry-After')) }
+    { cause, retryAfterMs: retryAfterMs(response.headers.get('Retry-After')) }
   )
 }
 
@@ -147,12 +149,18 @@ export async function executeHttp(options: HttpRequestOptions): Promise<unknown>
   if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
     throw new TypeError('Invalid HTTP timeout')
   }
-  const timeout = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined
-  const signal = options.signal && timeout ? AbortSignal.any([options.signal, timeout]) : (options.signal ?? timeout)
-  let response: Response
+  const lifetime = new AbortController()
+  const signals = [lifetime.signal]
+  if (options.signal) {
+    signals.push(options.signal)
+  }
+  if (timeoutMs) {
+    signals.push(AbortSignal.timeout(timeoutMs))
+  }
+  const signal = AbortSignal.any(signals)
   let processingResponse = false
   try {
-    response = await options.fetch(options.url, {
+    const response = await options.fetch(options.url, {
       method: options.method ?? 'GET',
       body,
       headers,
@@ -162,34 +170,47 @@ export async function executeHttp(options: HttpRequestOptions): Promise<unknown>
     if (!response.ok) {
       throw await apiErrorFromResponse(response)
     }
-    processingResponse = true
-    await options.onResponse?.(response)
-    processingResponse = false
-    if (options.response === 'empty' || response.status === 204 || options.method === 'HEAD') {
-      return undefined
-    }
-    if (options.response === 'binary') {
-      return new Uint8Array(await response.arrayBuffer())
-    }
-    const text = await response.text()
-    try {
-      return JSON.parse(text)
-    } catch {
-      throw new ApiError(response.status, {
+    const invalidResponse = () =>
+      new ApiError(response.status, {
         code: 'invalid_response',
         message: '服务器返回了无法读取的数据',
         details: null,
         request_id: response.headers.get('X-Request-ID') ?? ''
       })
+    if (
+      response.status === 206 ||
+      response.headers.has('content-range') ||
+      (options.response === 'empty' && response.status !== 204)
+    ) {
+      throw invalidResponse()
+    }
+    processingResponse = true
+    await options.onResponse?.(response)
+    processingResponse = false
+    if (options.response === 'empty' || options.method === 'HEAD') {
+      return undefined
+    }
+    if (options.response === 'binary') {
+      const bytes = new Uint8Array(await response.arrayBuffer())
+      if (!bytes.length) {
+        throw invalidResponse()
+      }
+      return bytes
+    }
+    const text = await response.text()
+    try {
+      return JSON.parse(text)
+    } catch {
+      throw invalidResponse()
     }
   } catch (error) {
     if (error instanceof ApiError) {
       throw error
     }
-    if (processingResponse && !signal?.aborted) {
+    if (processingResponse && !signal.aborted) {
       throw error
     }
-    const code = options.signal?.aborted ? 'cancelled' : timeout?.aborted ? 'timeout' : 'network_error'
+    const code = options.signal?.aborted ? 'cancelled' : signal.aborted ? 'timeout' : 'network_error'
     throw new ApiError(
       null,
       {
@@ -205,6 +226,9 @@ export async function executeHttp(options: HttpRequestOptions): Promise<unknown>
       },
       { cause: error }
     )
+  } finally {
+    // Electron 取消正文流后连接仍可能占用，尤其是没有等待期限的模型请求。
+    lifetime.abort()
   }
 }
 
@@ -225,11 +249,7 @@ export function createHttpClient(options: HttpClientOptions): ApiTransport {
         response: request.policy.response,
         credentials: options.credentials,
         timeoutMs: callOptions.timeoutMs ?? (request.policy.wait_for_model ? 0 : (options.defaultTimeoutMs ?? 15_000)),
-        headers,
-        onResponse: async response => {
-          await options.onResponse?.(response)
-          await callOptions.onResponse?.(response)
-        }
+        headers
       })
       return result as ApiResponse<K>
     }

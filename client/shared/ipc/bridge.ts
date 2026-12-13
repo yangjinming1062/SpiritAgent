@@ -1,17 +1,10 @@
-import {
-  type DesktopApiInvoke,
-  IPC,
-  type IpcEventContract,
-  type IpcInvokeContract,
-  type IpcSendContract
-} from './contracts'
+import type { DesktopApiInvoke, IpcEventContract, IpcInvokeContract } from './contracts'
 
 type EventChannel = keyof IpcEventContract
 type Listener<C extends EventChannel> = (event: unknown, ...payload: IpcEventContract[C]) => void
 
 interface PreloadIpc {
   invoke(channel: keyof IpcInvokeContract, ...args: unknown[]): Promise<unknown>
-  send(channel: keyof IpcSendContract, ...args: unknown[]): void
   on<C extends EventChannel>(channel: C, listener: Listener<C>): void
   removeListener<C extends EventChannel>(channel: C, listener: Listener<C>): void
 }
@@ -22,11 +15,6 @@ function channelBindings(ipc: PreloadIpc) {
     <C extends keyof IpcInvokeContract>(channel: C) =>
     (...args: Parameters<IpcInvokeContract[C]>) =>
       ipc.invoke(channel, ...args) as Promise<Awaited<ReturnType<IpcInvokeContract[C]>>>
-
-  const send =
-    <C extends keyof IpcSendContract>(channel: C) =>
-    (...args: IpcSendContract[C]) =>
-      ipc.send(channel, ...args)
 
   const subscribe =
     <C extends EventChannel>(channel: C) =>
@@ -39,178 +27,179 @@ function channelBindings(ipc: PreloadIpc) {
       }
     }
 
-  return { request, send, subscribe }
+  return { request, subscribe }
 }
 
-export function createDesktopBridge(
-  ipc: PreloadIpc,
-  platform: string,
-  getDroppedPaths: (files: File[]) => Promise<string[]>
-) {
-  const { request, send, subscribe } = channelBindings(ipc)
-  const addPaths = request(IPC.invoke.dockAddDropped)
+export function createDesktopBridge(ipc: PreloadIpc, platform: string, droppedPaths: (files: File[]) => string[]) {
+  const { request, subscribe } = channelBindings(ipc)
+  const addPaths = request('spiritagent:dock:add-dropped')
 
   return {
     platform,
-    getDroppedPaths,
+    getDroppedPaths: async (files: File[], authSessionId: string) => {
+      const paths = droppedPaths(files)
+      await request('spiritagent:registerUserSelectedPaths')(paths, authSessionId)
+
+      return paths
+    },
     uiState: {
-      get: request(IPC.invoke.uiStateGet),
-      update: request(IPC.invoke.uiStateUpdate),
-      ready: request(IPC.invoke.uiStateReady),
-      inputBusy: request(IPC.invoke.uiStateInputBusy),
-      reply: request(IPC.invoke.uiStateReply),
-      onRequest: subscribe(IPC.event.uiStateRequest),
-      onOwnerChanged: subscribe(IPC.event.uiStateOwnerChanged)
+      get: request('spiritagent:ui-state:get'),
+      update: request('spiritagent:ui-state:update'),
+      ready: request('spiritagent:ui-state:ready'),
+      inputBusy: request('spiritagent:ui-state:input-busy'),
+      reply: request('spiritagent:ui-state:reply'),
+      onRequest: subscribe('spiritagent:ui-state:request'),
+      onOwnerChanged: subscribe('spiritagent:ui-state:owner-changed')
     },
     presentation: {
-      setIgnoreMouseEvents: request(IPC.invoke.presentationSetIgnoreMouseEvents),
-      getState: request(IPC.invoke.presentationGetState),
-      requestAccessibility: request(IPC.invoke.presentationRequestAccessibility),
-      setMode: request(IPC.invoke.presentationSetMode),
-      setDisplay: request(IPC.invoke.presentationSetDisplay),
-      reportReady: request(IPC.invoke.presentationReportReady),
-      focus: request(IPC.invoke.presentationFocus),
-      heartbeat: request(IPC.invoke.presentationHeartbeat),
-      hostReady: request(IPC.invoke.presentationHostReady),
-      setBackground: request(IPC.invoke.presentationSetBackground),
-      setTrayLayout: request(IPC.invoke.presentationSetTrayLayout),
-      stageActivity: request(IPC.invoke.presentationStageActivity),
-      onChanged: subscribe(IPC.event.presentationChanged),
-      onPointerPosition: subscribe(IPC.event.presentationPointerPosition),
-      onBackgroundPlayback: subscribe(IPC.event.backgroundPlayback)
+      setIgnoreMouseEvents: request('spiritagent:presentation:set-ignore-mouse-events'),
+      getState: request('spiritagent:presentation:get-state'),
+      requestAccessibility: request('spiritagent:presentation:request-accessibility'),
+      setMode: request('spiritagent:presentation:set-mode'),
+      setDisplay: request('spiritagent:presentation:set-display'),
+      reportReady: request('spiritagent:presentation:report-ready'),
+      focus: request('spiritagent:presentation:focus'),
+      heartbeat: request('spiritagent:presentation:heartbeat'),
+      hostReady: request('spiritagent:presentation:host-ready'),
+      setBackground: request('spiritagent:presentation:set-background'),
+      setTrayLayout: request('spiritagent:presentation:set-tray-layout'),
+      onChanged: subscribe('spiritagent:presentation:changed'),
+      onPointerPosition: subscribe('spiritagent:presentation:pointer-position'),
+      onBackgroundPlayback: subscribe('spiritagent:presentation:background-playback')
     },
     avatarOrbit: {
-      set: request(IPC.invoke.avatarOrbitSet),
-      onNotice: subscribe(IPC.event.avatarOrbitNotice)
+      set: request('spiritagent:avatar-orbit:set'),
+      onNotice: subscribe('spiritagent:avatar-orbit:notice')
     },
     dock: {
-      getState: request(IPC.invoke.dockGetState),
-      catalog: request(IPC.invoke.dockCatalog),
-      catalogIcons: request(IPC.invoke.dockCatalogIcons),
-      addFromCatalog: request(IPC.invoke.dockAddFromCatalog),
-      addFromFiles: request(IPC.invoke.dockAddFromFiles),
-      addDroppedFiles: async (dropped: File[]) => addPaths(await getDroppedPaths(dropped)),
-      setPreview: request(IPC.invoke.dockSetPreview),
-      activate: request(IPC.invoke.dockActivate),
-      activateCatalog: request(IPC.invoke.dockActivateCatalog),
-      launch: request(IPC.invoke.dockLaunch),
-      closeWindows: request(IPC.invoke.dockCloseWindows),
-      pin: request(IPC.invoke.dockPin),
-      reorder: request(IPC.invoke.dockReorder),
-      remove: request(IPC.invoke.dockRemove),
-      repairWithCatalog: request(IPC.invoke.dockRepairWithCatalog),
-      repairWithFiles: request(IPC.invoke.dockRepairWithFiles),
-      tasks: request(IPC.invoke.dockTasks),
-      activateTask: request(IPC.invoke.dockActivateTask),
-      onChanged: subscribe(IPC.event.dockChanged),
-      onPreviewSelected: subscribe(IPC.event.dockPreviewSelected)
+      getState: request('spiritagent:dock:get-state'),
+      catalog: request('spiritagent:dock:catalog'),
+      catalogIcons: request('spiritagent:dock:catalog-icons'),
+      addFromCatalog: request('spiritagent:dock:add-from-catalog'),
+      addFromFiles: request('spiritagent:dock:add-from-files'),
+      addDroppedFiles: async (dropped: File[]) => addPaths(droppedPaths(dropped)),
+      setPreview: request('spiritagent:dock:set-preview'),
+      activate: request('spiritagent:dock:activate'),
+      activateCatalog: request('spiritagent:dock:activate-catalog'),
+      launch: request('spiritagent:dock:launch'),
+      closeWindows: request('spiritagent:dock:close-windows'),
+      pin: request('spiritagent:dock:pin'),
+      reorder: request('spiritagent:dock:reorder'),
+      remove: request('spiritagent:dock:remove'),
+      repairWithCatalog: request('spiritagent:dock:repair-with-catalog'),
+      repairWithFiles: request('spiritagent:dock:repair-with-files'),
+      tasks: request('spiritagent:dock:tasks'),
+      activateTask: request('spiritagent:dock:activate-task'),
+      onChanged: subscribe('spiritagent:dock:changed'),
+      onPreviewSelected: subscribe('spiritagent:dock:preview-selected')
     },
     desktop: {
-      accounts: request(IPC.invoke.desktopAccounts),
-      switchAccount: request(IPC.invoke.desktopSwitchAccount),
-      addAccount: request(IPC.invoke.desktopAddAccount),
-      removeAccount: request(IPC.invoke.desktopRemoveAccount),
-      quit: request(IPC.invoke.desktopQuit),
-      onNavigate: subscribe(IPC.event.desktopNavigate)
+      accounts: request('spiritagent:desktop:accounts'),
+      switchAccount: request('spiritagent:desktop:switch-account'),
+      addAccount: request('spiritagent:desktop:add-account'),
+      removeAccount: request('spiritagent:desktop:remove-account'),
+      quit: request('spiritagent:desktop:quit'),
+      onNavigate: subscribe('spiritagent:desktop:navigate')
     },
-    gatewayPresence: request(IPC.invoke.gatewayPresence),
-    gatewayGetState: request(IPC.invoke.gatewayGetState),
-    voiceConnect: request(IPC.invoke.voiceConnect),
-    voiceSend: request(IPC.invoke.voiceSend),
-    voiceClose: request(IPC.invoke.voiceClose),
-    voiceBusy: request(IPC.invoke.voiceBusy),
-    onVoiceEvent: subscribe(IPC.event.voiceEvent),
-    onGatewayStateChanged: subscribe(IPC.event.gatewayStateChanged),
-    onGatewayEvent: subscribe(IPC.event.gatewayEvent),
-    activate: request(IPC.invoke.authActivate),
-    refreshSession: request(IPC.invoke.authRefresh),
-    logout: request(IPC.invoke.authLogout),
-    getSession: request(IPC.invoke.authGetSession),
-    api: request(IPC.invoke.api) as DesktopApiInvoke,
-    apiAsset: request(IPC.invoke.apiAsset),
-    apiAssetBuffer: request(IPC.invoke.apiAssetBuffer),
+    gatewayPresence: request('spiritagent:gateway:presence'),
+    gatewayGetState: request('spiritagent:gateway:get-state'),
+    voiceConnect: request('spiritagent:voice:connect'),
+    voiceSend: request('spiritagent:voice:send'),
+    voiceClose: request('spiritagent:voice:close'),
+    voiceBusy: request('spiritagent:voice:busy'),
+    onVoiceEvent: subscribe('spiritagent:voice:event'),
+    onGatewayStateChanged: subscribe('spiritagent:gateway:state-changed'),
+    onGatewayEvent: subscribe('spiritagent:gateway:event'),
+    activate: request('spiritagent:auth:activate'),
+    refreshSession: request('spiritagent:auth:refresh'),
+    logout: request('spiritagent:auth:logout'),
+    getSession: request('spiritagent:auth:get-session'),
+    api: request('spiritagent:api') as DesktopApiInvoke,
+    apiAsset: request('spiritagent:api:asset'),
+    apiAssetBuffer: request('spiritagent:api:asset-buffer'),
     sessionHistory: {
-      get: request(IPC.invoke.sessionHistoryGet),
-      save: request(IPC.invoke.sessionHistorySave),
-      remove: request(IPC.invoke.sessionHistoryRemove)
+      get: request('spiritagent:session-history:get'),
+      save: request('spiritagent:session-history:save'),
+      remove: request('spiritagent:session-history:remove')
     },
     voicePlayback: {
-      get: request(IPC.invoke.voicePlaybackGet),
-      update: request(IPC.invoke.voicePlaybackUpdate),
-      remove: request(IPC.invoke.voicePlaybackRemove),
-      onChanged: subscribe(IPC.event.voicePlaybackChanged)
+      get: request('spiritagent:voice-playback:get'),
+      update: request('spiritagent:voice-playback:update'),
+      remove: request('spiritagent:voice-playback:remove'),
+      onChanged: subscribe('spiritagent:voice-playback:changed')
     },
-    readFileDataUrl: request(IPC.invoke.readFileDataUrl),
-    readImageForAttach: request(IPC.invoke.readImageForAttach),
-    uploadVideoForAttach: request(IPC.invoke.mediaVideoUpload),
-    selectPaths: request(IPC.invoke.selectPaths),
-    writeClipboard: request(IPC.invoke.writeClipboard),
-    copyImage: request(IPC.invoke.copyImage),
-    saveImage: request(IPC.invoke.saveImage),
-    log: request(IPC.invoke.logEmit),
-    runnerInvoke: request(IPC.invoke.runnerInvoke),
-    runnerGetState: request(IPC.invoke.runnerGetState),
-    setUiTheme: send(IPC.send.uiTheme),
+    readFileDataUrl: request('spiritagent:readFileDataUrl'),
+    readImageForAttach: request('spiritagent:readImageForAttach'),
+    uploadVideoForAttach: request('spiritagent:media:video-upload'),
+    selectPaths: request('spiritagent:selectPaths'),
+    writeClipboard: request('spiritagent:writeClipboard'),
+    copyImage: request('spiritagent:copyImage'),
+    saveImage: request('spiritagent:saveImage'),
+    log: request('spiritagent:log:emit'),
+    runnerActivity: request('spiritagent:runner:activity'),
+    runnerGetState: request('spiritagent:runner:get-state'),
     prefs: {
-      applyServerVoice: request(IPC.invoke.prefsApplyServerVoice),
-      set: send(IPC.send.prefsSet)
+      applyServerVoice: request('spiritagent:prefs:apply-server-voice'),
+      set: request('spiritagent:prefs:set')
     },
     shortcuts: {
-      get: request(IPC.invoke.shortcutsGet),
-      onChanged: subscribe(IPC.event.shortcutsChanged),
-      set: request(IPC.invoke.shortcutsSet)
+      get: request('spiritagent:shortcuts:get'),
+      onChanged: subscribe('spiritagent:shortcuts:changed'),
+      set: request('spiritagent:shortcuts:set')
     },
     surface: {
-      open: request(IPC.invoke.surfaceOpen),
-      close: request(IPC.invoke.surfaceClose),
-      isMaximized: request(IPC.invoke.surfaceIsMaximized),
-      setCallLayout: request(IPC.invoke.surfaceCallLayout),
-      maximize: request(IPC.invoke.surfaceMaximize),
-      minimize: request(IPC.invoke.surfaceMinimize),
-      getState: request(IPC.invoke.surfaceGetState),
-      setCompanion: request(IPC.invoke.surfaceSetCompanion),
-      companionVisibility: request(IPC.invoke.surfaceCompanionVisibility),
-      setIgnoreMouseEvents: request(IPC.invoke.surfaceSetIgnoreMouseEvents),
-      onChanged: subscribe(IPC.event.surfaceChanged),
-      onNavigate: subscribe(IPC.event.surfaceNavigate)
+      open: request('spiritagent:surface:open'),
+      close: request('spiritagent:surface:close'),
+      setCallLayout: request('spiritagent:surface:call-layout'),
+      maximize: request('spiritagent:surface:maximize'),
+      minimize: request('spiritagent:surface:minimize'),
+      getState: request('spiritagent:surface:get-state'),
+      setCompanion: request('spiritagent:surface:set-companion'),
+      companionVisibility: request('spiritagent:surface:companion-visibility'),
+      setIgnoreMouseEvents: request('spiritagent:surface:set-ignore-mouse-events'),
+      onChanged: subscribe('spiritagent:surface:changed'),
+      onNavigate: subscribe('spiritagent:surface:navigate')
     },
     chat: {
-      onPendingFeed: subscribe(IPC.event.chatPendingFeed),
-      setPendingFeed: request(IPC.invoke.chatSetPendingFeed),
-      takePendingFeed: request(IPC.invoke.chatTakePendingFeed)
+      onPendingFeed: subscribe('spiritagent:chat:pending-feed'),
+      setPendingFeed: request('spiritagent:chat:set-pending-feed'),
+      takePendingFeed: request('spiritagent:chat:take-pending-feed')
     },
     runnerConfig: {
-      read: request(IPC.invoke.runnerConfigRead),
-      patch: request(IPC.invoke.runnerConfigPatch)
+      read: request('spiritagent:runner-config:read'),
+      patch: request('spiritagent:runner-config:patch')
     },
     toolsets: {
-      list: request(IPC.invoke.toolsetsList),
-      setEnabled: request(IPC.invoke.toolsetSetEnabled)
+      list: request('spiritagent:toolsets:list'),
+      setEnabled: request('spiritagent:toolset:set-enabled')
     },
     media: {
-      prepareOutput: request(IPC.invoke.mediaPrepareOutput),
-      uploadAudio: request(IPC.invoke.mediaAudioUpload),
-      uploadVoiceSample: request(IPC.invoke.mediaVoiceSampleUpload),
-      tts: request(IPC.invoke.mediaTts)
+      prepareOutput: request('spiritagent:media:prepare-output'),
+      uploadAudio: request('spiritagent:media:audio-upload'),
+      uploadVoiceSample: request('spiritagent:media:voice-sample-upload'),
+      tts: request('spiritagent:media:tts'),
+      cancelTts: request('spiritagent:media:tts-cancel')
     },
     sprite: {
-      onDefaultScaleChanged: subscribe(IPC.event.spriteDefaultScaleChanged),
-      onInputSync: subscribe(IPC.event.spriteInputSync),
-      setDefaultScale: send(IPC.send.spriteSetDefaultScale),
-      hide: request(IPC.invoke.spriteHide),
-      setIgnoreMouseEvents: request(IPC.invoke.spriteSetIgnoreMouseEvents),
-      getPosition: request(IPC.invoke.spriteGetPosition),
-      setPosition: request(IPC.invoke.spriteSetPosition),
-      moveToCursorDisplay: request(IPC.invoke.spriteMoveToCursorDisplay)
+      onDefaultScaleChanged: subscribe('spiritagent:sprite:default-scale-changed'),
+      onInputSync: subscribe('spiritagent:sprite:input-sync'),
+      setDefaultScale: request('spiritagent:sprite:set-default-scale'),
+      resetPosition: request('spiritagent:sprite:reset-position'),
+      hide: request('spiritagent:sprite:hide'),
+      setIgnoreMouseEvents: request('spiritagent:sprite:set-ignore-mouse-events'),
+      getPosition: request('spiritagent:sprite:get-position'),
+      setPosition: request('spiritagent:sprite:set-position'),
+      moveToCursorDisplay: request('spiritagent:sprite:move-to-cursor-display')
     },
-    onSessionExpired: subscribe(IPC.event.authSessionExpired),
-    onAuthChanged: subscribe(IPC.event.authChanged),
-    onRunnerStatus: subscribe(IPC.event.runnerStatus),
-    onTrayActivate: subscribe(IPC.event.trayActivate),
-    onTrayResetPosition: subscribe(IPC.event.trayResetPosition),
-    onUiThemeChanged: subscribe(IPC.event.uiThemeChanged),
-    onPrefsHydrated: subscribe(IPC.event.prefsHydrated),
-    getVersion: request(IPC.invoke.version)
+    onSessionExpired: subscribe('spiritagent:auth:session-expired'),
+    onAuthChanged: subscribe('spiritagent:auth:changed'),
+    onRunnerStatus: subscribe('spiritagent:runner:status'),
+    onTrayActivate: subscribe('spiritagent:tray:activate'),
+    onTrayResetPosition: subscribe('spiritagent:tray:reset-position'),
+    onUiThemeChanged: subscribe('spiritagent:ui-theme-changed'),
+    onPrefsSyncFailed: subscribe('spiritagent:prefs-sync-failed'),
+    onPrefsHydrated: subscribe('spiritagent:prefs-hydrated'),
+    getVersion: request('spiritagent:version')
   }
 }
 
@@ -218,9 +207,9 @@ export function createBackgroundBridge(ipc: PreloadIpc) {
   const { request, subscribe } = channelBindings(ipc)
 
   return {
-    ready: request(IPC.invoke.backgroundReady),
-    acknowledge: request(IPC.invoke.backgroundAcknowledge),
-    onMedia: subscribe(IPC.event.backgroundMedia)
+    ready: request('spiritagent:background:ready'),
+    acknowledge: request('spiritagent:background:acknowledge'),
+    onMedia: subscribe('spiritagent:background:media')
   }
 }
 
@@ -228,10 +217,10 @@ export function createAvatarOrbitBridge(ipc: PreloadIpc) {
   const { request, subscribe } = channelBindings(ipc)
 
   return {
-    ready: request(IPC.invoke.avatarOrbitReady),
-    painted: request(IPC.invoke.avatarOrbitPainted),
-    action: request(IPC.invoke.avatarOrbitAction),
-    onFrame: subscribe(IPC.event.avatarOrbitFrame)
+    ready: request('spiritagent:avatar-orbit:ready'),
+    painted: request('spiritagent:avatar-orbit:painted'),
+    action: request('spiritagent:avatar-orbit:action'),
+    onFrame: subscribe('spiritagent:avatar-orbit:frame')
   }
 }
 

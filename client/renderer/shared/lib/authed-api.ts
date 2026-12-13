@@ -38,3 +38,70 @@ export function apiSucceeded<T>(
 
   return result.ok
 }
+
+// 仅合并同一账户的在途读取。保存或推送后，旧结果不能覆盖新状态。
+export function sharedAccountRead<T>(load: (current: () => boolean) => Promise<T>) {
+  let generation = 0
+  let pending: { current: () => boolean; promise: Promise<T> } | undefined
+
+  function read() {
+    if (pending?.current()) {
+      return pending.promise
+    }
+
+    const scope = captureAuthScope()
+    const version = ++generation
+    const current = (): boolean => generation === version && !!scope?.()
+
+    const promise = load(current).finally(() => {
+      if (pending?.current === current) {
+        generation++
+        pending = undefined
+      }
+    })
+
+    if (version === generation) {
+      pending = { current, promise }
+    }
+
+    return promise
+  }
+
+  return {
+    read,
+    invalidate() {
+      generation++
+      pending = undefined
+    }
+  }
+}
+
+// 一轮通知共用一次读取。若请求发出后又收到变化，只发布补查的结果。
+export function refreshOnSignal(update: (current: () => boolean) => Promise<boolean>) {
+  let revision = 0
+
+  const group = sharedAccountRead(async live => {
+    await Promise.resolve()
+
+    while (live()) {
+      const start = revision
+      const applied = await update(() => live() && revision === start)
+
+      if (revision === start) {
+        if (live()) {
+          group.invalidate()
+        }
+
+        return applied
+      }
+    }
+
+    return false
+  })
+
+  return () => {
+    revision++
+
+    return group.read()
+  }
+}

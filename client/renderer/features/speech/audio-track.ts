@@ -1,5 +1,6 @@
 import { log } from '@/shared/lib/log'
 import { gatewayApi, mediaApi } from '@/shared/platform/desktop'
+import { $surfaceScreenLocked } from '@/shared/store/surfaces'
 
 import { $callAudioBusy } from './call-audio-focus'
 
@@ -15,8 +16,7 @@ export interface AudioPlaybackOptions {
 }
 
 let currentDone: (() => void) | null = null
-let pendingFocus: AbortController | null = null
-let playGen = 0
+let pending: AbortController | undefined
 
 function classifyPlaybackError(mediaError: MediaError | null, cause?: unknown): AudioPlaybackFailure {
   // Chromium 也把音频输出进程故障记为 MEDIA_ERR_DECODE，具体原因在管线诊断中。
@@ -29,70 +29,78 @@ function classifyPlaybackError(mediaError: MediaError | null, cause?: unknown): 
     : 'output-error'
 }
 
+export function audioBlocked(): boolean {
+  return $surfaceScreenLocked.get() || $callAudioBusy.get()
+}
+
 export function stopAudio(): void {
-  nextGen()
+  pending?.abort()
   currentDone?.()
 }
 
-export function nextGen(): number {
-  pendingFocus?.abort()
+// 合成和等待音频焦点共用播放权，后一次请求可立即打断等待。
+export function beginAudioRequest(signal?: AbortSignal) {
+  pending?.abort()
+  pending = new AbortController()
 
-  return ++playGen
+  return signal ? AbortSignal.any([pending.signal, signal]) : pending.signal
 }
 
-export function isLatestGen(gen: number): boolean {
-  return gen === playGen
+export async function waitForAudio<T>(
+  request: Promise<T>,
+  signal: AbortSignal,
+  cancel?: () => void
+): Promise<T | null> {
+  let stop!: () => void
+
+  const interrupted = new Promise<null>(resolve => {
+    stop = () => {
+      resolve(null)
+      cancel?.()
+    }
+
+    if (signal.aborted) {
+      stop()
+    } else {
+      signal.addEventListener('abort', stop, { once: true })
+    }
+  })
+
+  try {
+    return await Promise.race([request, interrupted])
+  } finally {
+    signal.removeEventListener('abort', stop)
+  }
 }
 
 export async function playDataUrl(dataUrl: string, options: AudioPlaybackOptions = {}): Promise<AudioPlaybackResult> {
-  if ($callAudioBusy.get() || options.signal?.aborted) {
+  if (audioBlocked() || options.signal?.aborted) {
     return 'interrupted'
   }
 
-  // 先登记请求，迟到的通话占用回包不能让已取消的播放接管音频。
-  const gen = nextGen()
-  const focus = new AbortController()
+  const owner = beginAudioRequest(options.signal)
   const deadline = AbortSignal.timeout(3000)
-
-  const focusSignal = AbortSignal.any(
-    options.signal ? [focus.signal, deadline, options.signal] : [focus.signal, deadline]
-  )
-
-  pendingFocus = focus
-  let stopped!: () => void
-
-  const interrupted = new Promise<null>(resolve => {
-    stopped = () => resolve(null)
-    focusSignal.addEventListener('abort', stopped, { once: true })
-  })
-
   let callBusy: boolean | null
 
   try {
-    callBusy = await Promise.race([gatewayApi().voiceBusy(), interrupted])
+    callBusy = await waitForAudio(gatewayApi().voiceBusy(), AbortSignal.any([owner, deadline]))
   } catch (error) {
-    if (!focusSignal.aborted) {
-      log.warn('audio-track', 'Could not confirm call audio focus', error)
-
-      return 'output-error'
+    if (owner.aborted) {
+      return 'interrupted'
     }
 
-    callBusy = null
-  } finally {
-    focusSignal.removeEventListener('abort', stopped)
+    log.warn('audio-track', 'Could not confirm call audio focus', error)
 
-    if (pendingFocus === focus) {
-      pendingFocus = null
-    }
+    return 'output-error'
   }
 
-  if (callBusy === null && deadline.aborted && isLatestGen(gen) && !options.signal?.aborted) {
+  if (callBusy === null && deadline.aborted && !owner.aborted) {
     log.warn('audio-track', 'Call audio focus timed out')
 
     return 'output-error'
   }
 
-  if (!isLatestGen(gen) || $callAudioBusy.get() || options.signal?.aborted || callBusy !== false) {
+  if (owner.aborted || audioBlocked() || callBusy !== false) {
     return 'interrupted'
   }
 
@@ -145,14 +153,6 @@ export async function playDataUrl(dataUrl: string, options: AudioPlaybackOptions
 
   currentDone = stopDone
   options.signal?.addEventListener('abort', stopDone, { once: true })
-
-  const releaseCallListener = $callAudioBusy.listen(busy => {
-    if (busy) {
-      stopDone()
-    }
-  })
-
-  void playbackEnded.then(releaseCallListener)
 
   audio.addEventListener('ended', () => fireDone('completed'), { signal })
   audio.addEventListener(

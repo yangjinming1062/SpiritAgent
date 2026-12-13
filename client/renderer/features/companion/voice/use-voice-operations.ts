@@ -1,8 +1,8 @@
 import { useEffect, useRef } from 'react'
 
 import { applyServerCompanionVoiceId, setCompanionVoiceId } from '@/features/character'
-import { fetchVoiceCatalogRaw, type VoiceCatalog, type VoiceDesignPreview } from '@/features/speech'
-import { failureText, isClientErrorIpc } from '@/shared/lib/ipc-error'
+import { fetchVoiceCatalog, invalidateVoiceCatalog, type VoiceDesignPreview } from '@/features/speech'
+import { failureText, isUncertainMutationIpc } from '@/shared/lib/ipc-error'
 import { log } from '@/shared/lib/log'
 import { requestResource } from '@/shared/lib/resource-request'
 import type { getStrings } from '@/shared/strings'
@@ -29,9 +29,6 @@ interface VoiceOperationDeps {
   clearPlaybackError: () => void
   clearSampleError: () => void
   disabled: boolean
-  locale: string
-  onCatalog: (catalog: VoiceCatalog) => void
-  onSaved: () => void
   onVoiceSelected?: VoiceSelectionHandler
   sampleBusy: boolean
   stopPreview: () => void
@@ -39,16 +36,12 @@ interface VoiceOperationDeps {
   viewEligible: () => boolean
 }
 
-/** 声音制作结果的确认与保存：请求与任务生命周期归这里，页面只消费动作。 */
 export function useVoiceOperations({
   active,
   begin,
   clearPlaybackError,
   clearSampleError,
   disabled,
-  locale,
-  onCatalog,
-  onSaved,
   onVoiceSelected,
   sampleBusy,
   stopPreview,
@@ -94,7 +87,7 @@ export function useVoiceOperations({
       log.warn('voice-manager', 'Voice confirmation failed', failure)
 
       if (live()) {
-        const definiteRejection = isClientErrorIpc(failure)
+        const definiteRejection = !isUncertainMutationIpc(failure)
         const unknown = !definiteRejection && $voiceCreation.get().confirmation !== null
         const rejected = definiteRejection ? $voiceCreation.get().confirmation?.preview : null
 
@@ -136,6 +129,32 @@ export function useVoiceOperations({
     }
   }
 
+  async function confirmPreview(preview: VoiceDesignPreview, label: string, live: () => boolean) {
+    const result = await requestResource('voices.post_voice_confirmation', {
+      path: { candidate_id: preview.candidate_id },
+      body: { expected_version: preview.expected_version }
+    })
+
+    if (!live()) {
+      return
+    }
+
+    if (result?.voice_id !== preview.voice_id || result.version !== preview.expected_version + 1) {
+      throw new Error(t.confirmUnknown)
+    }
+
+    await applyVoice(preview.voice_id, label, true, live)
+
+    if (live()) {
+      updateVoiceCreation({
+        confirmation: null,
+        outcome: 'saved',
+        ...(preview.kind === 'design' ? { designPreview: null } : { clonePreview: null, cloneSampleId: null })
+      })
+      invalidateVoiceCatalog()
+    }
+  }
+
   const adoptVoice = (id: string, label: string, preview?: VoiceDesignPreview, recovering = false): void => {
     if (preview) {
       const latest = $voiceCreation.get()
@@ -154,48 +173,25 @@ export function useVoiceOperations({
 
       if (
         !matchingInput ||
-        candidate?.candidateId !== preview.candidateId ||
-        candidate.expectedVersion !== preview.expectedVersion ||
-        candidate.voiceId !== id
+        candidate?.candidate_id !== preview.candidate_id ||
+        candidate.expected_version !== preview.expected_version ||
+        candidate.voice_id !== id
       ) {
         return
       }
     }
 
     void runOperation(async live => {
-      let voiceId = id
-
       if (preview) {
         updateVoiceCreation({ confirmation: { id, label, preview } })
 
-        const result = await requestResource('voices.post_voice_confirmation', {
-          path: { candidate_id: preview.candidateId },
-          body: {
-            expected_version: preview.expectedVersion
-          }
-        })
-
-        if (!live()) {
-          return
-        }
-
-        voiceId = result.voice_id
+        return confirmPreview(preview, label, live)
       }
 
-      await applyVoice(voiceId, label, Boolean(preview), live)
+      await applyVoice(id, label, false, live)
 
       if (live()) {
-        updateVoiceCreation({
-          confirmation: null,
-          outcome: 'saved',
-          ...(preview?.kind === 'design'
-            ? { designPreview: null }
-            : preview?.kind === 'clone'
-              ? { clonePreview: null }
-              : {})
-        })
-
-        onSaved()
+        updateVoiceCreation({ outcome: 'saved' })
       }
     }, recovering)
   }
@@ -208,34 +204,19 @@ export function useVoiceOperations({
     }
 
     await runOperation(async live => {
-      updateVoiceCreation({ confirmationChecked: false })
-      const result = await fetchVoiceCatalogRaw(locale)
+      const catalog = await fetchVoiceCatalog()
 
       if (!live()) {
         return
       }
 
-      if (!result.ok) {
+      if (!catalog) {
         throw new Error(t.loadFailed)
       }
 
-      onCatalog(result.catalog)
-
-      if (result.catalog.customVoices.some(voice => voice.voice_id === pending.id)) {
-        await requestResource('voices.post_voice_confirmation', {
-          path: { candidate_id: pending.preview.candidateId },
-          body: { expected_version: pending.preview.expectedVersion }
-        })
-
-        if (!live()) {
-          return
-        }
-
-        await applyVoice(pending.id, pending.label, true, live)
-
-        if (live()) {
-          updateVoiceCreation({ confirmation: null, designPreview: null, clonePreview: null, outcome: 'saved' })
-        }
+      if (catalog.custom_voices.some(voice => voice.voice_id === pending.id)) {
+        // 同一候选的幂等确认还会核对服务端当前选择。
+        await confirmPreview(pending.preview, pending.label, live)
       } else {
         updateVoiceCreation({ confirmationChecked: true, outcome: 'unknown' })
       }

@@ -4,7 +4,8 @@ import {
   accountStorageKey,
   registerCompanionStorageKey,
   registerStorageClearHandler,
-  registerStorageRestoreHandler
+  registerStorageRestoreHandler,
+  storageFailure
 } from '@/shared/lib/storage'
 import type { VoicePlaybackRecord } from '@ipc/contracts'
 
@@ -16,7 +17,7 @@ function readPrefix(): string | null {
   return accountStorageKey(READ_KEY)
 }
 
-const positions = createInboxReadPositions(readPrefix)
+const positions = createInboxReadPositions(readPrefix, storageFailure)
 export const $chatReadThrough = atom(positions.get('all'))
 
 function refreshBoundary(): void {

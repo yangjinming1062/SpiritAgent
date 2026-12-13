@@ -18,7 +18,7 @@ napi_value ActivateWindow(napi_env env, napi_callback_info info) {
     if (job->move) job->bounds = ReadRect(env, args[1]);
     job->execute = [](Job &job) {
       const auto &window = job.targets[0];
-      if (job.move) { Validate(job, window); NoModal(job, window); }
+      if (job.move) { Validate(job, window); NoModal(job, window); ValidateMove(job.bounds); }
       else ValidateOnDisplay(job, window);
       if (AXBool(job, window->element, kAXMinimizedAttribute)) SetAttribute(job, window->element, kAXMinimizedAttribute, kCFBooleanFalse, "还原窗口");
       if (job.move) {

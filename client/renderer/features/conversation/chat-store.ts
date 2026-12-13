@@ -1,4 +1,4 @@
-import { atom } from 'nanostores'
+import { atom, map } from 'nanostores'
 
 import {
   persistString,
@@ -15,16 +15,12 @@ export type {
   ChatMessageBody,
   ChatMessageListItem,
   ChatSessionKind,
-  PendingAttachment,
   SessionContextUsage,
   SessionSettings
 } from './chat-runtime-types'
 export {
-  $chatDraftFromUndo,
   $companionSessionId,
-  $pendingExternalAttachment,
   $proactiveBubble,
-  clearExternalAttachment,
   pushExternalAttachment,
   setCompanionSessionId,
   setProactiveBubble,
@@ -32,6 +28,7 @@ export {
 } from './conversation-state'
 
 export const $chatSessionId = atom<string | null>(storedString(CHAT_SESSION_ID_KEY))
+export const $busySessions = map<Record<string, 'queued' | 'running'>>()
 const runtimes = new Map<string | null, ConversationRuntime>()
 const runtimeReferences = new Map<ConversationRuntime, number>()
 
@@ -41,11 +38,32 @@ export function getConversationRuntime(sessionId: string | null): ConversationRu
   if (!runtime) {
     runtime = createConversationRuntime(sessionId)
     runtimes.set(sessionId, runtime)
-    const stopPruning = runtime.$chatTurnInFlight.listen(pruneConversationRuntimes)
-    const dispose = runtime.dispose
+    const { $chatTurnInFlight, $pendingPromptBatch, dispose } = runtime
+
+    const update = () => {
+      if (sessionId) {
+        $busySessions.setKey(
+          sessionId,
+          $chatTurnInFlight.get() ? 'running' : $pendingPromptBatch.get().length ? 'queued' : undefined
+        )
+      }
+    }
+
+    const stopTurn = $chatTurnInFlight.listen(() => {
+      update()
+      pruneConversationRuntimes()
+    })
+
+    const stopQueue = $pendingPromptBatch.listen(update)
 
     runtime.dispose = () => {
-      stopPruning()
+      stopTurn()
+      stopQueue()
+
+      if (sessionId) {
+        $busySessions.setKey(sessionId, undefined)
+      }
+
       dispose()
     }
   }
@@ -136,6 +154,7 @@ registerStorageClearHandler(() => {
   }
 
   runtimes.clear()
+  $busySessions.set({})
   runtimeReferences.clear()
   $chatSessionId.set(null)
   getConversationRuntime($chatSessionId.get())

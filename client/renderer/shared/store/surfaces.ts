@@ -1,19 +1,23 @@
-import { atom } from 'nanostores'
+import { atom, computed } from 'nanostores'
 
-import { log } from '@/shared/lib/log'
 import { shellApi } from '@/shared/platform/desktop'
-// 主窗口与伙伴状态的主进程镜像；版本快照裁决实际显隐。
-import type {
-  DesktopSurfaceChangedEvent,
-  DesktopSurfaceOpenPayload,
-  SurfaceCompanionPreference,
-  SurfaceCompanionState
+import { getStrings } from '@/shared/strings'
+import {
+  DEFAULT_NAVIGATION,
+  type DesktopSurfaceChangedEvent,
+  type DesktopSurfaceOpenPayload,
+  type SurfaceCompanionPreference,
+  type SurfaceCompanionState
 } from '@ipc/contracts'
+import { awaitLocalIpc } from '@runtime'
 
+import { notifyError } from './notifications'
 import { $presentation } from './presentation'
+import { watchWindowState } from './window-state'
 
 export const $mainStageVisible = atom(false)
 export const $surfaceOpen = atom(false)
+export const $surfaceMaximized = atom(false)
 export const $surfaceOpenVisible = atom(false)
 export const $surfaceScreenLocked = atom(false)
 // 桌面精灵窗的实际显隐（托盘、快捷键、右键隐藏或最小化）；收到主进程快照前按可见处理。
@@ -32,17 +36,11 @@ export function setSurfaceRole(role: SurfaceRole): void {
   $surfaceRole.set(role)
 }
 
-// 桌面精灵舞台展示中：精灵窗未隐藏或最小化，且未被完整入口收起。
-export function isSpriteStageShown(): boolean {
-  const presentation = $presentation.get()
-
-  return (
-    presentation.stageOwner === 'sprite' &&
-    presentation.windowInputEnabled &&
-    !$surfaceOpen.get() &&
-    $surfaceSpriteVisible.get()
-  )
-}
+export const $spriteStageShown = computed(
+  [$presentation, $surfaceOpen, $surfaceSpriteVisible],
+  (presentation, open, visible) =>
+    presentation.effectiveMode === 'window' && presentation.windowInputEnabled && !open && visible
+)
 
 /** 主进程同步的实际可见舞台，供现有桌面连接上报。 */
 export function visualSurface(): 'desktop' | 'life' | 'sprite' | 'none' {
@@ -60,7 +58,7 @@ export function visualSurface(): 'desktop' | 'life' | 'sprite' | 'none' {
     return 'life'
   }
 
-  return isSpriteStageShown() ? 'sprite' : 'none'
+  return $spriteStageShown.get() ? 'sprite' : 'none'
 }
 
 export function isCompanionStageVisible(): boolean {
@@ -75,7 +73,7 @@ export function isCompanionStageVisible(): boolean {
   }
 
   if (role === 'sprite') {
-    return isSpriteStageShown()
+    return $spriteStageShown.get()
   }
 
   return (
@@ -88,7 +86,23 @@ export function isCompanionStageVisible(): boolean {
 }
 
 function applySurfaceState(state: DesktopSurfaceChangedEvent): void {
-  if (state.revision < appliedRevision) {
+  if (
+    !Number.isSafeInteger(state?.revision) ||
+    state.revision < 0 ||
+    typeof state.open !== 'boolean' ||
+    typeof state.openVisible !== 'boolean' ||
+    typeof state.maximized !== 'boolean' ||
+    typeof state.screenLocked !== 'boolean' ||
+    typeof state.spriteVisible !== 'boolean' ||
+    typeof state.companion?.visible !== 'boolean' ||
+    typeof state.companion.preference?.enabled !== 'boolean' ||
+    !['left', 'right'].includes(state.companion.preference.side) ||
+    ![null, 'layout', 'screen-locked', 'minimized', 'window-hidden'].includes(state.companion.hiddenReason)
+  ) {
+    throw new Error('Invalid window state')
+  }
+
+  if (state.revision <= appliedRevision) {
     return
   }
 
@@ -98,41 +112,39 @@ function applySurfaceState(state: DesktopSurfaceChangedEvent): void {
   $surfaceOpen.set(state.open)
   $surfaceOpenVisible.set(state.openVisible)
   $surfaceCompanion.set(state.companion)
+  $surfaceMaximized.set(state.maximized)
+
+  if ($surfaceRole.get() === 'main') {
+    document.documentElement.dataset.maximized = String(state.maximized)
+  }
 }
 
 export async function setSurfaceCompanion(preference: SurfaceCompanionPreference): Promise<void> {
-  applySurfaceState(await shellApi().surface.setCompanion(preference))
+  applySurfaceState(await awaitLocalIpc(shellApi().surface.setCompanion(preference)))
 }
 
 export async function reportCompanionVisibility(authSessionId: string, visible: boolean): Promise<void> {
-  applySurfaceState(await shellApi().surface.companionVisibility({ authSessionId, visible }))
+  applySurfaceState(await awaitLocalIpc(shellApi().surface.companionVisibility({ authSessionId, visible })))
 }
 
-export async function requestOpenSurface(
-  target: DesktopSurfaceOpenPayload = { location: { page: 'chat' }, focus: { page: 'chat' } }
-): Promise<void> {
-  await shellApi().surface.open(target)
-}
+export async function requestOpenSurface(target: DesktopSurfaceOpenPayload = DEFAULT_NAVIGATION): Promise<boolean> {
+  try {
+    await awaitLocalIpc(shellApi().surface.open(target), 15000)
 
-export async function requestCloseSurface(): Promise<void> {
-  await shellApi().surface.close()
-}
+    return true
+  } catch (error) {
+    notifyError(error, getStrings().companion.menu.openMainWindow)
 
-export function hydrateSurfaces(): () => void {
-  let disposed = false
-  const stop = shellApi().surface.onChanged(applySurfaceState)
-
-  void shellApi()
-    .surface.getState()
-    .then(state => {
-      if (!disposed && state) {
-        applySurfaceState(state)
-      }
-    })
-    .catch(error => log.warn('surfaces', 'getState failed', error))
-
-  return () => {
-    disposed = true
-    stop()
+    return false
   }
+}
+
+export function controlWindow(action: 'close' | 'maximize' | 'minimize'): void {
+  void awaitLocalIpc(shellApi().surface[action]()).catch(error =>
+    notifyError(error, getStrings().common.operationFailed)
+  )
+}
+
+export function hydrateSurfaces() {
+  return watchWindowState(shellApi().surface, applySurfaceState)
 }

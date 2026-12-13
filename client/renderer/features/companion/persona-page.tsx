@@ -6,13 +6,15 @@ import { useId, useLayoutEffect, useRef, useState } from 'react'
 import { $persona, applyPersonaResponse, hydratePersona } from '@/features/character'
 import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
 import { captureAuthScope } from '@/shared/lib/authed-api'
+import { deepEqual } from '@/shared/lib/deep-equal'
 import { failureText, ipcErrorStatus } from '@/shared/lib/ipc-error'
-import { authedResource } from '@/shared/lib/resource-request'
+import { requestResource } from '@/shared/lib/resource-request'
 import { cn } from '@/shared/lib/utils'
 import { $auth } from '@/shared/store/auth'
+import { notifyError } from '@/shared/store/notifications'
 import { useStrings } from '@/shared/strings'
 import { BTN_GHOST, BTN_PRIMARY, BTN_SUBTLE, CreationActionBar, CreationFeedback } from '@/ui'
-import type { PersonaEditableField, PersonaUpdateRequest } from '@protocol'
+import type { PersonaEditableField } from '@protocol'
 
 import { $companionEditors, updateCompanionEditors } from './companion-editor-state'
 import { PersonaEditor, PersonaReadout } from './persona-editor'
@@ -142,7 +144,7 @@ export function PersonaPage(): React.ReactElement {
     $savingSessions.set([...$savingSessions.get(), sessionId])
 
     const completeDraft = (): void => {
-      if (JSON.stringify($companionEditors.get().persona) === JSON.stringify(draft)) {
+      if (deepEqual($companionEditors.get().persona, draft)) {
         if (isLive()) {
           finishEditing()
         } else {
@@ -152,47 +154,31 @@ export function PersonaPage(): React.ReactElement {
     }
     void (async () => {
       try {
-        const expectedFields = Object.fromEntries(PERSONA_FIELD_KEYS.map(key => [key, draft.base[key]]))
+        const definition = Object.fromEntries(PERSONA_FIELD_KEYS.map(key => [key, draft.values[key].trim()]))
 
-        const body: PersonaUpdateRequest = {
-          definition_json: {
-            name: draft.values.name.trim(),
-            personality: draft.values.personality.trim(),
-            relationship: draft.values.relationship.trim(),
-            speaking_style: draft.values.speaking_style.trim(),
-            age: draft.values.age.trim(),
-            occupation: draft.values.occupation.trim(),
-            background: draft.values.background.trim()
-          },
-          expected_fields: expectedFields
-        }
-
-        const saved = await authedResource('companion.put_persona', { body })
-
-        if (!saved.ok) {
-          if (saved.reason === 'err') {
-            throw saved.error
-          }
-
-          return
-        }
+        const saved = await requestResource('companion.put_persona', {
+          body: { definition_json: definition, expected_fields: draft.base }
+        })
 
         if (!isCurrent()) {
           return
         }
 
-        if (!saved.value) {
+        if (
+          saved?.is_complete !== true ||
+          !PERSONA_FIELD_KEYS.every(key => (saved.definition_json?.[key] ?? '') === definition[key]) ||
+          !applyPersonaResponse(saved)
+        ) {
           throw new Error(t.hintSaveFailed)
         }
 
-        applyPersonaResponse(saved.value)
         completeDraft()
       } catch (error) {
         if (!isCurrent()) {
           return
         }
 
-        const refreshed = await hydratePersona()
+        const refreshed = await hydratePersona(true)
 
         if (!isCurrent()) {
           return
@@ -202,10 +188,14 @@ export function PersonaPage(): React.ReactElement {
 
         if (refreshed.ok && PERSONA_FIELD_KEYS.every(key => current[key] === draft.values[key].trim())) {
           completeDraft()
-        } else if (isLive()) {
-          setFailure(
-            ipcErrorStatus(error) === 409 ? dict.common.changedElsewhere : failureText(error, t.hintSaveFailed)
-          )
+        } else {
+          const message = ipcErrorStatus(error) === 409 ? dict.common.changedElsewhere : t.hintSaveFailed
+
+          if (isLive()) {
+            setFailure(failureText(error, message))
+          } else {
+            notifyError(error, message)
+          }
         }
       } finally {
         $savingSessions.set($savingSessions.get().filter(id => id !== sessionId))

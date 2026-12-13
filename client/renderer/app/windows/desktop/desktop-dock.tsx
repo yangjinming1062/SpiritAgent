@@ -147,6 +147,11 @@ export function DesktopDock({
           </div>
         </div>
       </div>
+      {state.pinnedError && (
+        <span aria-label={t.pinnedUnreadable} className={styles.dockWarning} role="status" title={t.pinnedUnreadable}>
+          !
+        </span>
+      )}
       {state.runningStatus === 'unavailable' &&
       !presentation.accessibility.granted &&
       presentation.accessibility.requestable ? (

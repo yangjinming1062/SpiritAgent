@@ -2,8 +2,8 @@ import { atom } from 'nanostores'
 
 import { captureAuthScope } from '@/shared/lib/authed-api'
 import { log } from '@/shared/lib/log'
+import { loadAssetDataUrl } from '@/shared/lib/media-cache'
 import { registerStorageClearHandler } from '@/shared/lib/storage'
-import { backendApi } from '@/shared/platform/desktop'
 
 /** 窗口模式的静态造型来源，由舞台计划和静态呈现目标提供。 */
 export interface StageOutfitSource {
@@ -61,7 +61,7 @@ async function resolveFrozenOutfit(revalidate: boolean): Promise<void> {
   }
 
   try {
-    const url = await backendApi().apiAsset({ url: wanted.path, preferCache: !revalidate })
+    const url = await loadAssetDataUrl({ url: wanted.path, preferCache: !revalidate })
 
     if (!scope() || token !== generation || source !== wanted) {
       return

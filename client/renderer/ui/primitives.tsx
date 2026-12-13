@@ -80,12 +80,12 @@ export function ListRow({
   action?: ReactNode
 }): React.JSX.Element {
   return (
-    <div className="group relative grid gap-3 rounded-xl border border-line-hairline bg-fill-faint p-3 transition-all duration-150 hover:border-line-strong hover:bg-fill-hover sm:grid-cols-[minmax(0,1fr)_minmax(15rem,22rem)] sm:items-center">
-      <div className="min-w-0">
+    <div className="group relative flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line-hairline bg-fill-faint p-3 transition-colors hover:border-line-strong hover:bg-fill-hover">
+      <div className="min-w-0 flex-auto basis-48 wrap-anywhere">
         <div className="text-xs font-medium text-strong">{title}</div>
         {description && <div className="mt-1 text-[11px] leading-relaxed text-muted">{description}</div>}
       </div>
-      {action && <div className="min-w-0 sm:justify-self-end">{action}</div>}
+      {action && <div className="min-w-0 max-w-full">{action}</div>}
     </div>
   )
 }

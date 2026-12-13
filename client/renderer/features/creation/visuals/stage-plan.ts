@@ -1,7 +1,7 @@
 import { atom } from 'nanostores'
 
 import { currentDayPhase, type DayPhase } from '@/shared/lib/day-phase'
-import { stageAssetKey } from '@/shared/lib/stage-video-cache'
+import { assetKey } from '@client-shared/asset-url'
 
 import type { ApiSchemas } from '../../../../../shared/api.generated'
 
@@ -112,7 +112,7 @@ export function ambientCandidates(
     return []
   }
 
-  const usable = (entry: CatalogEntry): boolean => !failed?.has(stageAssetKey(entry.media_url)) && canAutoSelect(entry)
+  const usable = (entry: CatalogEntry): boolean => !failed?.has(assetKey(entry.media_url)) && canAutoSelect(entry)
 
   if (surface !== 'sprite') {
     const wallpaper = surface === 'desktop' ? desktopStandbyWallpaper(presentation, failed) : null
@@ -133,11 +133,11 @@ function phaseAllowed(media: LayerMedia, phase: DayPhase): boolean {
 }
 
 function displayableLayer(media: LayerMedia | null | undefined, failed?: ReadonlySet<string>): LayerMedia | null {
-  if (!media || !failed?.has(stageAssetKey(media.media_url))) {
+  if (!media || !failed?.has(assetKey(media.media_url))) {
     return media ?? null
   }
 
-  if (media.media_kind !== 'video' || !media.poster_url || failed.has(stageAssetKey(media.poster_url))) {
+  if (media.media_kind !== 'video' || !media.poster_url || failed.has(assetKey(media.poster_url))) {
     return null
   }
 

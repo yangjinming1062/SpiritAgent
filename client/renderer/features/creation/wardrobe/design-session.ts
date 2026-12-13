@@ -10,17 +10,19 @@ import {
   saveCreationDraftImage,
   subscribeCreationDraftImage
 } from '@/shared/lib/creation-draft-image'
-import { backendDetailMessage, ipcErrorStatus } from '@/shared/lib/ipc-error'
+import { backendDetailMessage, isUncertainMutationIpc } from '@/shared/lib/ipc-error'
 import { log } from '@/shared/lib/log'
 import { requestResource } from '@/shared/lib/resource-request'
 import { registerStorageClearHandler } from '@/shared/lib/storage'
 import { $auth } from '@/shared/store/auth'
 import { getStrings } from '@/shared/strings'
+import { assetKey } from '@client-shared/asset-url'
 import type { WardrobeDesignSessionSnapshot, WardrobeDesignUiSnapshot } from '@ipc/contracts'
 import type { ImageReviseMode } from '@protocol'
 
 import type { ApiSchemas } from '../../../../../shared/api.generated'
 import { ApiError } from '../../../../../shared/errors'
+import { validOutfit } from '../../../../../shared/visual-materials'
 
 import { $outfits, $wardrobeStatus, hydrateWardrobe } from './wardrobe-store'
 
@@ -158,9 +160,7 @@ function isCurrent(id: string | null, revision: number, scope: () => boolean): b
 }
 
 function resultUnknown(error: unknown): boolean {
-  const status = ipcErrorStatus(error)
-
-  return status === null || (status >= 500 && !(error instanceof ApiError && error.code === 'generation_failed'))
+  return isUncertainMutationIpc(error) && !(error instanceof ApiError && error.code === 'generation_failed')
 }
 
 // 结果不明时保留所属草稿的提交保护，切换设计不能释放它。
@@ -293,7 +293,7 @@ export function useOutfitDesignSession(
       }
 
       const knownDraftIds =
-        finished && id === null
+        id === null
           ? new Set(
               $outfits
                 .get()
@@ -329,7 +329,7 @@ export function useOutfitDesignSession(
             : await runCreate(text, image)
 
         if (scope()) {
-          void hydrateWardrobe({ force: true })
+          void hydrateWardrobe()
         }
 
         if (!isCurrent(id, revision, scope)) {
@@ -338,7 +338,13 @@ export function useOutfitDesignSession(
 
         const rawUrl = res?.fullbody_url || null
 
-        if (!res?.id || !rawUrl) {
+        if (
+          !validOutfit(res) ||
+          res.status !== 'draft' ||
+          !rawUrl ||
+          (id !== null && res.id !== id) ||
+          knownDraftIds?.has(res.id)
+        ) {
           throw new Error('invalid outfit response')
         }
 
@@ -365,8 +371,8 @@ export function useOutfitDesignSession(
         updateSession(id, {
           draft: {
             id: res.id,
-            previewUrl: resolved ?? withDraft?.previewUrl ?? '',
-            sourcePath: rawUrl.split('?')[0]
+            previewUrl: resolved ?? '',
+            sourcePath: assetKey(rawUrl)
           },
           previewError: !resolved
         })
@@ -457,10 +463,14 @@ export function useOutfitDesignSession(
     updateSession(id, { revision, stage: 'confirming' })
 
     try {
-      await requestResource('companion.post_outfit_confirm', { path: { outfit_id: draft.id } })
+      const confirmed = await requestResource('companion.post_outfit_confirm', { path: { outfit_id: draft.id } })
+
+      if (!validOutfit(confirmed) || confirmed.id !== draft.id || confirmed.status !== 'ready') {
+        throw new Error(getStrings().living.outfit.confirmFailed)
+      }
 
       if (scope()) {
-        void hydrateWardrobe({ force: true })
+        void hydrateWardrobe()
       }
 
       if (isCurrent(id, revision, scope)) {
@@ -471,6 +481,25 @@ export function useOutfitDesignSession(
         }
       }
     } catch (err) {
+      if (!isCurrent(id, revision, scope)) {
+        return
+      }
+
+      if (
+        resultUnknown(err) &&
+        (await hydrateWardrobe()) &&
+        isCurrent(id, revision, scope) &&
+        $outfits.get().some(item => item.id === draft.id && item.status === 'ready')
+      ) {
+        updateSession(id, { draft: null, messages: [] })
+
+        if (isLive()) {
+          onConfirmed(draft.id)
+        }
+
+        return
+      }
+
       if (!isCurrent(id, revision, scope)) {
         return
       }
@@ -522,8 +551,8 @@ export function useOutfitDesignSession(
 
   const adoptDraft = useCallback((id: string, previewUrl: string, sourcePath: string | null): void => {
     const current = readSession(id)
-    const path = sourcePath?.split('?')[0] ?? null
-    const preview = previewUrl || current.draft?.previewUrl || ''
+    const path = sourcePath ? assetKey(sourcePath) : null
+    const preview = previewUrl || (current.draft?.sourcePath === path && current.draft.previewUrl) || ''
     const reconciled = current.resultUnknown && path !== null && current.draft?.sourcePath !== path
 
     if (
@@ -563,7 +592,7 @@ export function useOutfitDesignSession(
     }
 
     updateSession(selectedDraftId, { inspected: false })
-    await hydrateWardrobe({ force: true })
+    await hydrateWardrobe()
 
     if (isCurrent(selectedDraftId, current.revision, scope) && $wardrobeStatus.get() === 'loaded') {
       updateSession(selectedDraftId, { inspected: true })

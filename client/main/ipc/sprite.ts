@@ -1,93 +1,107 @@
-import type { BrowserWindow, IpcMain, Screen } from 'electron'
+import type { BrowserWindow, Screen, WebContents } from 'electron'
 
-import { type DesktopSpritePosition, IPC, SPRITE_SCALE_LIMITS } from '@ipc/contracts'
+import { type DesktopSpritePosition, SPRITE_SCALE_LIMITS } from '@ipc/contracts'
 import { errorMessage } from '@runtime'
 
 import { isSenderWindow } from '../security/ipc-trust'
-import { readRestPosition, spritePositionPath } from '../shared/sprite-position'
+import type { MainIpc } from '../shared/ipc'
+import { readRestPosition, spriteCursor, spritePositionPath } from '../shared/sprite-position'
 import {
-  atomicWriteFile,
-  broadcastToAllWindows,
+  broadcastToRenderers,
+  createPreferenceWriter,
   hideAndSkipTaskbar,
   isFiniteNumber,
+  sendToWindow,
   setWindowIgnoreMouseEvents
 } from '../shared/utils'
 
 interface SpriteIpcDeps {
   getSpriteWindow: () => BrowserWindow | null | undefined
   stageAvailable: () => boolean
+  isSettingsSender: (sender: WebContents) => boolean
   getUserDataDir: () => string
   log: (chunk: string) => void
   screen: Screen
 }
 
-export function registerSpriteIpc({ deps, ipcMain }: { deps: SpriteIpcDeps; ipcMain: IpcMain }): void {
+export function registerSpriteIpc({ deps, ipcMain }: { deps: SpriteIpcDeps; ipcMain: MainIpc }): void {
   const { getSpriteWindow, getUserDataDir, log, screen } = deps
 
-  ipcMain.on(IPC.send.spriteSetDefaultScale, (_event, payload: unknown) => {
-    const scale = (payload as { scale?: unknown } | null | undefined)?.scale
+  const writePosition = createPreferenceWriter(() => spritePositionPath(getUserDataDir()))
 
-    if (!isFiniteNumber(scale) || scale < SPRITE_SCALE_LIMITS.min || scale > SPRITE_SCALE_LIMITS.max) {
-      return
+  ipcMain.handle('spiritagent:sprite:reset-position', event => {
+    const sprite = getSpriteWindow()
+
+    if (
+      !deps.stageAvailable() ||
+      !deps.isSettingsSender(event.sender) ||
+      !sprite ||
+      sprite.isDestroyed() ||
+      sprite.webContents.isDestroyed()
+    ) {
+      throw new Error('精灵窗口暂时不可用。')
     }
 
-    broadcastToAllWindows(IPC.event.spriteDefaultScaleChanged, { scale })
+    sendToWindow(sprite, 'spiritagent:tray:reset-position')
   })
 
-  ipcMain.handle(IPC.invoke.spriteHide, () => hideAndSkipTaskbar(getSpriteWindow()))
+  ipcMain.handle('spiritagent:sprite:set-default-scale', (event, payload: unknown) => {
+    const scale = (payload as { scale?: unknown } | null | undefined)?.scale
 
-  ipcMain.handle(IPC.invoke.spriteSetIgnoreMouseEvents, (event, raw: unknown) => {
+    if (
+      (!deps.isSettingsSender(event.sender) && !isSenderWindow(event.sender, getSpriteWindow())) ||
+      !isFiniteNumber(scale) ||
+      scale < SPRITE_SCALE_LIMITS.min ||
+      scale > SPRITE_SCALE_LIMITS.max
+    ) {
+      throw new Error('无效精灵比例。')
+    }
+
+    broadcastToRenderers('spiritagent:sprite:default-scale-changed', { scale })
+  })
+
+  ipcMain.handle('spiritagent:sprite:hide', () => hideAndSkipTaskbar(getSpriteWindow()))
+
+  ipcMain.handle('spiritagent:sprite:set-ignore-mouse-events', (event, raw: unknown) => {
     const win = getSpriteWindow()
-    const ignore = (raw as { ignore?: unknown } | null | undefined)?.ignore
-    const forward = (raw as { forward?: unknown } | null | undefined)?.forward
+
+    if (!win || !isSenderWindow(event.sender, win)) {
+      throw new Error('无效精灵窗口。')
+    }
+
+    setWindowIgnoreMouseEvents(win, raw)
+  })
+
+  ipcMain.handle('spiritagent:sprite:get-position', () => readRestPosition(getUserDataDir()))
+
+  ipcMain.handle('spiritagent:sprite:set-position', async (event, payload?: DesktopSpritePosition) => {
+    const win = getSpriteWindow()
 
     if (
       !win ||
-      !isSenderWindow(event.sender, win) ||
-      typeof ignore !== 'boolean' ||
-      (forward !== undefined && typeof forward !== 'boolean')
-    ) {
-      throw new Error('无效精灵鼠标捕获。')
-    }
-
-    setWindowIgnoreMouseEvents(win, { forward, ignore })
-  })
-
-  ipcMain.handle(IPC.invoke.spriteGetPosition, () => readRestPosition(getUserDataDir()))
-
-  ipcMain.handle(IPC.invoke.spriteSetPosition, async (event, payload?: DesktopSpritePosition) => {
-    if (
       !deps.stageAvailable() ||
-      !isSenderWindow(event.sender, getSpriteWindow()) ||
+      !isSenderWindow(event.sender, win) ||
       !payload ||
-      !Number.isFinite(payload.x) ||
-      !Number.isFinite(payload.y)
+      !isFiniteNumber(payload.x) ||
+      !isFiniteNumber(payload.y)
     ) {
-      return
+      throw new Error('无效精灵位置。')
     }
 
-    const win = getSpriteWindow()
-    const b = win && !win.isDestroyed() ? win.getContentBounds() : null
-    const origin = b ? { x: b.x, y: b.y } : undefined
+    const { x, y } = win.getContentBounds()
 
     try {
-      const dir = getUserDataDir()
-
-      await atomicWriteFile(spritePositionPath(dir), JSON.stringify({ x: payload.x, y: payload.y, origin }))
+      await writePosition({ x: payload.x, y: payload.y, origin: { x, y } })
     } catch (error) {
       log(`[sprite] saving rest position failed: ${errorMessage(error)}`)
+      throw new Error('精灵位置未能保存。')
     }
   })
 
-  // 拖拽跨屏：光标越过视口到另一显示器时窗口贴到光标所在显示器，返回两个窗口坐标与光标点，供渲染层重映射位置并判断指针采样时序。
-  ipcMain.handle(IPC.invoke.spriteMoveToCursorDisplay, async event => {
-    if (!deps.stageAvailable() || !isSenderWindow(event.sender, getSpriteWindow())) {
-      return null
-    }
-
+  ipcMain.handle('spiritagent:sprite:move-to-cursor-display', event => {
     const win = getSpriteWindow()
 
-    if (!win || win.isDestroyed()) {
+    if (!win || !deps.stageAvailable() || !isSenderWindow(event.sender, win)) {
       return null
     }
 
@@ -98,13 +112,9 @@ export function registerSpriteIpc({ deps, ipcMain }: { deps: SpriteIpcDeps; ipcM
       return null
     }
 
-    const from = win.getContentBounds()
+    const from = spriteCursor(win, cursor)
     win.setBounds(target.workArea)
 
-    return {
-      cursor: { x: cursor.x, y: cursor.y },
-      from: { x: from.x, y: from.y },
-      to: { x: target.workArea.x, y: target.workArea.y }
-    }
+    return { from, to: spriteCursor(win, cursor) }
   })
 }

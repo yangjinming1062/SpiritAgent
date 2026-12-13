@@ -21,14 +21,16 @@ import {
 } from '@/ui'
 import { ImageLightboxButton } from '@/ui/image-lightbox-button'
 import { ReferenceImageField } from '@/ui/reference-image-field'
+import { assetKey } from '@client-shared/asset-url'
 import type { ImageReviseMode } from '@protocol'
 
 import { pickAvatarImage, type PickedImage } from './avatar-image'
-import { hydrateAvatarSeeds } from './avatar-seeds-store'
 import {
   $fullbodyReference,
   acceptFullbodyCandidate,
   clearFullbodyReferenceHistory,
+  confirmFullbodySeed,
+  fullbodyImage,
   hydrateFullbodyReference,
   regenerateFullbodyReference,
   restoreFullbodyReferenceVersion
@@ -44,7 +46,7 @@ import {
 
 interface FullbodyReferencePanelProps {
   avatarId: string
-  onContinue?: (expectedUrl: string) => Promise<void>
+  onContinue?: () => void
   onBack?: () => void
 }
 
@@ -67,9 +69,8 @@ export function FullbodyReferencePanel({
   const [confirmError, setConfirmError] = useState<string | null>(null)
   const [preparingGuide, setPreparingGuide] = useState(false)
   const [selectedHistoryId, setSelectedHistoryId] = useState<string | null>(null)
-  const [failedPreview, setFailedPreview] = useState<string | null>(null)
+  const [image, setImage] = useState<{ url: string; ready: boolean } | null>(null)
   const [previewRevision, setPreviewRevision] = useState(0)
-  const [loadedPreviewKey, setLoadedPreviewKey] = useState<string | null>(null)
 
   const uploadBaseline = useRef<string | null>(null)
 
@@ -89,10 +90,9 @@ export function FullbodyReferencePanel({
   const history = current ? state.history : []
   const selectedHistory = history.find(entry => entry.id === selectedHistoryId) ?? null
   const displayedPreview = selectedHistory?.previewUrl ?? preview
-  const previewKey = `${displayedPreview}:${previewRevision}`
-  const previewReady = Boolean(displayedPreview && loadedPreviewKey === previewKey)
-  const previewFailed = Boolean(displayedPreview && failedPreview === displayedPreview)
-  const currentImageUnavailable = Boolean(state.error) || previewFailed
+  const previewReady = image?.url === displayedPreview && image.ready
+  const previewFailed = image?.url === displayedPreview && !image.ready
+  const currentImageUnavailable = Boolean(state.error) || previewFailed || !!confirmError
 
   const generationBlocked =
     busy || Boolean(selectedHistory) || currentImageUnavailable || (history.length > 0 && !currentRawUrl)
@@ -104,9 +104,10 @@ export function FullbodyReferencePanel({
     (current ? state.candidateError : null)
 
   const reloadPreview = (): void => {
-    setFailedPreview(null)
+    setImage(null)
+    setConfirmError(null)
     setPreviewRevision(value => value + 1)
-    void hydrateFullbodyReference(avatarId)
+    void hydrateFullbodyReference(avatarId, { reload: previewFailed })
   }
 
   // 历史版本与当前版本同构展示；当前版本的 id 为 null。
@@ -120,7 +121,6 @@ export function FullbodyReferencePanel({
   ]
 
   useEffect(() => {
-    void hydrateAvatarSeeds()
     void hydrateFullbodyReference(avatarId)
   }, [avatarId])
 
@@ -131,6 +131,7 @@ export function FullbodyReferencePanel({
 
     // 手动确认读取当前版本；自备图直接使用服务端返回的采纳路径。
     const latest = $fullbodyReference.get()
+    const isLive = begin()
 
     if (!acceptedUrl && (latest.avatarId !== avatarId || (!latest.rawUrl && !selectedHistory) || latest.busy)) {
       return
@@ -166,24 +167,43 @@ export function FullbodyReferencePanel({
         confirmedUrl = confirmed.rawUrl
       }
 
-      await onContinue(confirmedUrl)
+      if (!isLive()) {
+        return
+      }
+
+      await confirmFullbodySeed(avatarId, confirmedUrl, isLive)
+
+      if (!isLive()) {
+        return
+      }
+
       clearFullbodyReferenceHistory(avatarId)
       setSelectedHistoryId(null)
+      onContinue()
     } catch (error) {
       if (acceptedUrl) {
         throw error
       }
 
-      setConfirmError(failureText(error, t.errors.load))
+      if (isLive()) {
+        setConfirmError(failureText(error, dict.onboarding.bodyConfirmFailed))
+      }
     } finally {
-      setConfirming(false)
+      if (isLive()) {
+        setConfirming(false)
+      }
     }
   }
 
   const chooseReference = async (): Promise<void> => {
+    const isLive = begin()
     setSelecting(true)
     setReferenceError(false)
     const result = await pickAvatarImage(t.chooseReference)
+
+    if (!isLive()) {
+      return
+    }
 
     if (result && 'image' in result) {
       setReference(result.image)
@@ -240,7 +260,7 @@ export function FullbodyReferencePanel({
       adopted?.avatarId === avatarId && adopted.image === image && adopted.isCurrent() ? adopted.url : undefined
 
     if (!onContinue || !expectedUrl) {
-      uploadBaseline.current = $fullbodyReference.get().rawUrl?.split('?')[0] ?? null
+      uploadBaseline.current = assetKey($fullbodyReference.get().rawUrl ?? '')
 
       const result = await authedResource('companion.post_fullbody_adopt', {
         path: { avatar_id: avatarId },
@@ -255,13 +275,13 @@ export function FullbodyReferencePanel({
         throw result.error
       }
 
-      expectedUrl = result.value
-        ? 'image_url' in result.value
-          ? result.value.image_url
-          : result.value.seed_fullbody_url
-        : undefined
+      if (!result.value) {
+        throw new Error(t.adoptPreviewFailed)
+      }
 
-      if (onContinue && expectedUrl) {
+      expectedUrl = fullbodyImage(result.value, avatarId)
+
+      if (onContinue) {
         adoptedImageRef.current = { avatarId, image, url: expectedUrl, isCurrent: isLive }
       }
     }
@@ -278,7 +298,7 @@ export function FullbodyReferencePanel({
         // 回执未知时保留上传结果，只重试确认；明确拒绝源图后允许重新上传。
         const status = ipcErrorStatus(error)
 
-        if (status !== null && status >= 400 && status < 500 && status !== 429) {
+        if (status !== null && status >= 400 && status < 500 && status !== 429 && status !== 408) {
           adoptedImageRef.current = null
         }
 
@@ -300,7 +320,7 @@ export function FullbodyReferencePanel({
       !expectedUrl ||
       !hydrated ||
       latest.avatarId !== avatarId ||
-      latest.rawUrl?.split('?')[0] !== expectedUrl.split('?')[0]
+      assetKey(latest.rawUrl ?? '') !== assetKey(expectedUrl)
     ) {
       throw new Error(t.adoptPreviewFailed)
     }
@@ -313,7 +333,7 @@ export function FullbodyReferencePanel({
       throw new Error(dict.creation.previewFailed)
     }
 
-    const currentUrl = $fullbodyReference.get().rawUrl?.split('?')[0]
+    const currentUrl = assetKey($fullbodyReference.get().rawUrl ?? '')
 
     return Boolean(currentUrl && currentUrl !== uploadBaseline.current)
   }
@@ -362,7 +382,7 @@ export function FullbodyReferencePanel({
       </div>
       <Disclosure
         bodyClassName="space-y-2"
-        className="onboarding ? 'space-y-2' : 'space-y-1 rounded-xl border border-line-hairline p-3'"
+        className={onboarding ? 'space-y-2' : 'space-y-1 rounded-xl border border-line-hairline p-3'}
         open={reference ? true : undefined}
         summaryClassName="text-xs text-body"
         title={t.refLabel}
@@ -410,12 +430,12 @@ export function FullbodyReferencePanel({
               ? dict.common.saving
               : t.loading
           : errorMessage
-            ? currentImageUnavailable
-              ? state.error === 'generate'
-                ? dict.creation.unknown
-                : dict.creation.imageLoadFailed
-              : confirmError
-                ? t.restoreFailed
+            ? confirmError
+              ? dict.common.operationFailed
+              : currentImageUnavailable
+                ? state.error === 'generate'
+                  ? dict.creation.unknown
+                  : dict.creation.imageLoadFailed
                 : t.acceptCandidateFailed
             : dict.creation.review
       }
@@ -436,7 +456,12 @@ export function FullbodyReferencePanel({
               {!onboarding && current && state.candidateId && (
                 <button
                   className={BTN_PRIMARY}
-                  disabled={busy || currentImageUnavailable || !previewReady}
+                  disabled={
+                    busy ||
+                    currentImageUnavailable ||
+                    !previewReady ||
+                    (state.candidateStatus !== 'ready' && !state.candidateChoice)
+                  }
                   onClick={() => void acceptFullbodyCandidate(avatarId)}
                   type="button"
                 >
@@ -462,9 +487,9 @@ export function FullbodyReferencePanel({
                         className={`${BTN_PRIMARY} ml-auto`}
                         disabled={
                           busy ||
-                          previewFailed ||
+                          (currentImageUnavailable && !selectedHistory) ||
                           !previewReady ||
-                          (!selectedHistory && (!state.rawUrl || state.error !== null))
+                          (!selectedHistory && !state.rawUrl)
                         }
                         onClick={() => void confirm()}
                         type="button"
@@ -514,9 +539,9 @@ export function FullbodyReferencePanel({
                   <img
                     alt={t.title}
                     className="mx-auto max-h-64 max-w-full object-contain"
-                    key={previewKey}
-                    onError={() => setFailedPreview(displayedPreview)}
-                    onLoad={() => setLoadedPreviewKey(previewKey)}
+                    key={previewRevision}
+                    onError={() => setImage({ url: displayedPreview, ready: false })}
+                    onLoad={() => setImage({ url: displayedPreview, ready: true })}
                     src={displayedPreview}
                   />
                 </ImageLightboxButton>
@@ -588,7 +613,7 @@ export function FullbodyReferencePanel({
               {!state.candidateId && (
                 <ExternalImageGuidance
                   busy={generationBlocked || finished.working}
-                  cacheKey={`fullbody:${avatarId}:${onboarding ? 'initial' : (state.rawUrl?.split('?')[0] ?? '')}`}
+                  cacheKey={`fullbody:${avatarId}:${onboarding ? 'initial' : assetKey(state.rawUrl ?? '')}`}
                   description={feedback}
                   fetchInstructions={fetchSelfSourcePrompt}
                   onPreparing={setPreparingGuide}

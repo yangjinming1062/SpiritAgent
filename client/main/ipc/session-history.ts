@@ -1,14 +1,11 @@
-import type { IpcMain } from 'electron'
-
-import { IPC, type SessionHistorySnapshot } from '@ipc/contracts'
-
 import type { BackendSessionPort } from '../shared/backend-port'
+import type { MainIpc } from '../shared/ipc'
 
 import type { SessionHistoryDiskCache } from './session-history-disk-cache'
 
 interface SessionHistoryIpcDeps {
   ensureBackendSession: () => BackendSessionPort
-  ipcMain: IpcMain
+  ipcMain: MainIpc
   sessionHistoryDiskCache: SessionHistoryDiskCache
 }
 
@@ -23,34 +20,33 @@ export function registerSessionHistoryIpc({
     return current?.sessionId === authSessionId ? current.accountId : null
   }
 
-  ipcMain.handle(IPC.invoke.sessionHistoryGet, async (_event, sessionId: string, authSessionId: string) => {
+  ipcMain.handle('spiritagent:session-history:get', async (_event, sessionId, authSessionId) => {
     const accountId = currentAccountId(authSessionId)
 
     if (!accountId) {
       return null
     }
 
-    return sessionHistoryDiskCache.get(accountId, sessionId)
+    const snapshot = await sessionHistoryDiskCache.get(accountId, sessionId)
+
+    return currentAccountId(authSessionId) === accountId ? snapshot : null
   })
 
-  ipcMain.handle(
-    IPC.invoke.sessionHistorySave,
-    async (_event, sessionId: string, snapshot: SessionHistorySnapshot, authSessionId: string) => {
-      const accountId = currentAccountId(authSessionId)
-
-      if (!accountId) {
-        return
-      }
-
-      await sessionHistoryDiskCache.save(accountId, sessionId, snapshot)
-    }
-  )
-
-  ipcMain.handle(IPC.invoke.sessionHistoryRemove, async (_event, sessionId: string, authSessionId: string) => {
+  ipcMain.handle('spiritagent:session-history:save', async (_event, sessionId, snapshot, authSessionId) => {
     const accountId = currentAccountId(authSessionId)
 
     if (!accountId) {
-      return
+      throw new Error('History cache authentication changed')
+    }
+
+    await sessionHistoryDiskCache.save(accountId, sessionId, snapshot)
+  })
+
+  ipcMain.handle('spiritagent:session-history:remove', async (_event, sessionId, authSessionId) => {
+    const accountId = currentAccountId(authSessionId)
+
+    if (!accountId) {
+      throw new Error('History cache authentication changed')
     }
 
     await sessionHistoryDiskCache.remove(accountId, sessionId)

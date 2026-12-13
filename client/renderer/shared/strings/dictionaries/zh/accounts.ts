@@ -11,6 +11,10 @@ export const accounts = {
     accountLoading: '读取账户中…'
   },
   activation: {
+    restoreFailed: '没有恢复上次的账户。请检查网络和系统钥匙串，或重新输入激活码。',
+    code: '激活码',
+    showCode: '显示激活码',
+    hideCode: '隐藏激活码',
     addTitle: '添加账户',
     addSubtitle: '粘贴新账户的激活码。验证失败时当前账户会保持不变。',
     title: (brandName: string) => `激活 ${brandName}`,

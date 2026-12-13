@@ -1,3 +1,5 @@
+import { FRAME_SAMPLES, PCM_RATE, validAudioBytes } from './realtime-pcm'
+
 // 以独立同源脚本加载，生产 CSP 无需放开 blob: 或内联脚本。
 declare const sampleRate: number
 declare class AudioWorkletProcessor {
@@ -6,7 +8,7 @@ declare class AudioWorkletProcessor {
 declare function registerProcessor(name: string, processor: new () => AudioWorkletProcessor): void
 
 class CallInputProcessor extends AudioWorkletProcessor {
-  private frame = new Float32Array(480)
+  private frame = new Float32Array(FRAME_SAMPLES)
   private used = 0
   private phase = 0
   private total = 0
@@ -18,10 +20,11 @@ class CallInputProcessor extends AudioWorkletProcessor {
       return true
     }
 
-    for (const sample of samples) {
+    for (let i = 0; i < samples.length; i++) {
+      const sample = samples[i]
       this.total += sample
       this.count++
-      this.phase += 24000
+      this.phase += PCM_RATE
 
       while (this.phase >= sampleRate) {
         this.phase -= sampleRate
@@ -31,7 +34,7 @@ class CallInputProcessor extends AudioWorkletProcessor {
 
         if (this.used === this.frame.length) {
           this.port.postMessage(this.frame.buffer, [this.frame.buffer])
-          this.frame = new Float32Array(480)
+          this.frame = new Float32Array(FRAME_SAMPLES)
           this.used = 0
         }
       }
@@ -42,7 +45,8 @@ class CallInputProcessor extends AudioWorkletProcessor {
 }
 
 interface OutputFrame {
-  samples: Float32Array
+  pcm: DataView
+  size: number
   sequence: number
   turnSeq: number
   playbackEpoch: number
@@ -58,13 +62,13 @@ class CallOutputProcessor extends AudioWorkletProcessor {
     this.port.onmessage = (
       event: MessageEvent<{
         type: string
-        samples: ArrayBuffer
+        pcm: ArrayBuffer
         sequence: number
         turnSeq: number
         playbackEpoch: number
       }>
     ) => {
-      if (event.data.type === 'clear') {
+      if (event.data?.type === 'clear') {
         this.queue = []
         this.offset = 0
         this.length = 0
@@ -72,19 +76,17 @@ class CallOutputProcessor extends AudioWorkletProcessor {
         return
       }
 
-      const input = new Float32Array(event.data.samples)
-      const samples = new Float32Array(Math.round((input.length * sampleRate) / 24000))
-
-      for (let i = 0; i < samples.length; i++) {
-        const position = (i * 24000) / sampleRate
-
-        const left = Math.floor(position),
-          fraction = position - left
-
-        samples[i] = (input[left] ?? 0) * (1 - fraction) + (input[Math.min(left + 1, input.length - 1)] ?? 0) * fraction
+      if (
+        event.data?.type !== 'audio' ||
+        !(event.data.pcm instanceof ArrayBuffer) ||
+        !validAudioBytes(event.data.pcm.byteLength)
+      ) {
+        this.port.postMessage({ type: 'invalid' })
+        return
       }
-
-      if (this.length + samples.length > sampleRate * 2) {
+      const pcm = new DataView(event.data.pcm)
+      const size = Math.round(((pcm.byteLength / 2) * sampleRate) / PCM_RATE)
+      if (this.length + size > sampleRate * 2) {
         this.queue = []
         this.offset = 0
         this.length = 0
@@ -93,9 +95,10 @@ class CallOutputProcessor extends AudioWorkletProcessor {
         return
       }
 
-      this.length += samples.length
+      this.length += size
       this.queue.push({
-        samples,
+        pcm,
+        size,
         sequence: event.data.sequence,
         turnSeq: event.data.turnSeq,
         playbackEpoch: event.data.playbackEpoch
@@ -114,13 +117,19 @@ class CallOutputProcessor extends AudioWorkletProcessor {
 
     while (written < output.length && this.queue.length) {
       const frame = this.queue[0]
-      const size = Math.min(output.length - written, frame.samples.length - this.offset)
-      output.set(frame.samples.subarray(this.offset, this.offset + size), written)
-      written += size
-      this.offset += size
+      const size = Math.min(output.length - written, frame.size - this.offset)
+      const pcm = frame.pcm
+      const last = pcm.byteLength - 2
+      for (let i = 0; i < size; i++) {
+        const pos = (this.offset++ * PCM_RATE) / sampleRate
+        const left = Math.floor(pos)
+        const from = pcm.getInt16(left * 2, true)
+        const to = pcm.getInt16(Math.min(left * 2 + 2, last), true)
+        output[written++] = (from + (to - from) * (pos - left)) / 32768
+      }
       this.length -= size
 
-      if (this.offset === frame.samples.length) {
+      if (this.offset === frame.size) {
         this.queue.shift()
         this.offset = 0
         this.port.postMessage({

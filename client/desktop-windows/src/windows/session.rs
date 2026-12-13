@@ -422,6 +422,7 @@ impl Session {
         }
         self.layers = Some(layers);
         self.startup = None;
+        self.publish_work_area();
         emit(json!({ "event": "system_tray", "tray": self.tray.state }));
         self.last_tray = self.tray.state;
         Ok(())
@@ -586,6 +587,14 @@ impl Session {
         });
     }
 
+    fn publish_work_area(&mut self) {
+        let area = self.workspace.current();
+        if self.last_work_area != Some(area) {
+            emit(json!({ "event": "work_area", "work_area": area }));
+            self.last_work_area = Some(area);
+        }
+    }
+
     pub(crate) fn publish_tray(&mut self) {
         if self.last_tray != self.tray.state {
             emit(json!({ "event": "system_tray", "tray": self.tray.state }));
@@ -644,11 +653,7 @@ impl Session {
                 self.child_order_pending = None;
             }
             self.workspace.poll(&events)?;
-            let area = self.workspace.current();
-            if self.last_work_area != Some(area) {
-                emit(json!({ "event": "work_area", "work_area": area }));
-                self.last_work_area = Some(area);
-            }
+            self.publish_work_area();
         }
         self.applications.poll(&events, force, &self.workspace)?;
         if let Some(preview) = &self.dock_preview {
@@ -716,19 +721,23 @@ impl Session {
         let result = result.and_then(|read| {
             self.signals.check()?;
             match read {
-                jump_lists::TaskResponse::List(read) => {
-                    command::warn_jump_list(&read.diagnostics);
-                    Ok(json!({ "tasks": read.tasks }))
+                jump_lists::TaskResponse::List { frame, diagnostics } => {
+                    command::warn_jump_list(&diagnostics);
+                    Ok(Some(frame))
                 }
                 jump_lists::TaskResponse::Execute(target, task) => {
                     let _transaction = self.transaction()?;
                     self.require_external_interaction()?;
                     self.applications.launch_jump_list(&task, &target, &self.workspace, deadline)?;
-                    Ok(serde_json::Value::Null)
+                    Ok(None)
                 }
             }
         });
-        reply(id, result);
+        match result {
+            Ok(Some(frame)) => crate::emit_frame(&frame),
+            Ok(None) => reply(id, Ok(serde_json::Value::Null)),
+            Err(reason) => reply(id, Err(reason)),
+        }
     }
 
     pub(crate) fn launch_external(

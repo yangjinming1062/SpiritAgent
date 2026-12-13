@@ -1,37 +1,48 @@
 import path from 'node:path'
 
-/** 渲染层可读文件白名单：仅允许经对话框 selectPaths 或拖拽/粘贴注册的路径；防止 XSS / 依赖投毒后 IPC 任意读盘外传。 */
-const MAX_ENTRIES = 256
-const userSelectedPaths = new Set<string>()
+import { trimOldest } from '@runtime'
 
-function normalizeKey(filePath: string): string {
-  return path.resolve(String(filePath || '').trim())
+export const MAX_SELECTED_PATHS = 256
+const selected = new Map<string, string | null>()
+
+function key(value: string) {
+  if (typeof value !== 'string' || !path.isAbsolute(value) || /[\0\r\n]/.test(value)) {
+    throw new Error('Invalid selected path')
+  }
+
+  return path.resolve(value)
 }
 
-export function registerUserSelectedPaths(paths: readonly string[]): void {
-  for (const raw of paths) {
-    userSelectedPaths.add(normalizeKey(raw))
-
-    if (userSelectedPaths.size > MAX_ENTRIES) {
-      const oldest = userSelectedPaths.values().next().value
-
-      if (oldest !== undefined) {
-        userSelectedPaths.delete(oldest)
-      }
-    }
+export function registerUserSelectedPaths(paths: readonly string[], sessionId: string | null) {
+  if (sessionId !== null && (typeof sessionId !== 'string' || !sessionId)) {
+    throw new Error('Invalid file selection session')
   }
+
+  if (!Array.isArray(paths) || paths.length > MAX_SELECTED_PATHS) {
+    throw new Error(`Select at most ${MAX_SELECTED_PATHS} files at a time`)
+  }
+
+  const keys = paths.map(key)
+
+  for (const file of keys) {
+    selected.delete(file)
+    selected.set(file, sessionId)
+  }
+
+  trimOldest(selected, MAX_SELECTED_PATHS)
 }
 
-function isUserSelectedPath(filePath: string): boolean {
-  try {
-    return userSelectedPaths.has(normalizeKey(filePath))
-  } catch {
-    return false
+export function assertUserSelectedPath(file: string, purpose: string, sessionId: string | null) {
+  const resolved = key(file)
+  const owner = selected.get(resolved)
+
+  if (owner === undefined || owner !== sessionId) {
+    throw new Error(`${purpose} failed: select the file again in this session.`)
   }
+
+  return resolved
 }
 
-export function assertUserSelectedPath(filePath: string, purpose: string): void {
-  if (!isUserSelectedPath(filePath)) {
-    throw new Error(`${purpose} failed: path was not selected by the user in this session.`)
-  }
+export function clearUserSelectedPaths() {
+  selected.clear()
 }

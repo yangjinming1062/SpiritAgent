@@ -3,26 +3,14 @@ import { BrowserWindow, screen } from 'electron'
 import type { PresentationDisplay } from '@ipc/contracts'
 
 import { DESKTOP_LAYOUT, getDesktopRailLayout } from '../../../shared/desktop-layout'
-
-export interface DisplayResolution {
-  geometry: string
-  width: number
-  height: number
-}
-
-export function displayGeometry(display: Electron.Display): string {
-  return JSON.stringify([display.bounds, display.scaleFactor, display.rotation])
-}
+import { sameBounds } from '../../shared/utils'
 
 export function sameDisplayGeometry(left: Electron.Display, right: Electron.Display): boolean {
   return (
     left.id === right.id &&
     left.scaleFactor === right.scaleFactor &&
     left.rotation === right.rotation &&
-    left.bounds.x === right.bounds.x &&
-    left.bounds.y === right.bounds.y &&
-    left.bounds.width === right.bounds.width &&
-    left.bounds.height === right.bounds.height
+    sameBounds(left.bounds, right.bounds)
   )
 }
 
@@ -62,31 +50,14 @@ export function resolveDisplay(
   return displays.find(display => display.id === currentId) ?? displays[0]
 }
 
-export function buildDisplays(
-  displays: Electron.Display[],
-  primaryId: number | null,
-  resolutions: ReadonlyMap<number, DisplayResolution>
-): PresentationDisplay[] {
-  return displays.map(display => {
-    const native = resolutions.get(display.id)
-    const resolution = native?.geometry === displayGeometry(display) ? native : null
-
-    return {
-      id: display.id,
-      label: display.label || `显示器 ${display.id}`,
-      isPrimary: display.id === primaryId,
-      width: display.bounds.width,
-      height: display.bounds.height,
-      pixelWidth:
-        process.platform === 'win32'
-          ? (resolution?.width ?? null)
-          : Math.round(display.bounds.width * display.scaleFactor),
-      pixelHeight:
-        process.platform === 'win32'
-          ? (resolution?.height ?? null)
-          : Math.round(display.bounds.height * display.scaleFactor)
-    }
-  })
+export function buildDisplays(displays: Electron.Display[], primaryId: number | null): PresentationDisplay[] {
+  return displays.map(({ id, label, bounds }) => ({
+    id,
+    label: label || `显示器 ${id}`,
+    isPrimary: id === primaryId,
+    width: bounds.width,
+    height: bounds.height
+  }))
 }
 
 /** 底栏需要的最小可用宽度；macOS 还要留出系统菜单栏与 Dock 的高度。 */

@@ -1,27 +1,25 @@
-import type { ToolsetItem } from '@ipc/contracts'
+import { TOOLSET_IDS, type ToolsetId, type ToolsetItem } from '@ipc/contracts'
 
 interface ToolsetDef {
   extraTools?: string[]
-  id: string
   prefixes?: string[]
   staticTools?: string[]
 }
 
-// 工具集 id 的权威枚举；Runner 工具归属由各能力的 ToolDefinition 声明，过滤见 runner/spirit_agent_runner/runtime/tools.py，Backend 工具映射见 backend/runtime/tools/toolsets.py。
-const TOOLSET_DEFS: ToolsetDef[] = [
-  { id: 'browser_automation', prefixes: ['browser_'] },
-  { extraTools: ['read_file', 'write_file', 'patch', 'list_directory', 'search_files'], id: 'file_operations' },
-  { extraTools: ['terminal'], id: 'terminal' },
-  { extraTools: ['execute_code'], id: 'code_execution' },
-  { extraTools: ['process'], id: 'process_management' },
-  { id: 'memory', staticTools: ['memory_retain', 'memory_recall', 'memory_inspect'] },
-  { id: 'web_tools', staticTools: ['web_search', 'web_extract'] },
-  { id: 'messaging', staticTools: ['send_message_tool'] },
-  { id: 'scheduled_tasks', staticTools: ['cronjob', 'companion_wait'] },
-  { id: 'agent_delegation', staticTools: ['agent_delegate_tool'] },
-  { extraTools: ['computer_use'], id: 'computer_use' },
-  { extraTools: ['vision_analyze'], id: 'media_analysis' },
-  {
+const TOOLSET_DEFS: Record<ToolsetId, ToolsetDef> = {
+  browser_automation: { prefixes: ['browser_'] },
+  file_operations: { extraTools: ['read_file', 'write_file', 'patch', 'list_directory', 'search_files'] },
+  terminal: { extraTools: ['terminal'] },
+  code_execution: { extraTools: ['execute_code'] },
+  process_management: { extraTools: ['process'] },
+  memory: { staticTools: ['memory_retain', 'memory_recall', 'memory_inspect'] },
+  web_tools: { staticTools: ['web_search', 'web_extract'] },
+  messaging: { staticTools: ['send_message_tool'] },
+  scheduled_tasks: { staticTools: ['cronjob', 'companion_wait'] },
+  agent_delegation: { staticTools: ['agent_delegate_tool'] },
+  computer_use: { extraTools: ['computer_use'] },
+  media_analysis: { extraTools: ['vision_analyze'] },
+  system_awareness: {
     extraTools: [
       'system.get_idle_seconds',
       'system.is_screen_locked',
@@ -34,13 +32,12 @@ const TOOLSET_DEFS: ToolsetDef[] = [
       'system.get_work_area',
       'system.get_cursor_pos',
       'system.click_at'
-    ],
-    id: 'system_awareness'
+    ]
   }
-]
+}
 
-export function isToolsetId(id: unknown): id is string {
-  return TOOLSET_DEFS.some(def => def.id === id)
+export function isToolsetId(id: unknown): id is ToolsetId {
+  return typeof id === 'string' && Object.hasOwn(TOOLSET_DEFS, id)
 }
 
 // Set 保持首次加入的顺序并去重：静态工具无条件列出，前缀与额外工具只取 Runner 实际提供的。
@@ -64,12 +61,12 @@ function toolNamesForToolset(def: ToolsetDef, availableNames: Set<string>): stri
   return [...names]
 }
 
-export function buildToolsetRoster(schemas: Array<{ name?: string }>, disabledToolsetIds: Set<string>): ToolsetItem[] {
-  const availableNames = new Set(schemas.map(s => s?.name).filter(Boolean) as string[])
+export function buildToolsetRoster(schemas: Array<{ name: string }>, disabledToolsetIds: Set<string>): ToolsetItem[] {
+  const availableNames = new Set(schemas.map(s => s.name))
 
-  return TOOLSET_DEFS.map(def => ({
-    enabled: !disabledToolsetIds.has(def.id),
-    id: def.id,
-    toolNames: toolNamesForToolset(def, availableNames)
+  return TOOLSET_IDS.map(id => ({
+    enabled: !disabledToolsetIds.has(id),
+    id,
+    toolNames: toolNamesForToolset(TOOLSET_DEFS[id], availableNames)
   }))
 }

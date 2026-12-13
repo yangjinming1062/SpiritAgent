@@ -37,6 +37,7 @@ export interface DesktopHostOptions {
     fullscreen: boolean
     spaceRevision?: number
   }) => void
+  onAccessibilityChanged?: () => void
   onWarning?: (reason: string) => void
   onApplicationsChanged?: (state: RunningApplicationsState) => void
   onWorkAreaChanged?: (bounds: DesktopHostWindow['bounds']) => void

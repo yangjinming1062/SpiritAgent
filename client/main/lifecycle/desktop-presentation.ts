@@ -1,8 +1,9 @@
 import { existsSync } from 'node:fs'
 import { release } from 'node:os'
+import { isDeepStrictEqual } from 'node:util'
 
 import type { BrowserWindow } from 'electron'
-import { app, type IpcMain, powerMonitor, screen, type WebContents } from 'electron'
+import { app, powerMonitor, screen, type WebContents } from 'electron'
 
 import {
   type AppNavigationTarget,
@@ -12,12 +13,10 @@ import {
   type DesktopTrayLayout,
   type DockPreviewRequest,
   getUiPalette,
-  IPC,
   normalizeUiTheme,
   type PresentationMode,
   type PresentationState,
-  type SpiritAgentUiTheme,
-  type StageActivity
+  type SpiritAgentUiTheme
 } from '@ipc/contracts'
 import { errorMessage } from '@runtime'
 
@@ -27,10 +26,10 @@ import { isSenderWindow } from '../security/ipc-trust'
 import type { ApplicationEligibility, RunningApplicationsState } from '../shared/desktop-applications'
 import type { DesktopHostSystemTray } from '../shared/desktop-host'
 import type { DesktopJumpListTaskReference } from '../shared/desktop-jump-list'
-import { broadcastToAllWindows, createSerialQueue, isWindowShown, sendToWindow } from '../shared/utils'
+import type { MainIpc } from '../shared/ipc'
+import { broadcastToRenderers, createSerialQueue, isWindowShown, sameBounds, sendToWindow } from '../shared/utils'
 
 import { createDesktopBackgroundRuntime } from './desktop-background-runtime'
-import { readNativeDisplayBounds } from './desktop-display-resolutions'
 import { createDesktopHealth } from './desktop-health'
 import { createDesktopHost } from './desktop-host'
 import { createDesktopWindows } from './desktop-windows'
@@ -39,7 +38,6 @@ import {
   assertNativeWorkArea,
   buildDisplays,
   desktopSpaceFits,
-  displayGeometry,
   displayLocalRect,
   resolveDisplay,
   sameDisplayGeometry
@@ -76,7 +74,7 @@ interface DesktopPresentationOptions {
   authIdentity: () => string | null
   authAccountId: () => string | null
   loadMedia: (sender: WebContents, reference: DesktopMediaReference) => Promise<DesktopMediaBytes>
-  installWindowHandlers: (win: BrowserWindow, options?: { reloadOnCrash?: boolean }) => void
+  installWindowHandlers: (win: BrowserWindow, role: 'desktop') => void
   lockZoom: (win: BrowserWindow) => void
   log: (message: string) => void
   onModeChanged: () => void
@@ -96,10 +94,10 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
   let hostWarning: string | null = null
 
   let effectiveMode: PresentationMode = 'window'
-  let prepareDesktopMedia = false
   let status: PresentationState['status'] = 'inactive'
-  let notifiedMode: PresentationMode | undefined
-  let notifiedStatus: PresentationState['status'] | undefined
+  let published: PresentationState | undefined
+  let recoveryPending = false
+  let paletteRevision = 0
   let failureReason: string | null = null
   let hostReady = false
   let suppressAutoRestore = false
@@ -119,11 +117,9 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
   let dockPreview: { requestId: number; current: () => boolean } | null = null
   let disposal: Promise<void> | null = null
   let disposeIpc: (() => void) | null = null
-  let lastActivity: StageActivity = { locked: false }
+  let systemLocked = false
   let runningApplications: RunningApplicationsState = { status: 'inactive', error: null, windows: [] }
   const applicationListeners = new Set<(state: RunningApplicationsState) => void>()
-  let displayResolutionGeneration = 0
-  const displayResolutions = new Map<number, { geometry: string; width: number; height: number }>()
 
   const windows = createDesktopWindows({
     preloadPath: options.preloadPath,
@@ -178,23 +174,17 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       }
 
       publish()
-      options.onModeChanged()
     }
   })
 
   const health = createDesktopHealth({
     onDisplaysChanged,
-    onLock: () => {
-      clearDockPreview()
-      avatarOrbit.interrupt()
-      foreground = false
-      publish()
-    },
-    onUnlock: publish,
     onSuspend: () => scheduleRecovery('电脑已进入休眠，已恢复窗口模式。'),
     onResume: () => scheduleRecovery('电脑已从休眠恢复，已恢复窗口模式。'),
     onHeartbeatLost: () => scheduleRecovery('桌面连接中断，已恢复系统桌面。')
   })
+
+  const screenLocked = () => systemLocked || powerMonitor.getSystemIdleState(1) === 'locked'
 
   const background = createDesktopBackgroundRuntime({
     authIdentity: options.authIdentity,
@@ -213,12 +203,12 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
         isDesktopSender(sender) &&
         (status === 'starting' || status === 'active')
     },
-    isPaused: () =>
-      status !== 'active' || fullscreen || lastActivity.locked || powerMonitor.getSystemIdleState(1) === 'locked',
+    isPaused: () => status !== 'active' || fullscreen || screenLocked(),
     seedTheme: options.seedTheme,
     loadMedia: options.loadMedia,
-    send: media => sendToWindow(windows.getBackground(), IPC.event.backgroundMedia, media),
-    playback: playback => sendToWindow(windows.getInteractive(), IPC.event.backgroundPlayback, playback),
+    send: media => sendToWindow(windows.getBackground(), 'spiritagent:background:media', media),
+    playback: playback =>
+      sendToWindow(windows.getInteractive(), 'spiritagent:presentation:background-playback', playback),
     log: options.log
   })
 
@@ -226,7 +216,12 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
     helperPath: options.helperPath,
     journalPath: journal.journalPath,
     log: options.log,
+    onAccessibilityChanged: refreshAccessibility,
     onForegroundChanged: state => {
+      if (status !== 'starting' && status !== 'active') {
+        return
+      }
+
       if (state.fullscreen) {
         clearDockPreview()
       }
@@ -237,12 +232,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
 
       spaceRevision = state.spaceRevision
 
-      if (
-        process.platform !== 'darwin' &&
-        foreground === state.active &&
-        stageAvailable === state.stageAvailable &&
-        fullscreen === state.fullscreen
-      ) {
+      if (foreground === state.active && stageAvailable === state.stageAvailable && fullscreen === state.fullscreen) {
         return
       }
 
@@ -253,8 +243,10 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       publish()
     },
     onWarning: reason => {
-      hostWarning = reason
-      publish()
+      if ((status === 'starting' || status === 'active') && hostWarning !== reason) {
+        hostWarning = reason
+        publish()
+      }
     },
     onApplicationsChanged: state => {
       if (state.status !== 'ready') {
@@ -263,7 +255,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
 
       if (status === 'starting' || status === 'active') {
         setRunningApplications(
-          state.status === 'unavailable' && (process.platform !== 'darwin' || native.accessibility().granted)
+          state.status === 'unavailable' && process.platform === 'win32'
             ? { ...state, windows: runningApplications.windows }
             : state
         )
@@ -274,16 +266,10 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
     onDockPreviewSelected: selection => {
       if (dockPreview?.requestId === selection.requestId && dockPreview.current()) {
         dockPreview = null
-        sendToWindow(windows.getInteractive(), IPC.event.dockPreviewSelected, selection)
+        sendToWindow(windows.getInteractive(), 'spiritagent:dock:preview-selected', selection)
       }
     },
-    onFailure: reason => {
-      if (status === 'inactive' || status === 'failed') {
-        return
-      }
-
-      scheduleRecovery(reason)
-    }
+    onFailure: scheduleRecovery
   })
 
   function refreshAccessibility(): void {
@@ -301,13 +287,19 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
   }
 
   function setUiTheme(theme: SpiritAgentUiTheme): void {
-    desiredPalette = getUiPalette(theme)
+    const palette = getUiPalette(theme)
+
+    if (desiredPalette === palette) {
+      return
+    }
+
+    desiredPalette = palette
 
     if (disposed || (status !== 'starting' && status !== 'active')) {
       return
     }
 
-    const palette = desiredPalette
+    const change = ++paletteRevision
     const epoch = stageEpoch
     const generation = startupGeneration
     const identity = options.authIdentity()
@@ -317,7 +309,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       status === 'active' &&
       effectiveMode === 'desktop' &&
       stageEpoch === epoch &&
-      desiredPalette === palette &&
+      paletteRevision === change &&
       startupGeneration === generation &&
       options.authenticated() &&
       options.authIdentity() === identity
@@ -343,9 +335,8 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
 
   function snapshot(): PresentationState {
     const allDisplays = app.isReady() ? screen.getAllDisplays() : []
-    const primaryId = app.isReady() ? screen.getPrimaryDisplay().id : null
-
-    const displays = buildDisplays(allDisplays, primaryId, displayResolutions)
+    const primaryId = allDisplays.length ? screen.getPrimaryDisplay().id : null
+    const availability = native.availability()
 
     const preferred = preferences.get()
     const activeDisplayId = activeDisplay?.id
@@ -354,18 +345,15 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       allDisplays.find(display => display.id === activeDisplayId) ??
       resolveDisplay(allDisplays, preferred.displayId, undefined, options.getMainWindow())
 
-    const desktopUnlocked =
-      (foreground || stageAvailable) && effectiveMode === 'desktop' && powerMonitor.getSystemIdleState(1) !== 'locked'
+    const desktopUnlocked = (foreground || stageAvailable) && status === 'active' && !screenLocked()
 
     return {
-      requestedMode: preferred.mode,
       effectiveMode,
       status,
       windowInputEnabled: windowInputEnabled(),
-      prepareDesktopMedia,
       failureReason,
-      supported: native.availability().supported,
-      unsupportedReason: native.availability().reason,
+      supported: availability.supported,
+      unsupportedReason: availability.reason,
       accessibility: native.accessibility(),
       foreground: foreground && desktopUnlocked,
       stageAvailable: stageAvailable && desktopUnlocked,
@@ -374,9 +362,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       displayId: targetDisplay?.id ?? null,
       workArea: effectiveMode === 'desktop' && status === 'active' ? nativeWorkArea : null,
       systemTray: effectiveMode === 'desktop' && status === 'active' ? nativeSystemTray : null,
-      displays,
-      stageOwner: effectiveMode === 'desktop' ? 'desktop' : 'sprite',
-      stageVisible: effectiveMode !== 'desktop',
+      displays: buildDisplays(allDisplays, primaryId),
       stageEpoch,
       revision,
       switchBlockedReason: uiState.blockedReason()
@@ -435,12 +421,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
 
     assertNativeWorkArea(display, area)
 
-    if (
-      nativeWorkArea?.x === area.x &&
-      nativeWorkArea.y === area.y &&
-      nativeWorkArea.width === area.width &&
-      nativeWorkArea.height === area.height
-    ) {
+    if (nativeWorkArea && sameBounds(nativeWorkArea, area)) {
       return
     }
 
@@ -466,57 +447,33 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
     }
   }
 
-  async function refreshDisplayResolutions(): Promise<void> {
-    const generation = ++displayResolutionGeneration
-    displayResolutions.clear()
+  function publish(): void {
+    const next = snapshot()
+    background.publish()
 
-    if (process.platform !== 'win32' || disposed || !app.isReady()) {
+    if (isDeepStrictEqual(next, published)) {
       return
     }
 
-    const displays = screen.getAllDisplays()
-    const geometries = displays.map(displayGeometry)
+    const previous = published
+    next.revision = ++revision
+    published = next
+    broadcastToRenderers('spiritagent:presentation:changed', next)
 
-    try {
-      const bounds = await readNativeDisplayBounds(
-        options.helperPath,
-        displays.map(display => screen.dipToScreenRect(null, display.bounds))
-      )
-
-      if (disposed || generation !== displayResolutionGeneration) {
-        return
-      }
-
-      for (const [index, physical] of bounds.entries()) {
-        if (physical) {
-          displayResolutions.set(displays[index].id, {
-            geometry: geometries[index],
-            width: physical.width,
-            height: physical.height
-          })
-        }
-      }
-    } catch (error) {
-      if (!disposed && generation === displayResolutionGeneration) {
-        options.log(`[desktop] physical display resolution: ${errorMessage(error)}`)
-      }
-    }
-
-    if (!disposed && generation === displayResolutionGeneration) {
-      publish()
+    if (
+      previous?.effectiveMode !== effectiveMode ||
+      previous.status !== status ||
+      previous.switchBlockedReason !== next.switchBlockedReason
+    ) {
+      options.onModeChanged()
     }
   }
 
-  function publish(): void {
-    revision += 1
-    broadcastToAllWindows(IPC.event.presentationChanged, snapshot())
-    background.publish()
-
-    if (notifiedMode !== effectiveMode || notifiedStatus !== status) {
-      notifiedMode = effectiveMode
-      notifiedStatus = status
-      options.onModeChanged()
-    }
+  function resetHostGeometry() {
+    nativeWorkArea = null
+    nativeWorkAreaEpoch = null
+    nativeSystemTray = null
+    nativeSystemTrayReceived = false
   }
 
   function destroyWindows(): void {
@@ -524,26 +481,22 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
     avatarOrbit.destroy()
     windows.destroy()
     activeDisplay = null
-    nativeWorkArea = null
-    nativeWorkAreaEpoch = null
-    nativeSystemTray = null
-    nativeSystemTrayReceived = false
+    resetHostGeometry()
     stageAvailable = false
+    hostWarning = null
     fullscreen = false
     spaceRevision = undefined
     background.reset()
   }
 
   function scheduleRecovery(reason: string, recordInterruption = true): void {
-    if (status === 'inactive' || status === 'failed') {
+    if (disposed || recoveryPending || status === 'inactive' || status === 'failed') {
       return
     }
 
+    recoveryPending = true
     invalidateStartup(reason)
-    nativeWorkArea = null
-    nativeWorkAreaEpoch = null
-    nativeSystemTray = null
-    nativeSystemTrayReceived = false
+    resetHostGeometry()
     foreground = false
     publish()
 
@@ -562,8 +515,12 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
         return
       }
 
-      await leave(reason, false, recordInterruption)
-    }).catch(error => options.log(`[desktop] recovery: ${errorMessage(error)}`))
+      await leave({ reason, recordInterruption })
+    })
+      .catch(error => options.log(`[desktop] recovery: ${errorMessage(error)}`))
+      .finally(() => {
+        recoveryPending = false
+      })
   }
 
   function invalidateStartup(reason: string, cancelled = false): void {
@@ -580,11 +537,41 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
     windows.invalidateReady(reason)
   }
 
-  async function leave(
-    reason?: string,
-    preservePreparation = false,
-    recordInterruption = Boolean(reason)
-  ): Promise<void> {
+  async function resumeWindow(reason?: string) {
+    const main = options.getMainWindow()
+
+    if (!disposed && options.authenticated() && main && !main.isDestroyed()) {
+      try {
+        await restoreUiState(main)
+      } catch (error) {
+        options.log(`[desktop] main view restore failed: ${errorMessage(error)}`)
+        reason ??= `界面状态恢复失败：${errorMessage(error)}`
+      }
+    }
+
+    status = reason ? 'failed' : 'inactive'
+    failureReason = reason ?? null
+
+    if (reason) {
+      suppressAutoRestore = true
+    }
+
+    publish()
+
+    if (!disposed && !isWindowShown(main)) {
+      options.restoreSprite()
+    }
+  }
+
+  async function leave({
+    reason,
+    recordInterruption = Boolean(reason),
+    restarting = false
+  }: {
+    reason?: string
+    recordInterruption?: boolean
+    restarting?: boolean
+  } = {}): Promise<void> {
     let finalReason = reason
 
     const source = windows.getInteractive()
@@ -598,18 +585,13 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       !source.isDestroyed() &&
       uiState.isOwner(source.webContents)
 
-    prepareDesktopMedia &&= preservePreparation
     health.stopMode()
     clearDockPreview()
     avatarOrbit.interrupt()
     status = 'recovering'
-    nativeWorkArea = null
-    nativeWorkAreaEpoch = null
-    nativeSystemTray = null
-    nativeSystemTrayReceived = false
+    resetHostGeometry()
     setRunningApplications({ status: 'inactive', error: null, windows: [] })
     stageEpoch += 1
-    background.invalidate()
     background.interrupt()
     publish()
 
@@ -628,49 +610,29 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
     const recording = recordInterruption && reason ? journal.markMainInterruption() : Promise.resolve()
 
     try {
-      await native.stop()
-    } catch (error) {
-      options.log(`[desktop] restore failed: ${errorMessage(error)}`)
-
       try {
+        await native.stop()
+      } catch (error) {
+        options.log(`[desktop] restore failed: ${errorMessage(error)}`)
         await native.recover()
-      } catch (recoveryError) {
-        finalReason = `系统桌面恢复失败：${errorMessage(recoveryError)}`
-        throw recoveryError
       }
+
+      if (process.platform === 'darwin') {
+        journal.clearMacosActive()
+      }
+    } catch (recoveryError) {
+      finalReason = `系统桌面恢复失败：${errorMessage(recoveryError)}`
+      throw recoveryError
     } finally {
       try {
         destroyWindows()
 
-        if (process.platform === 'darwin') {
-          journal.clearMacosActive()
-        }
-
         foreground = false
 
-        const main = options.getMainWindow()
-
-        if (!disposed && options.authenticated() && main && !main.isDestroyed()) {
-          try {
-            await restoreUiState(main)
-          } catch (error) {
-            options.log(`[desktop] main view restore failed: ${errorMessage(error)}`)
-            finalReason ??= `界面状态恢复失败：${errorMessage(error)}`
-          }
-        }
-
         effectiveMode = 'window'
-        status = finalReason ? 'failed' : 'inactive'
-        failureReason = finalReason ?? null
 
-        if (finalReason) {
-          suppressAutoRestore = true
-        }
-
-        publish()
-
-        if (!isWindowShown(main)) {
-          options.restoreSprite()
+        if (!restarting || finalReason) {
+          await resumeWindow(finalReason)
         }
       } finally {
         await recording
@@ -678,7 +640,31 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
     }
   }
 
-  async function enter(sender?: WebContents, targetDisplayId?: number): Promise<void> {
+  // 切屏直接交接给新桌面。原生恢复或新屏准备失败时，窗口重新取得视图所有权。
+  async function restartDesktop(id: number, remember: boolean) {
+    const generation = startupGeneration
+    const identity = options.authIdentity()
+
+    await leave({ restarting: true })
+
+    try {
+      assertHandoffIdentity(identity)
+
+      if (generation === startupGeneration) {
+        await enter(undefined, { id, remember })
+      } else {
+        await resumeWindow()
+      }
+    } catch (error) {
+      if (status === 'recovering') {
+        await resumeWindow(errorMessage(error))
+      }
+
+      throw error
+    }
+  }
+
+  async function enter(sender?: WebContents, target?: { id: number; remember: boolean }): Promise<void> {
     if (effectiveMode === 'desktop') {
       return
     }
@@ -707,6 +693,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
 
     const startup = new AbortController()
     desktopStartup = startup
+    const preferred = preferences.get()
     const startingIdentity = options.authIdentity()
     const currentGeneration = startupGeneration
     let hiddenSource: { win: BrowserWindow; minimized: boolean } | undefined
@@ -754,10 +741,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
     }
 
     status = 'starting'
-    nativeWorkArea = null
-    nativeWorkAreaEpoch = null
-    nativeSystemTray = null
-    nativeSystemTrayReceived = false
+    resetHostGeometry()
     setRunningApplications({ status: 'loading', error: null, windows: [] })
     failureReason = null
     hostWarning = null
@@ -769,14 +753,11 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
 
       const allDisplays = screen.getAllDisplays()
 
-      const preferred = preferences.get()
+      const selected = resolveDisplay(allDisplays, target?.id ?? preferred.displayId, sender, options.getMainWindow())
 
-      const selected = resolveDisplay(
-        allDisplays,
-        targetDisplayId ?? preferred.displayId,
-        sender,
-        options.getMainWindow()
-      )
+      if (target && selected?.id !== target.id) {
+        throw new Error('目标显示器已断开。')
+      }
 
       if (!selected) {
         throw new Error('当前没有可用显示器，请连接显示屏后重试。')
@@ -786,13 +767,17 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
         throw new Error('屏幕没有足够空间显示桌面底栏，请使用窗口模式。')
       }
 
-      // 临时回退不覆盖首选屏，重新接入后仍可按原选择进入。
-      if (preferred.displayId === null) {
-        await preferences.set({ displayId: selected.id })
-      }
-
       assertAttempt()
-      activeDisplay = { ...selected, bounds: { ...selected.bounds } }
+      const initialDisplay = { ...selected, bounds: { ...selected.bounds } }
+      activeDisplay = initialDisplay
+
+      const confirmDisplay = () => {
+        const now = screen.getAllDisplays().find(display => display.id === initialDisplay.id)
+
+        if (!now || !sameDisplayGeometry(initialDisplay, now)) {
+          throw new Error('目标显示器已断开或布局已变化，请重新选择。')
+        }
+      }
 
       const main = windows.createInteractive(selected)
       avatarOrbit.prewarm(main)
@@ -813,7 +798,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       const assertReady = (): void => {
         assertAttempt()
 
-        if (surfaces.some(win => win.isDestroyed())) {
+        if (surfaces.some(win => win.isDestroyed() || win.webContents.isDestroyed())) {
           throw new Error('桌面准备期间账户或窗口已失效。')
         }
       }
@@ -888,6 +873,12 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
         })
       })
 
+      confirmDisplay()
+
+      if (!nativeWorkArea) {
+        throw new Error('桌面组件未确认可用屏幕区域，请重试。')
+      }
+
       if (!nativeSystemTrayReceived) {
         throw new Error('桌面组件未确认系统托盘状态，请修复组件后重试。')
       }
@@ -905,6 +896,14 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
         assertReady()
       }
 
+      // 宿主和目标视图都已就绪才保存模式。临时回退屏不替换原先的首选屏。
+      await preferences.set({
+        mode: 'desktop',
+        displayId: target?.remember ? selected.id : (preferred.displayId ?? selected.id)
+      })
+      assertReady()
+      confirmDisplay()
+      assertModeInputAvailable('desktop')
       claimView()
       enforceSurfaceBounds()
 
@@ -928,6 +927,12 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       options.getSpriteWindow()?.hide()
       publish()
     } catch (error) {
+      if (preferences.get().mode !== preferred.mode || preferences.get().displayId !== preferred.displayId) {
+        await preferences
+          .set(preferred)
+          .catch(saveError => options.log(`[desktop] preference rollback failed: ${errorMessage(saveError)}`))
+      }
+
       const cancellation: unknown = startup.signal.reason
       const blocked = cancellation instanceof ModeSwitchBlockedError || error instanceof ModeSwitchBlockedError
       const cancelled = cancellation instanceof DOMException && cancellation.name === 'AbortError'
@@ -938,7 +943,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       }
 
       try {
-        await leave(reason, false, Boolean(reason) && activeDisplay !== null)
+        await leave({ reason, recordInterruption: Boolean(reason) && activeDisplay !== null })
       } finally {
         try {
           await restoreHiddenSource()
@@ -985,7 +990,6 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
         app.on('browser-window-focus', refreshAccessibility)
       }
 
-      await refreshDisplayResolutions()
       publish()
     }
   }
@@ -993,7 +997,6 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
   function onDisplaysChanged(): void {
     clearDockPreview()
     avatarOrbit.interrupt()
-    void refreshDisplayResolutions()
     const activeDisplayId = activeDisplay?.id
     const displays = screen.getAllDisplays()
     const current = displays.find(display => display.id === activeDisplayId)
@@ -1025,10 +1028,8 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
             return
           }
 
-          await leave(undefined, true)
-
-          if (currentGeneration === startupGeneration) {
-            await enter(undefined, current?.id)
+          if (current) {
+            await restartDesktop(current.id, false)
           }
         }).catch(error => options.log(errorMessage(error)))
       })
@@ -1046,7 +1047,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       startupGeneration,
       authenticated: options.authenticated(),
       identity: options.authIdentity(),
-      locked: lastActivity.locked,
+      locked: systemLocked,
       isDesktopSender
     }
   }
@@ -1149,10 +1150,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
     const physical = trayLayoutToPhysical(layout, win, display)
 
     try {
-      await native.setTrayLayout(
-        physical,
-        () => current() && (layout === null || (!fullscreen && powerMonitor.getSystemIdleState(1) !== 'locked'))
-      )
+      await native.setTrayLayout(physical, () => current() && (layout === null || (!fullscreen && !screenLocked())))
     } catch (error) {
       if (current()) {
         scheduleRecovery(`系统托盘布局失败：${errorMessage(error)}`)
@@ -1289,10 +1287,6 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
 
     assertModeInputAvailable(mode)
 
-    if (mode === 'desktop' && !native.availability().supported) {
-      return Promise.reject(new Error(native.availability().reason || '当前系统不支持桌面模式。'))
-    }
-
     if (mode === 'window') {
       invalidateStartup('桌面准备已取消。', true)
     }
@@ -1313,13 +1307,28 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
 
       assertModeInputAvailable(mode)
 
-      const source = effectiveMode === 'desktop' ? windows.getInteractive() : options.getMainWindow()
+      if (mode === 'desktop') {
+        if (currentGeneration !== startupGeneration) {
+          return snapshot()
+        }
+
+        await enter(sender)
+
+        if (effectiveMode === 'desktop') {
+          suppressAutoRestore = false
+          journal.clearMainInterruption()
+        }
+
+        return snapshot()
+      }
+
+      const source = windows.getInteractive()
       const previousStatus = status
-      status = mode === 'desktop' ? 'starting' : 'recovering'
+      status = 'recovering'
       publish()
 
       try {
-        if (mode === 'window' && source && !source.isDestroyed() && uiState.isOwner(source.webContents)) {
+        if (source && !source.isDestroyed() && uiState.isOwner(source.webContents)) {
           await uiState.capture(source)
         }
 
@@ -1327,7 +1336,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
 
         assertModeInputAvailable(mode)
 
-        if (mode === 'window' && effectiveMode === 'desktop') {
+        if (effectiveMode === 'desktop') {
           await options.restoreMain(uiState.getSnapshot()?.navigation ?? DEFAULT_NAVIGATION)
           assertHandoffIdentity(identity)
         }
@@ -1336,17 +1345,18 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
 
         await preferences.set({ mode })
       } catch (error) {
-        if (mode === 'window' && effectiveMode === 'desktop') {
-          await options.closeSurfaces()
-          options.getSpriteWindow()?.hide()
+        if (effectiveMode === 'desktop') {
+          try {
+            await options.closeSurfaces()
+            options.getSpriteWindow()?.hide()
 
-          if (identity === options.authIdentity() && source && !source.isDestroyed()) {
-            try {
+            if (identity === options.authIdentity() && source && !source.isDestroyed()) {
               await restoreUiState(source)
-            } catch (restoreError) {
-              await leave(`界面交接恢复失败：${errorMessage(restoreError)}`)
-              throw error
             }
+          } catch (restoreError) {
+            options.log(`[desktop] restoring source failed: ${errorMessage(restoreError)}`)
+            await leave({ reason: `界面交接恢复失败：${errorMessage(restoreError)}` })
+            throw error
           }
         }
 
@@ -1355,42 +1365,13 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
         throw error
       }
 
-      if (mode === 'desktop' && currentGeneration !== startupGeneration) {
-        return snapshot()
-      }
-
       suppressAutoRestore = false
-      prepareDesktopMedia = mode === 'desktop'
-      publish()
+      await leave()
+      const target = options.getMainWindow()
 
-      if (mode === 'desktop') {
-        try {
-          await enter(sender)
-
-          if (effectiveMode === 'desktop' && snapshot().status === 'active') {
-            journal.clearMainInterruption()
-          }
-        } catch (error) {
-          if (error instanceof ModeSwitchBlockedError) {
-            throw error
-          }
-
-          if (snapshot().status !== 'failed') {
-            status = 'failed'
-            failureReason = errorMessage(error)
-            publish()
-          }
-
-          throw error
-        }
-      } else {
-        await leave()
-        const target = options.getMainWindow()
-
-        if (target && !target.isDestroyed() && target.isVisible()) {
-          options.getSpriteWindow()?.hide()
-          target.focus()
-        }
+      if (target && !target.isDestroyed() && target.isVisible()) {
+        options.getSpriteWindow()?.hide()
+        target.focus()
       }
 
       return snapshot()
@@ -1411,7 +1392,9 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
         throw new Error(block)
       }
 
-      if (!screen.getAllDisplays().some(display => display.id === id)) {
+      const target = screen.getAllDisplays().find(display => display.id === id)
+
+      if (!target) {
         throw new Error('显示器不可用。')
       }
 
@@ -1424,6 +1407,10 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       const previousStatus = status
 
       if (movingDesktop) {
+        if (!desktopSpaceFits(target)) {
+          throw new Error('目标显示器没有足够空间显示桌面底栏。')
+        }
+
         status = 'recovering'
         publish()
       }
@@ -1440,14 +1427,20 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
           throw new ModeSwitchBlockedError(blockedAfterCapture)
         }
 
-        await preferences.set({ displayId: id })
+        if (currentGeneration !== startupGeneration) {
+          throw new Error('切换显示器已取消。')
+        }
 
-        if (movingDesktop && currentGeneration === startupGeneration) {
-          await leave(undefined, true)
+        if (movingDesktop) {
+          const latest = screen.getAllDisplays().find(display => display.id === id)
 
-          if (currentGeneration === startupGeneration) {
-            await enter()
+          if (!latest || !desktopSpaceFits(latest)) {
+            throw new Error('目标显示器已不可用。')
           }
+
+          await restartDesktop(id, true)
+        } else {
+          await preferences.set({ displayId: id })
         }
       } finally {
         if (movingDesktop && effectiveMode === 'desktop' && status === 'recovering') {
@@ -1489,7 +1482,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
     }).catch(error => options.log(`[desktop] auto restore: ${errorMessage(error)}`))
   }
 
-  function registerIpc(ipcMain: IpcMain): void {
+  function registerIpc(ipcMain: MainIpc): void {
     uiState.register(ipcMain)
     disposeIpc = registerDesktopIpc(ipcMain, {
       windows,
@@ -1508,17 +1501,7 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       assertDesktop,
       assertSettings,
       serial,
-      isDisposed: () => disposed,
-      publish,
-      setStageActivity: activity => {
-        lastActivity = activity
-
-        if (activity.locked) {
-          avatarOrbit.interrupt()
-        }
-
-        background.publish()
-      }
+      publish
     })
   }
 
@@ -1622,6 +1605,20 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
 
       return serial(() => native.activateJumpListTask(target, task, eligible.current))
     },
+    setScreenLocked(locked: boolean) {
+      if (disposed || locked === systemLocked) {
+        return
+      }
+
+      systemLocked = locked
+
+      if (locked) {
+        clearDockPreview()
+        avatarOrbit.interrupt()
+      }
+
+      publish()
+    },
     getState: snapshot,
     captureUiState: async (): Promise<void> => {
       const source = effectiveMode === 'desktop' ? windows.getInteractive() : options.getMainWindow()
@@ -1643,7 +1640,6 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       clearDockPreview()
       uiState.accountChanged()
       suppressAutoRestore = true
-      prepareDesktopMedia = false
       background.accountChanged()
       hostReady = false
       invalidateStartup('桌面准备期间账户已变化。', true)
@@ -1655,13 +1651,23 @@ export function createDesktopPresentation(options: DesktopPresentationOptions) {
       })
     },
     navigate: (payload: AppNavigationTarget): boolean => {
-      const interactive = windows.getInteractive()
-
-      if (effectiveMode !== 'desktop' || !interactive || interactive.isDestroyed()) {
+      if (windowInputEnabled()) {
         return false
       }
 
-      sendToWindow(interactive, IPC.event.desktopNavigate, payload)
+      const interactive = windows.getInteractive()
+
+      if (
+        effectiveMode !== 'desktop' ||
+        status !== 'active' ||
+        !interactive ||
+        interactive.isDestroyed() ||
+        interactive.webContents.isDestroyed()
+      ) {
+        throw new Error('正在切换运行模式，请稍后打开主窗口。')
+      }
+
+      sendToWindow(interactive, 'spiritagent:desktop:navigate', payload)
       activateDesktopWindow(interactive, captureDesktopEligibility(interactive.webContents))
 
       return true

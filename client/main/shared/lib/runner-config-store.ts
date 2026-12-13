@@ -3,11 +3,13 @@ import { isDeepStrictEqual } from 'node:util'
 
 import log from 'electron-log/main'
 
+import type { SettingsSaveResult } from '@ipc/contracts'
 import { errorMessage } from '@runtime'
 
 import { isJsonValue, type JsonValue } from '../../../../shared/errors'
 import { isRecord } from '../../../../shared/is-record'
-import { createSerialQueue, isAccountId, RunnerNotConnectedError, safeReadJson } from '../utils'
+import { isAccountId } from '../../../shared/accounts'
+import { createSerialQueue, preserveDamagedFile, readLocalJson, RunnerNotConnectedError } from '../utils'
 
 import { writePrivateConfig } from './private-config-file'
 import {
@@ -26,6 +28,8 @@ let storePath: null | string = null
 let config: Record<string, unknown> = {}
 let pendingByAccount = new Map<string, PendingEdits>()
 let mirrorNeedsWrite = false
+let damaged = false
+let runnerPending = false
 
 // 串行化各写入入口的内存修改、落盘与推送。
 const enqueue = createSerialQueue()
@@ -41,21 +45,42 @@ let cloudSync: CloudSyncDelegate | null = null
 
 export function init({ spiritagentHome }: { spiritagentHome: null | string }): void {
   storePath = spiritagentHome ? path.join(spiritagentHome, FILENAME) : null
-  const parsed = storePath ? safeReadJson<unknown>(storePath) : null
+  runnerPending = false
+  let parsed: unknown
+
+  try {
+    parsed = storePath ? readLocalJson(storePath) : undefined
+  } catch {
+    parsed = null
+  }
+
+  damaged = parsed !== undefined && !isRecord(parsed)
   config = isRecord(parsed) ? parsed : {}
   const stamp = config.sync
   const pending = isRecord(stamp) ? stamp.pending : undefined
   pendingByAccount = new Map()
   mirrorNeedsWrite = false
 
+  if ((stamp !== undefined && !isRecord(stamp)) || (pending !== undefined && !isRecord(pending))) {
+    damaged = true
+  }
+
   if (isRecord(pending)) {
     for (const [accountId, value] of Object.entries(pending)) {
       const fields = readPendingFields(value)
+
+      if (!isAccountId(accountId) || !isRecord(value) || Object.keys(value).length !== Object.keys(fields).length) {
+        damaged = true
+      }
 
       if (isAccountId(accountId) && Object.keys(fields).length) {
         pendingByAccount.set(accountId, createPendingEdits(fields))
       }
     }
+  }
+
+  if (damaged) {
+    log.warn('[runner-config] Local config could not be fully restored, preserving original before save')
   }
 
   if (isRecord(stamp)) {
@@ -119,37 +144,58 @@ async function persist(value = config, pending = pendingByAccount): Promise<void
         }
       : value
 
+    if (damaged) {
+      await preserveDamagedFile(storePath)
+      damaged = false
+    }
+
     await writePrivateConfig(storePath, JSON.stringify(disk, null, 2))
   }
 
   mirrorNeedsWrite = false
 }
 
-async function pushRunnerConfig(): Promise<void> {
-  // Runner 未连接时跳过：连接后的 runner_ready 握手会推送完整配置；其他推送失败记录原因。
-  if (pushTarget) {
-    try {
-      await pushTarget(config)
-    } catch (error) {
-      if (!(error instanceof RunnerNotConnectedError)) {
-        log.warn('[runner-config] pushing config to runner failed:', error)
-      }
+async function pushRunnerConfig(): Promise<boolean> {
+  try {
+    await pushTarget?.(config)
+    runnerPending = false
+
+    return true
+  } catch (error) {
+    // 离线时下次握手会推送全量配置。已连接但未确认的变更允许原值重试。
+    if (error instanceof RunnerNotConnectedError) {
+      return true
     }
+
+    runnerPending = true
+    log.warn('[runner-config] Apply failed:', error)
+
+    return false
   }
 }
 
-/** 本地编辑落盘后才发布镜像和待上传修改。 */
-function changeLocked<T>(change: (config: Record<string, unknown>) => T, pushRunner = true): Promise<T> {
+async function changeLocked(
+  change: (config: Record<string, unknown>) => void,
+  pushRunner: boolean,
+  isCurrent?: () => boolean
+): Promise<void> {
   const accountId = cloudSync?.currentAccount() ?? null
   const sameAccount = (): boolean => (cloudSync?.currentAccount() ?? null) === accountId
 
-  const saved = enqueue(async () => {
-    if (!sameAccount()) {
+  await enqueue(async () => {
+    if (!sameAccount() || isCurrent?.() === false) {
       throw new Error('The account changed before settings were saved.')
     }
 
     const next = structuredClone(config)
-    const result = change(next)
+    change(next)
+
+    if (isDeepStrictEqual(config, next) && !mirrorNeedsWrite) {
+      pushRunner = pushRunner && runnerPending
+
+      return
+    }
+
     let pending = pendingByAccount
 
     if (accountId) {
@@ -180,20 +226,14 @@ function changeLocked<T>(change: (config: Record<string, unknown>) => T, pushRun
     if (shouldNotify && sameAccount()) {
       cloudSync?.onLocalChange()
     }
-
-    return result
   })
 
-  return saved.then(async result => {
-    if (pushRunner && sameAccount() && (!accountId || mirrorAccountId() === accountId)) {
-      await pushRunnerConfig()
-    }
-
-    return result
-  })
+  if (pushRunner && sameAccount() && (!accountId || mirrorAccountId() === accountId) && !(await pushRunnerConfig())) {
+    throw new Error('Saved locally. Runner did not confirm the change.')
+  }
 }
 
-function applyFields(target: Record<string, unknown>, fields: SyncedFields): void {
+export function applyFields(target: Record<string, unknown>, fields: SyncedFields): void {
   for (const [key, value] of Object.entries(fields)) {
     setIn(target, key.split('.'), value)
   }
@@ -298,8 +338,9 @@ export function pendingSyncedUpload(accountId: string): { fields: SyncedFields; 
 
 export async function patch(
   keyPath: readonly (number | string)[],
-  value: unknown
-): Promise<{ error?: string; ok: boolean }> {
+  value: unknown,
+  options?: MutationOptions
+): Promise<SettingsSaveResult> {
   if (!Array.isArray(keyPath) || keyPath.length === 0) {
     return { error: 'path must be a non-empty array', ok: false }
   }
@@ -312,20 +353,22 @@ export async function patch(
     return { error: 'value must be JSON data', ok: false }
   }
 
-  return mutate(target => setIn(target, keyPath, value))
+  return mutate(target => setIn(target, keyPath, value), options)
 }
 
-/** fn 串行变更配置；fn 抛错或落盘失败时恢复原镜像并返回失败，与 `patch` 一致。`pushRunner: false` 时只落盘、不推送 Runner。 */
-export async function mutate<T>(
-  fn: (config: Record<string, unknown>) => T,
-  { pushRunner = true }: { pushRunner?: boolean } = {}
-): Promise<{ error?: string; mutated?: T; ok: boolean }> {
-  if (typeof fn !== 'function') {
-    return { error: 'mutate requires a function', ok: false }
-  }
+interface MutationOptions {
+  isCurrent?: () => boolean
+  pushRunner?: boolean
+}
 
+export async function mutate(
+  change: (config: Record<string, unknown>) => void,
+  { pushRunner = true, isCurrent }: MutationOptions = {}
+): Promise<SettingsSaveResult> {
   try {
-    return { mutated: await changeLocked(fn, pushRunner), ok: true }
+    await changeLocked(change, pushRunner, isCurrent)
+
+    return { ok: true }
   } catch (err: unknown) {
     return { error: errorMessage(err), ok: false }
   }
@@ -389,31 +432,36 @@ export function getDisabledToolsets(): Set<string> {
 // 路径段来自渲染层：只接受字符串键与数组下标，并拒绝能触及原型链的键，避免污染主进程对象原型。
 function isSafeKey(key: unknown): key is number | string {
   if (typeof key === 'number') {
-    return Number.isInteger(key) && key >= 0
+    return Number.isSafeInteger(key) && key >= 0
   }
 
-  return typeof key === 'string' && isSafeConfigKey(key)
+  return typeof key === 'string' && !!key && !/[.\0]/.test(key) && isSafeConfigKey(key)
 }
 
-// 只沿自有属性下行，继承成员不当作已有的嵌套对象。
-function ownChild(obj: Record<string, unknown>, key: number | string): unknown {
-  return Object.hasOwn(obj, key) ? obj[key] : undefined
-}
+function setIn(target: Record<string, unknown>, path: readonly (number | string)[], value: unknown): void {
+  let node = target
 
-function setIn(obj: Record<string, unknown>, keyPath: readonly (number | string)[], value: unknown): void {
-  let cursor: Record<string, unknown> = obj
-
-  for (let i = 0; i < keyPath.length - 1; i++) {
-    const k = keyPath[i]
-    let next = ownChild(cursor, k)
-
-    if (next == null || typeof next !== 'object') {
-      next = {}
-      cursor[k] = next
+  for (const [index, key] of path.entries()) {
+    if (Array.isArray(node) ? typeof key !== 'number' || key > node.length : typeof key !== 'string') {
+      throw new Error('Invalid config array index')
     }
 
-    cursor = next as Record<string, unknown>
-  }
+    if (index === path.length - 1) {
+      node[key] = value
 
-  cursor[keyPath[keyPath.length - 1]] = value
+      return
+    }
+
+    if (!Object.hasOwn(node, key) || node[key] == null) {
+      node[key] = typeof path[index + 1] === 'number' ? [] : {}
+    }
+
+    const next = node[key]
+
+    if (!isRecord(next) && !Array.isArray(next)) {
+      throw new Error('A setting cannot also be a group')
+    }
+
+    node = next as Record<string, unknown>
+  }
 }

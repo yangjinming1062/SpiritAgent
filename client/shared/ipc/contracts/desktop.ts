@@ -47,6 +47,7 @@ export interface SurfaceCompanionState {
 
 export interface DesktopSurfaceChangedEvent {
   companion: SurfaceCompanionState
+  maximized: boolean
   open: boolean
   openVisible: boolean
   revision: number
@@ -74,10 +75,17 @@ export interface DesktopSpriteRestPosition extends DesktopSpritePosition {
 
 export const SPRITE_SCALE_LIMITS = { max: 3, min: 0.3 } as const
 
-// 渲染层偏好写穿透：key 为点键（companion.voice_id / ui.theme 等），value 原样入云同步管道。
 export interface SpiritAgentPrefsSet {
-  key: string
-  value: unknown
+  authSessionId: string
+  key:
+    | 'ui.theme'
+    | 'companion.voice_id'
+    | 'companion.autoplay_voice'
+    | 'companion.response_preference'
+    | 'companion.reduce_transparency'
+    | 'companion.disturbance_preference'
+    | 'companion.disturbance_tier'
+  value: string | boolean
 }
 
 export interface DesktopServerVoiceSelection {
@@ -96,17 +104,21 @@ export const DEFAULT_SHORTCUTS: Readonly<DesktopShortcutsConfig> = {
   toggleVisibility: 'Alt+Shift+H'
 } as const
 
+export const SHORTCUT_ACTIONS = ['toggleVisibility', 'openMain'] as const
+
 export interface ShortcutRegistrationStatus {
-  error?: string
+  error?: 'invalid' | 'occupied' | 'registerFailed'
   registered: boolean
 }
 
 export interface DesktopShortcutsState {
+  revision: number
   config: DesktopShortcutsConfig
   status: Record<keyof DesktopShortcutsConfig, ShortcutRegistrationStatus>
 }
 
 export interface DesktopShortcutsSetPayload {
+  authSessionId: string
   shortcuts: Partial<DesktopShortcutsConfig>
 }
 
@@ -114,6 +126,6 @@ export interface DesktopShortcutsSetPayload {
 export interface DesktopPrefsHydrated {
   accountId: string | null
   companion: Record<string, unknown>
-  // 顶层原始值同步键（PROTOCOL「配置所有权与云同步」），从 user_settings.language 透传过来；null/undefined 表示云端未设置（回落 DEFAULT_LOCALE）。
+  // null 表示重置语言，局部更新省略此字段。
   language?: null | string
 }

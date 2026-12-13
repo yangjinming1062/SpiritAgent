@@ -16,12 +16,10 @@ import {
   Tray
 } from 'electron'
 
-import { IPC, type SpiritAgentUiTheme } from '@ipc/contracts'
+import type { SpiritAgentUiTheme } from '@ipc/contracts'
 import { errorMessage } from '@runtime'
 
-import { CLIENT_LIMITS } from '../../shared/constants'
 import { createBackendClient, isRetryableBackendError } from '../backend/client'
-import { createEnsureBackend } from '../backend/ensure-backend'
 import { createDesktopGateway } from '../backend/gateway'
 import { createBackendHttp, createElectronFetch } from '../backend/http'
 import { createBackendSession } from '../backend/session'
@@ -55,7 +53,6 @@ import {
   registerSingleInstanceForwarder,
   showMainWindow
 } from '../lifecycle/tray'
-import { createContextMenuHelpers } from '../lifecycle/window-context-menu-helpers'
 import { createWindowHandlers } from '../lifecycle/window-handlers'
 import { createZoomPersistence } from '../lifecycle/zoom-persistence'
 import { createRunnerBridge } from '../runner/bridge'
@@ -66,43 +63,16 @@ import { ASSET_FETCH_TIMEOUT_MS, DEFAULT_CSP_POLICY, DEV_CSP_POLICY } from '../s
 import { isSenderWindow } from '../security/ipc-trust'
 import { resolveDesktopHome, resolveInstallHome } from '../security/paths'
 import type { BackendSessionPort } from '../shared/backend-port'
+import { readStoredBackendUrl } from '../shared/config'
 import { createConfigSync, uiThemeFromConfig } from '../shared/lib/config-sync'
 import * as runnerConfigStore from '../shared/lib/runner-config-store'
-import { broadcastToAllWindows, fileExists } from '../shared/utils'
+import { broadcastExcept, broadcastToRenderers, fileExists } from '../shared/utils'
 
-export interface EntryServices {
-  appRoot: string
-  assetDiskCache: ReturnType<typeof createAssetDiskCache>
-  audioOutput: ReturnType<typeof createAudioOutput>
-  authBroadcaster: ReturnType<typeof createAuthBroadcaster>
-  backendHttp: ReturnType<typeof createBackendHttp>
-  configSync: ReturnType<typeof createConfigSync>
-  ensureBackend: ReturnType<typeof createEnsureBackend>['ensureBackend']
-  ensureBackendSession: () => BackendSessionPort
-  getAppIconPath: ReturnType<typeof createAppIconResolver>
-  getMainWindow: () => BrowserWindow | null
-  gatewayRuntime: ReturnType<typeof createDesktopGateway> | undefined
-  isPackaged: boolean
-  mediaIpc: ReturnType<typeof registerMediaIpc>
-  presentation: DesktopPresentation | null
-  publishUiTheme: (theme: SpiritAgentUiTheme) => void
-  readBackendAsset: ReturnType<typeof createBackendAssetReader>
-  resetBackendCache: () => void
-  rememberLog: (message: string) => void
-  runnerHost: ReturnType<typeof createRunnerHost>
-  sessionHistoryDiskCache: ReturnType<typeof createSessionHistoryDiskCache>
-  sessionRuntime: ReturnType<typeof createSessionRuntime>
-  showMainWindow: () => void
-  spiritagentHome: string
-  surfaces: SurfacesManager | null
-  voicePlaybackStore: ReturnType<typeof createVoicePlaybackStore>
-  start: (authActions: ReturnType<typeof registerAuthIpc>) => Promise<void>
-}
+export type EntryServices = ReturnType<typeof createEntryServices>
 
-/** 组合根：只按依赖顺序构造服务，不注册 IPC，也不安装窗口。 */
-export function createEntryServices(): EntryServices {
-  const devServer = process.env.SPIRITAGENT_DESKTOP_DEV_SERVER
+export function createEntryServices() {
   const isPackaged = app.isPackaged
+  const devServer = isPackaged ? undefined : process.env.SPIRITAGENT_DESKTOP_DEV_SERVER
   const isMac = process.platform === 'darwin'
   const appRoot = app.getAppPath()
 
@@ -110,12 +80,10 @@ export function createEntryServices(): EntryServices {
 
   let mainWindow: BrowserWindow | null = null
   const getMainWindow = (): BrowserWindow | null => mainWindow
-  let surfaces: null | SurfacesManager = null
-  let presentation: DesktopPresentation | null = null
 
   const publishUiTheme = (theme: SpiritAgentUiTheme): void => {
-    presentation?.setUiTheme(theme)
-    broadcastToAllWindows(IPC.event.uiThemeChanged, { theme })
+    presentation.setUiTheme(theme)
+    broadcastToRenderers('spiritagent:ui-theme-changed', { theme })
   }
 
   const remoteDisplayReason = applyChromiumSwitches(app)
@@ -136,32 +104,20 @@ export function createEntryServices(): EntryServices {
   const electronFetch = createElectronFetch(electronNet)
   const backendHttp = createBackendHttp(electronFetch)
 
-  let sessionRuntime: ReturnType<typeof createSessionRuntime>
-
   const ensureBackendSession = (): BackendSessionPort => sessionRuntime.ensureBackendSession()
 
-  const { ensureBackend, resetBackendCache } = createEnsureBackend({
-    appName,
-    backendHttp,
-    spiritagentHome,
-    logBootStep: message => rememberLog(`[boot] ${message}`),
-    getAuthToken: () => ensureBackendSession().getToken(),
-    getCurrentBaseUrl: () => ensureBackendSession().getSession()?.baseUrl ?? null
-  })
-
   const configSync = createConfigSync({
-    createBackendClient: ({ baseUrl }) => createBackendClient({ baseUrl, fetch: electronFetch }),
-    ensureBackend: () => ensureBackend(),
-    getCurrentAccountId: () => ensureBackendSession().getSession()?.accountId ?? null,
-    getCurrentToken: () => ensureBackendSession().getToken(),
+    createBackendClient: ({ baseUrl, token }) => createBackendClient({ baseUrl, token, fetch: electronFetch }),
+    getCurrentAuth: () => sessionRuntime.getCurrentAuth(),
     isRetryableError: isRetryableBackendError,
     log: rememberLog,
+    onSyncError: accountId => broadcastToRenderers('spiritagent:prefs-sync-failed', accountId),
     onHydrated: payload => {
       const theme = uiThemeFromConfig(runnerConfigStore.read())
 
       syncShortcutsFromConfig()
 
-      broadcastToAllWindows(IPC.event.prefsHydrated, payload)
+      broadcastToRenderers('spiritagent:prefs-hydrated', payload)
 
       if (theme) {
         publishUiTheme(theme)
@@ -181,8 +137,7 @@ export function createEntryServices(): EntryServices {
   applyAppIdentity(app, appName)
 
   const zoomPersistence = createZoomPersistence({ app, rememberLog })
-  const surfaceCompanionPreferences = createSurfaceCompanionPreferences(app)
-  const contextMenuHelpers = createContextMenuHelpers({ electronNet })
+  const surfaceCompanionPreferences = createSurfaceCompanionPreferences(app, rememberLog)
   const openExternalUrl = createOpenExternalUrl(rememberLog)
 
   const menu = createMenu({
@@ -191,16 +146,16 @@ export function createEntryServices(): EntryServices {
     getMainWindow,
     isMac,
     menu: Menu,
-    minimizeWindow: win => surfaces?.minimizeWindow(win),
-    toggleMaximizeWindow: win => surfaces?.toggleMaximizeWindow(win),
+    minimizeWindow: win => surfaces.minimizeWindow(win),
+    toggleMaximizeWindow: win => surfaces.toggleMaximizeWindow(win),
     zoomPersistence
   })
 
   const windowHandlers = createWindowHandlers({
     clipboard,
-    contextMenuHelpers,
+    dialog,
     cspPolicies: { dev: DEV_CSP_POLICY, prod: DEFAULT_CSP_POLICY },
-    isDevServer: devServer,
+    rendererUrlFor,
     isMac,
     isPackaged,
     menu: Menu,
@@ -246,15 +201,13 @@ export function createEntryServices(): EntryServices {
     zoomPersistence
   })
 
-  let runnerHost: ReturnType<typeof createRunnerHost>
-  let gatewayRuntime: ReturnType<typeof createDesktopGateway> | undefined
   let authActions: ReturnType<typeof registerAuthIpc> | undefined
 
   const authBroadcaster = createAuthBroadcaster({
-    autoStartBridge: () => runnerHost.autoStart(),
+    syncRunner: () => runnerHost.syncSession(),
     onAuthChanged: () => {
-      gatewayRuntime?.authChanged()
       mediaIpc.authChanged()
+      gatewayRuntime.authChanged()
     },
     configSync,
     ensureBackendSession,
@@ -262,31 +215,25 @@ export function createEntryServices(): EntryServices {
     rebuildTrayMenu
   })
 
-  surfaces = createSurfacesManager({
+  const surfaces: SurfacesManager = createSurfacesManager({
+    onScreenLockChanged: locked => presentation.setScreenLocked(locked),
     authIdentity: () => ensureBackendSession().getSession()?.sessionId ?? null,
     createWindow: createSurfaceWindow,
     getCompanionPreference: () => surfaceCompanionPreferences.get(),
     getSpriteWindow: getMainWindow,
     isQuitting: () => appQuit.isQuitting(),
     navigateWindow: navigateSurfaceWindow,
-    prepareWindow: (win, target) => presentation?.restoreUiState(win, target) ?? Promise.resolve(),
-    isPreferencesSender: sender => presentation?.isDesktopSender(sender) ?? false,
+    prepareWindow: (win, target) => presentation.restoreUiState(win, target),
+    isPreferencesSender: sender => presentation.isDesktopSender(sender),
     rememberLog,
     saveCompanionPreference: preference => surfaceCompanionPreferences.set(preference),
     syncSpriteToDisplay,
-    routeToDesktop: payload => {
-      const state = presentation?.getState()
-
-      if (state && !state.windowInputEnabled && ['starting', 'recovering'].includes(state.status)) {
-        throw new Error('正在切换运行模式，请稍后打开主窗口。')
-      }
-
-      return presentation?.navigate(payload) ?? false
-    }
+    routeToDesktop: payload => presentation.navigate(payload)
   })
+
   surfaces.registerIpcHandlers({ ipcMain })
 
-  presentation = createDesktopPresentation({
+  const presentation: DesktopPresentation = createDesktopPresentation({
     userData: spiritagentHome,
     preloadPath,
     backgroundPreloadPath: path.join(import.meta.dirname, 'preload-background.cjs'),
@@ -298,32 +245,33 @@ export function createEntryServices(): EntryServices {
     rendererUrlFor,
     seedTheme: seedUiTheme,
     getSpriteWindow: getMainWindow,
-    getMainWindow: () => surfaces?.getWindow() ?? null,
-    restoreMain: target => surfaces?.restoreMainWindow(target) ?? Promise.resolve(),
-    isSettingsSender: sender => Boolean(isSenderWindow(sender, getMainWindow()) || surfaces?.isSurfaceSender(sender)),
-    closeSurfaces: () => surfaces?.closeSurface() ?? Promise.resolve(),
+    getMainWindow: surfaces.getWindow,
+    restoreMain: surfaces.restoreMainWindow,
+    isSettingsSender: sender => Boolean(isSenderWindow(sender, getMainWindow()) || surfaces.isSurfaceSender(sender)),
+    closeSurfaces: surfaces.closeSurface,
     restoreSprite: () => {
       if (!appQuit.isQuitting()) {
         zoomPersistence.restorePersistedZoomLevel(getMainWindow())
         showMainWindow()
       }
     },
-    authenticated: () => Boolean(sessionRuntime.ensureBackendSession().getSession()?.hasToken),
-    authIdentity: () => sessionRuntime.ensureBackendSession().getSession()?.sessionId ?? null,
-    authAccountId: () => sessionRuntime.ensureBackendSession().getSession()?.accountId ?? null,
+    authenticated: () => Boolean(ensureBackendSession().getSession()),
+    authIdentity: () => ensureBackendSession().getSession()?.sessionId ?? null,
+    authAccountId: () => ensureBackendSession().getSession()?.accountId ?? null,
     loadMedia: async (sender, reference) => {
       const asset = await readBackendAsset(sender, { ...reference, preferCache: true })
 
-      return { bytes: new Uint8Array(asset.buffer), mime: asset.mime }
+      return { bytes: asset.buffer, mime: asset.mime }
     },
     lockZoom: zoomPersistence.lockZoom,
     installWindowHandlers: windowHandlers.installSurfaceWindowHandlers,
     log: rememberLog,
     onModeChanged: rebuildTrayMenu
   })
+
   presentation.registerIpc(ipcMain)
 
-  sessionRuntime = createSessionRuntime({
+  const sessionRuntime = createSessionRuntime({
     createSession: createBackendSession,
     fetchImpl: electronFetch,
     log: rememberLog,
@@ -343,10 +291,11 @@ export function createEntryServices(): EntryServices {
   const readBackendAsset = createBackendAssetReader({
     assetDiskCache,
     assetFetchTimeoutMs: ASSET_FETCH_TIMEOUT_MS,
-    ensureBackend,
+    getPublicBaseUrl: () =>
+      ensureBackendSession().getSelectedAccount()?.baseUrl ?? readStoredBackendUrl(spiritagentHome),
     fetchImpl: electronFetch,
-    getCurrentAuth: () => sessionRuntime.getCurrentAuth(),
-    getSelectedAccountId: () => sessionRuntime.ensureBackendSession().getSelectedAccountId()
+    getCurrentAuth: sessionRuntime.getCurrentAuth,
+    getSelectedAccountId: () => ensureBackendSession().getSelectedAccount()?.id ?? null
   })
 
   const sessionHistoryDiskCache = createSessionHistoryDiskCache({ spiritagentHome })
@@ -355,15 +304,14 @@ export function createEntryServices(): EntryServices {
   const mediaIpc = registerMediaIpc({
     spiritagentHome,
     prepareAudioOutput: audioOutput.prepare,
-    ensureBackend,
     invokeApi: backendHttp.invoke,
-    getCurrentAuth: () => sessionRuntime.getCurrentAuth(),
-    getSelectedAccountId: () => sessionRuntime.ensureBackendSession().getSelectedAccountId(),
+    getCurrentAuth: sessionRuntime.getCurrentAuth,
     ipcMain,
     log: rememberLog
   })
 
-  runnerHost = createRunnerHost({
+  const runnerHost = createRunnerHost({
+    beginLockProbe: surfaces.beginLockProbe,
     createRunnerBridge,
     createRunnerProcess,
     createRunnerWsServer,
@@ -375,21 +323,12 @@ export function createEntryServices(): EntryServices {
     spiritagentHome
   })
 
-  gatewayRuntime = createDesktopGateway({
-    ensureBackend,
-    getCurrentAuth: () => sessionRuntime.getCurrentAuth(),
-    getTools: () => runnerHost.getBridge()?.getTools() ?? [],
-    dispatchCall: request => runnerHost.dispatchCall(request),
-    queryCall: callId => {
-      const bridge = runnerHost.getBridge()
-
-      if (!bridge) {
-        return Promise.reject(new Error('Runner is not available for result recovery'))
-      }
-
-      return bridge.dispatch('calls.get', { call_id: callId }, { timeoutMs: CLIENT_LIMITS.backendRequestTimeoutMs })
-    },
-    cancelCall: callId => runnerHost.cancelCall(callId),
+  const gatewayRuntime = createDesktopGateway({
+    getCurrentAuth: sessionRuntime.getCurrentAuth,
+    getTools: runnerHost.getTools,
+    dispatchCall: runnerHost.dispatchCall,
+    queryCall: runnerHost.queryCall,
+    cancelCall: runnerHost.cancelCall,
     mintWsTicket: backendHttp.mintWsTicket,
     syncTimezone: async (baseUrl, token) => {
       const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone
@@ -399,99 +338,92 @@ export function createEntryServices(): EntryServices {
       }
     },
     onState: (snapshot, authSessionId) =>
-      broadcastToAllWindows(IPC.event.gatewayStateChanged, { ...snapshot, authSessionId }),
-    onEvent: (event, authSessionId) => broadcastToAllWindows(IPC.event.gatewayEvent, { event, authSessionId }),
-    onExpired: authSessionId => broadcastToAllWindows(IPC.event.authSessionExpired, authSessionId),
+      broadcastToRenderers('spiritagent:gateway:state-changed', { ...snapshot, authSessionId }),
+    onEvent: (event, authSessionId, readers) =>
+      broadcastExcept(readers, 'spiritagent:gateway:event', { event, authSessionId }),
+    onExpired: authSessionId => broadcastToRenderers('spiritagent:auth:session-expired', authSessionId),
     log: rememberLog
   })
+
   runnerHost.onStatus(event =>
-    gatewayRuntime?.runnerStatus(event.type === 'running' || event.type === 'runner_ready' ? (event.tools ?? []) : [])
+    gatewayRuntime.runnerStatus(event.type === 'running' || event.type === 'runner_ready' ? (event.tools ?? []) : [])
   )
-  powerMonitor.on('resume', () => gatewayRuntime?.reconnect())
-  app.on('before-quit', () => gatewayRuntime?.close())
+  powerMonitor.on('resume', () => gatewayRuntime.reconnect())
+  app.on('before-quit', () => gatewayRuntime.close())
 
   const appQuit = installAppQuit({
     app,
     cleanupShortcuts,
     destroyTray,
-    flushConfig: () => configSync.flush(),
-    flushLog: () => desktopLogger.flushSync(),
+    flushConfig: async () => {
+      await Promise.all([configSync.flush(), zoomPersistence.flush(), sessionHistoryDiskCache.flush()])
+    },
+    flushLog: desktopLogger.flush,
     flushPlayback: () => voicePlaybackStore.flush(),
     stopAudioOutput: audioOutput.dispose,
     log: rememberLog,
-    restoreDesktop: () => presentation?.dispose() ?? Promise.resolve(),
+    restoreDesktop: presentation.dispose,
     runnerStopTimeoutMs: RUNNER_PROCESS_STOP_TIMEOUT_MS,
-    stopRunner: async () => {
-      const result = await runnerHost.getBridge()?.stop({ reason: 'app-quit' })
-
-      if (result?.ok === false) {
-        throw new Error(result.errors?.join(', ') || 'Runner did not stop')
-      }
-    }
+    stopRunner: runnerHost.shutdown
   })
 
   const start = async (actions: ReturnType<typeof registerAuthIpc>): Promise<void> => {
     authActions = actions
-    await app.whenReady().then(async () => {
-      if (appQuit.isQuitting()) {
-        return
-      }
+    await app.whenReady()
 
-      void audioOutput.prepare().catch(error => rememberLog(`[audio-output] Startup failed: ${String(error)}`))
+    if (appQuit.isQuitting()) {
+      return
+    }
 
-      setTimeout(() => {
-        if (!appQuit.isQuitting()) {
-          authBroadcaster.autoStartBridgeIfSignedIn()
+    void audioOutput.prepare().catch(error => rememberLog(`[audio-output] Startup failed: ${String(error)}`))
+
+    ensureBackendSession()
+    await presentation.initialize()
+    surfaces.watchSystemEvents()
+    menu.installApplicationMenu()
+    windowHandlers.installSessionHandlers()
+    windowHandlers.installContentSecurityPolicy()
+    windowHandlers.configureSpellChecker(app)
+    syncShortcutsFromConfig()
+
+    if (appQuit.isQuitting()) {
+      return
+    }
+
+    createSpriteWindow()
+
+    const trayDeps = {
+      app,
+      createWindow: createSpriteWindow,
+      dialog,
+      ensureBackendSession,
+      getAppIconPath,
+      getMainWindow,
+      Menu,
+      nativeImage,
+      presentation,
+      rememberLog,
+      removeAccount: actions.removeAccount,
+      switchAccount: actions.switchAccount,
+      Tray,
+      getIsQuitting: () => appQuit.isQuitting(),
+      surfaces
+    }
+
+    installTray(trayDeps)
+    registerSingleInstanceForwarder(trayDeps)
+    // 早期第二实例事件须在 installTray 写入托盘依赖后兑现：showMainWindow 依赖它。
+    singleInstance.replayEarlySecondInstance(showMainWindow)
+
+    if (!isPackaged && process.connected) {
+      process.send?.({ event: 'spiritagent:dev-ready' }, error => {
+        if (error) {
+          rememberLog(`[dev] launcher readiness failed: ${error.message}`)
         }
-      }, 200).unref()
+      })
+    }
 
-      await presentation?.initialize()
-      surfaces?.watchSystemEvents()
-      menu.installApplicationMenu()
-      windowHandlers.installMediaPermissions()
-      windowHandlers.installContentSecurityPolicy()
-      windowHandlers.configureSpellChecker(app)
-      syncShortcutsFromConfig()
-
-      if (appQuit.isQuitting()) {
-        return
-      }
-
-      createSpriteWindow()
-
-      const trayDeps = {
-        app,
-        createWindow: createSpriteWindow,
-        dialog,
-        ensureBackendSession,
-        getAppIconPath,
-        getMainWindow,
-        Menu,
-        nativeImage,
-        presentation: presentation ?? undefined,
-        rememberLog,
-        removeAccount: actions.removeAccount,
-        switchAccount: actions.switchAccount,
-        Tray,
-        getIsQuitting: () => appQuit.isQuitting(),
-        surfaces: surfaces ?? undefined
-      }
-
-      installTray(trayDeps)
-      registerSingleInstanceForwarder(trayDeps)
-      // 早期第二实例事件须在 installTray 写入托盘依赖后兑现：showMainWindow 依赖它。
-      singleInstance.replayEarlySecondInstance(showMainWindow)
-
-      if (!isPackaged && process.connected) {
-        process.send?.({ event: 'spiritagent:dev-ready' }, error => {
-          if (error) {
-            rememberLog(`[dev] launcher readiness failed: ${error.message}`)
-          }
-        })
-      }
-
-      app.on('activate', () => showMainWindow())
-    })
+    app.on('activate', showMainWindow)
   }
 
   if (!isPackaged && process.connected) {
@@ -516,38 +448,24 @@ export function createEntryServices(): EntryServices {
   }
 
   return {
-    appRoot,
     assetDiskCache,
-    audioOutput,
     authBroadcaster,
     backendHttp,
     configSync,
-    ensureBackend,
     ensureBackendSession,
-    getAppIconPath,
     getMainWindow,
-    get gatewayRuntime() {
-      return gatewayRuntime
-    },
-    isPackaged,
+    gatewayRuntime,
     mediaIpc,
-    get presentation() {
-      return presentation
-    },
+    presentation,
     publishUiTheme,
     readBackendAsset,
     rememberLog,
-    resetBackendCache,
-    get runnerHost() {
-      return runnerHost
-    },
+    runnerHost,
     sessionHistoryDiskCache,
     sessionRuntime,
     showMainWindow,
     spiritagentHome,
-    get surfaces() {
-      return surfaces
-    },
+    surfaces,
     voicePlaybackStore,
     start
   }

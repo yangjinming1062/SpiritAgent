@@ -1,18 +1,26 @@
 import { useStore } from '@nanostores/react'
-import type { ReactNode } from 'react'
+import { type ReactNode, useContext } from 'react'
 import { flushSync } from 'react-dom'
 
 import { useResolvedMediaSrc } from '@/features/media'
+import { AlertCircle } from '@/shared/lib/icons'
 import { requestResource } from '@/shared/lib/resource-request'
 import { presentationPorts } from '@/shared/presentation-ports'
 import { $locale } from '@/shared/store/locale'
 import { notifyError } from '@/shared/store/notifications'
+import { useStrings } from '@/shared/strings'
+import { voicePlaybackKey } from '@ipc/contracts'
 import type { MessageQuote, QuoteTarget } from '@protocol'
 
+import { isMessageQuote } from '../../../../shared/chat-quote-data'
 import { focusQuote, quoteCopy, quoteKey, QuoteStrip } from '../../../../shared/chat-quotes'
 
 import type { ChatMessageBody, ChatMessageListItem } from './chat-runtime-types'
 import { type ConversationViewController, useConversationView } from './conversation-view'
+import { RevealHistoryContext } from './history-pages'
+import { requestHistoryPage } from './session-history-cache'
+
+const pendingJumps = new WeakMap<Element, { button: HTMLElement }>()
 
 export function rowTarget(message: ChatMessageListItem, body: ChatMessageBody): QuoteTarget | null {
   if (!message.backendMessageId) {
@@ -51,7 +59,7 @@ export async function selectQuote(controller: ConversationViewController, target
       return
     }
 
-    if (quote.kind === 'unavailable') {
+    if (!isMessageQuote(quote) || quote.kind === 'unavailable' || quoteKey(quote.target) !== quoteKey(request)) {
       throw new Error(quoteCopy[$locale.get()].unavailable)
     }
 
@@ -69,13 +77,22 @@ export async function selectQuote(controller: ConversationViewController, target
 
 export function ChatQuoteStrip({ quote, onRemove }: { quote: MessageQuote; onRemove?: () => void }) {
   const { controller } = useConversationView()
+  const reveal = useContext(RevealHistoryContext)
   const copy = quoteCopy[useStore($locale)]
   const assistantName = useStore(presentationPorts().$companionName)
   const companion = useStore(controller.$chatSessionPresetId) === 'companion'
+  const mediaError = useStrings().chat.media.loadFailed
   const media = useResolvedMediaSrc({ type: 'image', url: quote.image_url ?? '' })
 
   async function open(button: HTMLElement): Promise<void> {
     const root = button.closest('[data-surface]')
+
+    if (!root || pendingJumps.get(root)?.button === button) {
+      return
+    }
+
+    pendingJumps.delete(root)
+    flushSync(() => reveal(quote.target.message_id))
 
     if (focusQuote(root, quote.target)) {
       return
@@ -83,34 +100,44 @@ export function ChatQuoteStrip({ quote, onRemove }: { quote: MessageQuote; onRem
 
     const sessionId = controller.$chatSessionId.get()
 
-    if (!sessionId || !root) {
+    if (!sessionId) {
       return
     }
 
     const revision = controller.historyRevision()
+    const jump = { button }
+    pendingJumps.set(root, jump)
+
+    const current = () =>
+      pendingJumps.get(root) === jump &&
+      button.isConnected &&
+      controller.isCurrent() &&
+      controller.$chatSessionId.get() === sessionId &&
+      controller.historyRevision() === revision
 
     try {
-      const page = await requestResource('sessions.get_session_history', {
-        path: { session_id: sessionId },
-        query: { around_id: quote.target.message_id }
-      })
+      const page = await requestHistoryPage(sessionId, { around_id: quote.target.message_id })
 
-      if (
-        !root.isConnected ||
-        !controller.isCurrent() ||
-        controller.$chatSessionId.get() !== sessionId ||
-        controller.historyRevision() !== revision
-      ) {
+      if (!current()) {
         return
       }
 
-      flushSync(() => controller.mergeHistoryPage(page.messages))
+      flushSync(() => {
+        controller.mergeHistoryPage(page.messages)
+        reveal(quote.target.message_id)
+      })
 
       if (!focusQuote(root, quote.target)) {
         notifyError(new Error(copy.unavailable), copy.unavailable)
       }
     } catch (error) {
-      notifyError(error, copy.unavailable)
+      if (current()) {
+        notifyError(error, copy.unavailable)
+      }
+    } finally {
+      if (pendingJumps.get(root) === jump) {
+        pendingJumps.delete(root)
+      }
     }
   }
 
@@ -121,7 +148,17 @@ export function ChatQuoteStrip({ quote, onRemove }: { quote: MessageQuote; onRem
       onOpen={onRemove ? undefined : el => void open(el)}
       onRemove={onRemove}
       quote={quote}
-      thumbnail={media.status === 'ready' ? <img alt="" src={media.src} /> : undefined}
+      thumbnail={
+        quote.image_url && (
+          <span className="grid size-[2.4rem] shrink-0 place-items-center rounded-md bg-fill-faint">
+            {media.src ? (
+              <img alt="" onError={media.onError} src={media.src} />
+            ) : (
+              media.status === 'failed' && <AlertCircle aria-label={mediaError} role="img" size={16} />
+            )}
+          </span>
+        )
+      }
     />
   )
 }
@@ -139,12 +176,21 @@ export function QuoteFrame({
     return <>{children}</>
   }
 
+  const key = quoteKey(target)
+
   return (
     <div
       className="sa-quote-unit"
       data-attachment-index={target.part === 'attachment' ? target.index : undefined}
       data-inbox-position={inboxPosition}
-      data-quote-key={quoteKey(target)}
+      data-message-key={
+        target.part === 'attachment'
+          ? undefined
+          : target.part === 'bubble'
+            ? voicePlaybackKey(target.message_id, target.index)
+            : key
+      }
+      data-quote-key={key}
       data-quote-message={target.message_id}
     >
       {children}

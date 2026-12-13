@@ -1,5 +1,32 @@
 import type { ApiSchemas } from './api.generated'
 import { isRecord } from './is-record'
+import { isResourceId } from './resource-id'
+import { isCount, isDateTime } from './validation'
+
+export function isReactionVisual(value: unknown): value is ApiSchemas['ReactionVisual'] {
+  return isRecord(value) && isResourceId(value.visual_id) && isCount(value.version) && value.version > 0
+}
+
+export function validPlayCommand(command: ApiSchemas['VisualPlayCommand']) {
+  return (
+    typeof command?.play_id === 'string' &&
+    command.play_id.length > 0 &&
+    command.status === 'queued' &&
+    isResourceId(command.visual_id) &&
+    isCount(command.visual_version) &&
+    command.visual_version > 0 &&
+    isCount(command.presentation_epoch) &&
+    isCount(command.state_revision) &&
+    ['desktop', 'life', 'sprite'].includes(command.target_surface) &&
+    ['actor', 'scene', 'cinematic'].includes(command.asset_kind) &&
+    (command.media_kind === 'image' || command.media_kind === 'video') &&
+    typeof command.media_path === 'string' &&
+    Boolean(command.media_path.trim()) &&
+    (command.poster_path === null || typeof command.poster_path === 'string') &&
+    typeof command.loop === 'boolean' &&
+    isDateTime(command.expires_at)
+  )
+}
 
 export const VISUAL_LIBRARY_SECTIONS = ['complete', 'sprite'] as const
 export type VisualLibrarySection = (typeof VISUAL_LIBRARY_SECTIONS)[number]
@@ -43,13 +70,43 @@ export function visualReferenceKind(file: File, video: boolean): ReferenceMediaK
   return video && (REFERENCE_VIDEO_TYPES.includes(file.type) || /\.(mp4|mov)$/i.test(file.name)) ? 'video' : null
 }
 
-export function isVisualReferenceSelection(value: unknown): value is VisualReferenceSelection {
+export function isVisualReference(value: unknown): value is ApiSchemas['VisualReferenceUpload'] {
   return (
     isRecord(value) &&
     typeof value.id === 'string' &&
+    /^ref_[A-Za-z0-9_-]{11}\.(?:png|jpg|webp|mp4|mov)$/.test(value.id) &&
     (value.media_kind === 'image' || value.media_kind === 'video') &&
     typeof value.preview_url === 'string' &&
-    typeof value.name === 'string'
+    !!value.preview_url
+  )
+}
+
+export function isVisualReferenceSelection(value: unknown): value is VisualReferenceSelection {
+  return isVisualReference(value) && 'name' in value && typeof value.name === 'string'
+}
+
+export function isVisualInterpretation(value: unknown): value is ApiSchemas['VisualInterpretation'] {
+  return (
+    isRecord(value) &&
+    typeof value.feasible === 'boolean' &&
+    (value.feasible ? isRecord(value.draft) : value.draft === null) &&
+    typeof value.reason === 'string' &&
+    typeof value.summary === 'string' &&
+    Array.isArray(value.details) &&
+    value.details.every(item => isRecord(item) && typeof item.label === 'string' && typeof item.value === 'string') &&
+    Array.isArray(value.materials) &&
+    value.materials.every(
+      item =>
+        isRecord(item) &&
+        isResourceId(item.id) &&
+        typeof item.name === 'string' &&
+        (item.role === 'outfit' || item.role === 'scene' || item.role === 'action') &&
+        (item.preview_url === null || typeof item.preview_url === 'string')
+    ) &&
+    (value.next_step === null ||
+      value.next_step === 'create_action' ||
+      value.next_step === 'create_outfit' ||
+      value.next_step === 'create_scene')
   )
 }
 

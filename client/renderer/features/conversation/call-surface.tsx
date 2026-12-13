@@ -8,6 +8,7 @@ import { requestResource } from '@/shared/lib/resource-request'
 import { presentationPorts } from '@/shared/presentation-ports'
 import { $auth } from '@/shared/store/auth'
 import { $locale } from '@/shared/store/locale'
+import { $surfaceScreenLocked } from '@/shared/store/surfaces'
 
 import {
   callCopy,
@@ -63,7 +64,7 @@ export function CallSurface({
   const auth = useStore($auth)
   const authId = auth.kind === 'authenticated' ? auth.snapshot.sessionId : null
   const copy = callCopy[useStore($locale)]
-  const locked = useStore(presentationPorts().$screenLocked)
+  const locked = useStore($surfaceScreenLocked)
   const name = useStore(presentationPorts().$companionName)
   const eligible = enabled && conversation.visible && !locked
   const call = useRealtimeCall({ sessionId, eligible })

@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useMemo, useState } from 'react'
 
 import { $chatSessionId, getConversationRuntime } from '@/features/conversation'
 import { useAsyncLoader } from '@/shared/hooks/use-async-loader'
 import { useAutoSave } from '@/shared/hooks/use-auto-save'
 import { captureAuthScope } from '@/shared/lib/authed-api'
+import { deepEqual } from '@/shared/lib/deep-equal'
 import { resolveReasoningEffort } from '@/shared/lib/reasoning-effort'
 import { requestResource } from '@/shared/lib/resource-request'
 import { getSpiritAgentConfig, saveSpiritAgentConfig } from '@/shared/spiritagent'
@@ -11,6 +12,8 @@ import { notifyError } from '@/shared/store/notifications'
 import { useStrings } from '@/shared/strings'
 import { AsyncSection, SaveStatus, SettingsSectionIntro } from '@/ui'
 import type { SpiritAgentConfigResponse } from '@protocol'
+
+import { validSessionInfo } from '../../../../../shared/message-content'
 
 import { InferenceForm, type InferenceFormState } from './inference-form'
 
@@ -48,47 +51,14 @@ const toConfig = (state: InferenceFormState): SpiritAgentConfigResponse => ({
   }
 })
 
-const sameForm = (left: InferenceFormState, right: InferenceFormState): boolean =>
-  left.reasoning_effort === right.reasoning_effort &&
-  left.enable_background_review === right.enable_background_review &&
-  left.enable_context_compression === right.enable_context_compression &&
-  left.context_compression_threshold === right.context_compression_threshold &&
-  left.chat_temperature === right.chat_temperature &&
-  left.title_generation_temperature === right.title_generation_temperature &&
-  left.compression_temperature === right.compression_temperature
-
 export function InferencePage(): React.JSX.Element {
   const t = useStrings()
   const a = t.settings.inference
 
-  const loader = useAsyncLoader<SpiritAgentConfigResponse>(() => getSpiritAgentConfig())
-  const [original, setOriginal] = useState(EMPTY)
-  const [state, setState] = useState(EMPTY)
-
-  const reset = useCallback((config: SpiritAgentConfigResponse): void => {
-    const next = readInferenceState(config)
-
-    setOriginal(next)
-    setState(next)
-  }, [])
-
-  const mountedRef = useRef(true)
-  const latestStateRef = useRef(state)
-  latestStateRef.current = state
-
-  useEffect(() => {
-    mountedRef.current = true
-
-    return () => {
-      mountedRef.current = false
-    }
-  }, [])
-
-  useEffect(() => {
-    if (loader.data) {
-      reset(loader.data)
-    }
-  }, [loader.data, reset])
+  const loader = useAsyncLoader(getSpiritAgentConfig)
+  const original = useMemo(() => (loader.data ? readInferenceState(loader.data) : EMPTY), [loader.data])
+  const [draft, setDraft] = useState<InferenceFormState | null>(null)
+  const state = draft ?? original
 
   const persist = async (state: InferenceFormState): Promise<void> => {
     const isCurrent = captureAuthScope()
@@ -106,9 +76,8 @@ export function InferencePage(): React.JSX.Element {
       return
     }
 
-    if (mountedRef.current && sameForm(latestStateRef.current, state)) {
-      reset(config)
-    }
+    loader.setData(config)
+    setDraft(current => (current === state ? null : current))
 
     if (sessionId) {
       try {
@@ -120,18 +89,22 @@ export function InferencePage(): React.JSX.Element {
           $chatSessionId.get() === sessionId &&
           runtime.$sessionSettings.get() === visibleSettings
         ) {
+          if (result?.session_id !== sessionId || !validSessionInfo(result.info)) {
+            throw new Error(a.refreshFailed)
+          }
+
           runtime.hydrateSessionInfo(result.info)
         }
       } catch (error) {
         if (isCurrent()) {
-          notifyError(error, t.chat.params.saveFailed)
+          notifyError(error, a.refreshFailed)
         }
       }
     }
   }
 
   const { status: saveStatus, retry: retrySave } = useAutoSave({
-    dirty: !sameForm(state, original),
+    dirty: !deepEqual(state, original),
     onError: error => notifyError(error, a.saveFailed),
     onSave: persist,
     value: state
@@ -149,7 +122,7 @@ export function InferencePage(): React.JSX.Element {
       <div className="space-y-6">
         <SettingsSectionIntro hint={a.intro} title={a.heading} />
 
-        <InferenceForm state={state} update={patch => setState(current => ({ ...current, ...patch }))} />
+        <InferenceForm state={state} update={patch => setDraft(current => ({ ...(current ?? original), ...patch }))} />
 
         <SaveStatus
           errorLabel={a.saveFailed}

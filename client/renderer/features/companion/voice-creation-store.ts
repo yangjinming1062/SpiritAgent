@@ -1,8 +1,8 @@
 import { atom } from 'nanostores'
 
-import { cloneVoice, designVoice, sampleLine, type VoiceDesignPreview } from '@/features/speech'
+import { createVoicePreview, sampleLine, type VoiceDesignPreview } from '@/features/speech'
 import { captureAuthScope } from '@/shared/lib/authed-api'
-import { isClientErrorIpc } from '@/shared/lib/ipc-error'
+import { isUncertainMutationIpc } from '@/shared/lib/ipc-error'
 import { log } from '@/shared/lib/log'
 import { requestResource } from '@/shared/lib/resource-request'
 import { registerStorageClearHandler } from '@/shared/lib/storage'
@@ -22,8 +22,7 @@ interface VoiceConfirmation {
   preview: VoiceDesignPreview
 }
 
-/** 失败类别：与语言无关，界面据此选措辞与恢复动作。 */
-type VoiceErrorCode = 'catalog' | 'design' | 'save' | 'cancel' | 'confirm_unknown'
+type VoiceErrorCode = 'design' | 'cancel' | 'confirm_unknown'
 
 interface VoiceCreationState {
   sessionId: string | null
@@ -184,7 +183,7 @@ async function createVoice(
 
     if (operation.live()) {
       updateVoiceCreation({
-        outcome: isClientErrorIpc(error) ? null : 'unknown',
+        outcome: isUncertainMutationIpc(error) ? 'unknown' : null,
         error: errorMessage(error, getStrings().voice.designFailed),
         errorCode: 'design'
       })
@@ -226,7 +225,17 @@ export function createDesignedVoice(
         return null
       }
 
-      description = generated.prompt
+      if (
+        typeof generated?.prompt !== 'string' ||
+        !generated.prompt.trim() ||
+        Array.from(generated.prompt).length > 200 ||
+        typeof generated.provider !== 'string' ||
+        !generated.provider.trim()
+      ) {
+        throw new Error(getStrings().voice.designFailed)
+      }
+
+      description = generated.prompt.trim()
       provider = generated.provider
       updateVoiceCreation({ prompt: description, provider, designPreview: null })
     }
@@ -237,7 +246,13 @@ export function createDesignedVoice(
 
     updateVoiceCreation({ phase: 'generating' })
 
-    return designVoice(description, previewText, id, provider)
+    return createVoicePreview({
+      kind: 'design',
+      prompt: description,
+      preview_text: previewText,
+      operation_id: id,
+      provider
+    })
   })
 }
 
@@ -248,7 +263,12 @@ export function createClonedVoice(): Promise<VoiceDesignPreview | null> {
     return Promise.resolve(null)
   }
 
-  return createVoice('generating', id => cloneVoice(sample.sample_id, sampleLine(), id), sample.sample_id)
+  return createVoice(
+    'generating',
+    id =>
+      createVoicePreview({ kind: 'clone', sample_id: sample.sample_id, preview_text: sampleLine(), operation_id: id }),
+    sample.sample_id
+  )
 }
 
 export async function cancelVoiceCreation(): Promise<void> {
@@ -272,7 +292,7 @@ export async function cancelVoiceCreation(): Promise<void> {
       return
     }
 
-    if (!result.cancelled) {
+    if (result?.cancelled !== true) {
       throw new Error(getStrings().voice.cancelFailed)
     }
 

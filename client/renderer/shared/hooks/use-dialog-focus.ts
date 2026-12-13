@@ -3,6 +3,8 @@ import { useLayoutEffect } from 'react'
 
 import { cycleTabFocus, FOCUSABLE_SELECTOR } from '@/shared/lib/focus-cycle'
 
+import { usePanelActivity } from '../context/panel-activity'
+
 export interface DialogFocusOptions {
   /** 监听挂在窗口捕获阶段（覆盖容器外的焦点）还是容器本身。 */
   scope?: 'container' | 'window'
@@ -14,8 +16,13 @@ export interface DialogFocusOptions {
  */
 export function useDialogFocus(content: RefObject<HTMLElement | null>, options: DialogFocusOptions = {}): void {
   const { scope = 'container' } = options
+  const active = usePanelActivity()
 
   useLayoutEffect(() => {
+    if (!active) {
+      return
+    }
+
     const previous = document.activeElement
 
     const dialog =
@@ -27,10 +34,15 @@ export function useDialogFocus(content: RefObject<HTMLElement | null>, options: 
       return
     }
 
-    dialog.querySelector<HTMLElement>(FOCUSABLE_SELECTOR)?.focus({ preventScroll: true })
+    const initial =
+      dialog.querySelector<HTMLElement>('[data-initial-focus]') ?? dialog.querySelector<HTMLElement>(FOCUSABLE_SELECTOR)
+
+    initial?.focus({ preventScroll: true })
 
     const containFocus = (event: KeyboardEvent): void => {
-      if (event.defaultPrevented) {
+      const foreground = document.activeElement?.closest('[role=dialog]')
+
+      if (event.defaultPrevented || (foreground && foreground !== dialog)) {
         return
       }
 
@@ -50,9 +62,14 @@ export function useDialogFocus(content: RefObject<HTMLElement | null>, options: 
         dialog.removeEventListener('keydown', containFocus)
       }
 
-      if (previous instanceof HTMLElement && previous.isConnected && previous.getClientRects().length) {
+      if (
+        previous instanceof HTMLElement &&
+        previous.isConnected &&
+        previous.getClientRects().length &&
+        (document.activeElement === document.body || dialog.contains(document.activeElement))
+      ) {
         previous.focus({ preventScroll: true })
       }
     }
-  }, [content, scope])
+  }, [content, scope, active])
 }

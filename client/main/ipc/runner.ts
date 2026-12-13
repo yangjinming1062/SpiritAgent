@@ -1,19 +1,29 @@
-import type { BrowserWindow, IpcMain } from 'electron'
+import type { BrowserWindow } from 'electron'
 
-import { type DesktopRunnerState, IPC, type RunnerCallOutcome, type RunnerCallRequest } from '@ipc/contracts'
+import {
+  type DesktopActivity,
+  type DesktopRunnerState,
+  type RunnerCallOutcome,
+  type RunnerCallRequest
+} from '@ipc/contracts'
 import { errorMessage } from '@runtime'
 
-import { isJsonValue } from '../../../shared/gateway'
+import { isJsonValue } from '../../../shared/errors'
+import { isRecord } from '../../../shared/is-record'
+import type { RunnerResponse, RunnerTools } from '../../../shared/runner'
 import { CLIENT_LIMITS } from '../../shared/constants'
-import type { RunnerBridge, RunnerBridgeEvent, RunnerBridgeOptions, RunnerBridgeStatus } from '../runner/bridge'
+import { readActivity } from '../runner/activity'
+import type { RunnerBridge, RunnerBridgeEvent, RunnerBridgeOptions } from '../runner/bridge'
 import type { CreateRunnerProcessOptions, RunnerProcess } from '../runner/process'
 import type { CreateRunnerWsServerOptions, RunnerWsServer } from '../runner/rpc-ws'
-import { assertSpriteHost } from '../security/ipc-trust'
+import { isSenderWindow } from '../security/ipc-trust'
 import type { BackendSessionPort } from '../shared/backend-port'
+import type { MainIpc } from '../shared/ipc'
 import * as store from '../shared/lib/runner-config-store'
 import { RunnerNotConnectedError, RunnerRpcError, sendToWindow } from '../shared/utils'
 
 export interface RunnerHostOptions {
+  beginLockProbe: () => (locked: boolean | null) => boolean
   createRunnerBridge: (options: RunnerBridgeOptions) => RunnerBridge
   createRunnerProcess: (options: CreateRunnerProcessOptions) => RunnerProcess
   createRunnerWsServer: (options: CreateRunnerWsServerOptions) => RunnerWsServer
@@ -26,14 +36,14 @@ export interface RunnerHostOptions {
 }
 
 export interface RunnerHost {
-  autoStart: () => void
-  autoStop: () => Promise<void>
-  getBridge: () => null | RunnerBridge
-  registerIpc: (ipcMain: IpcMain) => void
+  syncSession: () => Promise<void>
+  shutdown: () => Promise<void>
+  getTools: () => RunnerTools
+  queryCall: (callId: string) => Promise<RunnerResponse<'calls.get'>>
+  registerIpc: (ipcMain: MainIpc) => void
   dispatchCall: (request: RunnerCallRequest) => Promise<RunnerCallOutcome>
-  cancelCall: (callId: string) => Promise<boolean>
+  cancelCall: (callId: string, sessionId: string) => Promise<boolean>
   onStatus: (handler: (event: RunnerBridgeEvent) => void) => () => void
-  restartForCurrentSession: () => Promise<void>
 }
 
 // Runner 已给出确定结局的拒绝：工具报错或执行前被拒（failed）、同一 call_id 的参数冲突、非法标识；其余错误（取消、超时、断连、他处持有、日志判定未知）都不能证明工具没有产生副作用。
@@ -57,9 +67,28 @@ function runnerCallOutcomeFromError(error: unknown): RunnerCallOutcome {
 /** Runner 桥的唯一持有者：懒创建、登录自动启停，并向 IPC 与外部读者暴露窄接口。 */
 export function createRunnerHost(options: RunnerHostOptions): RunnerHost {
   let runnerBridge: null | RunnerBridge = null
+  let owner: string | undefined
+  let closed = false
   let appliedConfig: null | string = null
   let configGeneration = 0
   const statusHandlers = new Set<(event: RunnerBridgeEvent) => void>()
+
+  const sessionId = () => options.ensureBackendSession().getSession()?.sessionId
+
+  // 登录先于旧进程退出。只有原会话的取消可以继续送到已退役的桥。
+  function currentBridge() {
+    return !closed && owner && owner === sessionId() ? runnerBridge : null
+  }
+
+  function requireBridge() {
+    const bridge = currentBridge()
+
+    if (!bridge) {
+      throw new RunnerNotConnectedError('Runner is unavailable for this session.')
+    }
+
+    return bridge
+  }
 
   function ensureRunnerBridge(): RunnerBridge {
     if (runnerBridge) {
@@ -67,9 +96,7 @@ export function createRunnerHost(options: RunnerHostOptions): RunnerHost {
     }
 
     const pushConfig = async (server: RunnerWsServer, force = false): Promise<boolean> => {
-      if (!runnerBridge) {
-        return false
-      }
+      requireBridge()
 
       if (force) {
         configGeneration++
@@ -123,110 +150,82 @@ export function createRunnerHost(options: RunnerHostOptions): RunnerHost {
     })
 
     // 运行中保存配置后重新读取工具清单；握手时的推送由桥在读取清单前完成。
-    store.setPushTarget(() => runnerBridge?.syncConfig())
+    store.setPushTarget(() => currentBridge()?.syncConfig())
 
-    runnerBridge.onEvent((ev: RunnerBridgeEvent) => {
+    runnerBridge.onEvent(ev => {
+      if ((ev.type === 'running' || ev.type === 'runner_ready') && !currentBridge()) {
+        return
+      }
+
       statusHandlers.forEach(handler => handler(ev))
 
       if (ev.type === 'running' || ev.type === 'runner_ready') {
-        sendToWindow(options.getMainWindow(), IPC.event.runnerStatus, { tools: ev.tools ?? [], type: ev.type })
+        sendToWindow(options.getMainWindow(), 'spiritagent:runner:status', { tools: ev.tools ?? [], type: ev.type })
       } else {
         configGeneration++
         appliedConfig = null
-        sendToWindow(options.getMainWindow(), IPC.event.runnerStatus, { type: ev.type })
+        sendToWindow(options.getMainWindow(), 'spiritagent:runner:status', { type: ev.type })
       }
     })
 
     return runnerBridge
   }
 
-  async function startForCurrentSession(): Promise<{
-    error?: string
-    noop?: boolean
-    ok: boolean
-    reason?: string
-    status?: RunnerBridgeStatus
-  }> {
-    const session = options.ensureBackendSession().getSession()
+  async function stop(reason: string) {
+    const previous = owner
+    const result = await runnerBridge?.stop({ reason })
 
-    if (!session?.hasToken) {
-      return { ok: false, reason: 'no-session' }
+    if (result && !result.ok) {
+      throw new Error(result.errors?.join(', ') || 'Runner did not stop')
     }
 
-    const bridge = ensureRunnerBridge()
-    const status = bridge.getStatus()
-
-    if (status.phase === 'running' || status.phase === 'starting') {
-      return { noop: true, ok: true, status }
+    if (owner === previous) {
+      owner = undefined
     }
+  }
+
+  async function syncSession(): Promise<void> {
+    if (closed) {
+      return
+    }
+
+    const target = sessionId()
 
     try {
-      const next = await bridge.start()
-
-      return { ok: true, status: next }
-    } catch (error: unknown) {
-      return { error: errorMessage(error), ok: false }
-    }
-  }
-
-  async function stopCurrentSession({ reason }: { reason?: string } = {}): Promise<{
-    errors?: string[]
-    noop?: boolean
-    ok: boolean
-  }> {
-    if (!runnerBridge) {
-      return { noop: true, ok: true }
-    }
-
-    return runnerBridge.stop({ reason: reason || 'desktop-stop' })
-  }
-
-  function autoStart(): void {
-    startForCurrentSession()
-      .then(result => {
-        if (!result?.ok && !result?.noop) {
-          options.rememberLog(`[runner-bridge] auto-start failed: ${result.error || 'unknown'}`)
-        }
-      })
-      .catch((error: unknown) => {
-        options.rememberLog(`[runner-bridge] auto-start error: ${errorMessage(error)}`)
-      })
-  }
-
-  async function autoStop(): Promise<void> {
-    try {
-      const result = await stopCurrentSession({ reason: 'session-cleared' })
-
-      if (!result.ok) {
-        options.rememberLog(`[runner-bridge] auto-stop failed: ${result.errors?.join(', ') || 'Runner did not stop'}`)
+      if (owner && owner !== target) {
+        await stop(target ? 'account-switch' : 'session-cleared')
       }
-    } catch (error) {
-      options.rememberLog(`[runner-bridge] auto-stop failed: ${errorMessage(error)}`)
-    }
-  }
 
-  async function restartForCurrentSession(): Promise<void> {
-    try {
-      const stopped = await stopCurrentSession({ reason: 'account-switch' })
-
-      if (!stopped.ok) {
-        options.rememberLog(
-          `[runner-bridge] account switch stop failed: ${stopped.errors?.join(', ') || 'Runner did not stop'}`
-        )
-
+      if (closed || !target || sessionId() !== target) {
         return
       }
 
-      const result = await startForCurrentSession()
+      const bridge = ensureRunnerBridge()
+      const { phase } = bridge.getStatus()
 
-      if (!result.ok && !result.noop) {
-        options.rememberLog(
-          `[runner-bridge] account switch start failed: ${result.error || result.reason || 'unknown'}`
-        )
+      if (phase === 'running' || phase === 'starting') {
+        return
       }
+
+      owner = target
+      void bridge.start().catch(error => options.rememberLog(`[runner-bridge] start failed: ${errorMessage(error)}`))
     } catch (error) {
-      options.rememberLog(`[runner-bridge] account switch restart failed: ${errorMessage(error)}`)
+      options.rememberLog(`[runner-bridge] session change failed: ${errorMessage(error)}`)
     }
+  }
+
+  function shutdown() {
+    closed = true
+
+    return stop('app-quit')
+  }
+
+  async function queryCall(callId: string) {
+    return requireBridge().dispatch(
+      'calls.get',
+      { call_id: callId },
+      { timeoutMs: CLIENT_LIMITS.backendRequestTimeoutMs }
+    )
   }
 
   async function dispatchCall(request: RunnerCallRequest): Promise<RunnerCallOutcome> {
@@ -237,15 +236,14 @@ export function createRunnerHost(options: RunnerHostOptions): RunnerHost {
       throw new Error('runner:dispatch-call requires a tool name and call_id')
     }
 
-    const bridge = ensureRunnerBridge()
     const args = request.args ?? {}
 
-    if (!isJsonValue(args)) {
+    if (!isRecord(args) || !isJsonValue(args)) {
       return { status: 'failed', error: 'Runner arguments must contain JSON values' }
     }
 
     try {
-      const result = await bridge.dispatch(
+      const result = await requireBridge().dispatch(
         'tools.execute',
         {
           name,
@@ -261,10 +259,10 @@ export function createRunnerHost(options: RunnerHostOptions): RunnerHost {
     }
   }
 
-  async function cancelCall(callId: string): Promise<boolean> {
+  async function cancelCall(callId: string, sessionId: string): Promise<boolean> {
     const bridge = runnerBridge
 
-    if (!bridge?.getStatus().wsServer?.connected) {
+    if (owner !== sessionId || !bridge?.getStatus().wsServer?.connected) {
       return false
     }
 
@@ -274,39 +272,61 @@ export function createRunnerHost(options: RunnerHostOptions): RunnerHost {
       { timeoutMs: CLIENT_LIMITS.backendRequestTimeoutMs }
     )
 
-    return reply.ok
+    return reply.ok === true
   }
 
-  function registerIpc(ipcMain: IpcMain): void {
-    // 渲染层直调（窗口查询、点击预演、情境快照），不带 call_id，不记调用日志。
-    ipcMain.handle(IPC.invoke.runnerInvoke, async (event, name: string, args?: Record<string, unknown>) => {
-      assertSpriteHost(event.sender, options.getMainWindow(), 'runner:invoke')
+  function registerIpc(ipcMain: MainIpc): void {
+    let probe: { sessionId: string; senderId: number; read: Promise<DesktopActivity> } | undefined
 
-      if (typeof name !== 'string' || !name) {
-        throw new Error('runner:invoke requires a non-empty tool name')
+    ipcMain.handle('spiritagent:runner:activity', (event, sessionId) => {
+      const { sender } = event
+
+      function assertCurrent() {
+        const session = options.ensureBackendSession().getSession()
+
+        if (!session || session.sessionId !== sessionId || !isSenderWindow(sender, options.getMainWindow())) {
+          throw new Error('Activity probe requires the active sprite session')
+        }
       }
 
-      const values = args ?? {}
+      assertCurrent()
 
-      if (!isJsonValue(values)) {
-        throw new Error('Runner arguments must contain JSON values')
+      if (probe?.sessionId === sessionId && probe.senderId === sender.id) {
+        return probe.read
       }
 
-      return ensureRunnerBridge().dispatch('tools.execute', { args: values, name })
+      const applyLock = options.beginLockProbe()
+
+      const read = requireBridge()
+        .dispatch('tools.execute', { args: {}, name: 'system.snapshot' }, { timeoutMs: 5000 })
+        .then(raw => {
+          assertCurrent()
+
+          return readActivity(raw, applyLock)
+        })
+        .finally(() => {
+          if (probe?.read === read) {
+            probe = undefined
+          }
+        })
+
+      probe = { sessionId, senderId: sender.id, read }
+
+      return read
     })
 
     ipcMain.handle(
-      IPC.invoke.runnerGetState,
-      async (): Promise<DesktopRunnerState> => ({ phase: runnerBridge?.getStatus().phase ?? 'idle' })
+      'spiritagent:runner:get-state',
+      async (): Promise<DesktopRunnerState> => ({ phase: currentBridge()?.getStatus().phase ?? 'idle' })
     )
   }
 
   return {
-    autoStart,
-    autoStop,
-    getBridge: () => runnerBridge,
+    syncSession,
+    shutdown,
+    getTools: () => currentBridge()?.getTools() ?? [],
+    queryCall,
     registerIpc,
-    restartForCurrentSession,
     dispatchCall,
     cancelCall,
     onStatus: handler => {

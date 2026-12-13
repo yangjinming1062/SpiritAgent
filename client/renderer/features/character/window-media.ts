@@ -12,17 +12,10 @@ export interface WindowActorMedia {
   localPlayId?: string | null
   owner: string
   url: string
-  width: number
-  height: number
   loop: boolean
   baseKey: string | null
   layout: StageLayout
-  body: {
-    footAnchor: [number, number] | null
-    headAnchor: [number, number] | null
-    bodyBounds: [number, number, number, number] | null
-    hitBounds: [number, number, number, number] | null
-  } | null
+  body: ApiSchemas['ActorClipBody'] | null
 }
 
 export const $windowActorMedia = atom<WindowActorMedia | null>(null)

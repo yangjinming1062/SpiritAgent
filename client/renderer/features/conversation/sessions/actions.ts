@@ -1,193 +1,104 @@
 import { captureAuthScope } from '@/shared/lib/authed-api'
 import { ipcErrorStatus } from '@/shared/lib/ipc-error'
-import { log } from '@/shared/lib/log'
 import { requestResource } from '@/shared/lib/resource-request'
-import { currentClearEpoch } from '@/shared/lib/storage'
-import { notify } from '@/shared/store/notifications'
+import { notify, notifyError } from '@/shared/store/notifications'
 import { getStrings } from '@/shared/strings'
-import type { SessionInfo, SessionSnapshot, UndoResponse } from '@protocol'
+import type { SessionInfo, SessionSnapshot } from '@protocol'
 
-import {
-  $chatDraftFromUndo,
-  $chatSessionId,
-  $companionSessionId,
-  findConversationRuntime,
-  getConversationRuntime,
-  setChatSession
-} from '../chat-store'
-import { forgetSessionHistory, rememberFullHistory, requestSessionSnapshot } from '../session-history-cache'
-import { removeVoicePlayback } from '../voice-playback'
+import { validHistoryMessages, validUndoAnchor } from '../../../../../shared/message-content'
+import { isResourceId } from '../../../../../shared/resource-id'
+import { $chatSessionId, findConversationRuntime } from '../chat-store'
+import { returnUndoAnchor } from '../conversation-state'
+import { rememberFullHistory } from '../session-history-cache'
 
-import { fetchArchived, fetchSessions } from './list'
+import { onSessionListChanged } from './events'
+import { fetchSessions } from './list'
 import { openMainSession, switchSession } from './selection'
-import { $archivedSessions, $searchResults, $sessions, findSessionInfo, sessionTokens, TITLE_MAX_CHARS } from './state'
+import { findSessionInfo, sessionLists, sessionTokens, TITLE_MAX_CHARS } from './state'
 
-type SessionPatchBody = { archived?: boolean; pinned?: boolean; title?: string }
+const $sessions = sessionLists.sessions.rows
 
-async function patchSessionOrThrow(sessionId: string, body: SessionPatchBody): Promise<void> {
-  await requestResource('sessions.patch_session', { path: { session_id: sessionId }, body })
-}
+type SessionPatch = { archived: boolean } | { pinned: boolean } | { title: string }
 
-async function patchSession(sessionId: string, body: SessionPatchBody): Promise<boolean> {
-  try {
-    await patchSessionOrThrow(sessionId, body)
+function updateSession(id: string, change: Partial<Pick<SessionInfo, 'title' | 'archived' | 'pinned'>>): void {
+  for (const { rows } of Object.values(sessionLists)) {
+    const list = rows.get()
+    const i = list.findIndex(row => row.id === id)
 
-    return true
-  } catch (err) {
-    log.error('session-list', 'Failed to patch session:', err)
-
-    return false
+    if (i >= 0) {
+      rows.set(list.with(i, { ...list[i], ...change }))
+    }
   }
 }
 
-function applyLocalTitle(sessionId: string, title: null | string): void {
-  const patch = (list: SessionInfo[]): SessionInfo[] => {
-    let found = false
+async function patchSession(id: string, body: SessionPatch): Promise<void> {
+  const current = captureAuthScope()
 
-    const next = list.map(s => {
-      if (s.id !== sessionId) {
-        return s
-      }
-
-      found = true
-
-      return { ...s, title }
-    })
-
-    return found ? next : list
-  }
-
-  $sessions.set(patch($sessions.get()))
-  $archivedSessions.set(patch($archivedSessions.get()))
-  $searchResults.set(patch($searchResults.get()))
-}
-
-export async function renameSession(sessionId: string, title: string): Promise<void> {
-  const epoch = currentClearEpoch()
-  const next = title.trim().slice(0, TITLE_MAX_CHARS)
-  const previous = findSessionInfo(sessionId)?.title ?? null
-
-  if (!next || next === previous) {
+  if (!current) {
     return
   }
 
-  applyLocalTitle(sessionId, next)
+  const previous = findSessionInfo(id)?.title ?? null
 
-  try {
-    await patchSessionOrThrow(sessionId, { title: next })
-  } catch (err) {
-    if (epoch !== currentClearEpoch()) {
+  if ('title' in body) {
+    if (!body.title || body.title === previous) {
       return
     }
 
-    applyLocalTitle(sessionId, previous)
-    log.error('session-list', 'Failed to rename session:', err)
-    notify({
-      kind: 'error',
-      message:
-        ipcErrorStatus(err) === 403 ? getStrings().chat.sessionRename.forbidden : getStrings().chat.sessionRename.failed
-    })
-
-    return
+    updateSession(id, body)
   }
-
-  if (epoch !== currentClearEpoch()) {
-    return
-  }
-
-  void fetchSessions()
-
-  if ($archivedSessions.get().some(s => s.id === sessionId)) {
-    void fetchArchived()
-  }
-}
-
-export async function pinSession(sessionId: string, pinned: boolean): Promise<void> {
-  const epoch = currentClearEpoch()
-
-  if (!(await patchSession(sessionId, { pinned }))) {
-    return
-  }
-
-  if (epoch !== currentClearEpoch()) {
-    return
-  }
-
-  // 刷新结果不含当前会话时沿用本地条目，置顶状态需先写入本地。
-  $sessions.set($sessions.get().map(s => (s.id === sessionId ? { ...s, pinned } : s)))
-  void fetchSessions()
-}
-
-export async function archiveSession(sessionId: string, archived: boolean): Promise<void> {
-  const epoch = currentClearEpoch()
-
-  if (!(await patchSession(sessionId, { archived }))) {
-    return
-  }
-
-  if (epoch !== currentClearEpoch()) {
-    return
-  }
-
-  // 归档的若是当前会话，切回主对话，避免聊天窗停在一个已收起的对话上。
-  if (archived && $chatSessionId.get() === sessionId) {
-    await openMainSession()
-  }
-
-  if (epoch !== currentClearEpoch()) {
-    return
-  }
-
-  // 未能切回主对话时它仍是当前会话，刷新会沿用本地条目，归档时直接移除。
-  if (archived) {
-    $sessions.set($sessions.get().filter(s => s.id !== sessionId))
-  }
-
-  void fetchSessions()
-  void fetchArchived()
-}
-
-export async function createNewSession(systemPresetId: string): Promise<string | null> {
-  const authCurrent = captureAuthScope()
-
-  if (!authCurrent) {
-    return null
-  }
-
-  const token = ++sessionTokens.navigation
-
-  const isCurrentNavigation = (): boolean => token === sessionTokens.navigation && authCurrent()
 
   try {
-    const res = await requestResource('sessions.create_session', { body: { system_preset_id: systemPresetId } })
+    const result = await requestResource('sessions.patch_session', { path: { session_id: id }, body })
 
-    if (!authCurrent()) {
-      return null
+    if (result?.session_id !== id) {
+      throw new Error(getStrings().common.operationFailed)
+    }
+  } catch (error) {
+    if (!current()) {
+      return
     }
 
-    if (token === sessionTokens.navigation) {
-      const runtime = getConversationRuntime(res.session_id)
-      const snapshot = await requestSessionSnapshot(res.session_id)
-
-      if (!isCurrentNavigation()) {
-        return null
+    if ('title' in body) {
+      if (findSessionInfo(id)?.title !== body.title) {
+        return
       }
 
-      runtime.applyRemoteSnapshot(snapshot)
-      setChatSession(res.session_id)
+      updateSession(id, { title: previous })
+      const t = getStrings().chat.sessionRename
+      notify({ kind: 'error', message: ipcErrorStatus(error) === 403 ? t.forbidden : t.failed })
+    } else {
+      notifyError(error, getStrings().common.operationFailed)
     }
 
-    void fetchSessions()
-
-    return res.session_id
-  } catch (err) {
-    log.error('session-list', 'Failed to create session:', err)
-
-    return null
+    return
   }
+
+  if (!current()) {
+    return
+  }
+
+  if (!('title' in body)) {
+    updateSession(id, body)
+  }
+
+  if ('archived' in body) {
+    const { rows } = body.archived ? sessionLists.sessions : sessionLists.archived
+    rows.set(rows.get().filter(row => row.id !== id))
+
+    if (body.archived && $chatSessionId.get() === id) {
+      void openMainSession()
+    }
+  }
+
+  onSessionListChanged({ session_id: id })
 }
 
-// 派生资源不返回列表条目，先按派生规则用源会话信息补齐；列表刷新后以服务端条目为准，标题带副本后缀。
+export const renameSession = (id: string, title: string) =>
+  patchSession(id, { title: title.trim().slice(0, TITLE_MAX_CHARS) })
+export const pinSession = (id: string, pinned: boolean) => patchSession(id, { pinned })
+export const archiveSession = (id: string, archived: boolean) => patchSession(id, { archived })
+
 function forkSessionInfo(sourceSessionId: string, res: SessionSnapshot): SessionInfo {
   const source = findSessionInfo(sourceSessionId)
   const now = Date.now()
@@ -207,139 +118,113 @@ function forkSessionInfo(sourceSessionId: string, res: SessionSnapshot): Session
   }
 }
 
-/** 从源会话某条消息派生新会话并挂载 hydrate；发起后已换号或换网关返回 null，请求失败向上抛出。 */
-export async function forkConversation(sourceSessionId: string, sourceMessageId: string): Promise<string | null> {
-  const isCurrent = captureAuthScope()
+async function createSession(
+  source: { preset: string } | { session: string; message: string }
+): Promise<string | null> {
+  const current = captureAuthScope()
 
-  if (!isCurrent) {
-    throw new Error(getStrings().chat.fork.internalError)
+  if (!current) {
+    return null
   }
 
   const token = ++sessionTokens.navigation
 
   try {
-    const created = await requestResource('sessions.fork_session', {
-      path: { session_id: sourceSessionId },
-      body: { source_message_id: sourceMessageId }
-    })
+    const result =
+      'preset' in source
+        ? await requestResource('sessions.create_session', { body: { system_preset_id: source.preset } })
+        : await requestResource('sessions.fork_session', {
+            path: { session_id: source.session },
+            body: { source_message_id: source.message }
+          })
 
-    if (!isCurrent()) {
+    if (!current()) {
       return null
     }
 
-    const res = await requestSessionSnapshot(created.session_id)
+    const id = result?.session_id
 
-    if (!isCurrent()) {
-      return null
+    if (!isResourceId(id) || ('session' in source && id === source.session)) {
+      throw new Error(getStrings().common.operationFailed)
     }
 
-    rememberFullHistory(res.session_id, res.messages, { info: res.info })
-    // 先补入本地条目，派生对话立即显示来源标题；随后刷新列表对齐服务端。
-    $sessions.set([forkSessionInfo(sourceSessionId, res), ...$sessions.get()])
-
+    // 创建已提交。读取失败的重试只再请求此会话的快照。
     if (token === sessionTokens.navigation) {
-      getConversationRuntime(res.session_id).applyRemoteSnapshot(res)
-      setChatSession(res.session_id)
+      const snapshot = await switchSession(id)
+
+      if (!current()) {
+        return null
+      }
+
+      if (snapshot && 'session' in source && !$sessions.get().some(row => row.id === id)) {
+        $sessions.set([forkSessionInfo(source.session, snapshot), ...$sessions.get()])
+      }
     }
 
     void fetchSessions()
 
-    return res.session_id
-  } catch (err) {
-    if (!isCurrent()) {
-      return null
+    return id
+  } catch (error) {
+    if (current()) {
+      notifyError(error, 'preset' in source ? getStrings().common.operationFailed : getStrings().chat.fork.failed)
     }
 
-    log.error('session-list', 'Failed to fork session:', err)
-
-    throw err
+    return null
   }
 }
 
-/** 撤回消息：同会话内硬删除 Message.id >= source_message_id 的全部行（含锚点），锚点载荷落回输入框作草稿；发起后已换号或换网关返回 null，请求失败向上抛出。 */
-export async function undoToMessage(sessionId: string, sourceMessageId: string): Promise<UndoResponse | null> {
-  const isCurrent = captureAuthScope()
+export const createNewSession = (preset: string) => createSession({ preset })
+export const forkConversation = (session: string, message: string) => createSession({ session, message })
 
-  if (!isCurrent) {
-    throw new Error(getStrings().chat.undo.internalError)
+export async function undoToMessage(sessionId: string, sourceMessageId: string): Promise<void> {
+  const current = captureAuthScope()
+
+  if (!current) {
+    return
   }
 
-  try {
-    const res = await requestResource('sessions.undo', {
-      path: { session_id: sessionId },
-      body: { source_message_id: sourceMessageId, confirmed: true }
-    })
+  const result = await requestResource('sessions.undo', {
+    path: { session_id: sessionId },
+    body: { source_message_id: sourceMessageId, confirmed: true }
+  })
 
-    if (!isCurrent()) {
-      return null
-    }
-
-    const { anchor, messages } = res
-    $chatDraftFromUndo.set({ session_id: res.session_id, ...anchor })
-
-    // 输入框一次只附加一张图片，提示只在发起窗口给一次。
-    if (anchor.attachments.length > 1) {
-      notify({ kind: 'info', message: getStrings().chat.undo.extraImagesNotRestored(anchor.attachments.length - 1) })
-    }
-
-    rememberFullHistory(res.session_id, messages)
-    const runtime = findConversationRuntime(sessionId)
-
-    if (runtime) {
-      runtime.forgetDeletedVoiceMessages(messages)
-      runtime.hydrateChatMessages(messages)
-    }
-
-    return res
-  } catch (err) {
-    if (!isCurrent()) {
-      return null
-    }
-
-    log.error('session-list', 'undoToMessage failed:', err)
-
-    throw err
+  if (!current()) {
+    return
   }
+
+  const { anchor, messages } = result
+
+  if (result.session_id !== sessionId || !validUndoAnchor(anchor) || !validHistoryMessages(messages)) {
+    throw new Error(getStrings().chat.undo.failed)
+  }
+
+  returnUndoAnchor(sessionId, anchor)
+  rememberFullHistory(sessionId, messages)
+  const runtime = findConversationRuntime(sessionId)
+  runtime?.forgetDeletedVoiceMessages(messages)
+  runtime?.hydrateChatMessages(messages)
 }
 
-export async function deleteSession(sessionId: string): Promise<boolean> {
-  const epoch = currentClearEpoch()
+export async function deleteSession(id: string): Promise<void> {
+  const current = captureAuthScope()
+
+  if (!current) {
+    return
+  }
 
   try {
-    await requestResource('sessions.delete_session', { path: { session_id: sessionId } })
-  } catch (err) {
-    log.error('session-list', 'Failed to delete session:', err)
+    const result = await requestResource('sessions.delete_session', { path: { session_id: id } })
 
-    return false
-  }
+    if (result?.ok !== true) {
+      throw new Error(getStrings().common.operationFailed)
+    }
 
-  if (epoch !== currentClearEpoch()) {
-    return false
-  }
-
-  forgetSessionHistory(sessionId)
-  removeVoicePlayback(sessionId)
-
-  if ($chatSessionId.get() === sessionId) {
-    const companionId = $companionSessionId.get()
-
-    if (companionId && companionId !== sessionId) {
-      setChatSession(companionId)
-      await switchSession(companionId)
-    } else {
-      setChatSession(null)
-      await openMainSession()
+    if (current()) {
+      onSessionListChanged({ session_id: id, deleted: true })
+    }
+  } catch (error) {
+    if (current()) {
+      notifyError(error, getStrings().common.operationFailed)
     }
   }
-
-  if (epoch !== currentClearEpoch()) {
-    return false
-  }
-
-  // 删除条目不随列表刷新保留。
-  $sessions.set($sessions.get().filter(s => s.id !== sessionId))
-  void fetchSessions()
-  void fetchArchived()
-
-  return true
 }

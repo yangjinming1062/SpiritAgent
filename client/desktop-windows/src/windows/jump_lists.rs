@@ -42,10 +42,11 @@ pub(super) struct JumpListTask {
     pub(super) working_directory: String,
 }
 
-#[derive(Default)]
-pub(super) struct JumpListRead {
-    pub tasks: Vec<JumpListTask>,
-    pub diagnostics: Vec<String>,
+#[derive(Default, Serialize)]
+struct JumpListRead {
+    tasks: Vec<JumpListTask>,
+    #[serde(skip)]
+    diagnostics: Vec<String>,
 }
 
 pub(super) enum TaskRequest {
@@ -54,7 +55,10 @@ pub(super) enum TaskRequest {
 }
 
 pub(super) enum TaskResponse {
-    List(JumpListRead),
+    List {
+        frame: Vec<u8>,
+        diagnostics: Vec<String>,
+    },
     Execute(String, JumpListTask),
 }
 
@@ -67,25 +71,51 @@ pub(super) struct PendingRead {
 }
 
 impl PendingRead {
-    pub(super) fn start(id: u32, deadline: Instant, session: String, request: TaskRequest, wake: Arc<Event>) -> Result<Self> {
+    pub(super) fn start(
+        id: u32,
+        deadline: Instant,
+        session: String,
+        request: TaskRequest,
+        wake: Arc<Event>,
+    ) -> Result<Self> {
         let execute = matches!(request, TaskRequest::Execute { .. });
         let (sender, result) = channel();
-        thread::Builder::new().name("desktop-jump-list".into()).spawn(move || {
-            let outcome = (|| {
-                let _apartment = Apartment::start()?;
-                match request {
-                    TaskRequest::List(target) => read_tasks(&target, &session).map(TaskResponse::List),
-                    TaskRequest::Execute { target, task_id, source_name } =>
-                        read_task(&target, &session, &task_id, &source_name)
+        thread::Builder::new()
+            .name("desktop-jump-list".into())
+            .spawn(move || {
+                let outcome = (|| {
+                    let _apartment = Apartment::start()?;
+                    match request {
+                        TaskRequest::List(target) => {
+                            let read = read_tasks(&target, &session)?;
+                            let frame = crate::snapshot::reply(id, &read)
+                                .map_err(|_| "Jump List 任务列表超过传输上限。")?;
+                            Ok(TaskResponse::List {
+                                frame,
+                                diagnostics: read.diagnostics,
+                            })
+                        }
+                        TaskRequest::Execute {
+                            target,
+                            task_id,
+                            source_name,
+                        } => read_task(&target, &session, &task_id, &source_name)
                             .map(|task| TaskResponse::Execute(target, task)),
+                    }
+                })();
+                let _ = sender.send(outcome);
+                if let Err(error) = wake.set() {
+                    let _ = writeln!(io::stderr(), "notify Jump List response: {error}");
                 }
-            })();
-            let _ = sender.send(outcome);
-            if let Err(error) = wake.set() {
-                let _ = writeln!(io::stderr(), "notify Jump List response: {error}");
-            }
-        }).map_err(|error| format!("启动 Jump List 读取失败: {error}"))?;
-        Ok(Self { id: Some(id), execute, deadline, result, finished: false })
+            })
+            .map_err(|error| format!("启动 Jump List 读取失败: {error}"))?;
+        Ok(Self {
+            id: Some(id),
+            execute,
+            deadline,
+            result,
+            finished: false,
+        })
     }
 
     pub(super) fn cancel_execution(&mut self) -> Option<u32> {
@@ -251,10 +281,10 @@ fn parse_task(bytes: &[u8], target: &str) -> Result<Option<JumpListTask>> {
     let description =
         wide_text(|buffer| unsafe { link.GetDescription(buffer) }).unwrap_or_default();
     let title = property_text(&store, &TITLE);
-    let title = if title.is_empty() {
-        &description
+    let title = if title.trim().is_empty() {
+        description.trim()
     } else {
-        &title
+        title.trim()
     };
     if title.is_empty() {
         return Ok(None);
@@ -552,10 +582,6 @@ fn read_tasks(target: &str, session: &str) -> Result<JumpListRead> {
     let scope = task_scope(&target, session);
     for task in &mut result.tasks {
         task.id = task_id(task, &scope);
-    }
-    let bytes = serde_json::to_vec(&result.tasks).map_err(|error| error.to_string())?;
-    if bytes.len() > 60 * 1024 {
-        return Err("Jump List 响应超过限制".into());
     }
     Ok(result)
 }

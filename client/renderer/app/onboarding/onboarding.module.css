@@ -72,12 +72,18 @@
 }
 .stepLabel {
   color: var(--ui-text-muted);
+  overflow-wrap: anywhere;
   font-size: 12px;
   line-height: 1.5;
 }
 .step[data-state='current'] .stepLabel {
   color: var(--ui-text-strong);
   font-weight: 600;
+}
+.avatar {
+  width: clamp(96px, 26dvh, 180px);
+  aspect-ratio: 1;
+  object-fit: contain;
 }
 .question {
   display: flex;
@@ -178,4 +184,113 @@
   gap: 12px;
   justify-content: space-between;
   padding-top: 16px;
+}
+
+@media (max-width: 515px), (max-height: 585px) {
+  .dialog {
+    border-radius: 20px;
+    gap: 14px;
+    max-height: calc(100dvh - 24px);
+    padding: 16px;
+    width: min(480px, calc(100% - 24px));
+  }
+
+  .progress {
+    align-items: center;
+    gap: 8px;
+    padding-bottom: 12px;
+  }
+
+  .step {
+    flex: 0 0 auto;
+  }
+
+  .step:not(:last-child)::after {
+    content: none;
+  }
+
+  .step:not([data-state='current']) .stepLabel {
+    clip-path: inset(50%);
+    white-space: nowrap;
+    overflow: hidden;
+    height: 1px;
+    position: absolute;
+    width: 1px;
+  }
+
+  .step[data-state='current'] {
+    align-items: center;
+    flex: 1;
+    flex-direction: row;
+  }
+
+  .stepMarker {
+    flex-shrink: 0;
+  }
+
+  .stepLabel {
+    overflow-wrap: anywhere;
+  }
+
+  .question, .dialog .questionWorkspace {
+    gap: 12px;
+  }
+
+  .questionTitle {
+    font-size: 16px;
+  }
+
+  .questionMeta {
+    margin-bottom: 3px;
+  }
+
+  .navigation, .forward, .voiceNavigation {
+    gap: 6px;
+  }
+
+  .dialog [data-creation-action-bar], .voiceNavigation {
+    gap: 6px;
+    max-height: 42dvh;
+    overflow-y: auto;
+    padding-top: 10px;
+  }
+}
+
+@media (max-height: 480px) {
+  .dialog {
+    gap: 10px;
+    padding: 12px;
+  }
+
+  .stepMarker {
+    height: 24px;
+    width: 24px;
+  }
+
+  .progress {
+    padding-bottom: 8px;
+  }
+
+  .dialog [data-creation-action-bar] button, .voiceNavigation button {
+    min-height: 34px;
+    padding-block: 6px;
+  }
+
+  .dialog [data-creation-action-bar], .voiceNavigation {
+    padding-top: 6px;
+  }
+}
+@media (max-height: 370px), (max-width: 300px) {
+  .dialog {
+    overflow-y: auto;
+  }
+
+  .dialog > section, .dialog .questionWorkspace {
+    flex: none;
+    overflow: visible;
+  }
+
+  .dialog > section > div {
+    flex: none;
+  }
 }

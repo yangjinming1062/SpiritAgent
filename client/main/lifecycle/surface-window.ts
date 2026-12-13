@@ -1,6 +1,6 @@
 import { type App, BrowserWindow, screen } from 'electron'
 
-import { type DesktopSurfaceOpenPayload, IPC, navigationHash } from '@ipc/contracts'
+import { type DesktopSurfaceOpenPayload, navigationHash } from '@ipc/contracts'
 import { clamp, errorMessage } from '@runtime'
 
 import { sendToWindow } from '../shared/utils'
@@ -13,7 +13,7 @@ interface SurfaceWindowDeps {
   appName: string
   app: Pick<App, 'dock' | 'isPackaged'>
   getAppIconPath: () => null | string
-  getSurfaces: () => null | SurfacesManager
+  getSurfaces: () => SurfacesManager
   isQuitting: () => boolean
   isMac: boolean
   preloadPath: string
@@ -40,6 +40,7 @@ export function createSurfaceWindowFactory(deps: SurfaceWindowDeps): {
   }
 
   async function createSurfaceWindow(payload?: DesktopSurfaceOpenPayload): Promise<BrowserWindow> {
+    const surfaces = deps.getSurfaces()
     const defaults = PANEL_SIZE
     const icon = deps.getAppIconPath() || undefined
     const wa = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea
@@ -61,8 +62,8 @@ export function createSurfaceWindowFactory(deps: SurfaceWindowDeps): {
       // Windows 任务栏/Alt-Tab 取窗口 icon；不传会退回 electron.exe 自带图标。
       icon,
       height: initialBounds.height,
-      minHeight: defaults.minHeight,
-      minWidth: defaults.minWidth,
+      minHeight: Math.min(height, defaults.minHeight),
+      minWidth: Math.min(width, defaults.minWidth),
       resizable: true,
       roundedCorners: false,
       show: false,
@@ -84,7 +85,7 @@ export function createSurfaceWindowFactory(deps: SurfaceWindowDeps): {
 
     try {
       // 页面脚本可在 loadURL 完成前请求 IPC，构造后先登记唯一受控 sender。
-      deps.getSurfaces()?.onWindowLoading(win)
+      surfaces.onWindowLoading(win)
 
       if (deps.isMac && icon) {
         deps.app.dock?.setIcon(icon)
@@ -98,15 +99,12 @@ export function createSurfaceWindowFactory(deps: SurfaceWindowDeps): {
         }
 
         event.preventDefault()
-        void deps
-          .getSurfaces()
-          ?.closeSurface()
-          .catch(error => {
-            deps.rememberLog(`[main-window] close failed: ${errorMessage(error)}`)
-          })
+        void surfaces.closeSurface().catch(error => {
+          deps.rememberLog(`[main-window] close failed: ${errorMessage(error)}`)
+        })
       })
       win.on('closed', () => {
-        deps.getSurfaces()?.onWindowClosed(win)
+        surfaces.onWindowClosed(win)
         deps.rebuildTrayMenu()
       })
 
@@ -116,7 +114,7 @@ export function createSurfaceWindowFactory(deps: SurfaceWindowDeps): {
       await win.loadURL(surfaceLoadUrl(payload))
       deps.zoomPersistence.restorePersistedZoomLevel(win)
     } catch (error) {
-      deps.getSurfaces()?.onWindowClosed(win)
+      surfaces.onWindowClosed(win)
 
       if (!win.isDestroyed()) {
         win.destroy()
@@ -129,7 +127,7 @@ export function createSurfaceWindowFactory(deps: SurfaceWindowDeps): {
   }
 
   function navigateSurfaceWindow(win: BrowserWindow, payload: DesktopSurfaceOpenPayload): void {
-    sendToWindow(win, IPC.event.surfaceNavigate, payload)
+    sendToWindow(win, 'spiritagent:surface:navigate', payload)
   }
 
   return { createSurfaceWindow, navigateSurfaceWindow }

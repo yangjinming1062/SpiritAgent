@@ -1,4 +1,9 @@
-// 出站积压上限：实时音频过期即丢，只有控制帧也发不出去才判定连接不可用。
+import { isRecord } from './is-record'
+import { validReplyBubble } from './message-content'
+import type { CompanionBubble } from './protocol'
+import { validAudioBytes } from './realtime-pcm'
+import { isCount } from './validation'
+
 const AUDIO_SEND_QUEUE_LIMIT = 32
 const CONTROL_SEND_QUEUE_LIMIT = 64
 
@@ -22,9 +27,8 @@ export interface CallAudioFrameMeta extends PlaybackVersion {
 }
 export interface CallPart {
   id: number
-  text: string
+  bubble: CompanionBubble
   version: PlaybackVersion
-  attributedToCompanion: boolean
 }
 export interface RealtimeCallSnapshot {
   state: CallState
@@ -39,10 +43,12 @@ export interface RealtimeCallSnapshot {
 }
 export interface CallTransport {
   connect(): Promise<void>
-  send(data: string | Uint8Array): Promise<void>
+  send(data: string | Uint8Array<ArrayBuffer>): Promise<void>
   close(): Promise<void>
 }
 export interface RealtimeCallControllerOptions {
+  sessionId: string
+  cleanupError: (error: unknown) => void
   transport: CallTransport
   onSnapshot: (snapshot: RealtimeCallSnapshot) => void
   onAudioFrame: (frame: ArrayBuffer, meta: CallAudioFrameMeta) => void
@@ -50,33 +56,30 @@ export interface RealtimeCallControllerOptions {
   onEnded: () => void
 }
 
-const record = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
-
-const integer = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+export const IDLE_CALL: RealtimeCallSnapshot = {
+  state: 'idle',
+  muted: false,
+  connectedAt: null,
+  turnSeq: 0,
+  playbackEpoch: 0,
+  error: null,
+  transcript: '',
+  assistant: '',
+  part: null
+}
 
 /** 协议状态独立于采集/播放；每个二进制帧只消费它紧邻的控制头。 */
 export class RealtimeCallController {
-  private value: RealtimeCallSnapshot = {
-    state: 'idle',
-    muted: false,
-    connectedAt: null,
-    turnSeq: 0,
-    playbackEpoch: 0,
-    error: null,
-    transcript: '',
-    assistant: '',
-    part: null
-  }
+  private value = { ...IDLE_CALL }
+  private callId?: string
+  private input: { cancelled: boolean } | null = null
+  private acknowledgedPart: CallPart | null = null
+  private audioStarted = false
   private pending: (CallAudioFrameMeta & { bytes: number }) | null = null
   private sequence = 0
   private heartbeat: ReturnType<typeof setInterval> | null = null
-  private endingTimer: ReturnType<typeof setTimeout> | null = null
-  private connectTimer: ReturnType<typeof setTimeout> | null = null
-  private handshakeTimer: ReturnType<typeof setTimeout> | null = null
-  private ready: (() => void) | null = null
-  private rejectReady: ((error: Error) => void) | null = null
+  private timeout?: ReturnType<typeof setTimeout>
+  private ready?: { resolve: () => void; reject: (error: Error) => void }
   private queued = 0
   private tail: Promise<void> = Promise.resolve()
   private closed = false
@@ -94,97 +97,98 @@ export class RealtimeCallController {
   current(version: PlaybackVersion): boolean {
     return !this.closed && version.turnSeq === this.value.turnSeq && version.playbackEpoch === this.value.playbackEpoch
   }
+  private waitForConnection(ms: number) {
+    clearTimeout(this.timeout)
+    this.timeout = setTimeout(() => this.fail('通话连接超时'), ms)
+  }
+
   async start(): Promise<void> {
+    if (this.value.state !== 'idle') {
+      return
+    }
     this.value.state = 'connecting'
-    this.publish()
-
     const ready = new Promise<void>((resolve, reject) => {
-      this.ready = resolve
-      this.rejectReady = reject
+      this.ready = { resolve, reject }
     })
-
-    this.handshakeTimer = setTimeout(() => this.fail('通话连接超时'), 15000)
+    this.waitForConnection(15000)
+    this.publish()
 
     try {
       await Promise.all([
         Promise.resolve().then(() => (this.closed ? undefined : this.options.transport.connect())),
         ready
       ])
-
       if (this.closed) {
         return
       }
-
       this.heartbeat = setInterval(() => {
-        if (this.value.state === 'connecting' || this.value.state === 'ending') {
+        if (this.value.connectedAt === null || this.value.state === 'ending') {
           return
         }
         if (performance.now() - this.lastPong > 30000) {
           this.fail('通话连接已中断')
-
-          return
+        } else {
+          this.send({ type: 'ping' })
         }
-
-        this.send({ type: 'ping' })
       }, 10000)
     } catch (error) {
       if (!this.closed) {
         this.fail('无法建立通话，请重试')
       }
-
       throw error
-    } finally {
-      this.clearHandshakeTimer()
-      this.ready = null
-      this.rejectReady = null
     }
   }
-  private clearHandshakeTimer(): void {
-    if (this.handshakeTimer !== null) {
-      clearTimeout(this.handshakeTimer)
-      this.handshakeTimer = null
-    }
-  }
-  private send(message: Record<string, unknown> | Uint8Array): void {
+
+  private send(message: Record<string, unknown> | Uint8Array<ArrayBuffer>): void {
     if (this.closed) {
       return
     }
-
-    const audio = message instanceof Uint8Array
-
-    if (this.queued >= (audio ? AUDIO_SEND_QUEUE_LIMIT : CONTROL_SEND_QUEUE_LIMIT)) {
-      if (audio) {
-        return
-      }
-
+    const recording = message instanceof Uint8Array ? this.input : null
+    if (this.queued >= CONTROL_SEND_QUEUE_LIMIT) {
       this.fail('音频传输积压，通话已结束')
-
       return
     }
-
+    if (recording && this.queued >= AUDIO_SEND_QUEUE_LIMIT) {
+      // 服务器静音时撤销未提交的识别。保留控制帧顺序，禁止提交缺音的半句话。
+      this.cancelInput()
+      this.value.error = '音频传输积压，请重新说一次'
+      this.publish()
+      this.send({ type: 'mute', muted: true })
+      this.send({ type: 'mute', muted: false })
+      return
+    }
     this.queued++
-
     const data = message instanceof Uint8Array ? message : JSON.stringify(message)
-    this.tail = this.tail
-      .then(async () => {
-        if (!this.closed) {
+    this.tail = this.tail.then(async () => {
+      try {
+        if (!this.closed && !recording?.cancelled) {
           await this.options.transport.send(data)
         }
-      })
-      .catch(() => this.fail('通话连接已中断'))
-      .finally(() => {
+      } catch {
+        this.fail('通话连接已中断')
+      } finally {
         this.queued--
-      })
+      }
+    })
   }
+
+  private cancelInput() {
+    if (this.input) {
+      this.input.cancelled = true
+    }
+    this.input = null
+  }
+
   beginInputTurn(): void {
-    if (this.closed || this.muted || this.value.connectedAt === null) {
+    if (this.closed || this.muted || this.value.connectedAt === null || this.value.state === 'ending') {
       return
     }
 
     this.value.turnSeq++
     this.value.playbackEpoch++
     this.sequence = 0
-    this.pending = null
+    this.input = { cancelled: false }
+    this.acknowledgedPart = null
     this.value.state = 'listening'
     this.value.error = null
     this.value.part = null
@@ -199,24 +203,32 @@ export class RealtimeCallController {
     this.publish()
   }
   endInputTurn(): void {
-    if (this.closed || this.muted) {
+    if (this.closed || this.muted || !this.input) {
       return
     }
-
+    this.input = null
+    this.value.state = 'thinking'
     this.send({
       type: 'input.end',
       turn_seq: this.value.turnSeq,
       playback_epoch: this.value.playbackEpoch
     })
-    this.value.state = 'thinking'
-    this.publish()
+    if (!this.closed) {
+      this.publish()
+    }
   }
   sendAudio(frame: ArrayBuffer): void {
-    if (!this.muted && !this.closed && this.value.connectedAt !== null) {
+    if (this.input && !this.muted && !this.closed) {
       this.send(new Uint8Array(frame))
     }
   }
   mute(muted: boolean): void {
+    if (this.closed || this.value.connectedAt === null || this.value.state === 'ending') {
+      return
+    }
+    if (muted) {
+      this.cancelInput()
+    }
     this.value.muted = muted
     this.send({ type: 'mute', muted })
     this.publish()
@@ -232,7 +244,8 @@ export class RealtimeCallController {
     }
   }
   receivedPart(part: CallPart): void {
-    if (this.value.part === part && this.current(part.version)) {
+    if (this.value.part === part && this.acknowledgedPart !== part && this.current(part.version)) {
+      this.acknowledgedPart = part
       this.send({
         type: 'part.received',
         part_id: part.id,
@@ -242,201 +255,160 @@ export class RealtimeCallController {
     }
   }
   receive(data: string | Uint8Array | ArrayBuffer): void {
-    if (this.closed) {
-      return
-    }
-
-    if (this.value.state === 'ending') {
+    if (this.closed || this.value.state === 'ending') {
       return
     }
 
     if (typeof data !== 'string') {
-      const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : data
       const header = this.pending
       this.pending = null
-
-      if (!header || !this.current(header)) {
-        return
+      if (!header || data.byteLength !== header.bytes) {
+        return this.fail('通话音频帧损坏')
       }
-
-      if (bytes.byteLength !== header.bytes) {
-        this.fail('通话音频帧损坏')
-
-        return
+      if (this.current(header)) {
+        const frame =
+          data instanceof ArrayBuffer
+            ? data
+            : data.buffer instanceof ArrayBuffer && !data.byteOffset && data.buffer.byteLength === data.byteLength
+              ? data.buffer
+              : data.slice().buffer
+        this.options.onAudioFrame(frame, header)
       }
-
-      this.options.onAudioFrame(bytes.slice().buffer, header)
-
       return
+    }
+    if (this.pending) {
+      return this.fail('通话音频帧损坏')
     }
 
     let event: unknown
-
+    const invalid = () => this.fail('通话响应格式错误')
     try {
       event = JSON.parse(data)
     } catch {
-      this.fail('通话响应格式错误')
-
-      return
+      return invalid()
     }
 
     if (
-      !record(event) ||
+      !isRecord(event) ||
       typeof event.type !== 'string' ||
-      !integer(event.turn_seq) ||
-      !integer(event.playback_epoch)
+      !isCount(event.turn_seq) ||
+      !isCount(event.playback_epoch) ||
+      !isRecord(event.payload) ||
+      event.session_id !== this.options.sessionId ||
+      typeof event.call_id !== 'string' ||
+      !event.call_id ||
+      (this.callId && event.call_id !== this.callId)
     ) {
-      this.fail('通话响应格式错误')
-
-      return
+      return invalid()
     }
+    this.callId = event.call_id
+    const version = { turnSeq: event.turn_seq, playbackEpoch: event.playback_epoch }
+    const payload = event.payload
 
-    const version = {
-      turnSeq: event.turn_seq,
-      playbackEpoch: event.playback_epoch
-    }
-
-    if (event.type === 'audio.chunk') {
-      this.pending = null
-    }
-
-    // 心跳只属于连接本身；期间开始的输入回合不会让 pong 失效。
     if (event.type === 'pong') {
       this.lastPong = performance.now()
       return
     }
+    if (version.turnSeq > this.value.turnSeq || version.playbackEpoch > this.value.playbackEpoch) {
+      return invalid()
+    }
 
+    if (event.type === 'audio.chunk') {
+      const { byte_length: bytes, sequence } = payload
+      if (this.value.connectedAt === null || !validAudioBytes(bytes) || !isCount(sequence)) {
+        return invalid()
+      }
+      // 插话前的控制头仍然拥有紧随的二进制帧，消费后再按代次丢弃。
+      this.pending = { ...version, bytes, sequence }
+      if (!this.current(version)) {
+        return
+      }
+      if (sequence !== this.sequence + 1) {
+        return invalid()
+      }
+      this.sequence = sequence
+      if (this.value.state === 'speaking' && !this.value.part) {
+        return
+      }
+      this.value.state = 'speaking'
+      this.value.part = null
+      this.publish()
+      return
+    }
     if (!this.current(version)) {
       return
     }
-
-    const payload = record(event.payload) ? event.payload : {}
+    if (this.value.connectedAt === null && !event.type.startsWith('session.') && event.type !== 'error') {
+      return invalid()
+    }
 
     switch (event.type) {
       case 'session.ringing':
-        this.clearHandshakeTimer()
+        if (!this.ready || this.value.state !== 'connecting') {
+          return invalid()
+        }
+        // 握手已完成，等待模型判断是否接听。设备就绪的计时从 session.ready 开始。
+        clearTimeout(this.timeout)
         this.value.state = 'ringing'
-
         break
-
       case 'session.unanswered':
-        this.finish(null, 'unanswered')
-
-        return
-
+        if (!this.ready) {
+          return invalid()
+        }
+        return this.finish(null, 'unanswered')
       case 'session.ready':
-        this.lastPong = performance.now()
+        if (!this.ready) {
+          return invalid()
+        }
         this.value.state = 'connecting'
-        this.ready?.()
-
+        this.waitForConnection(60000)
+        this.ready.resolve()
+        this.ready = undefined
         break
-
       case 'session.connected':
-        if (this.connectTimer !== null) {
-          clearTimeout(this.connectTimer)
-          this.connectTimer = null
+        if (!this.audioStarted || this.value.connectedAt !== null) {
+          return invalid()
         }
+        clearTimeout(this.timeout)
         this.lastPong = performance.now()
-        this.value.connectedAt = performance.now()
+        this.value.connectedAt = this.lastPong
         this.value.state = 'listening'
-
         break
-
       case 'state':
-        if (event.state === 'listening' || event.state === 'thinking' || event.state === 'speaking') {
-          this.value.state = event.state
+        if (event.state !== 'listening' && event.state !== 'thinking' && event.state !== 'speaking') {
+          return invalid()
         }
-
-        // 本地静音由用户控制，旧状态回包不能恢复麦克风。
+        this.value.state = event.state
         break
-
-      case 'audio.chunk':
-        if (
-          !integer(payload.byte_length) ||
-          !payload.byte_length ||
-          payload.byte_length > 9600 ||
-          payload.byte_length % 2 ||
-          !integer(payload.sequence) ||
-          payload.sequence !== this.sequence + 1
-        ) {
-          this.fail('通话音频格式错误')
-
-          return
-        }
-
-        this.sequence = payload.sequence
-        this.pending = {
-          ...version,
-          sequence: payload.sequence,
-          bytes: payload.byte_length
-        }
-        if (this.value.state === 'speaking' && this.value.part === null) {
-          return
-        }
-        this.value.state = 'speaking'
-        this.value.part = null
-
-        break
-
       case 'transcript.partial':
-        if (typeof payload.text === 'string') {
-          this.value.transcript = payload.text
-        }
-
-        break
-
       case 'transcript.final':
-        if (typeof payload.text === 'string') {
+      case 'transcript.assistant':
+        if (typeof payload.text !== 'string') {
+          return invalid()
+        }
+        if (event.type === 'transcript.assistant') {
+          this.value.assistant = payload.text
+        } else {
           this.value.transcript = payload.text
         }
-
         break
-
-      case 'transcript.assistant':
-        if (typeof payload.text === 'string') {
-          this.value.assistant = payload.text
+      case 'reply.part': {
+        const { bubble, part_id: id } = payload
+        if (!isCount(id) || !validReplyBubble(bubble)) {
+          return invalid()
         }
-
+        this.value.part = { id, bubble, version }
         break
-
-      case 'reply.part':
-        if (integer(payload.part_id) && record(payload.bubble)) {
-          const bubble = payload.bubble
-
-          const text =
-            typeof bubble.text === 'string'
-              ? bubble.text
-              : typeof bubble.title === 'string'
-                ? bubble.title
-                : bubble.type === 'image'
-                  ? '图片已生成。'
-                  : '已提交影像任务。'
-
-          this.value.part = {
-            id: payload.part_id,
-            text,
-            version,
-            attributedToCompanion: typeof bubble.text === 'string'
-          }
-        }
-
-        break
-
+      }
       case 'error':
         this.value.error = typeof payload.message === 'string' ? payload.message : '本次通话处理失败'
-
         if (payload.fatal === true) {
-          this.fail(this.value.error)
-
-          return
+          return this.fail(this.value.error)
         }
-
         break
-
       default:
-        break
+        return invalid()
     }
-
     this.publish()
   }
   fail(message: string): void {
@@ -451,15 +423,8 @@ export class RealtimeCallController {
     }
 
     this.closed = true
-    this.clearHandshakeTimer()
-    if (this.connectTimer !== null) {
-      clearTimeout(this.connectTimer)
-      this.connectTimer = null
-    }
-    if (this.endingTimer !== null) {
-      clearTimeout(this.endingTimer)
-      this.endingTimer = null
-    }
+    clearTimeout(this.timeout)
+    this.cancelInput()
     this.pending = null
 
     if (this.heartbeat) {
@@ -467,19 +432,21 @@ export class RealtimeCallController {
       this.heartbeat = null
     }
 
-    this.rejectReady?.(new Error(message ?? 'Call ended'))
+    this.ready?.reject(new Error(message ?? 'Call ended'))
+    this.ready = undefined
     this.value.state = state
     this.value.error = message
     this.options.onClear()
     this.publish()
     this.options.onEnded()
-    void this.options.transport.close().catch(() => {})
+    void this.options.transport.close().catch(this.options.cleanupError)
   }
   audioReady(): void {
-    if (this.closed || this.value.state !== 'connecting' || this.connectTimer !== null) {
+    if (this.closed || this.value.state !== 'connecting' || this.audioStarted || this.ready) {
       return
     }
-    this.connectTimer = setTimeout(() => this.fail('通话连接超时'), 15000)
+    this.audioStarted = true
+    this.waitForConnection(15000)
     this.send({ type: 'client.ready' })
   }
   stop(graceful = false): void {
@@ -488,6 +455,7 @@ export class RealtimeCallController {
         return
       }
 
+      this.cancelInput()
       this.send({ type: 'stop' })
       if (this.closed) {
         return
@@ -496,7 +464,7 @@ export class RealtimeCallController {
       this.value.part = null
       this.options.onClear()
       this.publish()
-      this.endingTimer = setTimeout(() => this.finish(null), 5000)
+      this.timeout = setTimeout(() => this.finish(null), 5000)
 
       return
     }

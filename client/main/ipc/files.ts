@@ -1,19 +1,21 @@
+import { randomUUID } from 'node:crypto'
+
 import { nativeImage } from 'electron'
-import type { BrowserWindow, Dialog, IpcMain, WebContents } from 'electron'
+import type { BrowserWindow, Dialog, WebContents } from 'electron'
 
-import { IPC, type SpiritAgentSelectPathsOptions } from '@ipc/contracts'
-
+import { isResourceId } from '../../../shared/resource-id'
 import { DATA_URL_READ_MAX_BYTES, readUserSelectedFile } from '../security/hardening'
-import { registerUserSelectedPaths } from '../security/user-selected-paths'
+import { assertUserSelectedPath, MAX_SELECTED_PATHS, registerUserSelectedPaths } from '../security/user-selected-paths'
+import type { MainIpc } from '../shared/ipc'
 import { dataUrlFromBuffer, mimeTypeForPath } from '../shared/mime'
-import { broadcastToAllWindows } from '../shared/utils'
+import { broadcastToRenderers } from '../shared/utils'
 
 interface FilesIpcDeps {
   electron: {
     dialog: Dialog
     getMainWindow: () => BrowserWindow | null | undefined
   }
-  ipcMain: IpcMain
+  ipcMain: MainIpc
   authIdentity: () => string | null
   isFeedSender: (sender: WebContents) => boolean
   isFeedReceiver: (sender: WebContents) => boolean
@@ -22,15 +24,13 @@ interface FilesIpcDeps {
 // 聊天图片附件体量护栏：data URL 走 WS 单帧 + 视觉模型请求体，超过边长/字节任一上限时降采样并重编码 JPEG。
 const IMAGE_ATTACH_MAX_EDGE = 2048
 const IMAGE_ATTACH_TARGET_BYTES = 6 * 1024 * 1024
-const IMAGE_ATTACH_JPEG_QUALITY = 0.85
+const IMAGE_ATTACH_JPEG_QUALITY = 85
 
-// 同鉴权会话的投喂信箱，读取不授予文件访问权限。
-const pendingFeedPaths: string[] = []
-let pendingFeedIdentity: string | null = null
+// 领取回执丢失时仍能取回同一批文件。窗口只收到目标会话，不广播本地路径。
+let inbox: { authSessionId: string; sessionId: string; batches: { id: string; paths: string[] }[] } | null = null
 
-export function clearPendingFeed(): void {
-  pendingFeedPaths.length = 0
-  pendingFeedIdentity = null
+export function clearPendingFeed() {
+  inbox = null
 }
 
 export function registerFilesIpc({
@@ -42,21 +42,28 @@ export function registerFilesIpc({
 }: FilesIpcDeps): void {
   const { dialog, getMainWindow } = electron
 
-  ipcMain.handle(IPC.invoke.readFileDataUrl, async (_event, filePath: string) => {
-    const { data, resolvedPath } = await readUserSelectedFile(filePath, {
-      maxBytes: DATA_URL_READ_MAX_BYTES,
-      purpose: 'File preview'
-    })
+  function assertCurrent(sessionId: string | null) {
+    if (authIdentity() !== sessionId) {
+      throw new Error('文件操作账户已变化，请重新选择。')
+    }
+  }
+
+  async function read(filePath: string, purpose: string) {
+    const authSessionId = authIdentity()
+    const result = await readUserSelectedFile(filePath, { authSessionId, maxBytes: DATA_URL_READ_MAX_BYTES, purpose })
+    assertCurrent(authSessionId)
+
+    return result
+  }
+
+  ipcMain.handle('spiritagent:readFileDataUrl', async (_event, filePath) => {
+    const { data, resolvedPath } = await read(filePath, 'File preview')
 
     return dataUrlFromBuffer(data, mimeTypeForPath(resolvedPath))
   })
 
-  ipcMain.handle(IPC.invoke.readImageForAttach, async (_event, filePath: string) => {
-    const { data, resolvedPath } = await readUserSelectedFile(filePath, {
-      maxBytes: DATA_URL_READ_MAX_BYTES,
-      purpose: 'Image attach'
-    })
-
+  ipcMain.handle('spiritagent:readImageForAttach', async (_event, filePath) => {
+    const { data, resolvedPath } = await read(filePath, 'Image attach')
     let buffer: Buffer = data
     let mime = mimeTypeForPath(resolvedPath)
 
@@ -69,11 +76,15 @@ export function registerFilesIpc({
       const oversized = scale < 1 || data.length > IMAGE_ATTACH_TARGET_BYTES
 
       if (oversized) {
-        const resized = scale < 1 ? decoded.resize({ width: Math.round(width * scale) }) : decoded
+        const resized =
+          scale < 1
+            ? decoded.resize(width >= height ? { width: IMAGE_ATTACH_MAX_EDGE } : { height: IMAGE_ATTACH_MAX_EDGE })
+            : decoded
+
         const jpeg = resized.toJPEG(IMAGE_ATTACH_JPEG_QUALITY)
 
         // 仅在重编码确实变小时替换，避免把紧凑原图越压越大。
-        if (jpeg.length < data.length) {
+        if (jpeg.length > 0 && jpeg.length < data.length) {
           buffer = jpeg
           mime = 'image/jpeg'
         }
@@ -83,10 +94,18 @@ export function registerFilesIpc({
     return dataUrlFromBuffer(buffer, mime)
   })
 
-  ipcMain.handle(IPC.invoke.selectPaths, async (_event, options: SpiritAgentSelectPathsOptions) => {
-    const properties: Array<'openDirectory' | 'openFile'> = options.directories ? ['openDirectory'] : ['openFile']
-    const openOptions = { filters: options.filters, properties, title: options.title }
+  ipcMain.handle('spiritagent:selectPaths', async (_event, options) => {
+    const properties: Array<'openDirectory' | 'openFile' | 'multiSelections'> = [
+      options?.directories ? 'openDirectory' : 'openFile'
+    ]
 
+    if (options?.multiple) {
+      properties.push('multiSelections')
+    }
+
+    const openOptions = { filters: options?.filters, properties, title: options?.title }
+
+    const authSessionId = authIdentity()
     const mainWin = getMainWindow()
 
     const result = mainWin
@@ -97,53 +116,80 @@ export function registerFilesIpc({
       return []
     }
 
-    // 用户显式选择：写入白名单，后续 readFileDataUrl / readImageForAttach / 视频上传才可读。
-    registerUserSelectedPaths(result.filePaths)
+    assertCurrent(authSessionId)
+    registerUserSelectedPaths(result.filePaths, authSessionId)
 
     return result.filePaths
   })
 
-  ipcMain.handle(IPC.invoke.registerUserSelectedPaths, async (_event, paths: string[]) => {
-    if (!Array.isArray(paths) || paths.length === 0) {
-      return
+  ipcMain.handle('spiritagent:registerUserSelectedPaths', (_event, paths, authSessionId) => {
+    if (!authSessionId) {
+      throw new Error('请先登录')
     }
 
-    registerUserSelectedPaths(paths.map(p => String(p)))
+    assertCurrent(authSessionId)
+    registerUserSelectedPaths(paths, authSessionId)
   })
 
-  ipcMain.handle(IPC.invoke.chatSetPendingFeed, (event, paths: string[], authSessionId: string) => {
-    if (!isFeedSender(event.sender) || !authSessionId || authIdentity() !== authSessionId) {
-      throw new Error('文件投喂账户已变化。')
+  ipcMain.handle('spiritagent:chat:set-pending-feed', (event, paths, authSessionId, sessionId) => {
+    if (
+      !isFeedSender(event.sender) ||
+      !authSessionId ||
+      !isResourceId(sessionId) ||
+      !Array.isArray(paths) ||
+      !paths.length
+    ) {
+      throw new Error('文件投喂请求无效。')
     }
 
-    const cleaned = Array.isArray(paths) ? paths.map(p => String(p)).filter(Boolean) : []
+    assertCurrent(authSessionId)
 
-    if (cleaned.length === 0) {
-      return
-    }
-
-    // 路径须已由 preload 或 selectPaths 注册；此处不自授白名单。
-    if (pendingFeedIdentity !== authSessionId) {
+    if (inbox && inbox.authSessionId !== authSessionId) {
       clearPendingFeed()
     }
 
-    pendingFeedIdentity = authSessionId
-    pendingFeedPaths.push(...cleaned)
-    // 已打开的主对话收到信号，新窗口在取得资格后补取。
-    broadcastToAllWindows(IPC.event.chatPendingFeed, cleaned)
+    if (inbox && inbox.sessionId !== sessionId) {
+      throw new Error('先前的文件还未交给原会话。')
+    }
+
+    const count = inbox?.batches.reduce((n, b) => n + b.paths.length, 0) ?? 0
+
+    if (paths.length + count > MAX_SELECTED_PATHS) {
+      throw new Error('待接收文件过多，请先打开主对话。')
+    }
+
+    for (const path of paths) {
+      assertUserSelectedPath(path, 'Chat', authSessionId)
+    }
+
+    inbox ??= { authSessionId, sessionId, batches: [] }
+    inbox.batches.push({ id: randomUUID(), paths })
+    broadcastToRenderers('spiritagent:chat:pending-feed', sessionId)
   })
 
-  ipcMain.handle(IPC.invoke.chatTakePendingFeed, (event, authSessionId: string) => {
-    if (!isFeedReceiver(event.sender) || !authSessionId || authIdentity() !== authSessionId) {
-      throw new Error('文件投喂账户已变化。')
+  ipcMain.handle('spiritagent:chat:take-pending-feed', (event, authSessionId, sessionId, received) => {
+    if (!isFeedReceiver(event.sender) || !authSessionId || !isResourceId(sessionId)) {
+      throw new Error('文件投喂请求无效。')
     }
 
-    if (pendingFeedIdentity !== authSessionId) {
+    assertCurrent(authSessionId)
+
+    if (!inbox || inbox.authSessionId !== authSessionId || inbox.sessionId !== sessionId) {
+      return null
+    }
+
+    const { batches } = inbox
+
+    if (received === batches[0]?.id) {
+      batches.shift()
+    }
+
+    if (!batches.length) {
       clearPendingFeed()
 
-      return []
+      return null
     }
 
-    return pendingFeedPaths.splice(0)
+    return batches[0]
   })
 }

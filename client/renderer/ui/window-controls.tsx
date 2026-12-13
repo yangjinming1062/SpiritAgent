@@ -1,23 +1,10 @@
+import { useStore } from '@nanostores/react'
 import type React from 'react'
-import { useEffect, useState } from 'react'
 
 import { X } from '@/shared/lib/icons'
-import { log } from '@/shared/lib/log'
 import { cn } from '@/shared/lib/utils'
-import { shellApi } from '@/shared/platform/desktop'
+import { $surfaceMaximized, controlWindow } from '@/shared/store/surfaces'
 import { useStrings } from '@/shared/strings'
-
-async function invokeSurface(action: 'close' | 'maximize' | 'minimize'): Promise<boolean> {
-  try {
-    await shellApi().surface[action]()
-
-    return true
-  } catch (err) {
-    log.warn('window-controls', `${action} failed`, err)
-
-    return false
-  }
-}
 
 function ControlButton({
   children,
@@ -48,52 +35,15 @@ function ControlButton({
 
 export function WindowControls(): React.JSX.Element {
   const { close, maximize, minimize, restore } = useStrings().common
-  const [maximized, setMaximized] = useState(false)
-
-  const checkMaximized = async (): Promise<void> => {
-    try {
-      const flag = await shellApi().surface.isMaximized()
-      setMaximized(flag)
-      document.documentElement.dataset.maximized = flag ? 'true' : 'false'
-    } catch (err) {
-      log.warn('window-controls', 'checkMaximized failed', err)
-    }
-  }
-
-  useEffect(() => {
-    void checkMaximized()
-
-    const onResize = (): void => {
-      void checkMaximized()
-    }
-
-    window.addEventListener('resize', onResize)
-    const stop = shellApi().surface.onChanged(onResize)
-
-    return () => {
-      window.removeEventListener('resize', onResize)
-      stop()
-    }
-  }, [])
-
-  const handleMaximize = async (): Promise<void> => {
-    if (!(await invokeSurface('maximize'))) {
-      return
-    }
-
-    void checkMaximized()
-    setTimeout(() => {
-      void checkMaximized()
-    }, 60)
-  }
+  const maximized = useStore($surfaceMaximized)
 
   return (
     <div className="flex items-center gap-0.5 [-webkit-app-region:no-drag]">
-      <ControlButton label={minimize} onClick={() => void invokeSurface('minimize')}>
+      <ControlButton label={minimize} onClick={() => controlWindow('minimize')}>
         <span className="h-[1.5px] w-2.5 rounded-full bg-current" />
       </ControlButton>
 
-      <ControlButton label={maximized ? restore : maximize} onClick={() => void handleMaximize()}>
+      <ControlButton label={maximized ? restore : maximize} onClick={() => controlWindow('maximize')}>
         {maximized ? (
           <div className="relative size-2.5">
             <span className="absolute -top-0.5 -right-0.5 size-2 rounded-[1.5px] border border-current opacity-70" />
@@ -104,7 +54,7 @@ export function WindowControls(): React.JSX.Element {
         )}
       </ControlButton>
 
-      <ControlButton danger label={close} onClick={() => void invokeSurface('close')}>
+      <ControlButton danger label={close} onClick={() => controlWindow('close')}>
         <X className="size-3.5" />
       </ControlButton>
     </div>

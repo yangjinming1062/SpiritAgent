@@ -9,8 +9,6 @@ const RELEVANT_DISPLAY_METRICS =
 
 interface DesktopHealthOptions {
   onDisplaysChanged: () => void
-  onLock: () => void
-  onUnlock: () => void
   onSuspend: () => void
   onResume: () => void
   onHeartbeatLost: () => void
@@ -38,21 +36,19 @@ export function createDesktopHealth(options: DesktopHealthOptions) {
     screen.on('display-added', options.onDisplaysChanged)
     screen.on('display-removed', options.onDisplaysChanged)
     screen.on('display-metrics-changed', onMetrics)
-    powerMonitor.on('lock-screen', options.onLock)
-    powerMonitor.on('unlock-screen', options.onUnlock)
     powerMonitor.on('suspend', options.onSuspend)
     powerMonitor.on('resume', options.onResume)
   }
 
   function heartbeat(): void {
-    lastHeartbeat = Date.now()
+    lastHeartbeat = performance.now()
   }
 
   function startHeartbeat(): void {
     clearInterval(healthTimer)
     heartbeat()
     healthTimer = setInterval(() => {
-      if (Date.now() - lastHeartbeat > CLIENT_LIMITS.desktopHeartbeatTimeoutMs) {
+      if (performance.now() - lastHeartbeat > CLIENT_LIMITS.desktopHeartbeatTimeoutMs) {
         clearInterval(healthTimer)
         healthTimer = undefined
         options.onHeartbeatLost()
@@ -86,8 +82,6 @@ export function createDesktopHealth(options: DesktopHealthOptions) {
     screen.removeListener('display-added', options.onDisplaysChanged)
     screen.removeListener('display-removed', options.onDisplaysChanged)
     screen.removeListener('display-metrics-changed', onMetrics)
-    powerMonitor.removeListener('lock-screen', options.onLock)
-    powerMonitor.removeListener('unlock-screen', options.onUnlock)
     powerMonitor.removeListener('suspend', options.onSuspend)
     powerMonitor.removeListener('resume', options.onResume)
   }

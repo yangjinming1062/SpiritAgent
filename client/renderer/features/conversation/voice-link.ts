@@ -4,43 +4,40 @@ import type { AudioPlaybackFailure } from '@/features/speech'
 import { createPort } from '@/shared/lib/port'
 import { registerStorageClearHandler } from '@/shared/lib/storage'
 
-export const $voiceBarPlayingId = atom<string | null>(null)
-export const $voiceBarLoadingId = atom<string | null>(null)
-export const $voiceBarPausedId = atom<string | null>(null)
+const idle = { playing: null, loading: null, paused: null }
+export const $voiceActivity = atom<Record<keyof typeof idle, string | null>>(idle)
 export const $voiceBarFailedIds = map<Record<string, AudioPlaybackFailure>>({})
 
 registerStorageClearHandler(() => {
-  $voiceBarPlayingId.set(null)
-  $voiceBarLoadingId.set(null)
-  $voiceBarPausedId.set(null)
+  $voiceActivity.set(idle)
   $voiceBarFailedIds.set({})
 })
 
-export function setVoiceBarPlaying(id: string | null): void {
-  $voiceBarPlayingId.set(id)
+function updateActivity(kind: keyof typeof idle, id: string | null): void {
+  const current = $voiceActivity.get()
+
+  if (current[kind] !== id) {
+    $voiceActivity.set({ ...current, [kind]: id })
+  }
 }
 
-export function setVoiceBarLoading(id: string | null): void {
-  $voiceBarLoadingId.set(id)
-}
+export const setVoiceBarPlaying = (id: string | null) => updateActivity('playing', id)
+export const setVoiceBarLoading = (id: string | null) => updateActivity('loading', id)
+export const setVoiceBarPaused = (id: string | null) => updateActivity('paused', id)
 
 export function setVoiceBarFailed(id: string, failure: AudioPlaybackFailure | undefined): void {
   $voiceBarFailedIds.setKey(id, failure)
 }
 
-export function setVoiceBarPaused(id: string | null): void {
-  $voiceBarPausedId.set(id)
-}
-
 export function activeVoiceMessageId(): string | null {
-  return $voiceBarPlayingId.get() ?? $voiceBarLoadingId.get() ?? $voiceBarPausedId.get()
+  const { playing, loading, paused } = $voiceActivity.get()
+
+  return playing ?? loading ?? paused
 }
 
 export interface ConversationVoiceSink {
   cancel(sessionId?: string | null, reason?: 'selection'): void
   enqueue(messageIds: string[], receivedAt?: number | null): void
-  setVisible(visible: boolean): void
-  setRecording(recording: boolean): void
 }
 
 const voiceSinkPort = createPort<ConversationVoiceSink>('conversation voice sink')

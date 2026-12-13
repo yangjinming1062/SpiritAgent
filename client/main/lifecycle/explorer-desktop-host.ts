@@ -2,19 +2,22 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import path from 'node:path'
 
-import type { RunningApplicationWindow } from '../shared/desktop-applications'
+import { isRecord } from '../../../shared/is-record'
 import type { DesktopHostOperations, DesktopHostOptions } from '../shared/desktop-host'
 import { createSerialQueue } from '../shared/utils'
 
 import { createExternalActivation } from './host/activation'
-import { isValidJumpListTarget, isValidJumpListTaskReference, parseJumpListTasks } from './host/jump-list'
+import { isValidJumpListTaskReference, parseJumpListTasks } from './host/jump-list'
 import { createHelperProcesses } from './host/process-monitor'
 import {
+  assertApplicationWindows,
+  desktopSurfaces,
   encodeHandle,
   encodeHostCommand,
-  encodeWindow,
+  type HostCommand,
+  isApplicationTarget,
+  isHostIdentity,
   isPhysicalRect,
-  isRunningWindow,
   type PendingRequest
 } from './host/protocol'
 
@@ -64,21 +67,12 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
       throw new Error('Desktop helper returned an invalid application snapshot')
     }
 
-    const ids = new Set<string>()
-
-    for (const window of windows as unknown[]) {
-      if (!isRunningWindow(window) || ids.has(window.id)) {
-        throw new Error('Desktop helper returned an invalid or duplicate application window')
-      }
-
-      ids.add(window.id)
-    }
-
+    assertApplicationWindows(windows)
     applicationsRevision += 1
     options.onApplicationsChanged?.({
       status,
       error: typeof error === 'string' ? error : null,
-      windows: windows as RunningApplicationWindow[]
+      windows
     })
   }
 
@@ -143,7 +137,7 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
     }
   }
 
-  async function request<T = void>(command: Record<string, unknown>, timeoutMs: number): Promise<T> {
+  async function request(command: HostCommand, timeoutMs: number): Promise<unknown> {
     const process = child
 
     if (!process || processes.exited(process) || process.killed) {
@@ -164,10 +158,10 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
       throw new Error('桌面请求超过原生宿主的大小限制。')
     }
 
-    return new Promise<T>((resolve, reject) => {
+    return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(id)
-        const reason = `Desktop helper ${String(command.command)} timed out`
+        const reason = `Desktop helper ${command.command} timed out`
 
         reject(new Error(reason))
 
@@ -178,21 +172,64 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
       }, timeoutMs)
 
       timer.unref()
-      pending.set(id, { reject, resolve: value => resolve(value as T), timer })
-      process.stdin.write(line, error => {
-        if (!error) {
-          return
-        }
+      pending.set(id, { command: command.command, reject, resolve, timer })
 
-        const waiting = pending.get(id)
-
-        if (waiting) {
-          pending.delete(id)
-          clearTimeout(timer)
-          waiting.reject(error)
-        }
-      })
+      try {
+        process.stdin.write(line, error => {
+          if (error && pending.delete(id)) {
+            clearTimeout(timer)
+            reject(error)
+          }
+        })
+      } catch (error) {
+        pending.delete(id)
+        clearTimeout(timer)
+        reject(error)
+      }
     })
+  }
+
+  function handleReply({ id, ok, reason, result }: Record<string, unknown>): void {
+    if (
+      typeof id !== 'number' ||
+      !Number.isInteger(id) ||
+      id <= 0 ||
+      id > 0xffff_ffff ||
+      typeof ok !== 'boolean' ||
+      (ok ? result === undefined : typeof reason !== 'string' || !reason)
+    ) {
+      throw new Error('Desktop helper returned an invalid reply')
+    }
+
+    const waiting = pending.get(id)
+
+    if (!waiting) {
+      // 取消或超时的命令仍可能有迟到的回执。
+      return
+    }
+
+    if (ok) {
+      const hasValue = ['get_jump_list_tasks', 'activate_external', 'authorize_external_focus'].includes(
+        waiting.command
+      )
+
+      if (
+        (hasValue ? !isRecord(result) : result !== null) ||
+        (waiting.command !== 'get_jump_list_tasks' && isRecord(result) && 'tasks' in result) ||
+        (waiting.command === 'prepare' && !heartbeatTimer)
+      ) {
+        throw new Error('Desktop helper returned an unexpected command result')
+      }
+    }
+
+    pending.delete(id)
+    clearTimeout(waiting.timer)
+
+    if (ok) {
+      waiting.resolve(result)
+    } else {
+      waiting.reject(new Error(String(reason)))
+    }
   }
 
   async function spawnHost(): Promise<void> {
@@ -209,15 +246,6 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
         }
       }
 
-      const timer = setTimeout(() => {
-        fail('Desktop helper readiness timed out')
-
-        if (currentGeneration === generation) {
-          child?.kill()
-        }
-      }, 5_000)
-
-      timer.unref()
       child = processes.launch('host', {
         failure: fail,
         close: (code, signal, stderr) =>
@@ -227,16 +255,26 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
             return
           }
 
-          if (message.event === 'host_ready' && !ready) {
+          if (message.event === 'failure' && typeof message.reason === 'string' && message.reason) {
+            fail(message.reason)
+          } else if (!ready) {
+            if (message.event !== 'host_ready') {
+              throw new Error('Desktop helper sent data before readiness')
+            }
+
             ready = true
             clearTimeout(timer)
             resolve()
           } else if (message.event === 'host_preparing') {
-            if (state === 'starting') {
-              startHeartbeat()
+            if (state === 'stopping') {
+              return
             }
-          } else if (message.event === 'failure' && typeof message.reason === 'string') {
-            fail(message.reason)
+
+            if (state !== 'starting' || heartbeatTimer || pending.get(nextId)?.command !== 'prepare') {
+              throw new Error('Desktop helper sent an unexpected preparation event')
+            }
+
+            startHeartbeat()
           } else if (
             message.event === 'foreground' &&
             typeof message.active === 'boolean' &&
@@ -261,9 +299,16 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
           } else if (message.event === 'dock_preview_selected') {
             const { request_id: requestId, window_id: windowId } = message
 
-            if (typeof requestId === 'number' && Number.isSafeInteger(requestId) && typeof windowId === 'string') {
-              options.onDockPreviewSelected?.({ requestId, windowId })
+            if (
+              typeof requestId !== 'number' ||
+              !Number.isSafeInteger(requestId) ||
+              requestId < 1 ||
+              !isHostIdentity(windowId)
+            ) {
+              throw new Error('Desktop helper returned an invalid preview selection')
             }
+
+            options.onDockPreviewSelected?.({ requestId, windowId })
           } else if (message.event === 'work_area') {
             if (!isPhysicalRect(message.work_area)) {
               throw new Error('Desktop helper returned an invalid work area')
@@ -290,33 +335,23 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
 
               options.onSystemTrayChanged?.({ bounds: { ...tray.bounds }, visible: tray.visible })
             }
-          } else if (
-            Number.isInteger(message.id) &&
-            typeof message.id === 'number' &&
-            message.id > 0 &&
-            typeof message.ok === 'boolean'
-          ) {
-            const waiting = pending.get(message.id)
-
-            if (!waiting) {
-              return
-            }
-
-            pending.delete(message.id)
-            clearTimeout(waiting.timer)
-
-            if (message.ok) {
-              waiting.resolve(message.result)
-            } else {
-              waiting.reject(
-                new Error(typeof message.reason === 'string' ? message.reason : 'Desktop helper command failed')
-              )
-            }
+          } else if (message.event === undefined) {
+            handleReply(message)
           } else {
             throw new Error('Desktop helper returned an unsupported message')
           }
         }
       })
+
+      const timer = setTimeout(() => {
+        fail('Desktop helper readiness timed out')
+
+        if (currentGeneration === generation) {
+          child?.kill()
+        }
+      }, 5_000)
+
+      timer.unref()
     })
   }
 
@@ -375,22 +410,35 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
     }
   }
 
-  return {
-    setTrayLayout: (layout, eligible = () => true) => {
-      const currentGeneration = generation
+  function interact(
+    eligible: (() => boolean) | undefined,
+    stale: string | undefined,
+    run: () => Promise<unknown>
+  ): Promise<void> {
+    const expected = generation
 
-      return serialize(async () => {
-        if (state !== 'running' || generation !== currentGeneration || !eligible()) {
-          return
+    return serialize(async () => {
+      if (state !== 'running' || generation !== expected || (eligible && !eligible())) {
+        if (stale) {
+          throw new Error(stale)
         }
 
+        return
+      }
+
+      await run()
+    })
+  }
+
+  return {
+    setTrayLayout: (layout, eligible) =>
+      interact(eligible, undefined, () => {
         if (layout !== null && (!isPhysicalRect(layout.bounds) || !isPhysicalRect(layout.clip))) {
           throw new Error('无效系统托盘布局。')
         }
 
-        await request({ command: 'set_tray_layout', layout }, 4_000)
-      })
-    },
+        return request({ command: 'set_tray_layout', layout }, 4_000)
+      }),
     setDockPreview: async (layout, eligible = () => true) => {
       if (state !== 'running' || !eligible()) {
         return
@@ -414,17 +462,7 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
         1_000
       )
     },
-    setPalette: palette => {
-      const currentGeneration = generation
-
-      return serialize(async () => {
-        if (state !== 'running' || generation !== currentGeneration) {
-          return
-        }
-
-        await request({ command: 'set_palette', palette }, 4_000)
-      })
-    },
+    setPalette: palette => interact(undefined, undefined, () => request({ command: 'set_palette', palette }, 4_000)),
     focus: (handle, eligible = () => true) => {
       const currentGeneration = generation
 
@@ -442,91 +480,52 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
         return true
       })
     },
-    refreshApplications: eligible => {
-      const currentGeneration = generation
-
-      return serialize(async () => {
-        if (state !== 'running' || generation !== currentGeneration || !eligible()) {
-          throw new Error('桌面已改变，请重新选择程序。')
-        }
-
-        await request({ command: 'refresh_applications' }, 4_000)
-      })
-    },
-    activateExternal: (windowId, allowRemote, eligible, continuation = eligible, previewRequestId) => {
-      const currentGeneration = generation
-
-      return serialize(async () => {
-        if (state !== 'running' || generation !== currentGeneration || !eligible()) {
-          throw new Error('桌面已改变，请重新选择窗口。')
-        }
-
-        await activation.activate(windowId, allowRemote, continuation, currentGeneration, child, previewRequestId)
-      })
-    },
-    cancelExternalInteraction: () => {
+    refreshApplications: eligible =>
+      interact(eligible, '桌面已改变，请重新选择程序。', () => request({ command: 'refresh_applications' }, 4_000)),
+    activateExternal: (windowId, allowRemote, eligible, continuation = eligible, previewRequestId) =>
+      interact(eligible, '桌面已改变，请重新选择窗口。', () =>
+        activation.activate(windowId, allowRemote, continuation, generation, child, previewRequestId)
+      ),
+    cancelExternalInteraction: async () => {
       activation.clear()
 
       if (state !== 'running' || !child || processes.exited(child) || child.killed) {
-        return Promise.resolve()
+        return
       }
 
-      return request({ command: 'cancel_external_interaction' }, 3_000)
+      await request({ command: 'cancel_external_interaction' }, 3_000)
     },
-    launchExternal: (target, appId, eligible, _continuation, sourceWindowIds) => {
-      const currentGeneration = generation
-
-      return serialize(async () => {
-        if (state !== 'running' || generation !== currentGeneration || !eligible()) {
-          throw new Error('桌面已改变，请重新打开程序。')
-        }
-
-        if (
-          typeof target !== 'string' ||
-          target.length < 1 ||
-          target.length > 32_768 ||
-          typeof appId !== 'string' ||
-          appId.length < 1 ||
-          appId.length > 32_768
-        ) {
+    launchExternal: (target, appId, eligible, _continuation, sourceWindowIds) =>
+      interact(eligible, '桌面已改变，请重新打开程序。', () => {
+        if (!isApplicationTarget(target) || !isApplicationTarget(appId)) {
           throw new Error('无效程序目标。')
         }
 
         if (
           sourceWindowIds !== undefined &&
-          (!Array.isArray(sourceWindowIds) ||
-            sourceWindowIds.length === 0 ||
-            sourceWindowIds.some(id => typeof id !== 'string' || id.length < 1 || id.length > 256))
+          (!Array.isArray(sourceWindowIds) || sourceWindowIds.length === 0 || !sourceWindowIds.every(isHostIdentity))
         ) {
           throw new Error('无效的程序来源窗口。')
         }
 
-        await request({ command: 'launch_external', target, app_id: appId, source_window_ids: sourceWindowIds }, 4_000)
-      })
-    },
-    closeExternal: (windowIds, eligible) => {
-      const currentGeneration = generation
-
-      return serialize(async () => {
-        if (state !== 'running' || generation !== currentGeneration || !eligible()) {
-          throw new Error('桌面已改变，请重新选择窗口。')
-        }
-
-        await request({ command: 'close_external', window_ids: windowIds }, 3_000)
-      })
-    },
+        return request({ command: 'launch_external', target, app_id: appId, source_window_ids: sourceWindowIds }, 4_000)
+      }),
+    closeExternal: (windowIds, eligible) =>
+      interact(eligible, '桌面已改变，请重新选择窗口。', () =>
+        request({ command: 'close_external', window_ids: windowIds }, 3_000)
+      ),
     getJumpListTasks: async (target, eligible) => {
       const currentGeneration = generation
 
-      if (state !== 'running' || generation !== currentGeneration || !eligible()) {
+      if (state !== 'running' || !eligible()) {
         throw new Error('桌面已改变，请重新读取程序任务。')
       }
 
-      if (!isValidJumpListTarget(target)) {
+      if (!isApplicationTarget(target)) {
         throw new Error('无效程序目标。')
       }
 
-      const result = await request<unknown>({ command: 'get_jump_list_tasks', target }, 5_000)
+      const result = await request({ command: 'get_jump_list_tasks', target }, 5_000)
 
       if (state !== 'running' || generation !== currentGeneration || !eligible()) {
         throw new Error('桌面已改变，请重新读取程序任务。')
@@ -534,29 +533,17 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
 
       return parseJumpListTasks(result)
     },
-    activateJumpListTask: (target, task, eligible) => {
-      const currentGeneration = generation
-
-      return serialize(async () => {
-        if (state !== 'running' || generation !== currentGeneration || !eligible()) {
-          throw new Error('桌面已改变，请重新执行程序任务。')
-        }
-
-        if (!isValidJumpListTarget(target) || !isValidJumpListTaskReference(task)) {
+    activateJumpListTask: (target, task, eligible) =>
+      interact(eligible, '桌面已改变，请重新执行程序任务。', () => {
+        if (!isApplicationTarget(target) || !isValidJumpListTaskReference(task)) {
           throw new Error('无效程序任务。')
         }
 
-        await request(
-          {
-            command: 'activate_jump_list_task',
-            target,
-            task_id: task.id,
-            source_name: task.sourceName
-          },
+        return request(
+          { command: 'activate_jump_list_task', target, task_id: task.id, source_name: task.sourceName },
           5_000
         )
-      })
-    },
+      }),
     recover: () =>
       serialize(async () => {
         if (state !== 'idle') {
@@ -579,28 +566,13 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
           throw new Error('Previous desktop recovery helper has not stopped')
         }
 
-        if (
-          input.parentPid !== process.pid ||
-          input.windows.length !== 2 ||
-          input.windows.filter(window => window.role === 'background').length !== 1 ||
-          input.windows.filter(window => window.role === 'overlay').length !== 1
-        ) {
-          throw new Error('Desktop host requires the current Electron process, one background and one overlay')
-        }
+        desktopSurfaces(input)
 
-        const windows = input.windows.map(encodeWindow)
-
-        if (
-          windows.some(
-            window =>
-              window.bounds.x !== windows[0].bounds.x ||
-              window.bounds.y !== windows[0].bounds.y ||
-              window.bounds.width !== windows[0].bounds.width ||
-              window.bounds.height !== windows[0].bounds.height
-          )
-        ) {
-          throw new Error('Desktop windows must share the interaction display')
-        }
+        const windows = input.windows.map(({ role, bounds, handle }) => ({
+          role,
+          bounds: { ...bounds },
+          handle: encodeHandle(handle)
+        }))
 
         state = 'starting'
         failureReported = false
@@ -636,8 +608,12 @@ export function createExplorerDesktopHost(options: DesktopHostOptions): DesktopH
           input.signal?.throwIfAborted()
           await request({ command: 'commit', palette }, 30_000)
           input.signal?.throwIfAborted()
+
+          if (failureReported) {
+            throw new Error('Desktop helper failed during startup')
+          }
+
           state = 'running'
-          startHeartbeat()
         } catch (error) {
           try {
             await stopHost()

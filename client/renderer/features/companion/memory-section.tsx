@@ -4,26 +4,18 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 
 import { $systemPresets, fetchSystemPresets } from '@/features/conversation'
 import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
-import { captureAuthScope } from '@/shared/lib/authed-api'
-import { requestResource } from '@/shared/lib/resource-request'
+import { useResourceRefresh } from '@/shared/hooks/use-reconnect-reload'
 import { notifyError } from '@/shared/store/notifications'
 import { useStrings } from '@/shared/strings'
-import { confirmAction, EmptyState, ErrorBanner, LoadingBlock, Pager } from '@/ui'
+import { EmptyState, ErrorBanner, LoadingBlock, Pager } from '@/ui'
 import type { CompanionMemoryBrowser } from '@client-shared/ipc/ui-state'
 import type { MemoryCounts, MemoryItem, SystemPresetSummary } from '@protocol'
 
-import {
-  $companionEditors,
-  completeMemoryDraft,
-  editMemoryDraft,
-  memoryBrowser,
-  setMemoryDraft,
-  updateCompanionEditors,
-  updateMemoryBrowser
-} from './companion-editor-state'
+import { $companionEditors, memoryBrowser, updateCompanionEditors, updateMemoryBrowser } from './companion-editor-state'
 import { memoryCountBucket, MemoryItemCard } from './memory-item'
+import { memoryPage } from './memory-requests'
 import { MemoryRecallFilters, type MemorySectionId, MemoryToolbar } from './memory-toolbar'
-import { useMemoryChanged } from './use-memory-changed'
+import { useMemoryEdits } from './use-memory-edits'
 import { UserProfileSection } from './user-profile-section'
 
 const PAGE_SIZE = 20
@@ -102,9 +94,7 @@ function RecallBrowser({
   const [counts, setCounts] = useState<MemoryCounts | null>(null)
   const [nextCursor, setNextCursor] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
-  const [hint, setHint] = useState<string | null>(null)
-  const [savedHint, setSavedHint] = useState<string | null>(null)
-  const [busy, setBusy] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [openRow, setOpenRow] = useState<{ id: string; mode: 'read' | 'edit' } | null>(null)
   const loadId = useRef(0)
   const listRef = useRef<HTMLDivElement>(null)
@@ -131,27 +121,34 @@ function RecallBrowser({
         setRows([])
       }
 
-      setHint(null)
+      setLoadError(null)
 
       try {
-        const result = await requestResource('resource_catalog.get_memories', {
-          query: {
-            kind: 'recall',
-            status,
-            system_preset_id: presetId,
-            q: query.trim(),
-            cursor,
-            limit: PAGE_SIZE
-          }
+        const result = await memoryPage({
+          kind: 'recall',
+          status,
+          system_preset_id: presetId,
+          q: query.trim(),
+          cursor,
+          limit: PAGE_SIZE
         })
 
-        if (!isLive() || !sameFilter() || requestId !== loadId.current || result.system_preset_id !== presetId) {
+        if (!isLive() || !sameFilter() || requestId !== loadId.current) {
           return
+        }
+
+        if (
+          result.next_cursor &&
+          memoryBrowser(presetId)
+            .cursors.slice(0, page + 1)
+            .includes(result.next_cursor)
+        ) {
+          throw new Error(t.loadFailedHint)
         }
 
         setRows(result.memories)
         setCounts(result.counts)
-        setNextCursor(result.next_cursor ?? null)
+        setNextCursor(result.next_cursor)
 
         if (page > 0 && !result.memories.length) {
           updateMemoryBrowser(presetId, { page: page - 1 })
@@ -162,7 +159,7 @@ function RecallBrowser({
           return
         }
 
-        setHint(t.loadFailedHint)
+        setLoadError(t.loadFailedHint)
         notifyError(error, t.loadFailedToast)
       } finally {
         if (isLive() && requestId === loadId.current) {
@@ -182,7 +179,7 @@ function RecallBrowser({
     }
   }, [load])
   const refresh = useCallback(() => load(true), [load])
-  useMemoryChanged(presetId, refresh)
+  useResourceRefresh('memory.changed', presetId, () => void refresh())
 
   useLayoutEffect(() => {
     if (listRef.current) {
@@ -230,188 +227,36 @@ function RecallBrowser({
     })
   }
 
-  const save = async (id: string): Promise<void> => {
-    const target = rows.find(row => row.id === id)
-    const targetDraft = memory.drafts[`${presetId}:${id}`]
-
-    if (!target || !targetDraft || busy) {
-      return
-    }
-
-    const targetKey = `${presetId}:${id}`
-    const isLive = begin()
-    const isCurrent = captureAuthScope()
-
-    if (!isCurrent) {
-      return
-    }
-
-    setBusy(true)
-    setHint(null)
-    setSavedHint(null)
-
-    try {
-      const updated = await requestResource('resource_catalog.patch_memory', {
-        path: { memory_id: target.id },
-        body: {
-          content: targetDraft.content.trim(),
-          expected_version: targetDraft.baseVersion,
-          system_preset_id: presetId
-        }
-      })
-
-      if (!isCurrent()) {
-        return
-      }
-
-      completeMemoryDraft('drafts', targetKey, targetDraft, updated)
-
-      if (!isLive()) {
-        return
-      }
-
-      setSavedHint(status === 'active' ? t.saved : dict.settings.persona.memorySavedActive)
-
-      // 行就地更新：patch 响应已含完整行，不必整页重读；计数桶变化时本地同步。
+  const { hint, setHint, savedHint, setSavedHint, item } = useMemoryEdits(
+    refresh,
+    updated => {
       const previous = rows.find(row => row.id === updated.id)
 
+      if (!previous) {
+        return
+      }
+
       setRows(current =>
-        current.map(entry =>
-          entry.id === updated.id && entry.content_version <= updated.content_version ? updated : entry
-        )
+        current.map(row => (row.id === updated.id && row.content_version <= updated.content_version ? updated : row))
       )
+      const from = memoryCountBucket(previous)
+      const to = memoryCountBucket(updated)
 
-      const previousBucket = previous ? memoryCountBucket(previous) : null
-      const nextBucket = memoryCountBucket(updated)
-
-      if (previousBucket && nextBucket) {
-        if (previousBucket !== nextBucket) {
-          setCounts(current =>
-            current
-              ? {
-                  ...current,
-                  [nextBucket]: (current[nextBucket] ?? 0) + 1,
-                  [previousBucket]: (current[previousBucket] ?? 0) - 1
-                }
-              : current
-          )
-        }
-      } else {
-        // 桶归属判定不了时回源一次，不猜计数。
-        void load(true)
-      }
-    } catch (error) {
-      if (!isCurrent()) {
-        return
-      }
-
-      let confirmed: MemoryItem | undefined
-
-      try {
-        const result = await requestResource('resource_catalog.get_memories', {
-          query: {
-            kind: 'recall',
-            status: 'active',
-            system_preset_id: presetId,
-            q: targetDraft.content.trim(),
-            limit: PAGE_SIZE
-          }
-        })
-
-        confirmed = result.memories.find(
-          row =>
-            row.id === target.id &&
-            row.content === targetDraft.content.trim() &&
-            row.content_version > targetDraft.baseVersion
+      if (!from || !to) {
+        void refresh()
+      } else if (from !== to) {
+        setCounts(
+          current =>
+            current && {
+              ...current,
+              [to]: (current[to] ?? 0) + 1,
+              [from]: Math.max(0, (current[from] ?? 0) - 1)
+            }
         )
-      } catch {
-        // 原写请求的错误仍交给页面呈现，读取失败时保留原稿与版本。
       }
-
-      if (!isCurrent()) {
-        return
-      }
-
-      if (confirmed) {
-        completeMemoryDraft('drafts', targetKey, targetDraft, confirmed)
-      }
-
-      if (isLive()) {
-        await load(true)
-
-        if (isLive()) {
-          if (confirmed) {
-            setSavedHint(status === 'active' ? t.saved : dict.settings.persona.memorySavedActive)
-          } else {
-            notifyError(error, t.saveFailedToast)
-            setHint(t.saveFailedHint)
-          }
-        }
-      }
-    } finally {
-      if (isLive()) {
-        setBusy(false)
-      }
-    }
-  }
-
-  const forget = async (id: string): Promise<void> => {
-    const target = rows.find(row => row.id === id)
-
-    if (!target || busy) {
-      return
-    }
-
-    const isLive = begin()
-    const isCurrent = captureAuthScope()
-
-    if (!isCurrent) {
-      return
-    }
-
-    if (
-      !(await confirmAction({
-        title: dict.settings.persona.memoryForgetTitle,
-        description: target.content ?? '',
-        confirmLabel: dict.common.forget,
-        variant: 'destructive'
-      })) ||
-      !isLive()
-    ) {
-      return
-    }
-
-    setBusy(true)
-
-    try {
-      await requestResource('resource_catalog.delete_memory', {
-        path: { memory_id: target.id },
-        query: { system_preset_id: presetId }
-      })
-
-      if (!isCurrent()) {
-        return
-      }
-
-      setMemoryDraft('drafts', `${presetId}:${id}`, undefined)
-
-      if (!isLive()) {
-        return
-      }
-
-      setOpenRow(null)
-      await load(true)
-    } catch (error) {
-      if (isLive()) {
-        setHint(t.deleteFailedHint)
-        notifyError(error, t.deleteFailedToast)
-      }
-    } finally {
-      if (isLive()) {
-        setBusy(false)
-      }
-    }
-  }
+    },
+    () => setOpenRow(null)
+  )
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2.5">
@@ -428,7 +273,16 @@ function RecallBrowser({
         query={query}
         status={status}
       />
-      {hint ? <ErrorBanner message={hint} onRetry={() => void load()} retryLabel={dict.common.retry} /> : null}
+      {hint || loadError ? (
+        <ErrorBanner
+          message={hint ?? loadError ?? ''}
+          onRetry={() => {
+            setHint(null)
+            void load()
+          }}
+          retryLabel={dict.common.retry}
+        />
+      ) : null}
       {savedHint ? (
         <p aria-live="polite" className="text-xs text-muted">
           {savedHint}
@@ -452,42 +306,21 @@ function RecallBrowser({
                 const isOpen = openRow?.id === row.id
                 const editing = isOpen && openRow.mode === 'edit'
                 const expanded = isOpen && openRow.mode === 'read'
-                const rowKey = `${presetId}:${row.id}`
-                const rowDraft = memory.drafts[rowKey]
 
                 return (
                   <MemoryItemCard
-                    busy={busy}
+                    {...item(row)}
                     cardRef={editing ? editorRef : undefined}
-                    draft={rowDraft}
                     editing={editing}
                     expanded={expanded}
                     filterStatus={status}
                     key={row.id}
-                    onChange={value => {
-                      setSavedHint(null)
-                      setMemoryDraft('drafts', rowKey, editMemoryDraft(rowDraft, value, row))
-                    }}
                     onClose={() => closeEditor(row.id)}
                     onEdit={() => editRow(row.id)}
-                    onForget={() => void forget(row.id)}
-                    onKeepMine={() => {
-                      if (rowDraft) {
-                        setMemoryDraft('drafts', rowKey, {
-                          ...rowDraft,
-                          baseContent: row.content ?? '',
-                          baseVersion: row.content_version
-                        })
-                      }
-                    }}
-                    onReset={() => setMemoryDraft('drafts', rowKey, undefined)}
-                    onSave={() => void save(row.id)}
                     onToggle={() => {
                       setOpenRow(expanded ? null : { id: row.id, mode: 'read' })
                       setSavedHint(null)
                     }}
-                    presetId={presetId}
-                    row={row}
                   />
                 )
               })}

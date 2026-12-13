@@ -1,14 +1,16 @@
-import { type ArchiveSearchState, isArchiveSearchState } from '../../../shared/archive-search'
+import { type ArchiveSearchState, isArchiveDate, isArchiveSearchState } from '../../../shared/archive-search'
 import { isRecord } from '../../../shared/is-record'
 import type {
   ActionLibraryGroup,
   ChatAttachment,
   MemoryListRequest,
   MessageQuote,
-  PersonaEditableField
+  PersonaEditableField,
+  VisualInterpretation
 } from '../../../shared/protocol'
-import { isResourceId } from '../../../shared/resource-id'
+import { compareResourceIds, isResourceId } from '../../../shared/resource-id'
 import {
+  isVisualInterpretation,
   isVisualReferenceSelection,
   type MotionPlanInputs,
   VISUAL_CREATION_INTENTS,
@@ -17,6 +19,8 @@ import {
   type VisualLibrarySection,
   type VisualReferenceSelection
 } from '../../../shared/visuals'
+
+import { isChatUploadUrl } from './contracts/media'
 
 export interface DiaryUiSnapshot {
   search: ArchiveSearchState
@@ -29,10 +33,9 @@ export function isDiaryUiSnapshot(value: unknown): value is DiaryUiSnapshot {
   return (
     isRecord(value) &&
     isArchiveSearchState(value.search) &&
-    typeof value.selectedDate === 'string' &&
-    /^\d{4}-\d{2}-\d{2}$/.test(value.selectedDate) &&
-    typeof value.month === 'string' &&
-    /^\d{4}-\d{2}-01$/.test(value.month) &&
+    isArchiveDate(value.selectedDate) &&
+    isArchiveDate(value.month) &&
+    value.month.endsWith('-01') &&
     typeof value.scrollTop === 'number' &&
     Number.isFinite(value.scrollTop) &&
     value.scrollTop >= 0
@@ -126,7 +129,7 @@ export function isCompanionEditorUiSnapshot(value: unknown): value is CompanionE
 export interface StudioUiSnapshot {
   intent: VisualCreationIntent
   description: string
-  preview: Record<string, unknown> | null
+  preview: VisualInterpretation | null
   refinement: string
   reference?: VisualReferenceSelection | null
   submissionUncertain?: boolean
@@ -149,7 +152,7 @@ export interface VisualsUiSnapshot {
   analysisSelections?: Record<string, string>
 }
 
-export function isStudioUiSnapshot(value: unknown): value is StudioUiSnapshot {
+function isStudioUiSnapshot(value: unknown): value is StudioUiSnapshot {
   return (
     isRecord(value) &&
     (value.intent === 'photo' || value.intent === 'video' || value.intent === 'motion') &&
@@ -157,7 +160,7 @@ export function isStudioUiSnapshot(value: unknown): value is StudioUiSnapshot {
     typeof value.refinement === 'string' &&
     (value.reference == null || isVisualReferenceSelection(value.reference)) &&
     (value.submissionUncertain === undefined || typeof value.submissionUncertain === 'boolean') &&
-    (value.preview === null || isRecord(value.preview))
+    (value.preview === null || isVisualInterpretation(value.preview))
   )
 }
 
@@ -178,7 +181,11 @@ function isVisualLibraryUiSnapshot(value: unknown, section: VisualLibrarySection
     Number.isSafeInteger(value.page) &&
     value.page >= 0 &&
     Array.isArray(value.cursors) &&
-    value.cursors.every(cursor => cursor === null || isResourceId(cursor)) &&
+    value.cursors.every((cursor, index, cursors) =>
+      index === 0
+        ? cursor === null
+        : isResourceId(cursor) && (index === 1 || compareResourceIds(cursor, cursors[index - 1]) < 0)
+    ) &&
     value.page < value.cursors.length &&
     VISUAL_CREATION_INTENTS[section].some(intent => intent === studio.intent)
   )
@@ -223,7 +230,7 @@ export interface ActionsUiSnapshot {
   query?: string
 }
 
-function isActionComposerPreview(value: unknown): value is ActionComposerPreview {
+export function isActionComposerPreview(value: unknown): value is ActionComposerPreview {
   return (
     isRecord(value) &&
     isRecord(value.draft) &&
@@ -242,8 +249,10 @@ export function isActionsUiSnapshot(value: unknown): value is ActionsUiSnapshot 
     (value.query === undefined || typeof value.query === 'string') &&
     (value.composer === null ||
       (isRecord(value.composer) &&
-        (value.composer.actionId === null || typeof value.composer.actionId === 'string') &&
-        (value.composer.expectedUpdatedAt === null || typeof value.composer.expectedUpdatedAt === 'string') &&
+        (value.composer.actionId === null || isResourceId(value.composer.actionId)) &&
+        (value.composer.expectedUpdatedAt === null ||
+          (typeof value.composer.expectedUpdatedAt === 'string' &&
+            Number.isFinite(Date.parse(value.composer.expectedUpdatedAt)))) &&
         typeof value.composer.description === 'string' &&
         typeof value.composer.refinement === 'string' &&
         (value.composer.preview === null || isActionComposerPreview(value.composer.preview))))
@@ -369,34 +378,101 @@ export function isWardrobeDesignUiSnapshot(value: unknown): value is WardrobeDes
   )
 }
 
-export type MainConversationPendingAttachment =
+export type PendingAttachment =
   | { type: 'image'; value: string; fileName?: string }
-  | {
-      type: 'video'
-      fileName: string
-      path: string
-      status: 'error' | 'ready' | 'uploading'
-      url?: string
-      error?: string
+  | { type: 'file' | 'folder'; path: string }
+  | ({ type: 'video'; path: string } & (
+      | { status: 'uploading' }
+      | { status: 'error'; error: string }
+      | { status: 'ready'; url: string }
+    ))
+
+export const MAX_IMAGE_URL_LENGTH = 12 * 1024 * 1024
+
+export function isImageDataUrl(value: string): boolean {
+  if (value.length > MAX_IMAGE_URL_LENGTH) {
+    return false
+  }
+
+  const prefix = /^data:image\/[-+.\w]+;base64,/.exec(value)
+
+  if (!prefix) {
+    return false
+  }
+
+  const start = prefix[0].length
+  const size = value.length - start
+
+  if (!size || size % 4) {
+    return false
+  }
+
+  // atob 会忽略空白，逐块核对解码长度，同时限制临时缓冲区。
+  const chunk = 64 * 1024
+  const padding = value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0
+
+  try {
+    for (let i = start; i < value.length; i += chunk) {
+      const end = Math.min(value.length, i + chunk)
+      const expected = ((end - i) / 4) * 3 - (end === value.length ? padding : 0)
+
+      if (atob(value.slice(i, end)).length !== expected) {
+        return false
+      }
     }
-  | { type: 'file'; fileName: string; path: string }
-  | { type: 'folder'; folderName: string; path: string }
+
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function isPendingAttachment(value: unknown, sessionId?: string | null): value is PendingAttachment {
+  if (!isRecord(value)) {
+    return false
+  }
+
+  const validPath = (path: unknown): path is string =>
+    typeof path === 'string' && !!path.trim() && !/[\r\n\0]/.test(path)
+
+  if (value.type === 'image') {
+    return (
+      typeof value.value === 'string' &&
+      (value.value.startsWith('data:') ? isImageDataUrl(value.value) : validPath(value.value)) &&
+      (value.fileName === undefined || typeof value.fileName === 'string')
+    )
+  }
+
+  if (!validPath(value.path)) {
+    return false
+  }
+
+  if (value.type === 'video') {
+    return (
+      value.status === 'uploading' ||
+      (value.status === 'error' && typeof value.error === 'string') ||
+      (value.status === 'ready' && !!sessionId && isChatUploadUrl(value.url, sessionId, 'video'))
+    )
+  }
+
+  return value.type === 'file' || value.type === 'folder'
+}
 
 export interface ConversationScrollAnchor {
+  height?: number
   messageKey?: string
   offset: number
   top: number
   followBottom: boolean
 }
 
-export interface MainConversationDraftSnapshot {
+export interface MainConversationDraftSnapshot<Pending = PendingAttachment[]> {
   selectedSessionId: string | null
   drafts: {
     sessionId: string | null
     text: string
     quote?: MessageQuote | null
-    pending: MainConversationPendingAttachment | null
-    externalPaths: string[]
+    pending: Pending
     editing: {
       sessionId: string
       sourceMessageId: string

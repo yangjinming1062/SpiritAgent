@@ -1,0 +1,138 @@
+/* 默认日色透明，夜色和实底仅覆盖差异。 */
+:root {
+  color-scheme: light;
+
+  --glass-tint-rgb: 220, 228, 236;
+  --glass-tint-alpha: 0.14;
+  --glass-tint: rgba(var(--glass-tint-rgb), var(--glass-tint-alpha));
+  --ui-window-fill: var(--glass-tint);
+  --ui-app-bg: #f8f7f5;
+  --ui-surface-panel: rgba(var(--glass-tint-rgb), 0.12);
+  --ui-surface-card: rgba(var(--glass-tint-rgb), 0.2);
+  --ui-overlay: rgba(246, 248, 252, 0.88);
+  --ui-glass-bg: var(--glass-tint);
+  --ui-glass-blur: 28px;
+  --ui-line-hairline: rgba(70, 96, 124, 0.14);
+  --ui-line-standard: rgba(70, 96, 124, 0.2);
+  --ui-line-strong: rgba(70, 96, 124, 0.3);
+  --ui-fill-faint: rgba(70, 96, 124, 0.04);
+  --ui-fill-hover: rgba(70, 96, 124, 0.08);
+  --ui-fill-trough: rgba(70, 96, 124, 0.05);
+  --ui-bubble-user-bg: color-mix(in srgb, var(--ui-accent) 18%, transparent);
+  --ui-text-strong: #1a1c20;
+  --ui-text-body: #3d4048;
+  --ui-text-muted: #515968;
+  --ui-text-faint: #626a78;
+  --ui-accent: #4b628b;
+  --ui-accent-soft: rgba(92, 112, 148, 0.14);
+  --ui-accent-line: rgba(92, 112, 148, 0.45);
+  --ui-focus-line: rgba(92, 112, 148, 0.65);
+  --ui-success: #087549;
+  --ui-warning: #945700;
+
+  --sprite-state-idle: rgba(226, 232, 240, 0.45);
+  --sprite-state-listening: rgba(251, 113, 133, 0.55);
+  --sprite-state-thinking: rgba(168, 85, 247, 0.55);
+  --sprite-state-speaking: rgba(138, 160, 200, 0.55);
+  --sprite-state-working: rgba(245, 158, 11, 0.55);
+  --sprite-state-interacting: rgba(45, 212, 191, 0.55);
+  --sprite-state-disconnected: rgba(239, 68, 68, 0.45);
+  --sprite-state-completed: rgba(16, 185, 129, 0.65);
+  --sprite-state-failed: rgba(239, 68, 68, 0.65);
+
+  --ui-on-accent: rgb(255 255 255);
+  --ui-inverse-surface: rgb(26, 28, 32);
+  --ui-inverse-surface-hover: rgb(45, 48, 55);
+  --ui-inverse-fg: rgb(255, 255, 255);
+  --ui-danger-fg: rgb(190, 18, 60);
+  --ui-danger-bg: rgb(225, 29, 72 / 0.1);
+  --ui-danger-bg-hover: rgb(225, 29, 72 / 0.16);
+  --ui-danger-line: rgb(225, 29, 72 / 0.3);
+
+  --ui-font-sans:
+    'Segoe WPC', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif,
+    'Apple Color Emoji', 'Segoe UI Emoji', 'Segoe UI Symbol', 'Noto Color Emoji', emoji;
+  --ui-font-mono:
+    'Cascadia Code', 'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace, 'Apple Color Emoji',
+    'Segoe UI Emoji', 'Segoe UI Symbol', 'Noto Color Emoji', emoji;
+
+  --radius-scalar: 0.7;
+  --titlebar-height: 34px;
+
+  --color-egg-shell: #fff4d6;
+  --color-egg-glow: #ffd166;
+  --color-egg-eye: #1a1a2e;
+  --color-egg-mouth: #c89060;
+  --color-egg-blush: #ff9999;
+}
+
+html[data-palette='night'] {
+  color-scheme: dark;
+
+  --ui-app-bg: #0e0f14;
+  --ui-text-strong: #f0f2f5;
+  --ui-text-body: #c8ccd4;
+  --ui-text-muted: #aeb5c3;
+  --ui-text-faint: #929baa;
+  --ui-accent: #a3bce7;
+  --ui-accent-soft: rgba(138, 160, 200, 0.16);
+  --ui-accent-line: rgba(138, 160, 200, 0.45);
+  --ui-focus-line: rgba(138, 160, 200, 0.7);
+  --ui-success: rgb(52, 211, 153);
+  --ui-warning: rgb(251 191 36);
+  --ui-on-accent: #101827;
+  --ui-inverse-surface: rgb(255 255 255);
+  --ui-inverse-surface-hover: rgb(235 235 235);
+  --ui-inverse-fg: rgb(0 0 0);
+  --ui-danger-fg: rgb(253 164 175);
+  --ui-danger-bg: rgb(244 63 94 / 0.1);
+  --ui-danger-bg-hover: rgb(244 63 94 / 0.2);
+  --ui-danger-line: rgb(251 113 133 / 0.3);
+  --ui-bubble-user-bg: color-mix(in srgb, var(--ui-accent) 26%, rgba(12, 14, 20, 0.42));
+  --ui-overlay: rgba(16, 18, 24, 0.86);
+}
+
+html[data-effect='solid'][data-palette='day'] {
+  --ui-surface-panel: rgba(252, 250, 248, 0.62);
+  --ui-surface-card: rgba(255, 255, 255, 0.6);
+  --ui-glass-bg: rgba(252, 250, 248, 0.62);
+  --ui-glass-blur: 24px;
+  --ui-window-fill: rgba(248, 246, 242, 0.86);
+  --ui-line-hairline: rgba(0, 0, 0, 0.06);
+  --ui-line-standard: rgba(0, 0, 0, 0.12);
+  --ui-line-strong: rgba(0, 0, 0, 0.22);
+  --ui-fill-faint: rgba(0, 0, 0, 0.04);
+  --ui-fill-hover: rgba(0, 0, 0, 0.08);
+  --ui-fill-trough: rgba(0, 0, 0, 0.06);
+}
+
+html[data-effect='solid'][data-palette='night'] {
+  --ui-surface-panel: rgba(20, 20, 24, 0.55);
+  --ui-surface-card: rgba(28, 28, 34, 0.5);
+  --ui-glass-bg: rgba(20, 20, 24, 0.55);
+  --ui-glass-blur: 24px;
+  --ui-window-fill: rgba(12, 14, 20, 0.8);
+  --ui-line-hairline: rgba(255, 255, 255, 0.1);
+  --ui-line-standard: rgba(255, 255, 255, 0.18);
+  --ui-line-strong: rgba(255, 255, 255, 0.28);
+  --ui-fill-faint: rgba(255, 255, 255, 0.05);
+  --ui-fill-hover: rgba(255, 255, 255, 0.09);
+  --ui-fill-trough: rgba(0, 0, 0, 0.3);
+}
+
+html[data-effect='clear'][data-palette='night'] {
+  --glass-tint-rgb: 10, 12, 18;
+  --glass-tint-alpha: 0.28;
+  --ui-window-fill: var(--glass-tint);
+  --ui-surface-panel: rgba(16, 18, 24, 0.36);
+  --ui-surface-card: rgba(20, 22, 28, 0.32);
+  --ui-glass-bg: var(--glass-tint);
+  --ui-glass-blur: 28px;
+  --ui-line-hairline: rgba(255, 255, 255, 0.16);
+  --ui-line-standard: rgba(255, 255, 255, 0.22);
+  --ui-line-strong: rgba(255, 255, 255, 0.32);
+  --ui-fill-faint: rgba(255, 255, 255, 0.05);
+  --ui-fill-hover: rgba(255, 255, 255, 0.1);
+  --ui-fill-trough: rgba(0, 0, 0, 0.28);
+  --ui-bubble-user-bg: color-mix(in srgb, var(--ui-accent) 22%, rgba(12, 14, 20, 0.28));
+}

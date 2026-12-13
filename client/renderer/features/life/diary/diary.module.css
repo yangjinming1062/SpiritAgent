@@ -2,6 +2,7 @@
   align-items: start;
   display: grid;
   gap: 20px;
+  margin-top: 16px;
   grid-template-columns: 248px minmax(0, 1fr);
   min-width: 0;
 }
@@ -42,7 +43,7 @@
 }
 
 .weekDay {
-  color: var(--ui-text-faint);
+  color: var(--ui-text-muted);
   text-align: center;
 }
 
@@ -106,6 +107,10 @@
   padding: 20px;
 }
 
+.entry [role="alert"] {
+  margin-bottom: 12px;
+}
+
 .entryHeader {
   align-items: center;
   border-bottom: 1px solid var(--ui-line-hairline);
@@ -147,8 +152,8 @@
 
 .bodyText {
   color: var(--ui-text-body);
-  font-size: 13px;
-  line-height: 1.9;
+  font-size: 14px;
+  line-height: 1.85;
   margin: 0;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
@@ -171,7 +176,7 @@
 }
 
 .emptyIcon {
-  color: var(--ui-text-faint);
+  color: var(--ui-text-muted);
   margin-bottom: 12px;
 }
 
@@ -183,7 +188,7 @@
 }
 
 .emptyHint {
-  color: var(--ui-text-faint);
+  color: var(--ui-text-muted);
   font-size: 12px;
   line-height: 1.6;
   margin: 0;
@@ -204,6 +209,7 @@
 
   .calendar {
     position: static;
+    padding: 12px;
   }
 
   .entry {

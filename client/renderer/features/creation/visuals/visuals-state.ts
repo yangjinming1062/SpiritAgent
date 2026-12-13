@@ -4,7 +4,6 @@ import { captureAuthScope } from '@/shared/lib/authed-api'
 import { registerStorageClearHandler } from '@/shared/lib/storage'
 import { isVisualsUiSnapshot, type StudioUiSnapshot, type VisualsUiSnapshot } from '@ipc/contracts'
 
-import { InterpretationGuard } from '../../../../../shared/interpretation-guard'
 import { VISUAL_CREATION_INTENTS, type VisualLibrarySection } from '../../../../../shared/visuals'
 
 type SectionSnapshot = VisualsUiSnapshot['sections'][VisualLibrarySection]
@@ -35,9 +34,6 @@ const FALLBACK: VisualsUiSnapshot = {
 // 影像筛选与制作草稿是会话级状态：跨切页保留、换号清空，不落盘；详情随组件生命周期。
 const ui = atom<VisualsUiSnapshot>(FALLBACK)
 const scrollPositions = atom<ScrollPositions>(initialScroll)
-
-const interpretations = { complete: new InterpretationGuard(), sprite: new InterpretationGuard() }
-const studioDraftRevisions: Record<VisualLibrarySection, number> = { complete: 0, sprite: 0 }
 
 export const $visualsUi = ui
 export const $visualsUiRevision = computed([ui, scrollPositions], (snapshot, positions) => ({ snapshot, positions }))
@@ -87,13 +83,9 @@ export function rememberVisualsScroll(section: VisualLibrarySection, scrollTop: 
   }
 }
 
-/** 制作草稿唯一写入口：任何变化都推进整理修订，在途整理的响应不落地。 */
 export function updateStudio(section: VisualLibrarySection, next: Partial<StudioUiSnapshot>): void {
   const state = ui.get()
   const current = state.sections[section]
-
-  interpretations[section].revise()
-  studioDraftRevisions[section] += 1
 
   ui.set({
     ...state,
@@ -107,20 +99,9 @@ export function captureStudioDraft(
   studio: StudioUiSnapshot
 ): { scope: () => boolean; currentDraft: () => boolean } | null {
   const scope = captureAuthScope()
-  const state = ui.get()
+  const currentDraft = () => !!scope?.() && ui.get().sections[section].studio === studio
 
-  if (!scope || state.sections[section].studio !== studio) {
-    return null
-  }
-
-  const revision = studioDraftRevisions[section]
-
-  return { scope, currentDraft: () => scope() && studioDraftRevisions[section] === revision }
-}
-
-/** 发起一次影像描述整理，返回响应回来时的落地校验。 */
-export function beginStudioInterpretation(section: VisualLibrarySection): () => boolean {
-  return interpretations[section].begin()
+  return scope && currentDraft() ? { scope, currentDraft } : null
 }
 
 export function exportVisualsUiSnapshot(): VisualsUiSnapshot {
@@ -138,10 +119,6 @@ export function exportVisualsUiSnapshot(): VisualsUiSnapshot {
 
 export function importVisualsUiSnapshot(snapshot: VisualsUiSnapshot): void {
   if (isVisualsUiSnapshot(snapshot)) {
-    interpretations.complete.revise()
-    interpretations.sprite.revise()
-    studioDraftRevisions.complete += 1
-    studioDraftRevisions.sprite += 1
     scrollPositions.set({
       complete: snapshot.sections.complete.scrollTop ?? 0,
       sprite: snapshot.sections.sprite.scrollTop ?? 0
@@ -151,8 +128,6 @@ export function importVisualsUiSnapshot(snapshot: VisualsUiSnapshot): void {
 }
 
 registerStorageClearHandler(() => {
-  interpretations.complete.revise()
-  interpretations.sprite.revise()
   scrollPositions.set(initialScroll)
   ui.set(FALLBACK)
 })

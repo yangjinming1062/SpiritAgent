@@ -2,6 +2,8 @@ import { atom, computed } from 'nanostores'
 
 import type { CacheUsageSummary, SessionRuntimeInfo } from '@protocol'
 
+import { isCount } from '../../../../shared/validation'
+
 import { createChatMessageBodies } from './chat-message-bodies'
 import { normalizeChatSessionKind, toSessionSettings } from './chat-message-rules'
 import type { ConversationSubmission } from './chat-requests'
@@ -36,8 +38,6 @@ export function createConversationState(sessionId: string | null) {
 
   const $lastAssistantStreaming = atom<boolean>(false)
 
-  const $chatStreamingTick = atom<number>(0)
-
   const $chatSessionId = atom<string | null>(sessionId)
 
   const $chatSessionKind = atom<ChatSessionKind>('standard')
@@ -48,11 +48,7 @@ export function createConversationState(sessionId: string | null) {
 
   const $pendingPromptBatch = atom<PendingPromptItem[]>([])
 
-  const $unconfirmedSubmission = atom<{
-    params: ConversationSubmission
-    fingerprint: string
-    requestId: string
-  } | null>(null)
+  const $unconfirmedSubmission = atom<ConversationSubmission | null>(null)
 
   const $chatTurnInFlight = atom<boolean>(false)
   const $stoppingRequestId = atom<string | null>(null)
@@ -130,13 +126,6 @@ export function createConversationState(sessionId: string | null) {
     $sessionSettings.set(toSessionSettings(info.settings))
   }
 
-  function updateSessionSetting<K extends keyof SessionSettings>(key: K, value: SessionSettings[K]): void {
-    $sessionSettings.set({
-      ...$sessionSettings.get(),
-      [key]: value
-    })
-  }
-
   const $sessionContextUsage = atom<SessionContextUsage>({
     promptTokens: 0,
     completionTokens: 0,
@@ -147,18 +136,15 @@ export function createConversationState(sessionId: string | null) {
   const $sessionCacheUsage = atom<CacheUsageSummary | null>(null)
 
   function setSessionCacheUsage(usage?: CacheUsageSummary): void {
-    const validCount = (value: unknown): value is number =>
-      typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
-
     if (
       !usage ||
-      !validCount(usage.request_count) ||
-      !validCount(usage.reported_request_count) ||
+      !isCount(usage.request_count) ||
+      !isCount(usage.reported_request_count) ||
       usage.reported_request_count > usage.request_count ||
       (usage.reported_request_count === 0
         ? usage.input_tokens !== null || usage.cached_input_tokens !== null || usage.cache_hit_rate !== null
-        : !validCount(usage.input_tokens) ||
-          !validCount(usage.cached_input_tokens) ||
+        : !isCount(usage.input_tokens) ||
+          !isCount(usage.cached_input_tokens) ||
           usage.cached_input_tokens > usage.input_tokens ||
           (usage.input_tokens === 0
             ? usage.cache_hit_rate !== null
@@ -223,7 +209,6 @@ export function createConversationState(sessionId: string | null) {
       $chatMessageList,
       $chatMessageBodies,
       $lastAssistantStreaming,
-      $chatStreamingTick,
       $chatSessionId,
       $chatSessionKind,
       $chatSessionPresetId,
@@ -240,7 +225,6 @@ export function createConversationState(sessionId: string | null) {
       $sessionContextUsage,
       $sessionCacheUsage,
       hydrateSessionInfo,
-      updateSessionSetting,
       setSessionCacheUsage,
       setSessionContextUsage,
       resetSessionContextUsage

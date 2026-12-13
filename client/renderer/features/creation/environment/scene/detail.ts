@@ -1,24 +1,12 @@
 import { captureAuthScope } from '@/shared/lib/authed-api'
 import { backendDetailMessage } from '@/shared/lib/ipc-error'
 import { log } from '@/shared/lib/log'
-import { authedResource } from '@/shared/lib/resource-request'
+import { requestResource } from '@/shared/lib/resource-request'
 import { getStrings } from '@/shared/strings'
 
-import {
-  cacheSceneDetails,
-  detailCache,
-  detailReads,
-  resolveScene,
-  type SceneAsset,
-  sceneImageKey,
-  sceneIO,
-  toScene
-} from './state'
+import { cacheSceneDetails, detailReads, type SceneAsset, sceneIO, validScene } from './state'
 
-export async function fetchSceneDetail(
-  sceneId: string,
-  media: 'defer' | 'resolve' | 'reload' = 'resolve'
-): Promise<SceneAsset | null> {
+export async function fetchSceneDetail(sceneId: string): Promise<SceneAsset | null> {
   const scope = captureAuthScope()
 
   if (!scope) {
@@ -26,57 +14,30 @@ export async function fetchSceneDetail(
   }
 
   const read = ++sceneIO.nextRead
-  const startMutation = sceneIO.mutationRevision
-  const startEvent = sceneIO.eventVersion
+  const revision = sceneIO.revision
+  const current = () => scope() && revision === sceneIO.revision && read >= (detailReads.get(sceneId) ?? -1)
 
-  const isCurrent = (): boolean =>
-    scope() &&
-    startMutation === sceneIO.mutationRevision &&
-    startEvent === sceneIO.eventVersion &&
-    read >= (detailReads.get(sceneId) ?? -1)
+  try {
+    const row = await requestResource('companion_scenes.scene_detail_route', { path: { scene_id: sceneId } })
 
-  const result = await authedResource('companion_scenes.scene_detail_route', { path: { scene_id: sceneId } })
-
-  if (!isCurrent()) {
-    return null
-  }
-
-  if (!result.ok) {
-    if (result.reason === 'unauth') {
+    if (!current()) {
       return null
     }
 
-    throw new Error(backendDetailMessage(result.error, getStrings().living.toasts.sceneStatusRefreshFailed))
+    if (!validScene(row) || row.id !== sceneId) {
+      throw new Error('Invalid scene detail')
+    }
+
+    cacheSceneDetails([row], read)
+
+    return row
+  } catch (error) {
+    if (!current()) {
+      return null
+    }
+
+    throw new Error(backendDetailMessage(error, getStrings().living.toasts.sceneStatusRefreshFailed), { cause: error })
   }
-
-  if (!result.value || result.value.id !== sceneId) {
-    throw new Error(getStrings().living.toasts.sceneStatusRefreshFailed)
-  }
-
-  const row = result.value
-  const cached = detailCache.get(sceneId)
-  const deferMedia = media === 'defer'
-  const sameImage = cached && sceneImageKey(row.url) === sceneImageKey(cached.assetUrl)
-
-  const scene = deferMedia
-    ? toScene(row, row.url && sameImage ? (cached?.url ?? '') : '', Boolean(sameImage && cached?.imageLoadFailed))
-    : await resolveScene(row, media === 'reload')
-
-  if (!isCurrent()) {
-    return null
-  }
-
-  cacheSceneDetails([scene], read)
-
-  if (deferMedia) {
-    void resolveScene(row).then(resolved => {
-      if (isCurrent() && detailReads.get(sceneId) === read) {
-        cacheSceneDetails([resolved], read)
-      }
-    })
-  }
-
-  return scene
 }
 
 export async function loadSceneDetail(sceneId: string): Promise<SceneAsset | null> {
@@ -87,8 +48,4 @@ export async function loadSceneDetail(sceneId: string): Promise<SceneAsset | nul
 
     return null
   }
-}
-
-export async function reloadSceneImage(sceneId: string): Promise<SceneAsset | null> {
-  return fetchSceneDetail(sceneId, 'reload')
 }

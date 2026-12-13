@@ -1,8 +1,11 @@
-import type { BrowserWindow, Menu, session } from 'electron'
+import type { BrowserWindow, dialog, Menu, session, WebContents } from 'electron'
 
 import { errorMessage } from '@runtime'
 
-import type { ContextMenuHelpers } from './window-context-menu-helpers'
+import { rendererDocuments } from '../shared/ipc'
+import { getCurrentLanguage } from '../shared/lib/client-language'
+import { extensionForMimeType } from '../shared/mime'
+
 import type { ZoomPersistence } from './zoom-persistence'
 
 const DEFAULT_RENDERER_RELOAD_WINDOW_MS = 60_000
@@ -11,7 +14,7 @@ const DEFAULT_RENDERER_RELOAD_MAX = 3
 interface WindowHandlersOptions {
   clipboard: { writeText: (text: string) => void }
   cspPolicies: { dev: string; prod: string }
-  isDevServer: string | null | undefined
+  rendererUrlFor: (role: 'main' | 'desktop' | 'sprite') => string
   isMac: boolean
   isPackaged: boolean
   menu: typeof Menu
@@ -19,13 +22,13 @@ interface WindowHandlersOptions {
   rememberLog: (chunk: string) => void
   session: typeof session
   zoomPersistence: ZoomPersistence
-  contextMenuHelpers: ContextMenuHelpers
+  dialog: Pick<typeof dialog, 'showErrorBox'>
 }
 
 export function createWindowHandlers({
   clipboard,
   cspPolicies,
-  isDevServer,
+  rendererUrlFor,
   isMac,
   isPackaged,
   menu,
@@ -33,9 +36,33 @@ export function createWindowHandlers({
   rememberLog,
   session,
   zoomPersistence,
-  contextMenuHelpers
+  dialog
 }: WindowHandlersOptions) {
   let rendererReloadTimes: number[] = []
+
+  function appDocument(contents: WebContents | null, url?: string) {
+    if (!contents || contents.isDestroyed() || !url) {
+      return false
+    }
+
+    const target = URL.parse(url)
+
+    if (!target) {
+      return false
+    }
+
+    target.hash = ''
+    target.search = ''
+
+    return target.href === rendererDocuments.get(contents)
+  }
+
+  function imageFailure(english: boolean) {
+    dialog.showErrorBox(
+      english ? 'Image unavailable' : '图片不可用',
+      english ? 'Reload the image and try again.' : '请重新加载图片后重试。'
+    )
+  }
 
   function toggleDevTools(targetWin: BrowserWindow): void {
     const { webContents } = targetWin
@@ -56,7 +83,7 @@ export function createWindowHandlers({
         (isMac && input.meta && input.alt && key === 'i') ||
         (!isMac && input.control && input.shift && key === 'i')
 
-      if (!isInspectShortcut) {
+      if (input.type !== 'keyDown' || input.isAutoRepeat || !isInspectShortcut) {
         return
       }
 
@@ -69,7 +96,7 @@ export function createWindowHandlers({
     targetWin.webContents.on('before-input-event', (event, input) => {
       const mod = isMac ? input.meta : input.control
 
-      if (!mod || input.alt || input.shift) {
+      if (input.type !== 'keyDown' || !mod || input.alt || (input.shift && input.key !== '+')) {
         return
       }
 
@@ -90,46 +117,29 @@ export function createWindowHandlers({
 
   function installContextMenu(targetWin: BrowserWindow): void {
     targetWin.webContents.on('context-menu', (_event, params) => {
-      const { editFlags, isEditable, linkURL, misspelledWord, srcURL } = params
+      const { editFlags, isEditable, linkURL, misspelledWord, srcURL, hasImageContents, x, y } = params
       const hasSelection = Boolean(params.selectionText?.trim())
-
-      // data: 图部分环境下 mediaType 不为 image，仍应提供复制/另存；不用路径段启发式，任意含 /image/ 的 URL 会被误判。
-      const hasImage =
-        Boolean(srcURL) &&
-        (params.mediaType === 'image' ||
-          srcURL.startsWith('data:image/') ||
-          /\.(png|jpe?g|webp|gif|bmp|svg)(\?|#|$)/i.test(srcURL))
-
-      const suggestions = Array.isArray(params.dictionarySuggestions) ? params.dictionarySuggestions.slice(0, 5) : []
-
-      // 各组之间以分隔线隔开，没有内容的组不占分隔线。
+      const suggestions = params.dictionarySuggestions.slice(0, 5)
+      const english = getCurrentLanguage() === 'en'
       const groups: Electron.MenuItemConstructorOptions[][] = []
+      const wc = targetWin.webContents
 
-      if (hasImage) {
+      if (srcURL && (params.mediaType === 'image' || srcURL.startsWith('data:image/') || hasImageContents)) {
+        const external = /^(?:https?|file):/i.test(srcURL)
         groups.push([
+          { enabled: external, label: english ? 'Open Image' : '打开图片', click: () => openExternalUrl(srcURL) },
+          { enabled: hasImageContents, label: english ? 'Copy Image' : '复制图片', click: () => wc.copyImageAt(x, y) },
+          { label: english ? 'Copy Image Address' : '复制图片地址', click: () => clipboard.writeText(srcURL) },
           {
-            enabled: !srcURL.startsWith('data:'),
-            label: 'Open Image',
-            click: () => openExternalUrl(srcURL)
-          },
-          {
-            label: 'Copy Image',
+            enabled: hasImageContents,
+            label: english ? 'Save Image As...' : '图片另存为…',
             click: () => {
-              void contextMenuHelpers
-                .copyImageFromUrl(srcURL)
-                .catch(error => rememberLog(`Copy image failed: ${errorMessage(error)}`))
-            }
-          },
-          {
-            label: 'Copy Image Address',
-            click: () => clipboard.writeText(srcURL)
-          },
-          {
-            label: 'Save Image As...',
-            click: () => {
-              void contextMenuHelpers
-                .saveImageFromUrl(srcURL, targetWin)
-                .catch(error => rememberLog(`Save image failed: ${errorMessage(error)}`))
+              try {
+                wc.downloadURL(srcURL)
+              } catch (error) {
+                rememberLog(`Save image failed: ${errorMessage(error)}`)
+                imageFailure(english)
+              }
             }
           }
         ])
@@ -137,14 +147,8 @@ export function createWindowHandlers({
 
       if (linkURL) {
         groups.push([
-          {
-            label: 'Open Link',
-            click: () => openExternalUrl(linkURL)
-          },
-          {
-            label: 'Copy Link',
-            click: () => clipboard.writeText(linkURL)
-          }
+          { label: english ? 'Open Link' : '打开链接', click: () => openExternalUrl(linkURL) },
+          { label: english ? 'Copy Link' : '复制链接地址', click: () => clipboard.writeText(linkURL) }
         ])
       }
 
@@ -156,7 +160,7 @@ export function createWindowHandlers({
           })),
           { type: 'separator' },
           {
-            label: 'Add to dictionary',
+            label: english ? 'Add to dictionary' : '添加到词典',
             click: () => targetWin.webContents.session.addWordToSpellCheckerDictionary(misspelledWord)
           }
         ])
@@ -185,44 +189,51 @@ export function createWindowHandlers({
     })
   }
 
-  function installSurfaceWindowHandlers(win: BrowserWindow, options?: { reloadOnCrash?: boolean }): void {
-    installStandardWindowHandlers(win, options)
+  function installSurfaceWindowHandlers(win: BrowserWindow, role: 'main' | 'desktop' = 'main'): void {
+    installStandardWindowHandlers(win, role)
     installZoomShortcuts(win)
     installContextMenu(win)
   }
 
-  function isAudioCapturePermission(
-    permission: string,
-    details:
-      | Electron.PermissionRequest
-      | Electron.FilesystemPermissionRequest
-      | Electron.MediaAccessPermissionRequest
-      | Electron.OpenExternalPermissionRequest
-  ): boolean {
-    if (permission === 'audioCapture') {
-      return true
-    }
-
-    if (permission !== 'media') {
-      return false
-    }
-
-    const mediaTypes = 'mediaTypes' in details ? details.mediaTypes : undefined
-
-    if (!Array.isArray(mediaTypes) || mediaTypes.length === 0) {
-      return true
-    }
-
-    return mediaTypes.includes('audio') && !mediaTypes.includes('video')
-  }
-
-  function installMediaPermissions(): void {
-    session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback, details) => {
-      callback(isAudioCapturePermission(permission, details))
+  function installSessionHandlers() {
+    const current = session.defaultSession
+    current.setPermissionRequestHandler((wc, permission, callback, details) => {
+      const types = 'mediaTypes' in details ? details.mediaTypes : undefined
+      callback(
+        permission === 'media' &&
+          details.isMainFrame &&
+          appDocument(wc, details.requestingUrl) &&
+          types?.length === 1 &&
+          types[0] === 'audio'
+      )
     })
+    current.setPermissionCheckHandler(
+      (wc, permission, _origin, details) =>
+        permission === 'media' &&
+        details.isMainFrame &&
+        details.mediaType === 'audio' &&
+        appDocument(wc, details.requestingUrl)
+    )
 
-    session.defaultSession.setPermissionCheckHandler((_webContents, permission, _origin, details) => {
-      return ['media', 'audioCapture'].includes(permission) && details?.mediaType !== 'video'
+    // blob: 只在产生图片的窗口有效，由 Chromium 按原始字节另存。
+    current.on('will-download', (_event, item, wc) => {
+      if (!wc || !rendererDocuments.has(wc) || !item.getMimeType().startsWith('image/')) {
+        return
+      }
+
+      const english = getCurrentLanguage() === 'en'
+      const source = item.getURL()
+
+      const defaultPath = /^(?:blob|data):/.test(source)
+        ? `image${extensionForMimeType(item.getMimeType()) || '.png'}`
+        : item.getFilename()
+
+      item.setSaveDialogOptions({ title: english ? 'Save Image' : '图片另存为', defaultPath })
+      item.once('done', (_event, state) => {
+        if (state === 'interrupted' && !wc.isDestroyed()) {
+          imageFailure(english)
+        }
+      })
     })
   }
 
@@ -239,7 +250,8 @@ export function createWindowHandlers({
     })
   }
 
-  function installStandardWindowHandlers(win: BrowserWindow, options?: { reloadOnCrash?: boolean }): void {
+  function installStandardWindowHandlers(win: BrowserWindow, role: 'sprite' | 'main' | 'desktop' = 'sprite'): void {
+    rendererDocuments.set(win.webContents, rendererUrlFor(role))
     installDevToolsShortcut(win)
 
     win.webContents.setWindowOpenHandler(details => {
@@ -248,20 +260,26 @@ export function createWindowHandlers({
       return { action: 'deny' }
     })
 
-    win.webContents.on('will-navigate', (event, url) => {
-      if (url.startsWith(isDevServer || 'file:')) {
-        return
-      }
+    win.webContents.on('will-navigate', event => {
+      if (!appDocument(win.webContents, event.url)) {
+        event.preventDefault()
 
-      event.preventDefault()
-      openExternalUrl(url)
+        if (/^(?:https?|mailto):/i.test(event.url)) {
+          openExternalUrl(event.url)
+        }
+      }
+    })
+    win.webContents.on('will-redirect', event => {
+      if (!appDocument(win.webContents, event.url)) {
+        event.preventDefault()
+      }
     })
 
     win.webContents.on('render-process-gone', (_event, details) => {
       rememberLog(`[renderer] render-process-gone reason=${details?.reason} exitCode=${details?.exitCode}`)
 
-      // reloadOnCrash: false 时只记日志不自动 reload（桌面窗口保持崩溃态直至销毁），不占共享 reload 预算。
-      if (options?.reloadOnCrash === false) {
+      // 桌面崩溃由宿主恢复，不能单独刷新页面。
+      if (role === 'desktop') {
         return
       }
 
@@ -325,7 +343,7 @@ export function createWindowHandlers({
   return {
     configureSpellChecker,
     installContentSecurityPolicy,
-    installMediaPermissions,
+    installSessionHandlers,
     installStandardWindowHandlers,
     installSurfaceWindowHandlers
   }

@@ -1,6 +1,8 @@
 import { atom } from 'nanostores'
 
 import { hydrateManualReduceTransparency } from '@/shared/lib/apply-no-blur'
+import { captureAuthScope } from '@/shared/lib/authed-api'
+import { reportPreference } from '@/shared/lib/preference'
 import {
   accountStorageKey,
   definePersistedBoolean,
@@ -13,9 +15,12 @@ import {
 } from '@/shared/lib/storage'
 import { preferencesApi } from '@/shared/platform/desktop'
 import { $auth } from '@/shared/store/auth'
+import { applyLocale } from '@/shared/store/locale'
+import { notify } from '@/shared/store/notifications'
+import { getStrings } from '@/shared/strings'
 import type { DesktopPrefsHydrated } from '@ipc/contracts'
 
-import { setDisturbanceTier, syncDisturbanceFromStorage } from './companion-store'
+import { hydrateDisturbanceTier, syncDisturbanceFromStorage } from './companion-store'
 
 // 回应偏好同步到后端供模型选择消息类型，不控制客户端合成或播放。
 export type ResponsePreference = 'text' | 'voice'
@@ -23,11 +28,6 @@ export type ResponsePreference = 'text' | 'voice'
 const COMPANION_VOICE_ID_STORAGE_KEY = registerCompanionStorageKey('da.companion.voiceId')
 const RESPONSE_PREFERENCE_STORAGE_KEY = 'da.companion.responsePreference'
 const AUTOPLAY_VOICE_STORAGE_KEY = 'da.companion.autoplayVoice'
-
-// localStorage 是各窗口的即时缓存；本地编辑经 prefs:set 合入主进程镜像并上云。服务端确认的音色先同步镜像，再由水合广播回写缓存与 atom。
-function reportCloud(key: string, value: unknown): void {
-  preferencesApi()?.prefs?.set({ key, value })
-}
 
 export const $companionVoiceId = atom<string>(storedString(COMPANION_VOICE_ID_STORAGE_KEY) ?? '')
 
@@ -41,7 +41,7 @@ export const $responsePreference = responsePreferencePersisted.$atom
 
 export function setCompanionVoiceId(voice: string): void {
   cacheCompanionVoiceId(voice)
-  reportCloud('companion.voice_id', voice)
+  reportPreference('companion.voice_id', voice)
 }
 
 function cacheCompanionVoiceId(voice: string): void {
@@ -56,16 +56,22 @@ export async function applyServerCompanionVoiceId(voice: string): Promise<void> 
     return
   }
 
-  await preferencesApi().prefs.applyServerVoice({
+  const current = captureAuthScope()
+
+  const applied = await preferencesApi().prefs.applyServerVoice({
     accountId: auth.snapshot.accountId,
     authSessionId: auth.snapshot.sessionId,
     voiceId: voice
   })
+
+  if (applied !== true && current?.()) {
+    throw new Error(getStrings().notifications.errors.preferenceFailed)
+  }
 }
 
 export function setResponsePreference(mode: ResponsePreference): void {
   responsePreferencePersisted.set(mode)
-  reportCloud('companion.response_preference', mode)
+  reportPreference('companion.response_preference', mode)
 }
 
 registerStorageClearHandler(() => {
@@ -81,10 +87,9 @@ export const $autoplayVoice = autoplayVoice.$atom
 
 export function setAutoplayVoice(value: boolean): void {
   autoplayVoice.set(value)
-  reportCloud('companion.autoplay_voice', value)
+  reportPreference('companion.autoplay_voice', value)
 }
 
-// 云端水合应用：只接受类型匹配的键；音色仅回写缓存，其他偏好沿用 setter，主进程消解与已上云内容相同的回写。
 export function initCompanionPrefsSync(): () => void {
   const onStorage = (event: StorageEvent): void => {
     if (event.key === accountStorageKey(COMPANION_VOICE_ID_STORAGE_KEY) || event.key === null) {
@@ -115,11 +120,15 @@ export function initCompanionPrefsSync(): () => void {
       return
     }
 
-    const { companion } = pending
+    const { companion, language } = pending
     pending = null
 
+    if (language !== undefined) {
+      applyLocale(language)
+    }
+
     if (typeof companion.autoplay_voice === 'boolean') {
-      setAutoplayVoice(companion.autoplay_voice)
+      autoplayVoice.set(companion.autoplay_voice)
     }
 
     if (typeof companion.voice_id === 'string') {
@@ -127,10 +136,9 @@ export function initCompanionPrefsSync(): () => void {
     }
 
     if (companion.response_preference === 'text' || companion.response_preference === 'voice') {
-      setResponsePreference(companion.response_preference)
+      responsePreferencePersisted.set(companion.response_preference)
     }
 
-    // 减少透明效果（玻璃降级手动开关）：跨窗口、跨端经 companion 节同步。
     if (typeof companion.reduce_transparency === 'boolean') {
       hydrateManualReduceTransparency(companion.reduce_transparency)
     }
@@ -139,21 +147,45 @@ export function initCompanionPrefsSync(): () => void {
     const tier = companion.disturbance_preference
 
     if (tier === 'still' || tier === 'normal' || tier === 'autonomous') {
-      setDisturbanceTier(tier)
+      hydrateDisturbanceTier(tier)
     }
   }
 
   // 配置广播可先于鉴权广播到达；等目标账户的本地存储切换完成再应用。
   const unsubscribeAuth = $auth.listen(applyHydrated)
 
-  const unsubscribe = preferencesApi()?.onPrefsHydrated?.(payload => {
-    pending = payload
+  const unsubscribe = preferencesApi().onPrefsHydrated(payload => {
+    if (payload.accountId === null) {
+      if (payload.language !== undefined && $auth.get().kind === 'unauthenticated') {
+        applyLocale(payload.language)
+      }
+
+      return
+    }
+
+    pending =
+      pending?.accountId === payload.accountId
+        ? {
+            ...payload,
+            language: payload.language === undefined ? pending.language : payload.language,
+            companion: { ...pending.companion, ...payload.companion }
+          }
+        : payload
     applyHydrated()
+  })
+
+  const stopErrors = preferencesApi().onPrefsSyncFailed(accountId => {
+    const auth = $auth.get()
+
+    if (auth.kind === 'authenticated' && auth.snapshot.accountId === accountId) {
+      notify({ kind: 'warning', message: getStrings().notifications.errors.preferenceSyncFailed })
+    }
   })
 
   return () => {
     unsubscribeAuth()
-    unsubscribe?.()
+    unsubscribe()
+    stopErrors()
     window.removeEventListener('storage', onStorage)
   }
 }

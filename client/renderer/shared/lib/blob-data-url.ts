@@ -5,6 +5,7 @@ export function blobToDataUrl(blob: Blob): Promise<string> {
     const fail = (): void => reject(reader.error ?? new Error('read failed'))
 
     reader.onload = () => (typeof reader.result === 'string' ? resolve(reader.result) : fail())
+    reader.onabort = fail
     reader.onerror = fail
     reader.readAsDataURL(blob)
   })

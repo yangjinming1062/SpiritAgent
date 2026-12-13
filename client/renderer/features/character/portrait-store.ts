@@ -1,286 +1,172 @@
 import { atom } from 'nanostores'
 
-import { captureAuthScope } from '@/shared/lib/authed-api'
-import { isClientErrorIpc, isUncertainMutationIpc } from '@/shared/lib/ipc-error'
+import { captureAuthScope, sharedAccountRead } from '@/shared/lib/authed-api'
+import { ipcErrorStatus, isUncertainMutationIpc } from '@/shared/lib/ipc-error'
 import { log } from '@/shared/lib/log'
-import { authedResource, requestResource } from '@/shared/lib/resource-request'
+import { requestResource } from '@/shared/lib/resource-request'
 import {
   currentClearEpoch,
   definePersistedAtom,
   registerStorageClearHandler,
   registerStorageRestoreHandler
 } from '@/shared/lib/storage'
+import { assetKey } from '@client-shared/asset-url'
+import type { AvatarAppearance } from '@protocol'
 
 import { isRecord } from '../../../../shared/is-record'
+import { isResourceId } from '../../../../shared/resource-id'
 
 import { resolvePortraitUrl } from './avatar-image'
-import { clearAvatarSeeds, hydrateAvatarSeeds, patchAvatarSeeds } from './avatar-seeds-store'
 
 interface PersistedPortrait {
-  assetUrl: string | null
-  avatarId: string | null
+  assetUrl: string
+  avatarId: string
 }
 
-const DEFAULT_PORTRAIT: PersistedPortrait = {
-  assetUrl: null,
-  avatarId: null
-}
-
-function isPersistablePortrait(val: unknown): val is PersistedPortrait {
-  return isRecord(val) && typeof val.assetUrl === 'string' && Boolean(val.assetUrl)
-}
-
-function portraitAssetIdentity(url: string | null | undefined): string {
-  if (!url) {
-    return ''
-  }
-
-  try {
-    return new URL(url, 'http://127.0.0.1').pathname
-  } catch {
-    return url
-  }
-}
-
-const portraitPersisted = definePersistedAtom<PersistedPortrait>({
-  fallback: DEFAULT_PORTRAIT,
-  isPersistable: isPersistablePortrait,
+const portraitPersisted = definePersistedAtom<Partial<PersistedPortrait>>({
+  fallback: {},
+  isPersistable: (val): val is PersistedPortrait =>
+    isRecord(val) && isResourceId(val.avatarId) && typeof val.assetUrl === 'string' && !!val.assetUrl.trim(),
   key: 'da.companion.portrait'
 })
 
-const initialPersisted = portraitPersisted.get()
-
+export const $activeAvatarId = atom<string | null>(portraitPersisted.get()?.avatarId ?? null)
+export const $avatarAppearance = atom<AvatarAppearance | null>(null)
 export const $portraitUrl = atom<string | null>(null)
-
-// 当前 avatar 行 id ——由 hydrate 与每次创建新行的重生写入。服务端读取当前 avatar 行，这里只是为画廊选择做镜像。
-export const $activeAvatarId = atom<string | null>(initialPersisted.avatarId)
-
-// 头像首次生成、重生与微调共用的本次描述；不持久化，成功加载预览后清空。
-export const $regenFeedback = atom<string>('')
-
-export interface PortraitEntry {
-  assetUrl?: string | null
-  avatarId: string | null
-  portraitUrl: string | null
-}
-
-const MAX_HISTORY = 5
-
-export const $portraitHistory = atom<PortraitEntry[]>([])
-export const $portraitSelectedIdx = atom<number>(0)
-
-let portraitRead = 0
-let historyRead = 0
+export const $regenFeedback = atom('')
+let revision = 0
 let selectionTail: Promise<unknown> = Promise.resolve()
 
-/** 并发远端查询只交付当前账户最近一次读取。 */
-function beginPortraitRead(): () => boolean {
-  const read = ++portraitRead
-  const epoch = currentClearEpoch()
-
-  return () => read === portraitRead && epoch === currentClearEpoch()
-}
-
-registerStorageClearHandler(() => {
-  selectionTail = Promise.resolve()
-  $portraitUrl.set(null)
-  $activeAvatarId.set(null)
-  $portraitHistory.set([])
-  $portraitSelectedIdx.set(0)
-  $regenFeedback.set('')
-})
-
-// 设置当前形象；id 变化时作废上一形象的种子缓存，避免自备图参考图串号。
-function setActiveAvatar(id: string | null): void {
-  portraitRead++
-  const previousId = $activeAvatarId.get()
-
-  $activeAvatarId.set(id)
-
-  if (previousId !== id) {
-    clearAvatarSeeds(id)
-  }
-}
-
-function persistPortrait(next: PersistedPortrait): void {
-  setActiveAvatar(next.avatarId)
-
-  if (next.assetUrl) {
-    portraitPersisted.replace(next)
-  } else {
-    portraitPersisted.reset()
-  }
-}
-
-// 头像落地：展示 URL、持久化身份与种子缓存一并更新；assetUrl 为空时种子缓存保持原路径。
-function commitPortrait(url: string, assetUrl: string | null | undefined, avatarId: string | null): void {
-  $portraitUrl.set(url)
-  persistPortrait({ assetUrl: assetUrl ?? null, avatarId })
-  void patchAvatarSeeds({ avatarId, assetUrl: assetUrl ?? undefined, avatarDisplayUrl: url })
-}
-
-async function restorePortraitFromDisk(assetUrl: string, current: () => boolean): Promise<void> {
-  const restored = await resolvePortraitUrl(assetUrl, { cacheOnly: true })
-
-  if (!restored || !current() || $portraitUrl.get()) {
-    return
-  }
-
-  $portraitUrl.set(restored)
+export function validAvatar(value: AvatarAppearance): boolean {
+  return (
+    isResourceId(value?.id) &&
+    typeof value.asset_url === 'string' &&
+    !!value.asset_url.trim() &&
+    typeof value.seed_fullbody_url === 'string' &&
+    typeof value.is_fullbody_confirmed === 'boolean' &&
+    (!value.is_fullbody_confirmed || !!value.seed_fullbody_url.trim()) &&
+    Number.isSafeInteger(value.identity_revision) &&
+    value.identity_revision >= 0 &&
+    (value.preparation_status === null ||
+      ['queued', 'running', 'paused', 'unknown', 'succeeded', 'failed', 'cancelled'].includes(
+        value.preparation_status
+      )) &&
+    (value.preparation_error === null || typeof value.preparation_error === 'string') &&
+    value.status === 'succeeded'
+  )
 }
 
 function restoreCachedPortrait(): void {
   const saved = portraitPersisted.get()
-  $activeAvatarId.set(saved.avatarId)
+  $activeAvatarId.set(saved?.avatarId ?? null)
 
   if (saved.assetUrl) {
     const epoch = currentClearEpoch()
-    void restorePortraitFromDisk(
-      saved.assetUrl,
-      () => epoch === currentClearEpoch() && $activeAvatarId.get() === saved.avatarId
-    )
+    void resolvePortraitUrl(saved.assetUrl, { cacheOnly: true }).then(url => {
+      if (url && epoch === currentClearEpoch() && portraitPersisted.get() === saved && !$portraitUrl.get()) {
+        $portraitUrl.set(url)
+      }
+    })
   }
 }
 
-registerStorageRestoreHandler(restoreCachedPortrait)
-restoreCachedPortrait()
+async function publish(avatar: AvatarAppearance, current: () => boolean, reload = false): Promise<string | null> {
+  if (!validAvatar(avatar)) {
+    throw new Error('Invalid avatar response')
+  }
 
-interface PortraitUrls {
-  assetUrl?: string | null
-  id?: string | null
+  const version = ++revision
+  const saved = portraitPersisted.get()
+
+  const cached =
+    !reload &&
+    saved.avatarId === avatar.id &&
+    saved.assetUrl &&
+    assetKey(saved.assetUrl) === assetKey(avatar.asset_url) &&
+    $portraitUrl.get()
+
+  const url = cached || (await resolvePortraitUrl(avatar.asset_url, { preferCache: !reload, reload }))
+
+  if (version !== revision || !current()) {
+    return null
+  }
+
+  $portraitUrl.set(url)
+  $activeAvatarId.set(avatar.id)
+  $avatarAppearance.set(avatar)
+  portraitPersisted.set({ avatarId: avatar.id, assetUrl: avatar.asset_url })
+
+  return url
+}
+
+const portrait = sharedAccountRead(async current => {
+  try {
+    const avatar = await requestResource('companion.get_avatar')
+
+    if (!current()) {
+      return false
+    }
+
+    await publish(avatar, current)
+
+    return current() && $avatarAppearance.get() === avatar
+  } catch (error) {
+    if (current()) {
+      if (ipcErrorStatus(error) === 404) {
+        revision++
+        portraitPersisted.reset()
+        $portraitUrl.set(null)
+        $activeAvatarId.set(null)
+        $avatarAppearance.set(null)
+
+        return true
+      }
+
+      log.warn('portrait', 'Could not refresh portrait', error)
+    }
+
+    return false
+  }
+})
+
+export const hydratePortrait = portrait.read
+
+export function refreshPortrait(): Promise<boolean> {
+  portrait.invalidate()
+
+  return hydratePortrait()
 }
 
 export async function applyPortrait(
-  urls: PortraitUrls,
-  isCurrent: () => boolean = () => true
-): Promise<{ avatar: string | null }> {
-  const epoch = currentClearEpoch()
-
+  avatar: AvatarAppearance,
+  isCurrent: () => boolean,
+  reload = false
+): Promise<string | null> {
   if (!isCurrent()) {
-    return { avatar: null }
+    return null
   }
 
-  const avatar = urls.assetUrl === undefined ? null : await resolvePortraitUrl(urls.assetUrl)
-
-  if (currentClearEpoch() !== epoch || !isCurrent()) {
-    return { avatar: null }
-  }
-
-  if (avatar) {
-    commitPortrait(avatar, urls.assetUrl, urls.id ?? $activeAvatarId.get())
-  } else if (urls.id != null) {
-    // 头像 URL 解析失败但 id 已切换：种子缓存也要随形象作废。
-    setActiveAvatar(urls.id)
-  }
-
-  return { avatar }
-}
-
-export async function hydratePortrait(): Promise<void> {
-  const current = beginPortraitRead()
-
-  try {
-    const res = await requestResource('companion.get_avatar')
-
-    if (!current()) {
-      return
-    }
-
-    if (!res.asset_url) {
-      return
-    }
-
-    const currentCached = portraitPersisted.get()
-
-    const sameIdentity =
-      currentCached.avatarId === res.id &&
-      portraitAssetIdentity(currentCached.assetUrl) === portraitAssetIdentity(res.asset_url)
-
-    if (sameIdentity && $portraitUrl.get()) {
-      setActiveAvatar(res.id)
-
-      return
-    }
-
-    const newAvatar = await resolvePortraitUrl(res.asset_url, { preferCache: sameIdentity })
-
-    if (!current()) {
-      return
-    }
-
-    if (newAvatar) {
-      commitPortrait(newAvatar, res.asset_url, res.id)
-    } else {
-      log.warn('portrait', 'hydratePortrait failed to resolve new avatar; keeping existing portrait')
-    }
-  } catch (error) {
-    if (!isClientErrorIpc(error)) {
-      log.warn('portrait', 'hydratePortrait failed', error)
-    }
-  }
-}
-
-export async function hydratePortraitHistory(): Promise<void> {
   const epoch = currentClearEpoch()
-  const read = ++historyRead
-  const current = () => read === historyRead && epoch === currentClearEpoch()
+  portrait.invalidate()
 
-  try {
-    const res = await requestResource('companion.get_avatar_history')
+  return publish(avatar, () => epoch === currentClearEpoch() && isCurrent(), reload)
+}
 
-    if (!current()) {
-      return
-    }
+export function reloadPortraitImage(): Promise<string | null> {
+  const avatar = $avatarAppearance.get()
 
-    const items = res.history.toReversed()
-    const previousById = new Map($portraitHistory.get().map(entry => [entry.avatarId, entry]))
-
-    const entries = await Promise.all(
-      items.map(async item => {
-        const portraitUrl = await resolvePortraitUrl(item.asset_url)
-        const previous = previousById.get(item.id)
-
-        return {
-          assetUrl: item.asset_url,
-          avatarId: item.id,
-          portraitUrl: portraitUrl ?? previous?.portraitUrl ?? null
-        }
-      })
-    )
-
-    if (!current()) {
-      return
-    }
-
-    if (entries.some(entry => entry.portraitUrl) || $portraitHistory.get().length === 0) {
-      $portraitHistory.set(entries)
-    }
-
-    const activeId = $activeAvatarId.get()
-
-    if (activeId != null) {
-      const activeIdx = entries.findIndex(entry => entry.avatarId === activeId)
-
-      if (activeIdx >= 0) {
-        $portraitSelectedIdx.set(activeIdx)
-      }
-    }
-  } catch (error) {
-    if (!isClientErrorIpc(error)) {
-      log.warn('portrait', 'hydratePortraitHistory failed', error)
-    }
-  }
+  return avatar ? publish(avatar, () => $avatarAppearance.get() === avatar, true) : Promise.resolve(null)
 }
 
 export function selectAvatar(avatarId: string): Promise<boolean> {
   const isCurrent = captureAuthScope()
 
-  if (!isCurrent) {
+  if (!isCurrent || !isResourceId(avatarId)) {
     return Promise.resolve(false)
   }
 
-  // 服务端确认身份是写操作。同窗依选择顺序提交，每次用对应回包的原图地址。
-  const selection = selectionTail.then(async (): Promise<boolean> => {
+  // 按点击顺序提交。回执丢失只读回当前选择，不重放写入。
+  const selection = selectionTail.then(async () => {
     if (!isCurrent()) {
       return false
     }
@@ -298,67 +184,36 @@ export function selectAvatar(avatarId: string): Promise<boolean> {
         throw error
       }
 
-      const recovered = await authedResource('companion.get_avatar')
+      selected = await requestResource('companion.get_avatar')
 
-      if (!recovered.ok || recovered.value?.id !== avatarId) {
+      if (selected.id !== avatarId) {
         throw error
       }
-
-      selected = recovered.value
     }
 
-    if (selected.id !== avatarId) {
+    if (selected?.id !== avatarId) {
       throw new Error('Avatar selection returned a different identity')
     }
 
-    const target = $portraitHistory.get().find(entry => entry.avatarId === avatarId)
-    const sameAsset = portraitAssetIdentity(target?.assetUrl) === portraitAssetIdentity(selected.asset_url)
-    const preview = (sameAsset && target?.portraitUrl) || (await resolvePortraitUrl(selected.asset_url))
+    await applyPortrait(selected, isCurrent)
 
-    if (!isCurrent()) {
-      return false
-    }
-
-    if (preview) {
-      commitPortrait(preview, selected.asset_url, avatarId)
-    } else {
-      $portraitUrl.set(null)
-      persistPortrait({ assetUrl: selected.asset_url, avatarId })
-    }
-
-    void hydrateAvatarSeeds()
-
-    return true
+    return isCurrent() && $activeAvatarId.get() === avatarId
   })
 
-  selectionTail = selection.catch(() => {})
+  selectionTail = selection.catch(() => false)
 
   return selection
 }
 
-export function pushPortraitEntry(entry: PortraitEntry): void {
-  historyRead++
-  const current = $portraitHistory.get()
-  const next = [...current, entry]
+registerStorageClearHandler(() => {
+  revision++
+  selectionTail = Promise.resolve()
+  portrait.invalidate()
+  $portraitUrl.set(null)
+  $activeAvatarId.set(null)
+  $avatarAppearance.set(null)
+  $regenFeedback.set('')
+})
 
-  if (next.length > MAX_HISTORY) {
-    next.shift()
-  }
-
-  $portraitHistory.set(next)
-  $portraitSelectedIdx.set(next.length - 1)
-}
-
-export function selectPortraitEntry(idx: number): void {
-  const current = $portraitHistory.get()
-
-  if (idx >= 0 && idx < current.length) {
-    $portraitSelectedIdx.set(idx)
-  }
-}
-
-export function clearPortraitHistory(): void {
-  historyRead++
-  $portraitHistory.set([])
-  $portraitSelectedIdx.set(0)
-}
+registerStorageRestoreHandler(restoreCachedPortrait)
+restoreCachedPortrait()

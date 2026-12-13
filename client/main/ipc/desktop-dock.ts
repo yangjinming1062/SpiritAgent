@@ -1,15 +1,16 @@
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 
-import { type BrowserWindow, dialog, type IpcMain, type WebContents } from 'electron'
+import { type BrowserWindow, dialog, type WebContents } from 'electron'
 import log from 'electron-log/main'
 
-import { type DockCatalog, type DockEntry, type DockPreviewRequest, type DockState, IPC } from '@ipc/contracts'
+import type { DockCatalog, DockEntry, DockPreviewRequest, DockState } from '@ipc/contracts'
 
 import { CLIENT_LIMITS } from '../../shared/constants'
 import type { ApplicationEligibility, RunningApplicationsState } from '../shared/desktop-applications'
 import type { DesktopJumpListTask, DesktopJumpListTaskReference } from '../shared/desktop-jump-list'
 import { desktopMacos } from '../shared/desktop-macos'
+import type { MainIpc } from '../shared/ipc'
 import { isMacosApplicationTarget, validateMacosApplicationTarget } from '../shared/macos-application-target'
 import { createSerialQueue, sendToWindow } from '../shared/utils'
 
@@ -18,6 +19,7 @@ import { catalogSnapshot } from './dock/catalog'
 import { applicationIcon } from './dock/icons'
 import { activateRunningApplication, createJumpListTaskReader, launchApplication } from './dock/launch'
 import {
+  ApplicationIndex,
   type DockSelection,
   fileSelection,
   loadSavedEntries,
@@ -39,7 +41,7 @@ interface ValidatedDockTarget {
 }
 
 export function registerDesktopDock(options: {
-  ipcMain: IpcMain
+  ipcMain: MainIpc
   userData: string
   isDesktopSender: (sender: WebContents) => boolean
   getDesktopWindow: () => BrowserWindow | null
@@ -71,7 +73,7 @@ export function registerDesktopDock(options: {
     eligible: ApplicationEligibility
   ) => Promise<void>
 }): void {
-  let entries = loadSavedEntries(options.userData)
+  let { entries, pinnedError } = loadSavedEntries(options.userData)
   let revision = 0
   let pinnedRevision = 0
   const serial = createSerialQueue()
@@ -226,7 +228,7 @@ export function registerDesktopDock(options: {
         .then(value => {
           if (projections.get(entry.target) === current) {
             current.value = value
-            publish()
+            publishMetadata()
           }
         })
         .catch(error => log.warn('[Dock] application projection failed:', error))
@@ -236,13 +238,13 @@ export function registerDesktopDock(options: {
   }
 
   function snapshot(): DockState {
-    const registered: string[] = []
+    const registered = new ApplicationIndex<SavedDockEntry>()
 
     const pinned = entries.map(entry => {
       const base = projection(entry)
       const identity = projections.get(entry.target)?.identity ?? targetIdentity(entry.target)
       const application = running.findTarget(identity)
-      registered.push(identity)
+      registered.set(identity, entry)
       const windows = windowsFor(application)
 
       return { ...base, id: entry.id, name: entry.name, running: windows.length > 0, windows, canPin: false }
@@ -251,13 +253,13 @@ export function registerDesktopDock(options: {
     return {
       revision,
       pinnedRevision,
+      pinnedError,
       entries: pinned,
       runningEntries: running
         .values()
         .filter(
           application =>
-            application.windows.some(window => window.onDesktopDisplay) &&
-            !registered.some(identity => sameApplicationTarget(identity, application.key))
+            application.windows.some(window => window.onDesktopDisplay) && !registered.find(application.key)
         )
         .map(application => ({
           id: application.id,
@@ -278,10 +280,19 @@ export function registerDesktopDock(options: {
     }
   }
 
+  // 同帧内的图标只发布一次，用户操作与窗口状态变更仍即时发布。
+  let metadataTimer: ReturnType<typeof setTimeout> | undefined
+
+  function publishMetadata(): void {
+    metadataTimer ??= setTimeout(publish, 16)
+  }
+
   function publish(): DockState {
+    clearTimeout(metadataTimer)
+    metadataTimer = undefined
     revision += 1
     const state = snapshot()
-    sendToWindow(options.getDesktopWindow(), IPC.event.dockChanged, state)
+    sendToWindow(options.getDesktopWindow(), 'spiritagent:dock:changed', state)
 
     return state
   }
@@ -309,8 +320,11 @@ export function registerDesktopDock(options: {
       runtimeCatalog === scan && running.getByKey(application.key) === application && application.enriched
 
     metadataTask = (async () => {
-      const items = new Map((await scan).map(item => [targetIdentity(item.target), item]))
-      const catalogEntries = [...items]
+      const items = new ApplicationIndex<CatalogApplication>()
+
+      for (const item of await scan) {
+        items.set(targetIdentity(item.target), item)
+      }
 
       for (let index = 0; index < pending.length; index += 4) {
         let changed = false
@@ -321,9 +335,7 @@ export function registerDesktopDock(options: {
               return
             }
 
-            const item =
-              items.get(application.key) ??
-              catalogEntries.find(([identity]) => sameApplicationTarget(identity, application.key))?.[1]
+            const item = items.find(application.key)
 
             let icon: string | null = null
 
@@ -350,7 +362,7 @@ export function registerDesktopDock(options: {
         )
 
         if (changed) {
-          publish()
+          publishMetadata()
         }
       }
     })()
@@ -405,7 +417,8 @@ export function registerDesktopDock(options: {
     }
 
     if (changed) {
-      await saveEntries(options.userData, next)
+      await saveEntries(options.userData, next, pinnedError)
+      pinnedError = false
     }
 
     entries = next
@@ -430,14 +443,18 @@ export function registerDesktopDock(options: {
     }
 
     const next = [...entries]
-    const registered = next.map(entry => targetIdentity(entry.target))
+    const registered = new ApplicationIndex<DockSelection>()
+
+    for (const entry of next) {
+      registered.set(targetIdentity(entry.target), entry)
+    }
 
     for (const original of selections) {
       const selection = await validateSelection(original)
       const identity = targetIdentity(selection.target)
 
-      if (!registered.some(target => sameApplicationTarget(target, identity))) {
-        registered.push(identity)
+      if (!registered.find(identity)) {
+        registered.set(identity, selection)
         next.push({ id: randomUUID(), ...selection })
       }
     }
@@ -590,7 +607,7 @@ export function registerDesktopDock(options: {
     )
   }
 
-  options.ipcMain.handle(IPC.invoke.dockGetState, event => {
+  options.ipcMain.handle('spiritagent:dock:get-state', event => {
     assertSender(event.sender)
 
     return serial(() => {
@@ -599,7 +616,7 @@ export function registerDesktopDock(options: {
       return snapshot()
     })
   })
-  options.ipcMain.handle(IPC.invoke.dockCatalog, (event, force: unknown, expectedRevision: unknown) => {
+  options.ipcMain.handle('spiritagent:dock:catalog', (event, force: unknown, expectedRevision: unknown) => {
     assertSender(event.sender)
 
     if (
@@ -612,7 +629,7 @@ export function registerDesktopDock(options: {
     return serial(() => catalogState(force === true, expectedRevision))
   })
   // 图标读取不进串行队列：批量读取耗时长，不应阻塞启动与增删排；期间重扫只会让个别条目回落默认图标。
-  options.ipcMain.handle(IPC.invoke.dockCatalogIcons, (event, raw: unknown) => {
+  options.ipcMain.handle('spiritagent:dock:catalog-icons', (event, raw: unknown) => {
     assertSender(event.sender)
 
     if (!Array.isArray(raw) || !raw.every(item => typeof item === 'string')) {
@@ -621,7 +638,7 @@ export function registerDesktopDock(options: {
 
     return catalog.icons(raw)
   })
-  options.ipcMain.handle(IPC.invoke.dockAddFromCatalog, (event, raw: unknown) => {
+  options.ipcMain.handle('spiritagent:dock:add-from-catalog', (event, raw: unknown) => {
     assertSender(event.sender)
 
     if (!Array.isArray(raw) || !raw.every(item => typeof item === 'string')) {
@@ -635,7 +652,7 @@ export function registerDesktopDock(options: {
       return selections.length ? add(selections) : snapshot()
     })
   })
-  options.ipcMain.handle(IPC.invoke.dockAddFromFiles, event => {
+  options.ipcMain.handle('spiritagent:dock:add-from-files', event => {
     assertSender(event.sender)
 
     return serial(async () => {
@@ -644,7 +661,7 @@ export function registerDesktopDock(options: {
       return paths.length ? add(paths.map(fileSelection)) : snapshot()
     })
   })
-  options.ipcMain.handle(IPC.invoke.dockRepairWithCatalog, (event, entryId: unknown, catalogId: unknown) => {
+  options.ipcMain.handle('spiritagent:dock:repair-with-catalog', (event, entryId: unknown, catalogId: unknown) => {
     assertSender(event.sender)
 
     return serial(async () => {
@@ -653,7 +670,7 @@ export function registerDesktopDock(options: {
       return repairTo(requireEntry(entryId), resolveCatalogSelection(catalogId))
     })
   })
-  options.ipcMain.handle(IPC.invoke.dockRepairWithFiles, (event, entryId: unknown) => {
+  options.ipcMain.handle('spiritagent:dock:repair-with-files', (event, entryId: unknown) => {
     assertSender(event.sender)
 
     return serial(async () => {
@@ -663,7 +680,7 @@ export function registerDesktopDock(options: {
       return target ? repairTo(entry, fileSelection(target)) : snapshot()
     })
   })
-  options.ipcMain.handle(IPC.invoke.dockAddDropped, (event, raw: unknown) => {
+  options.ipcMain.handle('spiritagent:dock:add-dropped', (event, raw: unknown) => {
     assertSender(event.sender)
 
     if (!Array.isArray(raw) || !raw.every(item => typeof item === 'string' && !isPackagedAppTarget(item))) {
@@ -676,7 +693,7 @@ export function registerDesktopDock(options: {
       return add(raw.map(fileSelection))
     })
   })
-  options.ipcMain.handle(IPC.invoke.dockSetPreview, (event, raw: unknown) => {
+  options.ipcMain.handle('spiritagent:dock:set-preview', (event, raw: unknown) => {
     assertSender(event.sender)
 
     if (process.platform !== 'win32' || !isDockPreviewRequest(raw)) {
@@ -690,7 +707,7 @@ export function registerDesktopDock(options: {
 
     return options.setDockPreview(event.sender, raw, windowIds)
   })
-  options.ipcMain.handle(IPC.invoke.dockActivate, (event, id: unknown, windowId: unknown, previewId: unknown) => {
+  options.ipcMain.handle('spiritagent:dock:activate', (event, id: unknown, windowId: unknown, previewId: unknown) => {
     assertSender(event.sender)
     const eligible = options.captureEligibility(event.sender)
 
@@ -733,7 +750,7 @@ export function registerDesktopDock(options: {
       windowId === undefined && entries.some(entry => entry.id === id)
     )
   })
-  options.ipcMain.handle(IPC.invoke.dockActivateCatalog, (event, id: unknown) => {
+  options.ipcMain.handle('spiritagent:dock:activate-catalog', (event, id: unknown) => {
     assertSender(event.sender)
     const eligible = options.captureEligibility(event.sender)
 
@@ -777,7 +794,7 @@ export function registerDesktopDock(options: {
       true
     )
   })
-  options.ipcMain.handle(IPC.invoke.dockLaunch, (event, id: unknown) => {
+  options.ipcMain.handle('spiritagent:dock:launch', (event, id: unknown) => {
     assertSender(event.sender)
 
     if (process.platform !== 'win32' || typeof id !== 'string') {
@@ -828,7 +845,7 @@ export function registerDesktopDock(options: {
       })
     })
   })
-  options.ipcMain.handle(IPC.invoke.dockTasks, async (event, id: unknown) => {
+  options.ipcMain.handle('spiritagent:dock:tasks', async (event, id: unknown) => {
     assertSender(event.sender)
     const eligible = options.captureEligibility(event.sender, false)
 
@@ -857,7 +874,7 @@ export function registerDesktopDock(options: {
 
     return current.target === target ? tasks.map(task => ({ ...task, icon: task.icon ?? current.fallbackIcon })) : []
   })
-  options.ipcMain.handle(IPC.invoke.dockActivateTask, (event, id: unknown, taskId: unknown) => {
+  options.ipcMain.handle('spiritagent:dock:activate-task', (event, id: unknown, taskId: unknown) => {
     assertSender(event.sender)
     const eligible = options.captureEligibility(event.sender)
 
@@ -891,7 +908,7 @@ export function registerDesktopDock(options: {
       }
     })
   })
-  options.ipcMain.handle(IPC.invoke.dockCloseWindows, (event, id: unknown, windowIds: unknown) => {
+  options.ipcMain.handle('spiritagent:dock:close-windows', (event, id: unknown, windowIds: unknown) => {
     assertSender(event.sender)
     const eligible = options.captureEligibility(event.sender)
 
@@ -916,7 +933,7 @@ export function registerDesktopDock(options: {
       await options.closeExternal(event.sender, windowIds, eligible)
     })
   })
-  options.ipcMain.handle(IPC.invoke.dockPin, (event, runningId: unknown, beforeEntryId: unknown) => {
+  options.ipcMain.handle('spiritagent:dock:pin', (event, runningId: unknown, beforeEntryId: unknown) => {
     assertSender(event.sender)
     const eligible = options.captureEligibility(event.sender, false)
 
@@ -967,7 +984,7 @@ export function registerDesktopDock(options: {
       return commit(next)
     })
   })
-  options.ipcMain.handle(IPC.invoke.dockReorder, (event, raw: unknown) => {
+  options.ipcMain.handle('spiritagent:dock:reorder', (event, raw: unknown) => {
     assertSender(event.sender)
 
     return serial(() => {
@@ -977,22 +994,30 @@ export function registerDesktopDock(options: {
         throw new Error('无效排序。')
       }
 
-      const next = raw.map(id => entries.find(entry => entry.id === id))
+      const byId = new Map(entries.map(entry => [entry.id, entry]))
 
-      if (next.some(item => item === undefined)) {
-        throw new Error('Dock 项目已改变。')
-      }
+      const next = raw.map(id => {
+        const entry = byId.get(id)
 
-      return commit(next.filter((item): item is SavedDockEntry => item !== undefined))
+        if (!entry) {
+          throw new Error('Dock 项目已改变。')
+        }
+
+        return entry
+      })
+
+      return commit(next)
     })
   })
-  options.ipcMain.handle(IPC.invoke.dockRemove, (event, id: unknown) => {
+  options.ipcMain.handle('spiritagent:dock:remove', (event, id: unknown) => {
     assertSender(event.sender)
 
     return serial(() => {
       assertSender(event.sender)
 
-      return commit(entries.filter(entry => entry.id !== id))
+      const removed = requireEntry(id)
+
+      return commit(entries.filter(entry => entry !== removed))
     })
   })
 }

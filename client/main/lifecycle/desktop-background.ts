@@ -28,7 +28,12 @@ function mediaReference(raw: unknown): DesktopMediaReference | null {
 
   const pathname = decodeURIComponent(new URL(value.url, 'http://127.0.0.1').pathname)
 
-  if (!pathname.startsWith('/api/companion/asset/') || pathname.split('/').includes('..') || pathname.includes('\0')) {
+  if (
+    !pathname.startsWith('/api/companion/asset/') ||
+    !pathname.slice('/api/companion/asset/'.length).trim() ||
+    pathname.split('/').includes('..') ||
+    pathname.includes('\0')
+  ) {
     throw new Error('无效桌面媒体路径。')
   }
 
@@ -75,7 +80,7 @@ export function parseDesktopBackgroundRequest(raw: unknown): DesktopBackgroundRe
       (typeof value.inputImageHash === 'string' && /^[0-9a-f]{64}$/.test(value.inputImageHash))
     ) ||
     (value.continuity === 'base' && value.inputImageHash === null) ||
-    typeof value.theme !== 'string' ||
+    normalizeUiTheme(value.theme) !== value.theme ||
     typeof value.paused !== 'boolean' ||
     (value.backgroundKind !== 'scene' && value.backgroundKind !== 'cinematic') ||
     typeof value.phaseMedia !== 'boolean' ||
@@ -110,7 +115,7 @@ export function parseDesktopBackgroundRequest(raw: unknown): DesktopBackgroundRe
     continuity: value.continuity,
     transition: value.transition,
     inputImageHash: value.inputImageHash as string | null,
-    theme: normalizeUiTheme(value.theme),
+    theme: value.theme,
     paused: value.paused,
     backgroundKind: value.backgroundKind,
     phaseMedia: value.phaseMedia,
@@ -123,6 +128,7 @@ export function emptyDesktopBackground(accountEpoch: number, revision: number, t
   return {
     accountEpoch,
     revision,
+    sourceId: null,
     video: null,
     poster: null,
     layout: DEFAULT_STAGE_LAYOUT,

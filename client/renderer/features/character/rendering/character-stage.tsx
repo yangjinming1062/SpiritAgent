@@ -4,28 +4,20 @@ import { useLayoutEffect, useRef, useState } from 'react'
 
 import { probeInteractiveRegions } from '@/shared/lib/interactive-regions'
 import { log } from '@/shared/lib/log'
-import { acquireStageVideo } from '@/shared/lib/stage-video-cache'
+import { acquireStageVideo } from '@/shared/lib/media-cache'
 import { createStageVideoLayer } from '@/shared/lib/stage-video-layer'
 import { $auth } from '@/shared/store/auth'
 import { $presentation } from '@/shared/store/presentation'
+import { isCompanionStageVisible } from '@/shared/store/surfaces'
 
 import { $spriteContentRect, $spriteFootAnchor, $spriteHeadRect } from '../spatial'
-import { isCharacterMediaVisible, observeCharacterStageVisibility } from '../stage-visibility'
+import { observeCharacterStageVisibility } from '../stage-visibility'
 import { $windowActorMedia, $windowActorPlayback, type WindowActorMedia } from '../window-media'
 
-import { $mediaHitTest, createVideoHitTest } from './media-hit-test'
+import { bindSpriteMediaHitTest, createVideoHitTest } from './media-hit-test'
 import { OutfitStage } from './outfit-stage'
 
-/** 窗口精灵与生活区复用同一主体层播放器；静态造型在首帧准备期间继续显示。 */
-export function CharacterStage({
-  contentAlign,
-  eggSize,
-  windowId = 0
-}: {
-  contentAlign?: 'left' | 'right' | 'center'
-  eggSize?: string
-  windowId?: number
-} = {}): React.JSX.Element {
+export function CharacterStage(): React.JSX.Element {
   const media = useStore($windowActorMedia)
   const auth = useStore($auth)
   const owner = auth.kind === 'authenticated' ? auth.snapshot.sessionId : null
@@ -61,13 +53,13 @@ export function CharacterStage({
         log.warn('character-stage', 'Actor playback failed', error)
         report(source.value, 'failed', error)
       },
-      frame: () => probeInteractiveRegions(windowId)
+      frame: () => probeInteractiveRegions(0)
     })
 
     layer.current = player
 
     const stopVisibility = observeCharacterStageVisibility(() => {
-      player.setPaused(!isCharacterMediaVisible() || $presentation.get().fullscreen)
+      player.setPaused(!isCompanionStageVisible() || $presentation.get().fullscreen)
     })
 
     return () => {
@@ -75,18 +67,18 @@ export function CharacterStage({
       player.dispose()
       layer.current = null
     }
-  }, [windowId, owner])
+  }, [owner])
 
   useLayoutEffect(() => {
     const wanted = media?.owner === owner ? media : null
+    const identity = wanted?.key.split(':')
     layer.current?.set(
       wanted
         ? {
             key: wanted.key,
-            mediaKey: wanted.key.split(':').slice(0, 2).join(':'),
+            mediaKey: identity?.slice(0, 2).join(':'),
             loop: wanted.loop,
-            natural:
-              wanted.loop && (wanted.key.split(':').length === 2 || wanted.localPlayId?.startsWith('render:ambient:')),
+            natural: wanted.loop && (identity?.length === 2 || wanted.localPlayId?.startsWith('render:ambient:')),
             holdLastFrame: wanted.localPlayId?.startsWith('render:wake:'),
             value: wanted,
             load: () => acquireStageVideo(wanted.url)
@@ -119,31 +111,21 @@ export function CharacterStage({
     const { video, media: value } = shown
     const width = video.videoWidth
     const height = video.videoHeight
-    const bounds = value.body?.bodyBounds ?? [0, 0, width, height]
-    const [left, top, right, bottom] = bounds
+
+    if (!width || !height) {
+      return
+    }
+
+    const [left, top, right, bottom] = value.body?.body_bounds ?? [0, 0, width, height]
     const [safeLeft, safeTop, safeRight, safeBottom] = value.layout.safe_area
     const safeWidth = size.width * Math.max(0, safeRight - safeLeft)
     const safeHeight = size.height * Math.max(0, safeBottom - safeTop)
     const [positionX, positionY] = value.layout.actor_position
 
-    const scale = contentAlign
-      ? Math.min(size.width / Math.max(1, right - left), size.height / Math.max(1, bottom - top))
-      : value.layout.fit === 'cover'
-        ? Math.max(safeWidth / width, safeHeight / height)
-        : Math.min(safeWidth / width, safeHeight / height)
-
-    const offsetX =
-      contentAlign === 'left'
-        ? -left * scale
-        : contentAlign === 'right'
-          ? size.width - right * scale
-          : contentAlign === 'center'
-            ? (size.width - (right - left) * scale) / 2 - left * scale
-            : size.width * safeLeft + safeWidth * positionX - width * scale * positionX
-
-    const offsetY = contentAlign
-      ? size.height - bottom * scale
-      : size.height * safeTop + safeHeight * positionY - height * scale * positionY
+    const fit = value.layout.fit === 'cover' ? Math.max : Math.min
+    const scale = fit(safeWidth / width, safeHeight / height)
+    const offsetX = size.width * safeLeft + (safeWidth - width * scale) * positionX
+    const offsetY = size.height * safeTop + (safeHeight - height * scale) * positionY
 
     for (const element of [first.current, second.current]) {
       if (element) {
@@ -163,49 +145,29 @@ export function CharacterStage({
       bottom: (offsetY + bottom * scale) / size.height
     }
 
-    if (!contentAlign) {
-      $spriteContentRect.set(rect)
-      const head = value.body?.headAnchor
-      const headY = head ? (offsetY + head[1] * scale) / size.height : rect.top + (rect.bottom - rect.top) * 0.09
-      const headX = head ? (offsetX + head[0] * scale) / size.width : (rect.left + rect.right) / 2
-      $spriteHeadRect.set({
-        left: Math.max(rect.left, headX - (rect.right - rect.left) * 0.12),
-        right: Math.min(rect.right, headX + (rect.right - rect.left) * 0.12),
-        top: Math.max(rect.top, headY - (rect.bottom - rect.top) * 0.09),
-        bottom: Math.min(rect.bottom, headY + (rect.bottom - rect.top) * 0.09)
-      })
-      const foot = value.body?.footAnchor
-      $spriteFootAnchor.set(
-        foot ? { x: (offsetX + foot[0] * scale) / size.width, y: (offsetY + foot[1] * scale) / size.height } : null
-      )
-    }
-
-    const hitTest = createVideoHitTest(video)
-    let reportedHitTestFailure = false
-    $mediaHitTest.set((x, y) => {
-      try {
-        return hitTest(x, y)
-      } catch (error) {
-        if (!reportedHitTestFailure) {
-          reportedHitTestFailure = true
-          log.warn('character-stage', 'Actor hit test failed', error)
-        }
-
-        return false
-      }
+    $spriteContentRect.set(rect)
+    const head = value.body?.head_anchor
+    const headY = head ? (offsetY + head[1] * scale) / size.height : rect.top + (rect.bottom - rect.top) * 0.09
+    const headX = head ? (offsetX + head[0] * scale) / size.width : (rect.left + rect.right) / 2
+    $spriteHeadRect.set({
+      left: Math.max(rect.left, headX - (rect.right - rect.left) * 0.12),
+      right: Math.min(rect.right, headX + (rect.right - rect.left) * 0.12),
+      top: Math.max(rect.top, headY - (rect.bottom - rect.top) * 0.09),
+      bottom: Math.min(rect.bottom, headY + (rect.bottom - rect.top) * 0.09)
     })
-    probeInteractiveRegions(windowId)
+    const foot = value.body?.foot_anchor
+    $spriteFootAnchor.set(
+      foot ? { x: (offsetX + foot[0] * scale) / size.width, y: (offsetY + foot[1] * scale) / size.height } : null
+    )
+    const release = bindSpriteMediaHitTest(createVideoHitTest(video))
 
     return () => {
-      $mediaHitTest.set(null)
-
-      if (!contentAlign) {
-        $spriteContentRect.set(null)
-        $spriteHeadRect.set(null)
-        $spriteFootAnchor.set(null)
-      }
+      release()
+      $spriteContentRect.set(null)
+      $spriteHeadRect.set(null)
+      $spriteFootAnchor.set(null)
     }
-  }, [shown, size, contentAlign, windowId])
+  }, [shown, size])
 
   const videoStyle: React.CSSProperties = {
     position: 'absolute',
@@ -220,7 +182,7 @@ export function CharacterStage({
   return (
     <div className="relative h-full w-full overflow-hidden" ref={root}>
       <div className="absolute inset-0" style={{ visibility: shown ? 'hidden' : 'visible' }}>
-        <OutfitStage active={!shown} contentAlign={contentAlign} eggSize={eggSize} windowId={windowId} />
+        <OutfitStage active={!shown} size={size} />
       </div>
       <video muted playsInline preload="auto" ref={first} style={videoStyle} />
       <video muted playsInline preload="auto" ref={second} style={videoStyle} />

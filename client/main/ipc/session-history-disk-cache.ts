@@ -1,21 +1,19 @@
 import fsp from 'node:fs/promises'
 import path from 'node:path'
+import { setImmediate } from 'node:timers/promises'
 
 import type { SessionHistorySnapshot } from '@ipc/contracts'
 
+import type { SessionSnapshot } from '../../../shared/gateway'
 import { isRecord } from '../../../shared/is-record'
+import { validHistoryMessages, validSessionInfo } from '../../../shared/message-content'
 import { isResourceId } from '../../../shared/resource-id'
-import { atomicWriteFile, isAccountId } from '../shared/utils'
+import { isAccountId } from '../../shared/accounts'
+import { atomicWriteFile } from '../shared/utils'
 
 import { createAccountQueue } from './account-queue'
 
-// 快照 messages 只保留展示所需的 SessionMessage 形状；主进程不做业务投影。
-export interface SessionHistoryDiskCache {
-  clear: (accountId: string) => Promise<void>
-  get: (accountId: string, sessionId: string) => Promise<null | SessionHistorySnapshot>
-  remove: (accountId: string, sessionId: string) => Promise<void>
-  save: (accountId: string, sessionId: string, snapshot: SessionHistorySnapshot) => Promise<void>
-}
+export type SessionHistoryDiskCache = ReturnType<typeof createSessionHistoryDiskCache>
 
 export interface SessionHistoryDiskCacheOptions {
   spiritagentHome: string
@@ -24,32 +22,19 @@ export interface SessionHistoryDiskCacheOptions {
 function parseSnapshot(value: unknown): SessionHistorySnapshot {
   if (
     !isRecord(value) ||
-    (value.info !== undefined && (!isRecord(value.info) || !isRecord(value.info.settings))) ||
-    !Array.isArray(value.messages) ||
-    !value.messages.every(
-      message =>
-        isRecord(message) &&
-        isResourceId(message.id) &&
-        (message.content_type === 'text' ||
-          message.content_type === 'multimodal_v1' ||
-          (message.content_type === 'companion_reply' &&
-            Array.isArray(message.bubbles) &&
-            message.bubbles.every(isRecord)))
-    )
+    (value.info !== undefined && !validSessionInfo(value.info)) ||
+    !validHistoryMessages(value.messages)
   ) {
     throw new Error('Invalid session history snapshot')
   }
 
-  const { info, messages } = value as unknown as SessionHistorySnapshot
-
-  return { info, messages }
+  return { info: value.info, messages: value.messages }
 }
 
-export function createSessionHistoryDiskCache({
-  spiritagentHome
-}: SessionHistoryDiskCacheOptions): SessionHistoryDiskCache {
+export function createSessionHistoryDiskCache({ spiritagentHome }: SessionHistoryDiskCacheOptions) {
   const cacheRoot = path.resolve(spiritagentHome, 'cache', 'sessions')
   const queue = createAccountQueue()
+  const reads = new Map<string, symbol>()
 
   function accountDir(accountId: string): string {
     return path.join(cacheRoot, accountId)
@@ -68,48 +53,77 @@ export function createSessionHistoryDiskCache({
       return null
     }
 
-    const isCurrent = queue.generation(accountId)
-
-    try {
-      await queue.clearing(accountId)
-      const raw = await fsp.readFile(sessionPath(accountId, sessionId), 'utf8')
-
+    return queue.enqueue(accountId, sessionId, async isCurrent => {
       if (!isCurrent()) {
         return null
       }
 
-      let decoded: unknown
-
       try {
-        decoded = JSON.parse(raw)
-      } catch {
-        throw new Error('Malformed session history JSON')
-      }
+        const raw = await fsp.readFile(sessionPath(accountId, sessionId), 'utf8')
 
-      return parseSnapshot(decoded)
-    } catch (error) {
-      if (isRecord(error) && error.code === 'ENOENT') {
-        return null
-      }
+        return isCurrent() ? parseSnapshot(JSON.parse(raw)) : null
+      } catch (error) {
+        if (isRecord(error) && error.code === 'ENOENT') {
+          return null
+        }
 
-      throw error
-    }
+        if (error instanceof SyntaxError) {
+          throw new Error('Malformed session history JSON')
+        }
+
+        throw error
+      }
+    })
   }
 
-  async function save(accountId: string, sessionId: string, snapshot: SessionHistorySnapshot): Promise<void> {
+  function write(accountId: string, sessionId: string, snapshot: SessionHistorySnapshot) {
+    const file = sessionPath(accountId, sessionId)
+    reads.delete(file)
+
+    return queue.enqueue(accountId, sessionId, async isCurrent => {
+      // 先向窗口交付，较大的 JSON 不阻塞本次 IPC 回执。
+      await setImmediate()
+
+      if (isCurrent()) {
+        await atomicWriteFile(file, JSON.stringify(snapshot), isCurrent)
+      }
+    })
+  }
+
+  async function save(accountId: string, sessionId: string, snapshot: SessionHistorySnapshot) {
     if (!isSafe(accountId, sessionId)) {
       throw new Error('Invalid history cache identity')
     }
 
-    const parsed = parseSnapshot(snapshot)
+    await write(accountId, sessionId, parseSnapshot(snapshot))
+  }
+
+  // 网关已校验快照。合并读取只保存一次，期间有编辑、失效或清理时丢弃旧读取。
+  async function synchronize(accountId: string, sessionId: string, read: () => Promise<SessionSnapshot>) {
+    if (!isSafe(accountId, sessionId)) {
+      throw new Error('Invalid history cache identity')
+    }
 
     const file = sessionPath(accountId, sessionId)
+    const owner = Symbol()
+    reads.set(file, owner)
 
-    await queue.enqueue(accountId, sessionId, async isCurrent => {
-      if (isCurrent()) {
-        await atomicWriteFile(file, JSON.stringify(parsed), isCurrent)
+    try {
+      const snapshot = await read()
+
+      if (reads.get(file) === owner) {
+        const { info, messages } = snapshot
+        void write(accountId, sessionId, { info, messages }).catch(error => {
+          console.warn('[session-history] Could not persist snapshot:', error)
+        })
       }
-    })
+
+      return snapshot
+    } finally {
+      if (reads.get(file) === owner) {
+        reads.delete(file)
+      }
+    }
   }
 
   async function remove(accountId: string, sessionId: string): Promise<void> {
@@ -117,7 +131,7 @@ export function createSessionHistoryDiskCache({
       return
     }
 
-    // 走同一写入队列：避免在途 save 在 rm 之后落盘，复活已删快照。
+    reads.delete(sessionPath(accountId, sessionId))
     await queue.enqueue(accountId, sessionId, async isCurrent => {
       if (isCurrent()) {
         await fsp.rm(sessionPath(accountId, sessionId), { force: true })
@@ -125,16 +139,21 @@ export function createSessionHistoryDiskCache({
     })
   }
 
-  function clear(accountId: string): Promise<void> {
-    return isAccountId(accountId)
-      ? queue.clear(accountId, accountDir(accountId))
-      : Promise.reject(new Error('Invalid history cache account'))
+  async function clear(accountId: string) {
+    if (!isAccountId(accountId)) {
+      throw new Error('Invalid history cache account')
+    }
+
+    const dir = accountDir(accountId)
+
+    for (const file of reads.keys()) {
+      if (path.dirname(file) === dir) {
+        reads.delete(file)
+      }
+    }
+
+    await queue.clear(accountId, dir)
   }
 
-  return {
-    clear,
-    get,
-    remove,
-    save
-  }
+  return { clear, flush: queue.flush, get, remove, save, synchronize }
 }

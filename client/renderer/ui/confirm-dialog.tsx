@@ -84,10 +84,13 @@ function OpenConfirmDialog({
       ref={overlayRef}
       role="dialog"
     >
-      <div className={`w-full max-w-md rounded-2xl p-5 text-strong ${SURFACE_MODAL}`} ref={contentRef}>
+      <div
+        className={`min-w-0 max-h-full w-full max-w-md overflow-y-auto wrap-anywhere rounded-2xl p-5 text-strong ${SURFACE_MODAL}`}
+        ref={contentRef}
+      >
         <h3 className="text-sm font-semibold">{title}</h3>
         {description && <p className="mt-2 text-xs leading-relaxed text-muted">{description}</p>}
-        <div className="mt-5 flex justify-end gap-2">
+        <div className="mt-5 flex flex-wrap justify-end gap-2">
           <button className={BTN_SUBTLE} disabled={busy} onClick={() => onOpenChange(false)} type="button">
             {t.common.cancel}
           </button>

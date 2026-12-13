@@ -269,23 +269,16 @@ impl PendingLaunch {
     }
 
     fn new_application_window(&self, tracked: &TrackedWindow) -> bool {
-        if tracked.value.app_id != self.app_id
-            || self.baseline.contains(&(
+        tracked.value.app_id == self.app_id
+            && !self.baseline.contains(&(
                 tracked.identity.window() as usize,
                 tracked.identity.pid,
                 tracked.identity.created,
             ))
-        {
-            return false;
-        }
-        true
     }
 
     fn associated(&self, tracked: &TrackedWindow) -> bool {
-        if !self.new_application_window(tracked) {
-            return false;
-        }
-        self.associated_process(tracked)
+        self.new_application_window(tracked) && self.associated_process(tracked)
     }
 
     fn associated_process(&self, tracked: &TrackedWindow) -> bool {

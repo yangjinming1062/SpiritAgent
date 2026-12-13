@@ -10,6 +10,45 @@ export const boot: Pick<Dictionary, 'boot' | 'onboarding'> = {
     }
   },
   onboarding: {
+    presets: {
+      relationship: ['Partner', 'Soulmate', 'Digital butler', 'Close friend', 'Pet', 'Companion'],
+      personality: [
+        'Gentle and caring',
+        'Playful and active',
+        'Cheerful',
+        'Elegant and thoughtful',
+        'Calm and rational',
+        'Sharp-tongued and shy',
+        'Mischievous and sweet',
+        'Cool and reserved'
+      ],
+      biological_type: ['Human', 'Cat', 'Dog', 'Bird', 'Fish', 'Dragon'],
+      speaking_style: [
+        'Warm and friendly',
+        'Playful and coy',
+        'Calm and concise',
+        'Light and lively',
+        'Professional and direct'
+      ],
+      voice: [
+        'Sweet female voice',
+        'Gentle female voice',
+        'Bright and youthful',
+        'Cool and mature',
+        'Calm male voice',
+        'Rich male voice',
+        'Energetic male voice',
+        'Youthful male voice'
+      ]
+    },
+    draftSaveFailed: 'Your draft is still in this window. Check your connection before continuing.',
+    personaSaveFailed: 'Could not save these details. Check your answers and try again.',
+    noPortrait: 'No avatar found. Generate one or use your own picture.',
+    portraitHistoryFailed: 'Couldn’t load previous avatars',
+    portraitSaved: 'Your avatar was saved. Reload to see the preview.',
+    portraitUnknown: 'Your description is still here. Reload the avatar to check the result before trying again.',
+    portraitRequired: 'Choose an avatar first.',
+    bodyConfirmFailed: 'Could not confirm the full-body picture. Reload and try again.',
     fields: {
       name: { label: 'Companion name', placeholder: 'Enter a name' },
       biological_type: { label: 'Species or being', placeholder: 'Choose a type or describe it in your own words' },
@@ -53,12 +92,10 @@ export const boot: Pick<Dictionary, 'boot' | 'onboarding'> = {
     resumeFailed: 'Could not read your saved progress. Try again.',
     retrying: 'Retrying…',
     stepVoice: 'Choose a voice',
-    portraitPreviewHint: 'Preview and confirm your avatar',
     portraitGenerating: 'Creating the avatar…',
     portraitFailed: 'The avatar step could not finish',
-    portraitBack: 'Previous step',
-    portraitTitle: 'Draw your companion’s avatar',
-    portraitConfirm: 'I like it, prepare the full look',
+    portraitBack: 'Back',
+    portraitConfirm: 'Continue to full-body preview',
     portraitIdeaTitle: 'Imagine your companion',
     portraitIdeaHint:
       'Describe the face, hair, or colors you like and AI will draw the avatar. You can skip ahead if you have no idea yet.',
@@ -71,7 +108,6 @@ export const boot: Pick<Dictionary, 'boot' | 'onboarding'> = {
     removeReference: 'Remove',
     previousAvatarAlt: 'Previously created avatar',
     keepAvatar: 'Keep this avatar',
-    useOwnImage: 'Use your own image',
     confirmTitle: 'Confirm your companion’s avatar',
     defaultName: 'Companion',
     adjustSummary: 'Not quite right? Adjust the avatar',
@@ -85,7 +121,6 @@ export const boot: Pick<Dictionary, 'boot' | 'onboarding'> = {
     compositionReference: '+ Lighting and composition reference',
     replaceCompositionReference: 'Replace composition reference',
     ownImageHint: 'Use a single character on a plain white background. Accepting it sets the avatar directly.',
-    ownImageTitle: 'Use your own image',
     environmentTitle: 'Set the scene for your companion',
     environmentHint:
       'Describe the space your companion lives in, or upload a picture you like as the starting scene. You can also start with the default scene and change it later in Scenes.',
@@ -97,9 +132,7 @@ export const boot: Pick<Dictionary, 'boot' | 'onboarding'> = {
     environmentNotesLabel: 'Describe the scene you want',
     environmentNotesPlaceholder: 'For example: a sunlit wooden cabin with a bamboo grove outside the window…',
     environmentGenerate: 'Generate from description',
-    environmentUpload: 'Upload a picture',
     environmentSkip: 'Use the default scene',
-    environmentPickTitle: 'Choose a scene picture',
     environmentCreateFailed: 'The scene could not be created. Try again.'
   }
 }

@@ -1,7 +1,7 @@
 import { useStore } from '@nanostores/react'
 import { IconPlayerPause, IconPlayerPlay } from '@tabler/icons-react'
 import type React from 'react'
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 
 import { usePanelActivity } from '@/shared/context/panel-activity'
 import { AlertCircle, FileText, RefreshCw, Volume2 } from '@/shared/lib/icons'
@@ -14,13 +14,7 @@ import { $chatReadThrough, isVoiceUnread } from './chat-read'
 import styles from './chat-voice-bar.module.css'
 import { useConversationView } from './conversation-view'
 import { isContextMenuKey, MessageContextMenu, type MessageContextMenuItem } from './message-context-menu'
-import {
-  $voiceBarFailedIds,
-  $voiceBarLoadingId,
-  $voiceBarPausedId,
-  $voiceBarPlayingId,
-  voiceBarControl
-} from './voice-link'
+import { $voiceActivity, $voiceBarFailedIds, voiceBarControl } from './voice-link'
 import { getVoicePlaybackStore } from './voice-playback'
 
 // 时长来自后端音频，播放状态经 voice-link 投影；本组件不发起文字合成。
@@ -46,17 +40,33 @@ export function ChatVoiceBar({
   const t = dict.chat.voice
   const control = voiceBarControl()
   const autoplay = useStore(control.$autoplay)
-  const playingId = useStore($voiceBarPlayingId)
-  const loadingId = useStore($voiceBarLoadingId)
-  const pausedId = useStore($voiceBarPausedId)
-  const failedIds = useStore($voiceBarFailedIds, { keys: [messageId] })
+
+  const activity = useSyncExternalStore($voiceActivity.listen, () => {
+    const { playing, loading, paused } = $voiceActivity.get()
+
+    return playing === messageId
+      ? 'playing'
+      : loading === messageId
+        ? 'loading'
+        : paused === messageId
+          ? 'paused'
+          : null
+  })
+
   const { runtime, eligible } = useConversationView()
   const panelActive = usePanelActivity()
-  const { $voicePlaybackRecords } = getVoicePlaybackStore(runtime.$chatSessionId.get())
-  const records = useStore($voicePlaybackRecords, { keys: playbackKey ? [playbackKey] : [] })
-  const record = playbackKey ? records[playbackKey] : undefined
+  const playback = getVoicePlaybackStore(runtime.$chatSessionId.get())
+
+  const record = useSyncExternalStore(playback.$revision.listen, () =>
+    playbackKey ? playback.recordFor(playbackKey) : undefined
+  )
+
   const readThrough = useStore($chatReadThrough)
-  const unavailable = Boolean(failedIds[messageId])
+
+  const unavailable = useSyncExternalStore($voiceBarFailedIds.listen, () =>
+    Boolean($voiceBarFailedIds.get()[messageId])
+  )
+
   const [expanded, setExpanded] = useState(false)
   const [menuPosition, setMenuPosition] = useState<{ x: number; y: number } | null>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
@@ -75,12 +85,12 @@ export function ChatVoiceBar({
     closeMenu()
   }, [eligible, panelActive, runtime, messageId, closeMenu])
 
-  const isPlaying = playingId === messageId
-  const isLoading = loadingId === messageId
+  const isPlaying = activity === 'playing'
+  const isLoading = activity === 'loading'
   const position = record?.positionSeconds ?? 0
   const listened = record?.listened === true
   const unread = isVoiceUnread(record, backendMessageId, readThrough)
-  const isPaused = !isPlaying && !isLoading && (pausedId === messageId || position > 0)
+  const isPaused = !isPlaying && !isLoading && (activity === 'paused' || position > 0)
 
   const hasRealDuration = typeof duration === 'number' && duration > 0
   const effectiveSec = hasRealDuration ? duration : 1
@@ -189,7 +199,10 @@ export function ChatVoiceBar({
         ) : null}
       </span>
       {expanded && trimmed ? (
-        <div className="mt-1 max-h-60 max-w-full overflow-y-auto rounded-lg border border-line-standard bg-surface-card p-2.5 text-xs leading-relaxed text-strong shadow-inner backdrop-blur-md select-text cursor-text whitespace-pre-wrap break-words font-sans">
+        <div
+          className="mt-1 max-h-60 max-w-full overflow-y-auto rounded-lg border border-line-standard bg-surface-card p-2.5 text-xs leading-relaxed text-strong shadow-inner backdrop-blur-md select-text cursor-text whitespace-pre-wrap break-words font-sans"
+          data-transcript
+        >
           {trimmed}
         </div>
       ) : null}

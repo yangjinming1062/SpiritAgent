@@ -3,6 +3,7 @@ import type { Dirent } from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { setImmediate } from 'node:timers/promises'
 
 import { shell } from 'electron'
 import log from 'electron-log/main'
@@ -52,48 +53,8 @@ function sourceRoots(): { key: DockCatalogSourceKey; dir: string }[] {
   return roots.filter(root => Boolean(root.dir))
 }
 
-async function isDirectory(target: string): Promise<boolean> {
-  try {
-    return (await fs.stat(target)).isDirectory()
-  } catch {
-    return false
-  }
-}
-
-async function isFile(target: string): Promise<boolean> {
-  try {
-    return (await fs.stat(target)).isFile()
-  } catch {
-    return false
-  }
-}
-
-async function collectShortcuts(dir: string, depth: number, out: string[]): Promise<void> {
-  if (depth > MAX_DEPTH) {
-    return
-  }
-
-  let entries: Dirent[]
-
-  try {
-    entries = await fs.readdir(dir, { withFileTypes: true })
-  } catch {
-    return
-  }
-
-  for (const entry of entries) {
-    if (out.length >= MAX_SHORTCUTS) {
-      return
-    }
-
-    const full = path.join(dir, entry.name)
-
-    if (entry.isDirectory()) {
-      await collectShortcuts(full, depth + 1, out)
-    } else if (entry.isFile() && path.extname(entry.name).toLowerCase() === '.lnk') {
-      out.push(full)
-    }
-  }
+function missing(error: unknown) {
+  return error instanceof Error && 'code' in error && error.code === 'ENOENT'
 }
 
 function toShortcut(file: string, rootDir: string, target: string): CatalogApplication | null {
@@ -125,112 +86,144 @@ function isInstallationEntry(name: string, target: string): boolean {
   )
 }
 
-async function scanSource(
-  key: DockCatalogSourceKey,
+async function scanShortcuts(
   dir: string,
-  budget: { left: number }
-): Promise<{ report: DockCatalogSource; items: CatalogApplication[] }> {
-  const found: string[] = []
-  await collectShortcuts(dir, 0, found)
-  const items: CatalogApplication[] = []
+  report: DockCatalogSource,
+  available: number,
+  checks: Map<string, Promise<boolean>>,
+  collected: CatalogApplication[]
+) {
+  const files: string[] = []
 
-  for (const file of found) {
-    if (budget.left <= 0) {
-      break
-    }
-
-    budget.left -= 1
-
-    let shortcut: ReturnType<typeof shell.readShortcutLink>
-
-    try {
-      shortcut = shell.readShortcutLink(file)
-    } catch {
-      // 畸形快捷方式不进目录。
-      continue
-    }
-
-    const target = shortcut.target
-
-    if (path.extname(target).toLowerCase() !== '.exe' || !(await isFile(target))) {
-      continue
-    }
-
-    // 用系统外壳打开目录的快捷方式不是程序，不能占用外壳的名称和图标。
-    if (shortcut.args?.trim() && path.basename(target).toLowerCase() === 'explorer.exe') {
-      continue
-    }
-
-    const item = toShortcut(file, dir, target)
-
-    if (item) {
-      items.push(item)
+  function failed(error: unknown) {
+    if (report.ok) {
+      log.warn(`[Dock] ${report.key} shortcut scan incomplete`, error)
+      report.ok = false
     }
   }
 
-  return { report: { key, items: items.length, ok: true }, items }
+  async function visit(folder: string, depth: number): Promise<void> {
+    let entries: Dirent[]
+
+    try {
+      entries = await fs.readdir(folder, { withFileTypes: true })
+    } catch (error) {
+      if (!missing(error)) {
+        failed(error)
+      }
+
+      return
+    }
+
+    for (const entry of entries) {
+      if (entry.isDirectory() && depth < MAX_DEPTH) {
+        await visit(path.join(folder, entry.name), depth + 1)
+      } else if (entry.isFile() && path.extname(entry.name).toLowerCase() === '.lnk') {
+        if (files.length === available) {
+          failed('Shortcut scan limit reached')
+
+          return
+        }
+
+        files.push(path.join(folder, entry.name))
+      }
+    }
+  }
+
+  async function inspect(file: string) {
+    try {
+      const { target, args } = shell.readShortcutLink(file)
+
+      if (
+        !path.isAbsolute(target) ||
+        path.extname(target).toLowerCase() !== '.exe' ||
+        (args?.trim() && path.basename(target).toLowerCase() === 'explorer.exe')
+      ) {
+        return null
+      }
+
+      let check = checks.get(target)
+
+      if (!check) {
+        check = fs.stat(target).then(stat => stat.isFile())
+        checks.set(target, check)
+      }
+
+      return (await check) ? toShortcut(file, dir, target) : null
+    } catch (error) {
+      if (!missing(error)) {
+        failed(error)
+      }
+
+      return null
+    }
+  }
+
+  await visit(dir, 0)
+  // 外壳读取是同步的。分批让出主线程，按来源顺序收集结果。
+  const batch = 16
+
+  for (let i = 0; i < files.length; i += batch) {
+    if (i) {
+      await setImmediate()
+    }
+
+    for (const item of await Promise.all(files.slice(i, i + batch).map(inspect))) {
+      if (item) {
+        report.items++
+        collected.push(item)
+      }
+    }
+  }
+
+  return files.length
+}
+
+async function loadShellApplications() {
+  const result = await readShellApplications()
+  const byTarget = new Map<string, InstalledApplication>()
+
+  for (const item of result.items) {
+    const key = item.target.toLowerCase()
+
+    if (!byTarget.has(key)) {
+      byTarget.set(key, item)
+    }
+  }
+
+  return { ...result, byTarget, expiresAt: performance.now() + CACHE_TTL_MS }
 }
 
 export function windowsCatalogSource(): CatalogSource {
-  let shellApplications: InstalledApplication[] | null = null
-  let shellApplicationsScannedAt = 0
-  let shellApplicationsQuery: Promise<InstalledApplication[]> | null = null
+  let cached: Awaited<ReturnType<typeof loadShellApplications>> | undefined
+  let loading: ReturnType<typeof loadShellApplications> | undefined
 
-  function getShellApplications(force = false): Promise<InstalledApplication[]> {
-    if (shellApplicationsQuery) {
-      return shellApplicationsQuery
+  async function getShellApplications(force = false) {
+    if (!loading && !force && cached && cached.expiresAt > performance.now()) {
+      return cached
     }
 
-    if (!force && shellApplications && Date.now() - shellApplicationsScannedAt < CACHE_TTL_MS) {
-      return Promise.resolve(shellApplications)
-    }
-
-    // 安装状态校验独立刷新，不能废弃仍在面板中使用的目录句柄。
-    shellApplicationsQuery = readShellApplications()
-      .then(items => {
-        shellApplications = items
-        shellApplicationsScannedAt = Date.now()
-
-        return items
-      })
-      .catch(error => {
-        shellApplications = null
-        shellApplicationsScannedAt = 0
-        throw error
-      })
+    cached = undefined
+    loading ??= loadShellApplications()
+      .then(result => (cached = result))
       .finally(() => {
-        shellApplicationsQuery = null
+        loading = undefined
       })
 
-    return shellApplicationsQuery
+    return loading
   }
 
   async function scan(): Promise<Omit<CatalogScan, 'revision'>> {
     const sources: DockCatalogSource[] = []
     const collected: CatalogApplication[] = []
-    const budget = { left: MAX_SHORTCUTS }
     const installed = Promise.allSettled([readRegisteredApplications(), getShellApplications(true)])
+    const checks = new Map<string, Promise<boolean>>()
+    let available = MAX_SHORTCUTS
 
-    for (const root of sourceRoots()) {
-      if (budget.left <= 0) {
-        break
-      }
-
-      // 目录不存在是该来源的正常状态（如未启用 OneDrive 重定向），不是失败。
-      if (!(await isDirectory(root.dir))) {
-        sources.push({ key: root.key, items: 0, ok: true })
-
-        continue
-      }
-
-      try {
-        const result = await scanSource(root.key, root.dir, budget)
-
-        sources.push(result.report)
-        collected.push(...result.items)
-      } catch {
-        sources.push({ key: root.key, items: 0, ok: false })
-      }
+    for (const { dir, key } of sourceRoots()) {
+      const report = { key, items: 0, ok: true }
+      available -= await scanShortcuts(dir, report, available, checks, collected)
+      sources.push(report)
     }
 
     const installedResults = await installed
@@ -245,8 +238,12 @@ export function windowsCatalogSource(): CatalogSource {
         continue
       }
 
-      sources.push({ key, items: result.value.length, ok: true })
-      collected.push(...result.value.map(item => ({ ...item, id: randomUUID(), launchTarget: item.target })))
+      const { items, ok } = result.value
+      sources.push({ key, items: items.length, ok })
+
+      for (const item of items) {
+        collected.push({ ...item, id: randomUUID(), launchTarget: item.target })
+      }
     }
 
     const items: CatalogApplication[] = []
@@ -272,10 +269,6 @@ export function windowsCatalogSource(): CatalogSource {
     scan,
     iconBatchSize: 64,
     readIcon: item => readWindowsApplicationIcon(item.launchTarget, item.iconPath),
-    findPackagedApplication: async target => {
-      const identity = target.toLowerCase()
-
-      return (await getShellApplications()).find(application => application.target.toLowerCase() === identity) ?? null
-    }
+    findPackagedApplication: async target => (await getShellApplications()).byTarget.get(target.toLowerCase()) ?? null
   }
 }

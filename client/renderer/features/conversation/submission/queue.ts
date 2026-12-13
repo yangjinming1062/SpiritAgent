@@ -1,19 +1,18 @@
-import { currentClearEpoch } from '@/shared/lib/storage'
 import { presentationPorts } from '@/shared/presentation-ports'
 import { notify } from '@/shared/store/notifications'
 import { getStrings } from '@/shared/strings'
-import { errorMessage, sleep } from '@runtime'
+import { errorMessage } from '@runtime'
 
 import { ApiError } from '../../../../../shared/errors'
 import { isRecord } from '../../../../../shared/is-record'
-import { isRejectedConversationRequest, submitConversationTurn } from '../chat-requests'
+import { isRejectedConversationRequest } from '../chat-requests'
 import type { PendingPromptItem } from '../chat-runtime-types'
-import { $chatDraftFromUndo, FLUSH_DEBOUNCE_MS } from '../conversation-state'
+import { FLUSH_DEBOUNCE_MS, returnChatDraft } from '../conversation-state'
 
-import type { PendingQueueProjection, SubmissionBase, SubmissionPeers } from './context'
+import type { SubmissionBase } from './context'
 
 /** 连发队列：合并等待项后按单批提交，turn_busy 时退回队列或有限指数退避。 */
-export function createPendingQueue(base: SubmissionBase, peers: SubmissionPeers): PendingQueueProjection {
+export function createPendingQueue(base: SubmissionBase) {
   const {
     $chatSessionId,
     $chatMessageList,
@@ -47,7 +46,7 @@ export function createPendingQueue(base: SubmissionBase, peers: SubmissionPeers)
 
     flushTimer = setTimeout(() => {
       flushTimer = null
-      void peers.recoverUnconfirmedSubmission()
+      void base.actions.recoverUnconfirmedSubmission()
     }, FLUSH_DEBOUNCE_MS)
   }
 
@@ -87,7 +86,7 @@ export function createPendingQueue(base: SubmissionBase, peers: SubmissionPeers)
     const list = $chatMessageList.get()
     const pendingRows = list.filter(item => pendingIds.has(item.id))
 
-    const batchPayload = peers.preparePromptSubmission(
+    const batchPayload = base.actions.preparePromptSubmission(
       {
         session_id: sessionId,
         response_preference: presentationPorts().getResponsePreference(),
@@ -106,27 +105,31 @@ export function createPendingQueue(base: SubmissionBase, peers: SubmissionPeers)
     $pendingPromptBatch.set([])
 
     const submittedRevision = base.state.historyEditRevision
-    const submittedGeneration = base.state.submission.submissionGeneration
-    const epoch = currentClearEpoch()
 
-    const ownsSubmission = (): boolean =>
-      base.isCurrent() &&
-      epoch === currentClearEpoch() &&
-      submittedGeneration === base.state.submission.submissionGeneration &&
-      $chatSessionId.get() === sessionId &&
-      peers.isPromptUnconfirmed(batchPayload.request_id) &&
-      !peers.cancellationRequested(batchPayload.request_id)
+    // 重连只作废旧的回执查询。原 HTTP 请求仍须处理失败，接续提交期间跳过的对账。
+    const ownsSubmission = (): boolean => {
+      const active = base.state.submission.activeRequestId
 
-    const submitWithRetry = async (attempt = 0): Promise<void> => {
-      if (!ownsSubmission()) {
-        return
-      }
+      return (
+        base.isCurrent() &&
+        $chatSessionId.get() === sessionId &&
+        $unconfirmedSubmission.get() === batchPayload &&
+        (active === null || active === batchPayload.request_id) &&
+        !base.actions.cancellationRequested(batchPayload.request_id)
+      )
+    }
 
+    const inCall = (error: ApiError) =>
+      isRecord(error.business.details) && error.business.details.realtime_call === true
+
+    const submit = async (): Promise<void> => {
       try {
-        presentationPorts().setSpriteState('thinking')
-        peers.acceptPromptSubmission(await submitConversationTurn(batchPayload))
+        await base.actions.submitPrepared(
+          batchPayload,
+          error => ownsSubmission() && base.state.historyEditRevision === submittedRevision && !inCall(error)
+        )
       } catch (err: unknown) {
-        peers.observeRejectedSubmission(batchPayload, err)
+        base.actions.observeRejectedSubmission(batchPayload, err)
 
         if (!ownsSubmission()) {
           return
@@ -137,7 +140,8 @@ export function createPendingQueue(base: SubmissionBase, peers: SubmissionPeers)
         if (
           err instanceof ApiError &&
           (err.code === 'quote_unavailable' ||
-            (turnBusy && isRecord(err.business.details) && err.business.details.realtime_call === true))
+            ((err.status === 413 || err.status === 422) && pendingBatch.some(item => item.attachments?.length)) ||
+            (turnBusy && inCall(err)))
         ) {
           $unconfirmedSubmission.set(null)
 
@@ -146,55 +150,51 @@ export function createPendingQueue(base: SubmissionBase, peers: SubmissionPeers)
           }
 
           $chatTurnInFlight.set(false)
-          presentationPorts().setSpriteState('idle', { force: true })
 
           const bodies = $chatMessageBodies.get()
 
-          const draftText = pendingRows
-            .map(row => bodies[row.id]?.text ?? '')
+          const draftText = pendingBatch
+            .map(item => item.draft?.text ?? item.text)
             .filter(Boolean)
             .join('\n\n')
 
-          const draftAttachments = pendingRows.flatMap(row => bodies[row.id]?.attachments ?? [])
-
-          const canRestore =
-            draftAttachments.length <= 1 && draftAttachments.every(attachment => attachment.type === 'image')
-
+          const files = pendingBatch.flatMap(item => item.draft?.pending ?? [])
+          const canRestore = pendingBatch.every(item => item.draft || !item.attachments?.length)
           const wouldMergeQuote = pendingRows.length > 1 && pendingBatch.some(item => item.replyTo)
 
           const draftQuote =
             err.code !== 'quote_unavailable' && pendingRows.length === 1 ? bodies[pendingRows[0].id]?.replyTo : null
 
-          if (!canRestore || wouldMergeQuote || (!draftText && draftAttachments.length === 0)) {
+          if (!canRestore || wouldMergeQuote || (!draftText && files.length === 0)) {
             // 单个草稿装不下原批次时保留消息与附件，并向用户说明未能发送。
             markAssistantTerminal({ error: errorMessage(err, getStrings().chat.sendFailed) })
 
-            return
+            return submitPendingBatch()
           }
 
           // 已确认服务器拒绝这批输入，撤掉本地气泡并归还可编辑的草稿。
-          $chatMessageList.set($chatMessageList.get().filter(item => !pendingIds.has(item.id)))
+          $chatMessageBodies.patchRows(
+            $chatMessageList.get().filter(item => !pendingIds.has(item.id)),
+            {},
+            pendingIds
+          )
 
-          for (const id of pendingIds) {
-            $chatMessageBodies.setKey(id, undefined)
-          }
-
-          $chatDraftFromUndo.set({
+          returnChatDraft({
             session_id: sessionId,
             text: draftText,
-            attachments: draftAttachments,
+            pending: files,
             replyTo: draftQuote,
             merge: true
           })
           notify({
-            kind: 'info',
+            kind: turnBusy ? 'info' : 'error',
             message:
-              err.code === 'quote_unavailable'
+              err.code !== 'turn_busy'
                 ? errorMessage(err, getStrings().chat.sendFailed)
                 : getStrings().chat.callBusyRetry
           })
 
-          return
+          return submitPendingBatch()
         }
 
         if (turnBusy && base.state.historyEditRevision !== submittedRevision) {
@@ -212,28 +212,8 @@ export function createPendingQueue(base: SubmissionBase, peers: SubmissionPeers)
           return
         }
 
-        if (turnBusy && attempt < 3) {
-          await sleep(50 * Math.pow(2, attempt))
-
-          if (peers.cancellationRequested(batchPayload.request_id)) {
-            peers.observeRejectedSubmission(batchPayload, err)
-
-            return
-          }
-
-          return submitWithRetry(attempt + 1)
-        }
-
-        const active = base.state.submission.activeRequestId
-
-        if (active !== null && active !== batchPayload.request_id) {
-          return
-        }
-
-        presentationPorts().setSpriteState('idle', { force: true })
-
         if (isRejectedConversationRequest(err)) {
-          peers.applySessionState({
+          base.actions.applySessionState({
             request_id: batchPayload.request_id,
             status: 'failed',
             running: false,
@@ -242,12 +222,12 @@ export function createPendingQueue(base: SubmissionBase, peers: SubmissionPeers)
           submitPendingBatch()
         } else {
           $chatTurnInFlight.set(false)
-          void peers.recoverUnconfirmedSubmission()
+          void base.actions.recoverUnconfirmedSubmission(err)
         }
       }
     }
 
-    void submitWithRetry()
+    void submit()
   }
 
   return {

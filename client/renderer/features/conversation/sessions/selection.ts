@@ -1,407 +1,278 @@
 import { captureAuthScope } from '@/shared/lib/authed-api'
+import { ipcErrorStatus, readableError } from '@/shared/lib/ipc-error'
 import { log } from '@/shared/lib/log'
 import { requestResource } from '@/shared/lib/resource-request'
-import { currentClearEpoch, registerStorageClearHandler } from '@/shared/lib/storage'
 import { notify } from '@/shared/store/notifications'
 import { getStrings } from '@/shared/strings'
-import type { SessionSnapshot } from '@protocol'
-import { errorMessage } from '@runtime'
+import type { SessionRuntimeInfo, SessionSnapshot } from '@protocol'
 
+import { isResourceId } from '../../../../../shared/resource-id'
 import { $callScreenOpen } from '../call-screen'
 import type { ConversationRuntime } from '../chat-runtime'
-import type { ConversationHistorySync } from '../chat-runtime-types'
 import {
   $chatSessionId,
   $companionSessionId,
-  conversationRuntimes,
-  findConversationRuntime,
   getConversationRuntime,
   retainConversationRuntime,
   setChatSession,
   setCompanionSessionId
 } from '../chat-store'
-import {
-  loadLocalSessionHistory,
-  requestSessionSnapshot,
-  SessionHistoryChangedError,
-  syncSessionHistory
-} from '../session-history-cache'
+import { loadLocalSessionHistory, syncSessionHistory } from '../session-history-cache'
 
 import { $sessionNavigationError, sessionTokens } from './state'
 
-let companionLoad: Promise<string | null> | null = null
-let companionLoadEpoch = -1
-let openMainPromise: Promise<string | null> | null = null
-let openMainToken = 0
-let openMainEpoch = -1
-
-export async function ensureChatSession(runtime?: ConversationRuntime): Promise<string> {
-  const existing = runtime?.$chatSessionId.get() ?? $chatSessionId.get()
-
-  if (existing) {
-    return existing
-  }
-
-  const sessionId = await openMainSession()
-
-  if (!sessionId) {
-    throw new Error(getStrings().chat.openMainSessionFailed)
-  }
-
-  return sessionId
+function navigationError(sessionId: string | null, error: unknown): void {
+  log.warn('session-list', 'Conversation load failed', error)
+  $sessionNavigationError.set({ sessionId, error: readableError(error, getStrings().chat.nav.loadFailed).message })
 }
 
-// 固定轻语只水合陪伴runtime，不参与主对话的navigationToken。
-export async function ensureCompanionSession(): Promise<string | null> {
-  const authCurrent = captureAuthScope()
-  const epoch = currentClearEpoch()
+function isMain(info: SessionRuntimeInfo | undefined): boolean {
+  return info?.kind === 'special' && info.system_preset_id === 'companion'
+}
 
-  if (!authCurrent) {
-    return null
+async function hydrateLocal(
+  runtime: ConversationRuntime,
+  id: string,
+  current: () => boolean,
+  main = false
+): Promise<void> {
+  if (runtime.$historyHydrated.get()) {
+    return
   }
 
-  if (companionLoad && companionLoadEpoch === epoch) {
-    return companionLoad
-  }
+  const before = runtime.captureHistorySync()
+  const local = await loadLocalSessionHistory(id)
 
-  const load = (async () => {
-    try {
-      const knownId = $companionSessionId.get()
-      const knownRuntime = knownId ? findConversationRuntime(knownId) : undefined
-      const snapshot = knownRuntime?.captureHistorySync()
-      const result = await resumeMainSession()
-
-      if (!authCurrent()) {
-        return null
-      }
-
-      const runtime = getConversationRuntime(result.session_id)
-      mountMainSnapshot(result, knownRuntime === runtime ? snapshot : undefined, false)
-
-      return result.session_id
-    } catch (error) {
-      if (epoch === currentClearEpoch()) {
-        log.error('session-list', 'Failed to hydrate companion session:', error)
-      }
-
-      return null
-    }
-  })()
-
-  companionLoad = load
-  companionLoadEpoch = epoch
-
-  try {
-    return await load
-  } finally {
-    if (companionLoad === load) {
-      companionLoad = null
-      companionLoadEpoch = -1
-    }
+  if (current() && local?.info && (!main || isMain(local.info)) && !runtime.$historyHydrated.get()) {
+    runtime.hydrateSyncedChatMessages(local.messages, local.info, before)
   }
 }
 
-// 挂载服务端快照：快照已挂上同一会话时不再重置，保留展示快照期间入列的待发消息；回合状态以服务端 running 为准。
-function mountSyncedSession(result: SessionSnapshot, historySync?: ConversationHistorySync): boolean {
-  if ($chatSessionId.get() !== result.session_id) {
-    setChatSession(result.session_id)
+export async function refreshConversation(
+  runtime: ConversationRuntime,
+  id: string,
+  current: () => boolean,
+  localFirst = false
+): Promise<SessionSnapshot | undefined> {
+  if (localFirst && !runtime.$chatMessageList.get().length) {
+    await hydrateLocal(runtime, id, current)
+
+    if (!current()) {
+      return
+    }
   }
 
-  const runtime = getConversationRuntime(result.session_id)
-  const accepted = runtime.applyRemoteSnapshot(result, historySync)
+  const before = runtime.captureHistorySync()
+  const result = await syncSessionHistory(id)
 
-  if (accepted) {
+  if (!current()) {
+    return
+  }
+
+  if (runtime.applyRemoteSnapshot(result, before)) {
     void runtime.recoverUnconfirmedSubmission()
   }
 
-  return accepted
+  return result
 }
 
-// 主会话快照收尾：登记陪伴归属，select 时选中会话；接受后恢复在途提交并写历史缓存。
-function mountMainSnapshot(
-  res: SessionSnapshot,
-  historySync: ConversationHistorySync | undefined,
-  select: boolean
-): void {
-  setCompanionSessionId(res.session_id)
-  const runtime = getConversationRuntime(res.session_id)
-
-  if (select && $chatSessionId.get() !== res.session_id) {
-    setChatSession(res.session_id)
-  }
-
-  const accepted = runtime.applyRemoteSnapshot(res, historySync)
-
-  if (accepted) {
-    void runtime.recoverUnconfirmedSubmission()
-  }
-}
-
-export async function switchSession(sessionId: string): Promise<void> {
-  // 通话占用会话期间不切换：UI 入口已收起，这里挡住外部导航与迟到入口。
-  if ($callScreenOpen.get() && sessionId !== $chatSessionId.get()) {
+export async function switchSession(id: string): Promise<SessionSnapshot | undefined> {
+  if ($callScreenOpen.get() && id !== $chatSessionId.get()) {
     notify({ kind: 'info', message: getStrings().chat.callBusyRetry })
 
     return
   }
 
-  const authCurrent = captureAuthScope()
+  return navigate(id, false)
+}
 
-  if (!authCurrent) {
+// 模式交接可使用已经显示的缓存，但不能把一个尚未加载的窗口移交给用户。
+export async function restoreConversationSelection(id: string): Promise<void> {
+  await navigate(id, true)
+}
+
+async function navigate(id: string, handoff: boolean): Promise<SessionSnapshot | undefined> {
+  const auth = captureAuthScope()
+
+  if (!auth || !isResourceId(id)) {
+    if (handoff) {
+      throw new Error(getStrings().chat.nav.loadFailed)
+    }
+
     return
   }
 
   const token = ++sessionTokens.navigation
   $sessionNavigationError.set(null)
-
-  const isCurrent = (): boolean => token === sessionTokens.navigation && authCurrent()
-
-  const runtime = getConversationRuntime(sessionId)
+  const runtime = getConversationRuntime(id)
   const release = retainConversationRuntime(runtime)
-  const localSnapshot = runtime.captureHistorySync()
+  const current = () => token === sessionTokens.navigation && auth() && runtime.isCurrent()
 
   try {
-    const local = await loadLocalSessionHistory(sessionId)
+    await hydrateLocal(runtime, id, current)
 
-    if (!isCurrent()) {
+    if (!current()) {
+      if (handoff) {
+        throw new Error('Conversation restore owner changed')
+      }
+
       return
     }
 
-    if (runtime.$historyHydrated.get()) {
-      setChatSession(sessionId)
-    } else if (local?.info) {
-      runtime.hydrateSyncedChatMessages(local.messages, local.info, localSnapshot)
-      setChatSession(sessionId)
+    if (handoff || runtime.$historyHydrated.get()) {
+      setChatSession(id)
     }
 
-    const snapshot = runtime.captureHistorySync()
+    const result = await refreshConversation(runtime, id, current)
 
-    const synced = await syncSessionHistory({
-      sessionId,
-      request: () => requestSessionSnapshot(sessionId)
-    })
+    if (!current() || !result || !runtime.$historyHydrated.get() || (handoff && $chatSessionId.get() !== id)) {
+      if (handoff || current()) {
+        throw new Error(getStrings().chat.nav.loadFailed)
+      }
 
-    // 快速 A→B 切换时丢弃过期响应，避免旧会话写回覆盖新会话。
-    if (!isCurrent()) {
       return
     }
 
-    mountSyncedSession(synced, snapshot)
-  } catch (err) {
-    if (isCurrent()) {
-      log.error('session-list', 'Failed to switch session:', err)
-      $sessionNavigationError.set({ sessionId, error: errorMessage(err) })
+    if (!handoff) {
+      setChatSession(id)
+    }
+
+    return result
+  } catch (error) {
+    if (current()) {
+      navigationError(id, error)
+    }
+
+    if (handoff && (!current() || $chatSessionId.get() !== id || !runtime.$historyHydrated.get())) {
+      throw error
     }
   } finally {
     release()
   }
 }
 
-// 模式交接须确认历史已恢复；普通列表切换仍保留原位错误提示的语义。
-export async function restoreConversationSelection(sessionId: string): Promise<void> {
-  const authCurrent = captureAuthScope()
+interface MainLoad {
+  current: () => boolean
+  selection?: number
+  promise: Promise<string | null>
+}
+let mainLoad: MainLoad | undefined
 
-  if (!authCurrent) {
-    throw new Error('Conversation restore requires an authenticated account')
+// 轻语与主窗口共用读取。只有主动打开主会话才取得导航权。
+export const ensureCompanionSession = () => loadMain(false)
+export const openMainSession = () => loadMain(true)
+
+function loadMain(select: boolean): Promise<string | null> {
+  const current = captureAuthScope()
+
+  if (!current) {
+    return Promise.resolve(null)
   }
 
-  const token = ++sessionTokens.navigation
-  const runtime = getConversationRuntime(sessionId)
-  const release = retainConversationRuntime(runtime)
+  if (!mainLoad?.current()) {
+    const load: MainLoad = {
+      current,
+      promise: Promise.resolve()
+        .then(() => hydrateMain(load))
+        .finally(() => {
+          if (mainLoad === load) {
+            mainLoad = undefined
+          }
+        })
+    }
 
-  const ownerCurrent = (): boolean => authCurrent() && token === sessionTokens.navigation && runtime.isCurrent()
+    mainLoad = load
+  }
 
-  const assertCurrent = (): void => {
-    if (!ownerCurrent()) {
-      throw new Error('Conversation restore owner changed')
+  if (select && mainLoad.selection !== sessionTokens.navigation) {
+    mainLoad.selection = ++sessionTokens.navigation
+    $sessionNavigationError.set(null)
+  }
+
+  return mainLoad.promise
+}
+
+async function hydrateMain(load: MainLoad): Promise<string | null> {
+  const { current } = load
+  const selected = () => load.selection === sessionTokens.navigation
+  const known = $companionSessionId.get()
+
+  async function read(id: string): Promise<boolean> {
+    const runtime = getConversationRuntime(id)
+    const release = retainConversationRuntime(runtime)
+
+    try {
+      await hydrateLocal(runtime, id, current, true)
+
+      if (!current()) {
+        return false
+      }
+
+      if (runtime.$historyHydrated.get()) {
+        if (runtime.$chatSessionKind.get() !== 'special' || runtime.$chatSessionPresetId.get() !== 'companion') {
+          return false
+        }
+
+        if (selected()) {
+          setChatSession(id)
+        }
+      }
+
+      const result = await refreshConversation(runtime, id, current)
+
+      if (!current() || !result || !isMain(result.info) || !runtime.$historyHydrated.get()) {
+        return false
+      }
+
+      setCompanionSessionId(id)
+
+      if (selected()) {
+        setChatSession(id)
+      }
+
+      return true
+    } finally {
+      release()
     }
   }
-
-  $sessionNavigationError.set(null)
 
   try {
-    const localSnapshot = runtime.captureHistorySync()
-    const local = await loadLocalSessionHistory(sessionId)
-    assertCurrent()
-
-    if (!runtime.$historyHydrated.get() && local?.info) {
-      runtime.hydrateSyncedChatMessages(local.messages, local.info, localSnapshot)
-    }
-
-    setChatSession(sessionId)
-
-    if (authCurrent()) {
-      const snapshot = runtime.captureHistorySync()
-
+    if (isResourceId(known)) {
       try {
-        const synced = await syncSessionHistory({
-          sessionId,
-          request: () => requestSessionSnapshot(sessionId)
-        })
-
-        assertCurrent()
-
-        if (synced.session_id !== sessionId) {
-          throw new Error('Conversation restore returned a different session')
-        }
-
-        if (runtime.applyRemoteSnapshot(synced, snapshot)) {
-          void runtime.recoverUnconfirmedSubmission()
+        if (await read(known)) {
+          return known
         }
       } catch (error) {
-        assertCurrent()
-        $sessionNavigationError.set({ sessionId, error: errorMessage(error) })
-
-        if (!runtime.$historyHydrated.get()) {
+        if (ipcErrorStatus(error) !== 404) {
           throw error
         }
       }
     }
 
-    assertCurrent()
-
-    if ($chatSessionId.get() !== sessionId || !runtime.$historyHydrated.get()) {
-      throw new Error('Conversation history could not be restored')
-    }
-  } finally {
-    release()
-  }
-}
-
-// 挂载主会话并加载其对话流。被更晚的会话跳转取代后仍完成挂载与缓存，但不再改写当前视图。
-export async function openMainSession(onMounted?: (res: SessionSnapshot) => void): Promise<string | null> {
-  const authCurrent = captureAuthScope()
-  const epoch = currentClearEpoch()
-
-  if (!authCurrent) {
-    return null
-  }
-
-  if (openMainPromise && openMainToken === sessionTokens.navigation && openMainEpoch === epoch) {
-    return openMainPromise
-  }
-
-  const token = ++sessionTokens.navigation
-  const isCurrent = authCurrent
-  const isLatest = (): boolean => token === sessionTokens.navigation
-  $sessionNavigationError.set(null)
-
-  const load = (async () => {
-    try {
-      // 已知陪伴会话 id 时走本地秒开 + 增量；未知（首装/清缓存）才 get_main 全量。
-      const knownCompanionId = $companionSessionId.get()
-
-      if (knownCompanionId) {
-        const local = await loadLocalSessionHistory(knownCompanionId)
-
-        if (!isCurrent()) {
-          return null
-        }
-
-        if (local) {
-          if (isLatest()) {
-            const runtime = getConversationRuntime(knownCompanionId)
-
-            if (!runtime.$historyHydrated.get()) {
-              runtime.hydrateSyncedChatMessages(local.messages, local.info)
-            }
-
-            setChatSession(knownCompanionId)
-          }
-
-          try {
-            const runtime = getConversationRuntime(knownCompanionId)
-            const snapshot = runtime.captureHistorySync()
-
-            const synced = await syncSessionHistory({
-              sessionId: knownCompanionId,
-              request: () => requestSessionSnapshot(knownCompanionId)
-            })
-
-            if (!isCurrent()) {
-              return null
-            }
-
-            // 同步期间已切到其他会话时不覆盖其视图。
-            if (isLatest() && $chatSessionId.get() === knownCompanionId) {
-              mountSyncedSession(synced, snapshot)
-            }
-
-            onMounted?.(synced)
-
-            return knownCompanionId
-          } catch (error) {
-            if (!isCurrent()) {
-              return null
-            }
-
-            if (error instanceof SessionHistoryChangedError) {
-              log.warn('session-list', 'History is changing; keeping current session:', error)
-
-              return knownCompanionId
-            }
-
-            // 增量失败回源读取主会话并完整挂载。
-          }
-        }
-      }
-
-      const snapshots = new Map(
-        conversationRuntimes().map(runtime => [runtime.$chatSessionId.get(), runtime.captureHistorySync()])
-      )
-
-      const res = await resumeMainSession()
-
-      if (!isCurrent()) {
-        return null
-      }
-
-      mountMainSnapshot(res, snapshots.get(res.session_id), isLatest())
-
-      onMounted?.(res)
-
-      return res.session_id
-    } catch (err) {
-      if (isCurrent()) {
-        log.error('session-list', 'Failed to open main session:', err)
-
-        if (isLatest()) {
-          $sessionNavigationError.set({ sessionId: $companionSessionId.get(), error: errorMessage(err) })
-        }
-      }
-
+    if (!current()) {
       return null
     }
-  })()
 
-  openMainPromise = load
-  openMainEpoch = epoch
-  openMainToken = token
+    const resource = await requestResource('sessions.get_main_session')
 
-  try {
-    return await load
-  } finally {
-    if (openMainPromise === load) {
-      openMainPromise = null
-      openMainEpoch = -1
+    if (!current()) {
+      return null
     }
+
+    if (!isResourceId(resource?.session_id) || !isMain(resource.info) || !(await read(resource.session_id))) {
+      throw new Error(getStrings().chat.openMainSessionFailed)
+    }
+
+    return resource.session_id
+  } catch (error) {
+    if (current()) {
+      if (selected()) {
+        navigationError(known === $chatSessionId.get() ? known : null, error)
+      } else {
+        log.warn('session-list', 'Companion load failed', error)
+      }
+    }
+
+    return null
   }
 }
-
-export async function resumeMainSession(): Promise<SessionSnapshot> {
-  const authCurrent = captureAuthScope()
-  const resource = await requestResource('sessions.get_main_session')
-
-  if (!authCurrent?.()) {
-    throw new Error('Account changed')
-  }
-
-  return requestSessionSnapshot(resource.session_id)
-}
-
-registerStorageClearHandler(() => {
-  openMainPromise = null
-  openMainEpoch = -1
-  companionLoad = null
-  companionLoadEpoch = -1
-})

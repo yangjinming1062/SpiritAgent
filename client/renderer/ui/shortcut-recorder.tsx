@@ -1,6 +1,6 @@
-import { Fragment, useEffect, useRef, useState } from 'react'
+import { Fragment, type KeyboardEvent, useEffect, useState } from 'react'
 
-import { useLatestRef } from '@/shared/hooks/use-latest-ref'
+import { usePanelActivity } from '@/shared/context/panel-activity'
 import { AlertCircle, Check, Pencil, RefreshCw, X } from '@/shared/lib/icons'
 import { cn } from '@/shared/lib/utils'
 import { useStrings } from '@/shared/strings'
@@ -8,7 +8,8 @@ import { useStrings } from '@/shared/strings'
 import { BTN_GHOST, BTN_ICON } from './palette'
 
 interface ShortcutRecorderProps {
-  defaultValue?: string
+  label: string
+  defaultValue: string
   disabled?: boolean
   error?: string
   onChange: (accelerator: string) => void
@@ -16,7 +17,7 @@ interface ShortcutRecorderProps {
   value: string
 }
 
-const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPod|iPad/i.test(navigator.userAgent)
+const IS_MAC = /Mac/.test(navigator.userAgent)
 
 // 每行为 [显示标签, ...按键名别名（小写）]。
 const KEY_LABELS = new Map(
@@ -42,18 +43,7 @@ function formatKeyLabel(token: string): string {
   return KEY_LABELS.get(t.toLowerCase()) ?? (t.length === 1 ? t.toUpperCase() : t)
 }
 
-function parseAcceleratorTokens(accelerator: string): string[] {
-  if (!accelerator || !accelerator.trim()) {
-    return []
-  }
-
-  return accelerator
-    .split('+')
-    .map(s => s.trim())
-    .filter(Boolean)
-}
-
-function modifiersFromEvent(e: KeyboardEvent): string[] {
+function modifiersFromEvent(e: KeyboardEvent<HTMLButtonElement>): string[] {
   const held: string[] = []
 
   if (e.ctrlKey) {
@@ -75,22 +65,11 @@ function modifiersFromEvent(e: KeyboardEvent): string[] {
   return held
 }
 
-// 字母、数字、F 键与小键盘数字由正则处理，其余 KeyboardEvent.code 经此表转为 accelerator 主键。
-const CODE_BASE_KEYS = new Map([
-  ['Space', 'Space'],
+const FUNCTION_KEY = /^F([1-9]|1\d|2[0-4])$/
+
+const ALIASES = new Map([
   ['Enter', 'Return'],
   ['NumpadEnter', 'Return'],
-  ['Tab', 'Tab'],
-  ['ArrowUp', 'Up'],
-  ['ArrowDown', 'Down'],
-  ['ArrowLeft', 'Left'],
-  ['ArrowRight', 'Right'],
-  ['Home', 'Home'],
-  ['End', 'End'],
-  ['PageUp', 'PageUp'],
-  ['PageDown', 'PageDown'],
-  ['Insert', 'Insert'],
-  ['Delete', 'Delete'],
   ['Backquote', '`'],
   ['Minus', '-'],
   ['NumpadSubtract', '-'],
@@ -109,45 +88,29 @@ const CODE_BASE_KEYS = new Map([
   ['NumpadMultiply', '*']
 ])
 
-function normalizeCodeToBaseKey(e: KeyboardEvent): string | null {
-  const code = e.code
-  const key = e.key
-
-  if (['Control', 'Shift', 'Alt', 'Meta'].includes(key)) {
-    return null
+function baseKey({ code, key }: KeyboardEvent<HTMLButtonElement>): string | undefined {
+  if (/^(Key[A-Z]|Digit\d)$/.test(code)) {
+    return code.slice(-1)
   }
 
-  if (/^Key[A-Z]$/.test(code)) {
-    return code.slice(3)
+  if (/^Numpad\d$/.test(code)) {
+    return `num${code.slice(-1)}`
   }
 
-  if (/^Digit[0-9]$/.test(code)) {
-    return code.slice(5)
-  }
-
-  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) {
+  if (FUNCTION_KEY.test(code) || /^(Space|Tab|Home|End|PageUp|PageDown|Insert|Delete|Backspace)$/.test(code)) {
     return code
   }
 
-  if (/^Numpad[0-9]$/.test(code)) {
-    return `num${code.slice(6)}`
+  if (/^Arrow(Up|Down|Left|Right)$/.test(code)) {
+    return code.slice(5)
   }
 
-  const mapped = CODE_BASE_KEYS.get(code)
-
-  if (mapped !== undefined) {
-    return mapped
-  }
-
-  if (key && key.length === 1 && !/\s/.test(key)) {
-    return key.toUpperCase()
-  }
-
-  return null
+  return ALIASES.get(code) ?? (/^[!-~]$/.test(key) ? key.toUpperCase() : undefined)
 }
 
 export function ShortcutRecorder({
   value,
+  label,
   onChange,
   defaultValue,
   registered = true,
@@ -155,93 +118,75 @@ export function ShortcutRecorder({
   disabled = false
 }: ShortcutRecorderProps): React.JSX.Element {
   const t = useStrings().settings.shortcuts
-  const [recording, setRecording] = useState(false)
-  const [heldModifiers, setHeldModifiers] = useState<string[]>([])
-  const containerRef = useRef<HTMLDivElement>(null)
-  const onChangeRef = useLatestRef(onChange)
+  const active = usePanelActivity()
+  const [held, setHeld] = useState<string[] | null>(null)
+  const recording = held !== null && active && !disabled
+  const stop = () => setHeld(null)
 
   useEffect(() => {
+    if (!recording) {
+      stop()
+
+      return
+    }
+
+    window.addEventListener('blur', stop)
+
+    return () => window.removeEventListener('blur', stop)
+  }, [recording])
+
+  const capture = (event: KeyboardEvent<HTMLButtonElement>) => {
     if (!recording) {
       return
     }
 
-    const stop = (): void => {
-      setRecording(false)
-      setHeldModifiers([])
+    const modifiers = modifiersFromEvent(event)
+    event.stopPropagation()
+
+    if (!modifiers.length && event.key === 'Tab') {
+      stop()
+
+      return
     }
 
-    const handleKeyDown = (e: KeyboardEvent) => {
-      e.preventDefault()
-      e.stopPropagation()
+    event.preventDefault()
 
-      if (e.key === 'Escape') {
-        stop()
-
-        return
-      }
-
-      if ((e.key === 'Backspace' || e.key === 'Delete') && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
-        onChangeRef.current('')
-        stop()
-
-        return
-      }
-
-      const currentHeld = modifiersFromEvent(e)
-      const baseKey = normalizeCodeToBaseKey(e)
-
-      if (!baseKey) {
-        setHeldModifiers(currentHeld)
-
-        return
-      }
-
-      const parts = [...currentHeld]
-
-      if (!parts.includes(baseKey)) {
-        parts.push(baseKey)
-      }
-
-      // 单个非功能键不允许无修饰符注册（防止拦截全局单个字符输入，F1-F24 允许裸按）
-      const isFunctionKey = /^F([1-9]|1[0-9]|2[0-4])$/.test(baseKey)
-
-      if (parts.length > 1 || isFunctionKey) {
-        onChangeRef.current(parts.join('+'))
-        stop()
-      }
+    if (event.nativeEvent.isComposing || event.repeat) {
+      return
     }
 
-    const handleKeyUp = (e: KeyboardEvent) => {
-      setHeldModifiers(modifiersFromEvent(e))
+    if (event.key === 'Escape') {
+      return stop()
     }
 
-    const handleClickOutside = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        stop()
-      }
+    if (!modifiers.length && (event.key === 'Delete' || event.key === 'Backspace')) {
+      onChange('')
+
+      return stop()
     }
 
-    window.addEventListener('keydown', handleKeyDown, true)
-    window.addEventListener('keyup', handleKeyUp, true)
-    window.addEventListener('mousedown', handleClickOutside, true)
+    const key = baseKey(event)
 
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown, true)
-      window.removeEventListener('keyup', handleKeyUp, true)
-      window.removeEventListener('mousedown', handleClickOutside, true)
+    if (!key || (!modifiers.length && !FUNCTION_KEY.test(key))) {
+      setHeld(modifiers)
+
+      return
     }
-  }, [recording, onChangeRef])
 
-  const tokens = parseAcceleratorTokens(value)
-  const isCustomized = defaultValue !== undefined && value !== defaultValue
+    onChange([...modifiers, key].join('+'))
+    stop()
+  }
+
+  const tokens = held ?? value.split('+').filter(Boolean)
+  const isCustomized = value !== defaultValue
 
   return (
-    <div className="flex flex-col gap-1.5" ref={containerRef}>
-      <div className="flex items-center gap-2">
+    <div className="flex min-w-0 flex-col gap-1.5">
+      <div className="flex flex-wrap items-center gap-2">
         <button
-          aria-label={recording ? t.recordingAria : t.editAria}
+          aria-label={`${label} · ${recording ? t.recordingAria : t.editAria}`}
           className={cn(
-            'group relative flex min-h-8 min-w-44 items-center justify-between gap-2 rounded-lg border px-3 py-1 text-xs transition select-none',
+            'group relative flex min-h-8 w-44 max-w-full flex-auto items-center justify-between gap-2 rounded-lg border px-3 py-1 text-xs transition select-none',
             recording
               ? 'border-accent bg-accent/10 ring-1 ring-accent'
               : error
@@ -250,35 +195,34 @@ export function ShortcutRecorder({
             disabled && 'pointer-events-none opacity-40'
           )}
           disabled={disabled}
-          onClick={() => {
-            if (!recording) {
-              setRecording(true)
-              setHeldModifiers([])
+          onBlur={stop}
+          onClick={event => {
+            event.currentTarget.focus()
+            setHeld(recording ? null : [])
+          }}
+          onKeyDown={capture}
+          onKeyUp={event => {
+            if (recording) {
+              setHeld(modifiersFromEvent(event))
             }
           }}
           type="button"
         >
-          <div className="flex flex-wrap items-center gap-1.5">
-            {recording ? (
-              heldModifiers.length > 0 ? (
-                heldModifiers.map((mod, i) => (
-                  <kbd
-                    className="inline-flex h-5 items-center rounded border border-accent/40 bg-accent/20 px-1.5 font-mono text-[11px] font-medium text-accent shadow-xs"
-                    key={i}
-                  >
-                    {formatKeyLabel(mod)}
-                  </kbd>
-                ))
-              ) : (
-                <span className="flex items-center gap-1.5 text-[11px] text-accent animate-pulse font-medium">
-                  {t.pressKeysPrompt}
-                </span>
-              )
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5 wrap-anywhere">
+            {recording && tokens.length === 0 ? (
+              <span className="text-[11px] text-accent animate-pulse font-medium">{t.pressKeysPrompt}</span>
             ) : tokens.length > 0 ? (
               tokens.map((token, i) => (
                 <Fragment key={i}>
                   {i > 0 && <span className="text-[11px] font-medium text-muted">+</span>}
-                  <kbd className="inline-flex h-5 items-center rounded border border-line-strong bg-fill-hover px-1.5 font-mono text-[11px] font-medium text-strong shadow-xs">
+                  <kbd
+                    className={cn(
+                      'inline-flex max-w-full min-h-5 items-center rounded border px-1.5 font-mono text-[11px] font-medium shadow-xs',
+                      recording
+                        ? 'border-accent/40 bg-accent/20 text-accent'
+                        : 'border-line-strong bg-fill-hover text-strong'
+                    )}
+                  >
                     {formatKeyLabel(token)}
                   </kbd>
                 </Fragment>
@@ -288,7 +232,7 @@ export function ShortcutRecorder({
             )}
           </div>
 
-          <div className="flex items-center gap-1.5 pl-2 text-faint group-hover:text-muted">
+          <div className="flex shrink-0 items-center gap-1.5 text-faint group-hover:text-muted">
             {recording ? (
               <span className="text-[10px] text-faint">{t.cancelHint}</span>
             ) : (
@@ -307,7 +251,7 @@ export function ShortcutRecorder({
 
         {value && !recording && (
           <button
-            aria-label={t.clearAria}
+            aria-label={`${label} · ${t.clearAria}`}
             className={cn(BTN_ICON, 'size-8 text-faint hover:text-strong')}
             disabled={disabled}
             onClick={() => onChange('')}
@@ -318,9 +262,9 @@ export function ShortcutRecorder({
           </button>
         )}
 
-        {isCustomized && defaultValue && !recording && (
+        {isCustomized && !recording && (
           <button
-            aria-label={t.resetAria}
+            aria-label={`${label} · ${t.resetAria}`}
             className={cn(BTN_GHOST, 'h-8 px-2 text-muted hover:text-strong')}
             disabled={disabled}
             onClick={() => onChange(defaultValue)}
@@ -334,7 +278,7 @@ export function ShortcutRecorder({
       </div>
 
       {error && !recording && (
-        <div className="flex items-center gap-1 text-[11px] text-danger-fg">
+        <div className="flex items-center gap-1 text-[11px] text-danger-fg" role="alert">
           <AlertCircle className="size-3.5 shrink-0" />
           <span>{error}</span>
         </div>

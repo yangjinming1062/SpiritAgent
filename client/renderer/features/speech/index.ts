@@ -1,18 +1,18 @@
-export { type AudioPlaybackFailure, playDataUrl } from './audio-track'
+export { type AudioPlaybackFailure, type AudioPlaybackResult, playDataUrl } from './audio-track'
 export { useRealtimeCall } from './realtime-call-service'
 export { playVoiceSample, speak, stopSpeaking } from './tts'
+export { useAudioCapture } from './use-audio-capture'
 export { useVoiceRecorder } from './use-voice-recorder'
 export {
   $voiceCatalogRevision,
-  cloneVoice,
-  designVoice,
-  fetchVoiceCatalogRaw,
+  checkVoiceValidity,
+  createVoicePreview,
+  fetchVoiceCatalog,
   invalidateVoiceCatalog,
   matchVoicePreference,
   sampleLine,
   type VoiceCatalog,
   type VoiceDesignPreview,
-  type VoiceOption,
   voiceSelectionId
 } from './voice'
 export {
@@ -23,8 +23,5 @@ export {
   refreshVoiceAutoplay,
   refreshVoiceBarVisibility,
   restartVoiceBar,
-  setVoiceRecording,
-  setVoiceSurfaceMounted,
   toggleVoiceBar
 } from './voice-bar'
-export { checkVoiceValidity } from './voice-validity'

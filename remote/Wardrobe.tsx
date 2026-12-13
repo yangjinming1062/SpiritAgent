@@ -4,6 +4,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 
 import type { ApiInput } from '../shared/api'
 import type { ApiSchemas } from '../shared/api.generated'
+import { mediaReviewCopy, validOutfitReviews } from '../shared/media-review'
+import { validWardrobe } from '../shared/visual-materials'
 
 import { type RemoteApi } from './api'
 import { AssetImageError, AssetImageInput, AssetImagePreview, useAssetImage } from './asset-image'
@@ -57,6 +59,9 @@ export function Wardrobe({ api, refresh }: { api: RemoteApi; refresh: number }):
 
     if (alive()) {
       requireCurrentRead(current, revision.current)
+      if (!validWardrobe(wardrobe) || !validOutfitReviews(pendingJobs)) {
+        throw new Error(mediaReviewCopy.zh.invalid)
+      }
       setOutfits(wardrobe.outfits)
       setCurrentOutfitId(wardrobe.current_outfit_id)
       setReviewJobs(pendingJobs)

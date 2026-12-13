@@ -1,8 +1,6 @@
-import { atom } from 'nanostores'
-
 import { log } from '@/shared/lib/log'
-import { activityHost, gatewayApi, shellApi } from '@/shared/platform/desktop'
-import { $auth } from '@/shared/store/auth'
+import { gatewayApi, runnerApi } from '@/shared/platform/desktop'
+import { $auth, currentAuthSessionId } from '@/shared/store/auth'
 import { $gateway, $gatewayState } from '@/shared/store/gateway'
 import { $presentation } from '@/shared/store/presentation'
 import { $runnerPhase } from '@/shared/store/runner-status'
@@ -13,516 +11,243 @@ import {
   $surfaceSpriteVisible,
   visualSurface
 } from '@/shared/store/surfaces'
-import type { StageActivity } from '@ipc/contracts'
+import type { DesktopActivity } from '@ipc/contracts'
+import { awaitLocalIpc } from '@runtime'
 
 import {
   $effectiveTier,
   $effectiveTierOverride,
-  $quietUntil,
-  $userPreferredTier,
   type DisturbanceTier,
   pushEffectiveDisturbanceTier
 } from './companion-store'
 
-// 本地环境信号取自 Runner 的 system.* 工具，伙伴层直接据此推理（不经 LLM）；Runner 离线或探测失败时空闲时长回到 -1。
-
-export const $screenLocked = atom<boolean>(false)
-
-type FocusCategory = 'ide' | 'music' | 'reader' | 'gaming' | 'browsing' | 'other' | 'unknown'
-
-interface FocusContext {
-  category: FocusCategory
-  fullscreen: boolean
-}
-
-const $focusContext = atom<FocusContext | null>(null)
-
 const POLL_INTERVAL_MS = 30_000
 
-let timer: ReturnType<typeof setInterval> | null = null
-let lastTierPushed: DisturbanceTier | null = null
-let runnerReady = false
-let unsubs: Array<() => void> = []
-let monitorGeneration = 0
-let polling = false
-let lastSignalContext: string | null = null
-let pendingSignalContextChange = false
-let signalRevision = 0
-let lastSignalSentAt = -Infinity
-let companionAvailable = false
+export function startActivityMonitor(): () => void {
+  let sessionId = currentAuthSessionId()
+  let stopped = false
+  let probeGeneration = 0
+  let probing = false
+  let probeFailed = false
+  let available = false
+  let category: DesktopActivity['category'] = null
+  let fullscreen = false
+  let contextRevision = 0
+  let deliveredContext: number | undefined
+  let lastTier: DisturbanceTier | undefined
+  let lastSignal = ''
+  let sending: { available: boolean } | undefined
+  let queued = false
+  let scheduled = false
+  let heartbeat = false
 
-interface FocusedAppInfo {
-  name?: string
-  title?: string
-  bundle?: string
-  x?: number
-  y?: number
-  w?: number
-  h?: number
-  window_id?: string
-}
-
-type CategoryTable = Record<Exclude<FocusCategory, 'unknown' | 'other'>, readonly string[]>
-
-const WINDOWS_ALLOWLIST = {
-  ide: [
-    'code.exe',
-    'devenv.exe',
-    'idea64.exe',
-    'pycharm64.exe',
-    'webstorm64.exe',
-    'sublime_text.exe',
-    'nvim.exe',
-    'vim.exe',
-    'clion.exe',
-    'rider.exe',
-    'rubymine64.exe',
-    'goland64.exe',
-    'atom.exe'
-  ],
-  music: ['spotify.exe', 'qqmusic.exe', 'cloudmusic.exe', 'musicbee.exe', 'foobar2000.exe'],
-  reader: [
-    'acrobat.exe',
-    'acrord32.exe',
-    'sumatrapdf.exe',
-    'zathura.exe',
-    'calibre.exe',
-    'ebookreader.exe',
-    'foxitreader.exe'
-  ],
-  gaming: [
-    'steam.exe',
-    'epicgameslauncher.exe',
-    'minecraft.exe',
-    'riotclientux.exe',
-    'riotclientservices.exe',
-    'battle.net.exe',
-    'origin.exe',
-    'steamwebhelper.exe'
-  ],
-  browsing: ['chrome.exe', 'firefox.exe', 'msedge.exe', 'brave.exe', 'opera.exe', 'vivaldi.exe']
-} as const satisfies CategoryTable
-
-const MACOS_BUNDLE_PREFIXES = {
-  ide: [
-    'com.microsoft.vscode',
-    'com.jetbrains.',
-    'com.sublimetext.',
-    'com.qvacua.vim',
-    'org.vim.macvim',
-    'com.github.atom'
-  ],
-  music: ['com.spotify.client', 'com.netease.163music', 'com.apple.music'],
-  reader: ['com.adobe.acrobat', 'com.adobe.reader', 'com.apple.ibooks', 'read.amazon.kindle'],
-  gaming: ['com.valvesoftware.steam', 'com.epicgames.epicgameslauncher'],
-  browsing: [
-    'com.google.chrome',
-    'org.mozilla.firefox',
-    'com.microsoft.edgemac',
-    'com.brave.browser',
-    'com.operasoftware.opera'
-  ]
-} as const satisfies CategoryTable
-
-function classifyWindows(info: FocusedAppInfo): FocusCategory {
-  const name = (info.name ?? '').toLowerCase()
-
-  for (const cat of ['ide', 'music', 'reader', 'gaming', 'browsing'] as const) {
-    for (const token of WINDOWS_ALLOWLIST[cat]) {
-      if (name === token || name.endsWith(`\\${token}`)) {
-        return cat
-      }
-    }
-  }
-
-  return 'unknown'
-}
-
-function classifyMacos(info: FocusedAppInfo): FocusCategory {
-  const bundle = (info.bundle ?? '').toLowerCase()
-  const name = (info.name ?? '').toLowerCase()
-
-  for (const cat of ['ide', 'music', 'reader', 'gaming', 'browsing'] as const) {
-    for (const prefix of MACOS_BUNDLE_PREFIXES[cat]) {
-      if (bundle.startsWith(prefix) || name.includes(prefix.replace('com.', ''))) {
-        return cat
-      }
-    }
-  }
-
-  return 'unknown'
-}
-
-function classifyFocusedApp(info: FocusedAppInfo): FocusCategory {
-  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform)
-
-  return isMac ? classifyMacos(info) : classifyWindows(info)
-}
-
-// 「沉浸式 → 静止」只覆盖真正浸没型上下文（游戏 / 全屏）；IDE/阅读等专注工作不压档（专注≠不可打扰），游戏窗口化也按沉浸处理。
-const IMMERSIVE_CATEGORIES: ReadonlySet<FocusCategory> = new Set(['gaming'])
-
-// 活动覆盖只表达沉浸情境；手动静止与临时安静由 $effectiveTier 统一裁决，不在此重复推导。
-function computeImmersiveOverride(ctx: FocusContext | null): DisturbanceTier | null {
-  return ctx && (ctx.fullscreen || IMMERSIVE_CATEGORIES.has(ctx.category)) ? 'still' : null
-}
-
-function maybePushTierOverride(): void {
-  $effectiveTierOverride.set(computeImmersiveOverride($focusContext.get()))
-
-  // 推送统一裁决后的生效档位（含临时安静），仅按值去重：只有生效值变化时才推送。
-  const effective = $effectiveTier.get()
-
-  if (lastTierPushed === effective) {
-    return
-  }
-
-  lastTierPushed = effective
-  pushEffectiveDisturbanceTier(effective)
-}
-
-// Runner 活动快照聚合：一次 system.snapshot 取回四项信号，单项探针失败时返回与各独立工具相同的默认值。
-interface SystemSnapshot {
-  idle_seconds?: number
-  locked?: boolean | null
-  focused_app?: FocusedAppInfo | Record<string, never>
-  fullscreen?: boolean | null
-}
-
-async function reportCompanionSignal(available: boolean, context: string | null = null): Promise<void> {
-  companionAvailable = available
-  const gateway = $gateway.get()
-  const generation = monitorGeneration
-  const revision = ++signalRevision
-
-  if (context !== null && lastSignalContext !== null && context !== lastSignalContext) {
-    pendingSignalContextChange = true
-  }
-
-  const presentation = $presentation.get()
-
-  if (!gateway || $gatewayState.get() !== 'open' || presentation.revision < 0) {
-    return
-  }
-
-  const event = available && pendingSignalContextChange ? 'context_changed' : undefined
-
-  try {
-    const auth = $auth.get()
-
-    if (auth.kind !== 'authenticated') {
+  // 同时变化的可见性只上报最终状态。锁屏和静止不等待在途可用回执。
+  function schedule(): void {
+    if (scheduled || stopped) {
       return
     }
 
-    lastSignalSentAt = performance.now()
-    await gatewayApi().gatewayPresence({
-      authSessionId: auth.snapshot.sessionId,
-      signal: {
-        available,
-        presentation_mode: presentation.effectiveMode,
-        visual_surface: visualSurface(),
-        ...(event ? { event } : {})
+    scheduled = true
+    queueMicrotask(() => {
+      scheduled = false
+
+      if (!stopped) {
+        void report()
       }
     })
+  }
+
+  async function report() {
+    const identity = sessionId
+    const presentation = $presentation.get()
 
     if (
-      generation === monitorGeneration &&
-      revision === signalRevision &&
-      gateway === $gateway.get() &&
-      available &&
-      context !== null
+      !identity ||
+      identity !== currentAuthSessionId() ||
+      !$gateway.get() ||
+      $gatewayState.get() !== 'open' ||
+      presentation.revision < 0
     ) {
-      lastSignalContext = context
-      pendingSignalContextChange = false
-    }
-  } catch {
-    // 保留未成功上报的变化；等待意图仍由后端到期扫描恢复。
-  }
-}
-
-async function pollOnce(): Promise<void> {
-  if (polling) {
-    return
-  }
-
-  polling = true
-  const generation = monitorGeneration
-
-  try {
-    await pollSnapshot(generation)
-  } finally {
-    if (generation === monitorGeneration) {
-      polling = false
-    }
-  }
-}
-
-async function pollSnapshot(generation: number): Promise<void> {
-  const desktop = activityHost()
-
-  if (!desktop?.runnerInvoke) {
-    return
-  }
-
-  const snapshotResult = await desktop.runnerInvoke('system.snapshot', {}).catch(() => null)
-
-  if (generation !== monitorGeneration) {
-    return
-  }
-
-  if (snapshotResult === null) {
-    // 探测失败：空闲时长置未知，锁屏与焦点保留上次值；档位覆盖仍重算并上报当前生效档位。
-    maybePushTierOverride()
-    await reportCompanionSignal(false)
-
-    return
-  }
-
-  const snapshot = snapshotResult as SystemSnapshot
-
-  if (typeof snapshot.locked === 'boolean') {
-    $screenLocked.set(snapshot.locked)
-  }
-
-  const idleSeconds = Number(snapshot.idle_seconds ?? -1)
-
-  // 非有限空闲值按缺失信号处理（NaN 会透传进后端 LLM prompt）。
-  if (!Number.isFinite(idleSeconds)) {
-    await reportCompanionSignal(false)
-
-    return
-  }
-
-  // 全屏位独立于聚焦分类跟踪，分类缺失时全屏仍压制主动表达。
-  const fullscreenProbeOk = typeof snapshot.fullscreen === 'boolean'
-  const fullscreen = snapshot.fullscreen ?? $focusContext.get()?.fullscreen ?? false
-
-  if (snapshot.focused_app && Object.keys(snapshot.focused_app).length > 0) {
-    const focused = snapshot.focused_app as FocusedAppInfo
-    const category = classifyFocusedApp(focused)
-
-    const cur = $focusContext.get()
-
-    if (!cur || cur.category !== category || cur.fullscreen !== fullscreen) {
-      $focusContext.set({ category, fullscreen })
-    }
-  } else if (fullscreenProbeOk) {
-    // focused-app 探测为空但 fullscreen 成功时保留分类，只更新 fullscreen 位。
-    const cur = $focusContext.get()
-
-    if (cur && cur.fullscreen !== fullscreen) {
-      $focusContext.set({ ...cur, fullscreen })
-    }
-  }
-
-  maybePushTierOverride()
-
-  // 上报可用性、实际呈现与变化类别，不上传窗口标题、应用名称或屏幕内容。
-  const available =
-    snapshot.locked === false &&
-    fullscreenProbeOk &&
-    !fullscreen &&
-    idleSeconds >= 0 &&
-    $effectiveTier.get() !== 'still'
-
-  const context = `${$focusContext.get()?.category ?? 'unknown'}:${fullscreen}`
-
-  await reportCompanionSignal(available, context)
-}
-
-export function startActivityMonitor(): () => void {
-  if (timer) {
-    return stopActivityMonitor
-  }
-
-  monitorGeneration += 1
-
-  const presentation = $presentation.get()
-  let lastSurface = presentation.revision >= 0 ? `${presentation.effectiveMode}:${visualSurface()}` : null
-  let surfaceSyncQueued = false
-
-  const syncPresentation = (): void => {
-    if (surfaceSyncQueued) {
       return
     }
 
-    surfaceSyncQueued = true
-    const generation = monitorGeneration
-    queueMicrotask(() => {
-      surfaceSyncQueued = false
-      const snapshot = $presentation.get()
-      const target = `${snapshot.effectiveMode}:${visualSurface()}`
+    const active =
+      available &&
+      !stopped &&
+      $effectiveTier.get() !== 'still' &&
+      !$surfaceScreenLocked.get() &&
+      !presentation.fullscreen
 
-      if (generation !== monitorGeneration || snapshot.revision < 0 || target === lastSurface) {
+    const surface = visualSurface()
+    const revision = contextRevision
+    const key = `${active}:${presentation.effectiveMode}:${surface}:${active ? revision : 0}`
+
+    if (!heartbeat && key === lastSignal) {
+      return
+    }
+
+    if (sending && (active || !sending.available)) {
+      queued = true
+
+      return
+    }
+
+    const current = { available: active }
+    sending = current
+    lastSignal = key
+    queued = heartbeat = false
+    const changed = active && deliveredContext !== undefined && deliveredContext !== revision
+
+    try {
+      await gatewayApi().gatewayPresence({
+        authSessionId: identity,
+        signal: {
+          available: active,
+          presentation_mode: presentation.effectiveMode,
+          visual_surface: surface,
+          ...(changed ? { event: 'context_changed' } : {})
+        }
+      })
+
+      if (sending === current && active) {
+        deliveredContext = revision
+      }
+    } catch (error) {
+      if (sending === current) {
+        lastSignal = ''
+        log.warn('activity', 'Presence update failed', error)
+      }
+    } finally {
+      if (sending === current) {
+        sending = undefined
+
+        if (queued) {
+          schedule()
+        }
+      }
+    }
+  }
+
+  function syncTier(): void {
+    const effective = $effectiveTier.get()
+
+    if (sessionId && effective !== lastTier) {
+      lastTier = effective
+      pushEffectiveDisturbanceTier(effective)
+    }
+
+    schedule()
+  }
+
+  async function poll(): Promise<void> {
+    if (probing || stopped || !sessionId) {
+      return
+    }
+
+    if ($runnerPhase.get() !== 'running') {
+      available = false
+      heartbeat = true
+      syncTier()
+
+      return
+    }
+
+    probing = true
+    const generation = ++probeGeneration
+
+    try {
+      const sample = await awaitLocalIpc(runnerApi().runnerActivity(sessionId), 6000)
+
+      if (generation !== probeGeneration) {
         return
       }
 
-      lastSurface = target
-      void reportCompanionSignal(companionAvailable)
-    })
+      const nextCategory = sample.category ?? category
+      const nextFullscreen = sample.fullscreen ?? fullscreen
+
+      if (category !== nextCategory || fullscreen !== nextFullscreen) {
+        category = nextCategory
+        fullscreen = nextFullscreen
+        contextRevision++
+      }
+
+      available = sample.available === true
+      probeFailed = false
+      $effectiveTierOverride.set(fullscreen || category === 'gaming' ? 'still' : null)
+    } catch (error) {
+      if (generation !== probeGeneration) {
+        return
+      }
+
+      available = false
+
+      if (!probeFailed) {
+        log.warn('activity', 'Local activity probe failed', error)
+      }
+
+      probeFailed = true
+    } finally {
+      if (generation === probeGeneration) {
+        probing = false
+        heartbeat = true
+        syncTier()
+      }
+    }
   }
 
-  unsubs.push(
-    $presentation.listen(syncPresentation),
-    $surfaceCompanion.listen(syncPresentation),
-    $surfaceOpen.listen(syncPresentation),
-    $surfaceScreenLocked.listen(syncPresentation),
-    $surfaceSpriteVisible.listen(syncPresentation)
-  )
-  const initialAuth = $auth.get()
-  let authSessionId = initialAuth.kind === 'authenticated' ? initialAuth.snapshot.sessionId : null
-  unsubs.push(
-    $auth.listen(auth => {
-      const nextSessionId = auth.kind === 'authenticated' ? auth.snapshot.sessionId : null
+  function resetProbe(): void {
+    probeGeneration++
+    probing = false
+    available = false
+    void poll()
+  }
 
-      if (nextSessionId !== authSessionId) {
-        authSessionId = nextSessionId
-        companionAvailable = false
-        lastSignalSentAt = -Infinity
-        lastSignalContext = null
-        pendingSignalContextChange = false
-        monitorGeneration += 1
-        polling = false
-      }
-    })
-  )
-  unsubs.push(
-    $gatewayState.subscribe(state => {
+  function resetSession(): void {
+    const identity = currentAuthSessionId()
+
+    if (sessionId === identity) {
+      return
+    }
+
+    sessionId = identity
+    lastSignal = ''
+    sending = undefined
+    deliveredContext = undefined
+    lastTier = undefined
+    category = null
+    fullscreen = probeFailed = available = false
+    $effectiveTierOverride.set(null)
+    resetProbe()
+  }
+
+  const stop = [
+    $auth.listen(resetSession),
+    $runnerPhase.listen(resetProbe),
+    $effectiveTier.listen(syncTier),
+    $gatewayState.listen(state => {
+      lastSignal = ''
+      sending = undefined
+
       if (state === 'open') {
-        void reportCompanionSignal(companionAvailable)
+        schedule()
       }
-    })
-  )
-  let forwardingActive = true
-  let forwardingQueued = false
-  let forwarded: { signature: string } | undefined
+    }),
+    $presentation.listen(schedule),
+    $surfaceCompanion.listen(schedule),
+    $surfaceOpen.listen(schedule),
+    $surfaceScreenLocked.listen(schedule),
+    $surfaceSpriteVisible.listen(schedule)
+  ]
 
-  const forwardStage = (): void => {
-    if ($presentation.get().stageOwner !== 'desktop') {
-      forwarded = undefined
+  void poll()
+  const timer = setInterval(() => void poll(), POLL_INTERVAL_MS)
 
-      return
-    }
-
-    if (forwardingQueued) {
-      return
-    }
-
-    forwardingQueued = true
-    queueMicrotask(() => {
-      forwardingQueued = false
-      const presentation = $presentation.get()
-      const auth = $auth.get()
-
-      if (!forwardingActive || presentation.stageOwner !== 'desktop' || auth.kind !== 'authenticated') {
-        forwarded = undefined
-
-        return
-      }
-
-      const activity: StageActivity = {
-        locked: $screenLocked.get()
-      }
-
-      const signature = JSON.stringify([auth.snapshot.sessionId, presentation.stageEpoch, activity])
-
-      if (forwarded?.signature === signature) {
-        return
-      }
-
-      const current = { signature }
-      forwarded = current
-      void shellApi()
-        .presentation.stageActivity(activity)
-        .catch(error => {
-          if (forwarded === current) {
-            forwarded = undefined
-          }
-
-          log.warn('activity', 'Desktop activity forwarding failed', error)
-        })
-    })
-  }
-
-  unsubs.push(
-    () => {
-      forwardingActive = false
-    },
-    $auth.listen(forwardStage),
-    $presentation.listen(forwardStage),
-    $screenLocked.listen(forwardStage)
-  )
-  forwardStage()
-  unsubs.push(
-    $effectiveTier.subscribe(tier => {
-      if (tier === 'still') {
-        void reportCompanionSignal(false)
-      }
-    })
-  )
-
-  // 偏好或临时安静变化（含其他窗口经 storage 同步）立即重算并推送，不等轮询，也不依赖 Runner 在线。
-  unsubs.push($userPreferredTier.listen(() => maybePushTierOverride()))
-  unsubs.push($quietUntil.listen(() => maybePushTierOverride()))
-
-  let firstPollDone = false
-
-  const kickFirstPoll = () => {
-    if (firstPollDone) {
-      return
-    }
-
-    firstPollDone = true
-    void pollOnce()
-  }
-
-  // nanostore 订阅即触发一次回调，已 running 会立刻 kick 首次轮询；后续 running 只保持 runnerReady，一次性 latch 避免恢复时爆发轮询。
-  unsubs.push(
-    $runnerPhase.subscribe(phase => {
-      if (phase === 'running') {
-        runnerReady = true
-        kickFirstPoll()
-      } else if (phase === 'stopped' || phase === 'error') {
-        // bridge 恢复前停止探测，舞台仍通过网关续报。
-        runnerReady = false
-        monitorGeneration += 1
-        polling = false
-        void reportCompanionSignal(false)
-      }
-    })
-  )
-
-  timer = setInterval(() => {
-    if (performance.now() - lastSignalSentAt >= POLL_INTERVAL_MS) {
-      void reportCompanionSignal(companionAvailable)
-    }
-
-    if (runnerReady) {
-      void pollOnce()
-    }
-  }, POLL_INTERVAL_MS)
-
-  return stopActivityMonitor
-}
-
-function stopActivityMonitor(): void {
-  monitorGeneration += 1
-  void reportCompanionSignal(false)
-  polling = false
-  lastSignalSentAt = -Infinity
-  lastSignalContext = null
-  pendingSignalContextChange = false
-
-  for (const unsub of unsubs) {
-    unsub()
-  }
-
-  unsubs = []
-
-  if (timer) {
+  return () => {
+    stopped = true
+    probeGeneration++
     clearInterval(timer)
-    timer = null
+    stop.forEach(unsubscribe => unsubscribe())
+    void report()
+    $effectiveTierOverride.set(null)
   }
-
-  runnerReady = false
 }

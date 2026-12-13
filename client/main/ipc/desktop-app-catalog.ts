@@ -1,3 +1,5 @@
+import log from 'electron-log/main'
+
 import type { DockCatalogSource } from '@ipc/contracts'
 
 import { createSerialQueue } from '../shared/utils'
@@ -52,14 +54,14 @@ export function createDesktopAppCatalog(): DesktopAppCatalog {
   async function scan(): Promise<CatalogScan> {
     const { items, sources } = await source.scan()
     entries = new Map(items.map(item => [item.id, { item }]))
-    scannedAt = Date.now()
+    scannedAt = performance.now()
     cached = { items, sources, revision: (cached?.revision ?? 0) + 1 }
 
     return cached
   }
 
   return {
-    get: () => serial(() => (cached && Date.now() - scannedAt < 60_000 ? cached : scan())),
+    get: () => serial(() => (cached && performance.now() - scannedAt < 60_000 ? cached : scan())),
     refresh: () => serial(scan),
     current: revision => (cached?.revision === revision ? cached : null),
     resolve: id => entries.get(id)?.item ?? null,
@@ -81,7 +83,9 @@ export function createDesktopAppCatalog(): DesktopAppCatalog {
             if (entry) {
               entry.icon ??= source.readIcon(entry.item).catch((cause: unknown) => {
                 delete entry.icon
-                throw cause
+                log.warn('[Dock] application icon unavailable', cause)
+
+                return null
               })
               result.set(id, await entry.icon)
             }

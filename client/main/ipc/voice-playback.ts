@@ -1,16 +1,10 @@
-import type { IpcMain } from 'electron'
-
-import {
-  IPC,
-  type VoicePlaybackRemoval,
-  type VoicePlaybackScope,
-  type VoicePlaybackSnapshot,
-  type VoicePlaybackUpdate
-} from '@ipc/contracts'
+import { isVoicePlaybackRecord, type VoicePlaybackChanged, type VoicePlaybackScope } from '@ipc/contracts'
 
 import { isResourceId } from '../../../shared/resource-id'
+import { isCount, validList } from '../../../shared/validation'
 import type { BackendSessionPort } from '../shared/backend-port'
-import { broadcastToAllWindows } from '../shared/utils'
+import type { MainIpc } from '../shared/ipc'
+import { broadcastToRenderers } from '../shared/utils'
 
 import type { VoicePlaybackStore } from './voice-playback-store'
 
@@ -19,12 +13,12 @@ export function registerVoicePlaybackIpc({
   ensureBackendSession,
   store
 }: {
-  ipcMain: IpcMain
+  ipcMain: MainIpc
   ensureBackendSession: () => BackendSessionPort
   store: VoicePlaybackStore
 }): void {
   function access(scope: VoicePlaybackScope) {
-    if (!scope || typeof scope.sessionId !== 'string' || typeof scope.authSessionId !== 'string') {
+    if (!scope || !isResourceId(scope.sessionId) || typeof scope.authSessionId !== 'string') {
       throw new Error('Invalid voice playback scope')
     }
 
@@ -37,65 +31,41 @@ export function registerVoicePlaybackIpc({
     return {
       accountId: current.accountId,
       sessionId: scope.sessionId,
-      isCurrent: () => ensureBackendSession().getSession()?.sessionId === scope.authSessionId
+      isCurrent: () => ensureBackendSession().getSession()?.sessionId === scope.authSessionId,
+      publish: (change: VoicePlaybackChanged['change']) =>
+        broadcastToRenderers('spiritagent:voice-playback:changed', {
+          authSessionId: scope.authSessionId,
+          sessionId: scope.sessionId,
+          change
+        })
     }
   }
 
-  function publish(scope: VoicePlaybackScope, snapshot: VoicePlaybackSnapshot | null): VoicePlaybackSnapshot | null {
-    if (snapshot && access(scope)) {
-      broadcastToAllWindows(IPC.event.voicePlaybackChanged, {
-        authSessionId: scope.authSessionId,
-        sessionId: scope.sessionId,
-        snapshot
-      })
-
-      return snapshot
-    }
-
-    return null
-  }
-
-  ipcMain.handle(IPC.invoke.voicePlaybackGet, async (_event, scope: VoicePlaybackScope) => {
+  ipcMain.handle('spiritagent:voice-playback:get', async (_event, scope) => {
     const owner = access(scope)
 
     return owner ? store.get(owner) : null
   })
-  ipcMain.handle(IPC.invoke.voicePlaybackUpdate, async (_event, update: VoicePlaybackUpdate) => {
+  ipcMain.handle('spiritagent:voice-playback:update', async (_event, update) => {
     const owner = access(update)
 
     if (
       !isResourceId(update.messageId) ||
-      !Number.isSafeInteger(update.bubbleIndex) ||
-      update.bubbleIndex < 0 ||
-      typeof update.listened !== 'boolean' ||
-      typeof update.read !== 'boolean' ||
-      !Number.isFinite(update.positionSeconds) ||
-      update.positionSeconds < 0
+      !isCount(update.bubbleIndex) ||
+      (update.kind !== 'read' && (update.kind !== 'progress' || !isVoicePlaybackRecord(update)))
     ) {
       throw new Error('Invalid voice playback update')
     }
 
-    return owner
-      ? publish(
-          update,
-          await store.update(owner, update.messageId, update.bubbleIndex, {
-            listened: update.listened,
-            positionSeconds: update.positionSeconds,
-            read: update.read
-          })
-        )
-      : null
+    return owner ? store.update(owner, update) : null
   })
-  ipcMain.handle(IPC.invoke.voicePlaybackRemove, async (_event, removal: VoicePlaybackRemoval) => {
+  ipcMain.handle('spiritagent:voice-playback:remove', async (_event, removal) => {
     const owner = access(removal)
 
-    if (
-      removal.messageIds !== undefined &&
-      (!Array.isArray(removal.messageIds) || removal.messageIds.some(id => !isResourceId(id)))
-    ) {
+    if (removal.messageIds !== undefined && !validList(removal.messageIds, isResourceId)) {
       throw new Error('Invalid voice playback removal')
     }
 
-    return owner ? publish(removal, await store.remove(owner, removal.messageIds)) : null
+    return owner ? store.remove(owner, removal.messageIds) : null
   })
 }

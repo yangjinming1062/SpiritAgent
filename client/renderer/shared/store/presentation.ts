@@ -3,12 +3,10 @@ import { atom } from 'nanostores'
 import { shellApi } from '@/shared/platform/desktop'
 import type { PresentationState } from '@ipc/contracts'
 
-import { log } from '../lib/log'
+import { watchWindowState } from './window-state'
 
 export const $presentation = atom<PresentationState>({
-  requestedMode: 'window',
   effectiveMode: 'window',
-  prepareDesktopMedia: false,
   status: 'inactive',
   windowInputEnabled: true,
   failureReason: null,
@@ -23,30 +21,29 @@ export const $presentation = atom<PresentationState>({
   workArea: null,
   systemTray: null,
   displays: [],
-  stageOwner: 'sprite',
-  stageVisible: true,
   stageEpoch: 0,
   revision: -1,
   switchBlockedReason: null
 })
 
-export function hydratePresentation(): () => void {
-  let disposed = false
+export function hydratePresentation() {
+  return watchWindowState(shellApi().presentation, state => {
+    if (
+      !Number.isSafeInteger(state?.revision) ||
+      state.revision < 0 ||
+      !['window', 'desktop'].includes(state.effectiveMode) ||
+      !['inactive', 'starting', 'active', 'recovering', 'failed'].includes(state.status) ||
+      typeof state.fullscreen !== 'boolean' ||
+      typeof state.windowInputEnabled !== 'boolean' ||
+      typeof state.stageAvailable !== 'boolean' ||
+      typeof state.accessibility?.granted !== 'boolean' ||
+      !Array.isArray(state.displays)
+    ) {
+      throw new Error('Invalid presentation state')
+    }
 
-  const apply = (state: PresentationState): void => {
-    if (!disposed && state.revision >= $presentation.get().revision) {
+    if (state.revision > $presentation.get().revision) {
       $presentation.set(state)
     }
-  }
-
-  const stop = shellApi().presentation.onChanged(apply)
-  void shellApi()
-    .presentation.getState()
-    .then(apply)
-    .catch(error => log.warn('presentation', error))
-
-  return () => {
-    disposed = true
-    stop()
-  }
+  })
 }

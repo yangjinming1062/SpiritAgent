@@ -1,15 +1,15 @@
 import { syncConversationActivity } from '@/app/workflows/conversation-activity'
 import { isSpriteOverlayVisible } from '@/app/workflows/proactive-delivery'
-import { applyServerVoiceUpdate, onCharacterEvent, triggerFootGlowPulse } from '@/features/character'
+import { applyServerVoiceUpdate, onAppearanceChanged, triggerFootGlowPulse } from '@/features/character'
 import {
   type ConversationRuntime,
   findConversationRuntime,
+  getConversationRuntime,
   handleConversationEvent,
   invalidateSessionHistory,
   onSessionListChanged,
   onTopicFeedbackUpdated,
-  requestSessionSnapshot,
-  syncSessionHistory
+  refreshConversation
 } from '@/features/conversation'
 import { onOutfitEvent } from '@/features/creation'
 import { onActionEvent } from '@/features/creation/actions'
@@ -21,7 +21,10 @@ import { invalidateVoiceCatalog } from '@/features/speech'
 import type { GatewayEvent } from '@/shared/lib/gateway-protocol'
 import { log } from '@/shared/lib/log'
 import { $auth } from '@/shared/store/auth'
+import { $resourceChange } from '@/shared/store/gateway'
+import { notify } from '@/shared/store/notifications'
 import { $surfaceRole, visualSurface } from '@/shared/store/surfaces'
+import { getStrings } from '@/shared/strings'
 
 import { $devMode, pushDevLog } from './dev-log'
 import { handleDeliveryEvent } from './handlers/delivery-events'
@@ -68,10 +71,7 @@ function turnRequestId(event: GatewayEvent): string | null {
   }
 }
 
-// 网关事件路由只负责视图分派与窗口守卫；设备调用由主进程消费。
-
 export function handleGatewayEvent(event: GatewayEvent): void {
-  // 换号及登出期间的旧连接事件没有当前账户所有权；断连收尾由runtime生命周期负责。
   if ($auth.get().kind !== 'authenticated') {
     return
   }
@@ -86,7 +86,24 @@ export function handleGatewayEvent(event: GatewayEvent): void {
       ? event.payload.session_id
       : event.session_id
 
-  const runtime = typeof sessionId === 'string' ? findConversationRuntime(sessionId) : undefined
+  let runtime = sessionId ? findConversationRuntime(sessionId) : undefined
+
+  // 侧栏不持有会话正文。后台回合开始时才创建运行态，终态后由会话存储释放。
+  if (sessionId && !runtime) {
+    if (
+      (event.type === 'session.state' && event.payload.running) ||
+      (event.type === 'session.snapshot' && event.payload.info.running)
+    ) {
+      runtime = getConversationRuntime(sessionId)
+    } else if (
+      event.type === 'message.edited' ||
+      event.type === 'message.deleted' ||
+      event.type === 'message.replaced' ||
+      (event.type === 'command.result' && event.payload.result.status === 'ok' && event.payload.result.hydrate)
+    ) {
+      invalidateSessionHistory(sessionId)
+    }
+  }
 
   if (runtime) {
     const accepted =
@@ -119,12 +136,24 @@ export function handleGatewayEvent(event: GatewayEvent): void {
       invalidateSessionHistory(id)
 
       if (runtime) {
-        const previous = runtime.captureHistorySync()
-        void syncSessionHistory({ sessionId: id, request: () => requestSessionSnapshot(id) })
-          .then(snapshot => {
-            runtime.applyRemoteSnapshot(snapshot, previous)
+        const session = runtime
+
+        const refresh = () =>
+          void refreshConversation(session, id, session.isCurrent).catch(error => {
+            if (!session.isCurrent()) {
+              return
+            }
+
+            log.warn('voice-call', 'Could not refresh call history', error)
+            const t = getStrings()
+            notify({
+              kind: 'error',
+              message: t.chat.nav.loadFailed,
+              action: { label: t.common.retry, onClick: refresh }
+            })
           })
-          .catch(error => log.warn('voice-call', 'Could not refresh call history', error))
+
+        refresh()
       }
 
       break
@@ -215,6 +244,13 @@ export function handleGatewayEvent(event: GatewayEvent): void {
 
       break
 
+    case 'media.review.updated':
+
+    case 'memory.changed':
+      $resourceChange.set(event)
+
+      break
+
     case 'companion.voice.updated':
       // 声音选择同时影响角色偏好与语音目录，由应用层各调一次。
       applyServerVoiceUpdate(event.payload.voice_id)
@@ -222,12 +258,10 @@ export function handleGatewayEvent(event: GatewayEvent): void {
 
       break
 
-    case 'companion.mood':
-
     case 'companion.visual_identity.updated':
 
     case 'companion.appearance_preparation.updated':
-      onCharacterEvent(event)
+      onAppearanceChanged()
 
       break
 

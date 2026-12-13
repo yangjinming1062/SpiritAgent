@@ -1,102 +1,110 @@
-import { setTimeout as delay } from 'node:timers/promises'
-
 import type { App } from 'electron'
 
 import { errorMessage } from '@runtime'
-
-const QUIT_CLEANUP_SLACK_MS = 1000
 
 interface AppQuitDeps {
   app: Pick<App, 'exit' | 'on' | 'quit'>
   cleanupShortcuts: () => void
   destroyTray: () => void
   flushConfig: () => Promise<void>
-  flushLog: () => void
+  flushLog: () => Promise<void>
   flushPlayback: () => Promise<void>
   stopAudioOutput: () => void
   log: (chunk: string) => void
-  /** 停止 Runner；没有 Runner 时立即完成。 */
   stopRunner: () => Promise<unknown>
   runnerStopTimeoutMs: number
-  restoreDesktop?: () => Promise<void>
+  restoreDesktop: () => Promise<void>
 }
 
-export interface AppQuit {
-  isQuitting: () => boolean
+async function waitForCleanup(task: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined
+
+  try {
+    return await Promise.race([
+      task.then(() => true),
+      new Promise<false>(resolve => {
+        timer = setTimeout(() => resolve(false), ms)
+      })
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
-/** 先恢复原生桌面，再限时等待 Runner、播放状态和待上传配置收尾。 */
-export function installAppQuit(deps: AppQuitDeps): AppQuit {
-  let quitting = false
-  let willQuitCleanupDone = false
-  let desktopRestored = false
-  let desktopRestoring = false
+// 第一次退出先恢复系统桌面，重入只允许关闭窗口。所有 will-quit 都必须等待同一轮收尾。
+export function installAppQuit(deps: AppQuitDeps) {
+  let phase: 'running' | 'restoring' | 'closing' | 'stopping' = 'running'
+  const { app, log } = deps
 
-  deps.app.on('before-quit', event => {
-    quitting = true
+  async function run(name: string, task: () => unknown) {
+    try {
+      await task()
+    } catch (error) {
+      log(`[${name}] quit cleanup failed: ${errorMessage(error)}`)
+    }
+  }
 
-    if (deps.restoreDesktop && !desktopRestored) {
-      event.preventDefault()
+  async function closeWindows() {
+    // 覆盖宿主启动取消、停止、退出等待与恢复检查。超时后保留恢复记录。
+    if (!(await waitForCleanup(run('desktop', deps.restoreDesktop), 90000))) {
+      log('[desktop] quit restoration timed out')
+    }
 
-      if (!desktopRestoring) {
-        desktopRestoring = true
-        void deps
-          .restoreDesktop()
-          .catch(error => {
-            deps.log(`[desktop] quit restoration failed: ${errorMessage(error)}`)
-          })
-          .finally(() => {
-            desktopRestored = true
-            deps.app.quit()
-          })
+    await Promise.all([
+      run('tray', deps.destroyTray),
+      run('shortcuts', deps.cleanupShortcuts),
+      run('audio-output', deps.stopAudioOutput)
+    ])
+    phase = 'closing'
+    app.quit()
+  }
+
+  async function finish() {
+    const tasks = Promise.all([
+      run('runner-bridge', deps.stopRunner),
+      run('voice-playback', deps.flushPlayback),
+      run('config-sync', deps.flushConfig)
+    ])
+
+    if (!(await waitForCleanup(tasks, deps.runnerStopTimeoutMs + 1000))) {
+      log('[quit] cleanup timed out before all tasks settled')
+    }
+
+    try {
+      if (!(await waitForCleanup(deps.flushLog(), 1500))) {
+        process.emitWarning('Desktop log flush timed out')
       }
+    } catch (error) {
+      process.emitWarning(`Desktop log flush failed: ${errorMessage(error)}`)
+    } finally {
+      app.exit(0)
+    }
+  }
 
+  app.on('before-quit', event => {
+    if (phase === 'closing') {
       return
     }
 
-    deps.destroyTray()
-    deps.cleanupShortcuts()
-    deps.stopAudioOutput()
-
-    deps.flushLog()
-  })
-
-  deps.app.on('will-quit', event => {
-    if (willQuitCleanupDone) {
-      return
-    }
-
-    willQuitCleanupDone = true
     event.preventDefault()
 
-    void Promise.race([
-      Promise.all([
-        deps.stopRunner().catch(error => {
-          deps.log(`[runner-bridge] quit cleanup failed: ${errorMessage(error)}`)
-        }),
-        deps.flushPlayback().catch(error => {
-          deps.log(`[voice-playback] quit flush failed: ${errorMessage(error)}`)
-        }),
-        deps.flushConfig().catch(error => {
-          deps.log(`[config-sync] quit flush failed: ${errorMessage(error)}`)
-        })
-      ]).then(() => true),
-      delay(deps.runnerStopTimeoutMs + QUIT_CLEANUP_SLACK_MS, false, { ref: false })
-    ]).then(finished => {
-      if (!finished) {
-        deps.log('[quit] cleanup timed out before all tasks settled')
-      }
-
-      deps.flushLog()
-      deps.app.exit(0)
-    })
+    if (phase === 'running') {
+      phase = 'restoring'
+      void closeWindows()
+    }
   })
 
-  deps.app.on('window-all-closed', () => {
-    // 常驻托盘：关窗不退出；真正退出由托盘/菜单的 app.quit 驱动，这里不能再调 app.quit，否则重入清理并双跑 runner stop。
+  app.on('will-quit', event => {
+    event.preventDefault()
+
+    if (phase === 'closing') {
+      phase = 'stopping'
+      void finish()
+    }
   })
 
-  return {
-    isQuitting: () => quitting
-  }
+  // 常驻托盘，关窗不退出。
+  app.on('window-all-closed', () => {})
+
+  return { isQuitting: () => phase !== 'running' }
 }

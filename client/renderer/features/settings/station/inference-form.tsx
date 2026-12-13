@@ -1,9 +1,8 @@
 import type React from 'react'
 
 import { REASONING_EFFORT_VALUES } from '@/shared/lib/reasoning-effort'
-import { cn } from '@/shared/lib/utils'
 import { useStrings } from '@/shared/strings'
-import { CapsuleTabs, HINT_TEXT, SECTION_TITLE, SettingCard, SettingRow, Slider, Toggle } from '@/ui'
+import { CapsuleTabs, SettingGroup, SettingRow, Slider, Toggle } from '@/ui'
 
 export interface InferenceFormState {
   reasoning_effort: string
@@ -20,24 +19,6 @@ const TEMPERATURE_FIELDS = [
   { field: 'title_generation_temperature', labelKey: 'titleTemperature', descKey: 'titleTemperatureDesc' },
   { field: 'compression_temperature', labelKey: 'compressionTemperature', descKey: 'compressionTemperatureDesc' }
 ] as const
-
-function FormSection({
-  children,
-  heading,
-  intro
-}: {
-  children: React.ReactNode
-  heading: string
-  intro: string
-}): React.JSX.Element {
-  return (
-    <section>
-      <p className={cn(SECTION_TITLE, 'mb-1')}>{heading}</p>
-      {intro ? <p className={cn(HINT_TEXT, 'mb-2')}>{intro}</p> : null}
-      <SettingCard>{children}</SettingCard>
-    </section>
-  )
-}
 
 function NumberSetting({
   label,
@@ -86,7 +67,7 @@ export function InferenceForm({
 
   return (
     <>
-      <FormSection heading={agent.heading} intro={agent.intro}>
+      <SettingGroup heading={agent.heading} intro={agent.intro}>
         <SettingRow description={agent.reasoningEffortDesc} label={agent.reasoningEffort}>
           <CapsuleTabs
             ariaLabel={agent.reasoningEffort}
@@ -103,8 +84,8 @@ export function InferenceForm({
             onChange={value => update({ enable_background_review: value })}
           />
         </SettingRow>
-      </FormSection>
-      <FormSection heading={compression.heading} intro={compression.intro}>
+      </SettingGroup>
+      <SettingGroup heading={compression.heading} intro={compression.intro}>
         <SettingRow description={compression.enableCompressionDesc} label={compression.enableCompression}>
           <Toggle
             ariaLabel={compression.enableCompression}
@@ -121,8 +102,8 @@ export function InferenceForm({
           step={0.05}
           value={state.context_compression_threshold}
         />
-      </FormSection>
-      <FormSection heading={temperature.heading} intro={temperature.intro}>
+      </SettingGroup>
+      <SettingGroup heading={temperature.heading} intro={temperature.intro}>
         {TEMPERATURE_FIELDS.map(({ field, labelKey, descKey }) => (
           <NumberSetting
             description={temperature[descKey]}
@@ -132,7 +113,7 @@ export function InferenceForm({
             value={state[field]}
           />
         ))}
-      </FormSection>
+      </SettingGroup>
     </>
   )
 }

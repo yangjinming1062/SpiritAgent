@@ -1,13 +1,11 @@
 import { conversationVoiceSink } from '../voice-link'
 
-import type { AssistantProjection, ProjectionShared, RowWriter, TerminalProjection } from './context'
+import type { AssistantProjection } from './assistant'
+import type { RowWriter } from './base'
+import type { ProjectionShared } from './context'
 
 /** 回合终态：把错误、取消与重试标记落到当前回复，并在没有可写气泡时补一行。 */
-export function createTerminalProjection(
-  shared: ProjectionShared,
-  rows: RowWriter,
-  assistant: AssistantProjection
-): TerminalProjection {
+export function createTerminalProjection(shared: ProjectionShared, rows: RowWriter, assistant: AssistantProjection) {
   const { $chatMessageList, $chatMessageBodies, $lastAssistantStreaming, $chatSessionId } = shared.state.stores
 
   function markAssistantTerminal({
@@ -19,7 +17,7 @@ export function createTerminalProjection(
     cancelled?: boolean
     retryMessageId?: string
   } = {}): void {
-    shared.inflight.value = null
+    shared.inflight = null
     conversationVoiceSink().cancel($chatSessionId.get())
 
     const list = $chatMessageList.get()
@@ -80,11 +78,11 @@ export function createTerminalProjection(
   const clearReplyState = (): void => {
     shared.mediaUpdates.clear()
     shared.videoQueueUpdates.clear()
-    shared.inflight.value = null
+    shared.inflight = null
   }
 
   const clearInflightReply = (): void => {
-    shared.inflight.value = null
+    shared.inflight = null
   }
 
   return { markAssistantTerminal, clearReplyState, clearInflightReply }

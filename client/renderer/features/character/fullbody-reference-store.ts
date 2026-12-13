@@ -1,6 +1,6 @@
 import { atom } from 'nanostores'
 
-import { backendDetailMessage, ipcErrorStatus } from '@/shared/lib/ipc-error'
+import { backendDetailMessage, ipcErrorStatus, isUncertainMutationIpc } from '@/shared/lib/ipc-error'
 import { log } from '@/shared/lib/log'
 import { requestResource } from '@/shared/lib/resource-request'
 import {
@@ -11,14 +11,16 @@ import {
   storedJson
 } from '@/shared/lib/storage'
 import { getStrings } from '@/shared/strings'
-import type { ImageReviseMode } from '@protocol'
+import { assetKey } from '@client-shared/asset-url'
+import type { AvatarAppearance, ImageReviseMode } from '@protocol'
 
 import type { ApiSchemas } from '../../../../shared/api.generated'
 import { isRecord } from '../../../../shared/is-record'
+import { validReviewCandidate } from '../../../../shared/media-review'
+import { isResourceId } from '../../../../shared/resource-id'
 
 import { parseImageDataUrl, type PickedImage, resolvePortraitUrl } from './avatar-image'
-import { patchAvatarSeeds } from './avatar-seeds-store'
-import { $activeAvatarId } from './portrait-store'
+import { $activeAvatarId, $avatarAppearance, applyPortrait, hydratePortrait, validAvatar } from './portrait-store'
 
 interface FullbodyReferenceState {
   avatarId: string | null
@@ -58,20 +60,119 @@ const EMPTY_STATE: FullbodyReferenceState = {
   history: []
 }
 
-async function readCandidateChoice(
-  candidate: ApiSchemas['FullbodyCandidateResponse'] | null
-): Promise<FullbodyReferenceState['candidateChoice']> {
-  if (!candidate?.review_job_id) {
+type Candidate = ApiSchemas['FullbodyCandidateResponse']
+type Reference = Candidate | AvatarAppearance
+
+function checkCandidate(candidate: Candidate, avatarId: string) {
+  const status = candidate?.status
+
+  if (
+    !isResourceId(candidate?.id) ||
+    candidate.avatar_id !== avatarId ||
+    (status !== 'pending' && status !== 'ready' && status !== 'failed') ||
+    (candidate.review_job_id !== null && !isResourceId(candidate.review_job_id)) ||
+    (candidate.error !== null && typeof candidate.error !== 'string') ||
+    typeof candidate.image_url !== 'string' ||
+    !candidate.image_url.trim()
+  ) {
+    throw new Error('Invalid fullbody candidate')
+  }
+
+  return status
+}
+
+export function fullbodyImage(response: Reference, avatarId: string): string {
+  if ('avatar_id' in response) {
+    checkCandidate(response, avatarId)
+
+    return response.image_url
+  }
+
+  if (!validAvatar(response) || response.id !== avatarId || !response.seed_fullbody_url.trim()) {
+    throw new Error('Invalid fullbody reference')
+  }
+
+  return response.seed_fullbody_url
+}
+
+export async function confirmFullbodySeed(avatarId: string, expectedUrl: string, live: () => boolean): Promise<void> {
+  const current = () => live() && $activeAvatarId.get() === avatarId
+  const failure = getStrings().onboarding.bodyConfirmFailed
+
+  if (!current()) {
+    throw new Error(failure)
+  }
+
+  let confirmed: AvatarAppearance
+
+  try {
+    confirmed = await requestResource('companion.post_fullbody_confirm', {
+      path: { avatar_id: avatarId },
+      body: { expected_url: expectedUrl }
+    })
+  } catch (error) {
+    if (!current() || !isUncertainMutationIpc(error)) {
+      throw error
+    }
+
+    confirmed = await requestResource('companion.get_avatar')
+
+    if (!validAvatar(confirmed) || !confirmed.is_fullbody_confirmed) {
+      throw error
+    }
+  }
+
+  if (!current() || !validAvatar(confirmed) || confirmed.id !== avatarId || !confirmed.is_fullbody_confirmed) {
+    throw new Error(failure)
+  }
+
+  // 草稿转正会换路径。并发确认可能返回别处已确认的版本，需与本次预览核对。
+  if (assetKey(confirmed.seed_fullbody_url) !== assetKey(expectedUrl)) {
+    const base = $fullbodyReference.get()
+
+    const [before, after] = await Promise.all([
+      base.avatarId === avatarId && base.rawUrl === expectedUrl && base.previewUrl
+        ? base.previewUrl
+        : resolvePortraitUrl(expectedUrl, { preferCache: true }),
+      resolvePortraitUrl(confirmed.seed_fullbody_url, { preferCache: true })
+    ])
+
+    if (!before || before !== after) {
+      throw new Error(failure)
+    }
+  }
+
+  await applyPortrait(confirmed, current)
+
+  if (!current() || $avatarAppearance.get() !== confirmed) {
+    throw new Error(failure)
+  }
+}
+
+async function readCandidateChoice(candidate: Candidate | null): Promise<FullbodyReferenceState['candidateChoice']> {
+  if (!candidate?.review_job_id || candidate.status === 'ready') {
     return null
   }
 
-  const job = await requestResource('media.get_media_job', { path: { job_id: candidate.review_job_id } }).catch(
-    () => null
-  )
+  const job = await requestResource('media.get_media_job', { path: { job_id: candidate.review_job_id } })
+  const slot = job?.slots?.[0]
+  const choice = slot?.candidates?.[0]
 
-  const choice = job?.slots[0]?.candidates[0]
+  if (
+    job?.id !== candidate.review_job_id ||
+    job.kind !== 'appearance.fullbody_review' ||
+    !Number.isSafeInteger(job.revision) ||
+    job.revision < 0 ||
+    slot?.slot !== 0 ||
+    slot.media_id !== candidate.id ||
+    !validReviewCandidate(choice) ||
+    choice.media_type !== 'image' ||
+    choice.can_approve !== true
+  ) {
+    throw new Error('Invalid fullbody review')
+  }
 
-  return job && choice ? { jobId: job.id, revision: job.revision, id: choice.id } : null
+  return { jobId: job.id, revision: job.revision, id: choice.id }
 }
 
 function isFullbodyReferenceIndex(value: unknown): value is FullbodyReferenceIndex {
@@ -81,7 +182,7 @@ function isFullbodyReferenceIndex(value: unknown): value is FullbodyReferenceInd
 
   return Object.entries(value).every(
     ([avatarId, entries]) =>
-      /^\d+$/.test(avatarId) &&
+      isResourceId(avatarId) &&
       Array.isArray(entries) &&
       entries.every(entry => isRecord(entry) && typeof entry.id === 'string' && typeof entry.rawUrl === 'string')
   )
@@ -93,13 +194,13 @@ export const $fullbodyReference = atom<FullbodyReferenceState>(EMPTY_STATE)
 
 const MAX_HISTORY = 5
 let operationVersion = 0
-let pending: { avatarId: string; promise: Promise<boolean> } | null = null
+let pending: { kind: Operation['kind']; promise: Promise<boolean> } | null = null
 
 function appendHistory(
   current: FullbodyReferenceVersion[],
   next: FullbodyReferenceVersion
 ): FullbodyReferenceVersion[] {
-  const unique = current.filter(entry => entry.id !== next.id && entry.rawUrl !== next.rawUrl)
+  const unique = current.filter(entry => entry.id !== next.id && assetKey(entry.rawUrl) !== assetKey(next.rawUrl))
 
   return [...unique, next].slice(-MAX_HISTORY)
 }
@@ -138,10 +239,6 @@ function saveHistory(avatarId: string, entries: FullbodyReferenceVersion[]): voi
   persistString(FULLBODY_HISTORY_STORAGE_KEY, Object.keys(next).length > 0 ? JSON.stringify(next) : null)
 }
 
-function nextHistoryId(): string {
-  return `${Date.now()}-${Math.random().toString(36).slice(2)}`
-}
-
 function clearReference(): void {
   operationVersion += 1
   pending = null
@@ -159,145 +256,153 @@ function beginOperation(avatarId: string): () => boolean {
   return () => version === operationVersion && epoch === currentClearEpoch() && $activeAvatarId.get() === avatarId
 }
 
-// 全身种子图写入本地缓存，自备图流程直接读取该缓存。preview 解析失败时不要显式传 null：store 的显式 display 分支会冲掉旧展示 URL，导致自备图弹窗突然缺参考图；缺省 undefined 交给 resolveDisplayUrl 保留 previous。
-function syncSeeds(
-  avatarId: string,
-  response: ApiSchemas['AvatarAssetResponse'],
-  rawUrl: string | null,
-  previewUrl: string | null
-): Promise<void> {
-  return patchAvatarSeeds({
-    avatarId,
-    assetUrl: response.asset_url ?? undefined,
-    fullbodySeedUrl: rawUrl,
-    ...(previewUrl ? { fullbodyDisplayUrl: previewUrl } : {})
-  })
-}
+type Operation =
+  | { kind: 'load'; reload?: boolean; avatar?: AvatarAppearance }
+  | { kind: 'generate'; feedback: string; reference: PickedImage | null; mode: ImageReviseMode }
+  | { kind: 'restore'; version: FullbodyReferenceVersion }
 
-function updateReference(
-  avatarId: string,
-  generate: boolean,
-  feedback: string,
-  reference: PickedImage | null = null,
-  mode: ImageReviseMode = 'regenerate'
-): Promise<boolean> {
+function updateReference(avatarId: string, action: Operation): Promise<boolean> {
   if ($activeAvatarId.get() !== avatarId) {
     return Promise.resolve(false)
   }
 
-  if (pending?.avatarId === avatarId) {
-    return pending.promise
+  if (pending) {
+    return action.kind === 'load' || pending.kind === action.kind ? pending.promise : Promise.resolve(false)
   }
 
   const isCurrent = beginOperation(avatarId)
   const previous = $fullbodyReference.get()
   const base = previous.avatarId === avatarId ? previous : { ...EMPTY_STATE, avatarId }
   $fullbodyReference.set({ ...base, busy: true, error: null, errorMessage: null })
-  let history = base.history
 
   const run = async (): Promise<boolean> => {
+    let history = base.history
+
     try {
-      if (!generate) {
+      let response: Reference
+
+      if (action.kind === 'load') {
         history = await resolveHistory(avatarId)
 
         if (!isCurrent()) {
           return false
         }
 
-        $fullbodyReference.set({ ...base, history, busy: true, error: null, errorMessage: null })
-      }
+        const avatar = action.avatar ?? ((await hydratePortrait()) ? $avatarAppearance.get() : null)
 
-      const response = generate
-        ? await requestResource('companion.post_fullbody_reference', {
-            path: { avatar_id: avatarId },
-            body: {
-              feedback: feedback.trim() || undefined,
-              mode,
-              ...(base.candidateId ? { candidate_id: base.candidateId } : {}),
-              ...(mode !== 'edit' && reference ? { image: reference.base64, content_type: reference.contentType } : {})
-            }
-          })
-        : await requestResource('companion.get_avatar')
+        if (!isCurrent()) {
+          return false
+        }
 
-      if (!isCurrent()) {
-        return false
-      }
+        if (!avatar || avatar.id !== avatarId) {
+          throw new Error('Could not load current avatar')
+        }
 
-      if (!response || ('avatar_id' in response ? response.avatar_id : response.id) !== avatarId) {
-        throw new Error('The active avatar changed')
-      }
+        const candidate = await requestResource('companion.get_fullbody_candidate', { path: { avatar_id: avatarId } })
+        response = candidate === null ? avatar : candidate
+      } else if (action.kind === 'restore') {
+        const image = parseImageDataUrl(action.version.previewUrl)
 
-      const asset = 'asset_url' in response ? response : null
+        if (!image) {
+          throw new Error('Invalid fullbody preview')
+        }
 
-      const candidate = generate
-        ? 'avatar_id' in response
-          ? response
-          : null
-        : await requestResource('companion.get_fullbody_candidate', {
-            path: { avatar_id: avatarId }
-          })
-
-      if (!isCurrent()) {
-        return false
-      }
-
-      const rawUrl = candidate?.image_url || asset?.seed_fullbody_url || null
-      const candidateChoice = await readCandidateChoice(candidate)
-
-      if (generate && !rawUrl) {
-        throw new Error('The fullbody reference response has no image')
-      }
-
-      const previewUrl = await resolvePortraitUrl(rawUrl, { preferCache: true })
-
-      if (!isCurrent()) {
-        return false
-      }
-
-      if (generate && !candidate) {
-        history = base.history
-      }
-
-      if (generate && !candidate && base.rawUrl && base.previewUrl && rawUrl !== base.rawUrl) {
-        history = appendHistory(history, {
-          id: nextHistoryId(),
-          rawUrl: base.rawUrl,
-          previewUrl: base.previewUrl
+        response = await requestResource('companion.post_fullbody_adopt', {
+          path: { avatar_id: avatarId },
+          body: { image: image.base64, content_type: image.contentType }
         })
+      } else {
+        const { mode, feedback, reference } = action
+        response = await requestResource('companion.post_fullbody_reference', {
+          path: { avatar_id: avatarId },
+          body: {
+            feedback: feedback.trim() || undefined,
+            mode,
+            candidate_id: base.candidateId ?? undefined,
+            ...(mode !== 'edit' && reference ? { image: reference.base64, content_type: reference.contentType } : {})
+          }
+        })
+      }
+
+      if (!isCurrent()) {
+        return false
+      }
+
+      const candidate = 'avatar_id' in response ? response : null
+      const candidateStatus = candidate ? checkCandidate(candidate, avatarId) : null
+
+      const rawUrl =
+        'avatar_id' in response
+          ? response.image_url
+          : action.kind === 'load'
+            ? response.seed_fullbody_url || null
+            : fullbodyImage(response, avatarId)
+
+      const reload = action.kind === 'load' && action.reload
+      const sameImage = rawUrl && base.rawUrl && assetKey(rawUrl) === assetKey(base.rawUrl)
+
+      const [candidateChoice, previewUrl] = await Promise.all([
+        readCandidateChoice(candidate),
+        sameImage && !reload && base.previewUrl
+          ? base.previewUrl
+          : resolvePortraitUrl(rawUrl, { preferCache: !reload, reload })
+      ])
+
+      if (!isCurrent()) {
+        return false
+      }
+
+      if (action.kind !== 'load' && 'asset_url' in response) {
+        await applyPortrait(response, isCurrent)
+
+        if (!isCurrent()) {
+          return false
+        }
+      }
+
+      if (action.kind === 'restore' || (action.kind === 'generate' && !candidate)) {
+        if (action.kind === 'restore') {
+          history = history.filter(entry => entry.id !== action.version.id)
+        }
+
+        if (!sameImage && base.rawUrl && base.previewUrl && !base.error) {
+          history = appendHistory(history, {
+            id: crypto.randomUUID(),
+            rawUrl: base.rawUrl,
+            previewUrl: base.previewUrl
+          })
+        }
+
         saveHistory(avatarId, history)
       }
 
       $fullbodyReference.set({
         avatarId,
         rawUrl,
-        previewUrl: previewUrl ?? (rawUrl ? base.previewUrl : null),
+        previewUrl,
+        history,
         busy: false,
         error: rawUrl && !previewUrl ? 'preview' : null,
         errorMessage: null,
         candidateId: candidate?.id ?? null,
+        candidateStatus,
         candidateChoice,
-        candidateStatus:
-          candidate?.status === 'pending' || candidate?.status === 'ready' || candidate?.status === 'failed'
-            ? candidate.status
-            : null,
-        candidateError: candidate?.error ?? null,
-        history
+        candidateError:
+          candidate?.error ??
+          (candidate && candidateStatus !== 'ready' && !candidateChoice
+            ? getStrings().settings.persona.fullbodyReference.acceptCandidateFailed
+            : null)
       })
 
-      if (!candidate && asset) {
-        await syncSeeds(avatarId, asset, rawUrl, previewUrl)
-      }
-
-      return isCurrent() && (!rawUrl || Boolean(previewUrl))
+      return !rawUrl || !!previewUrl
     } catch (error) {
       if (isCurrent()) {
-        log.warn('fullbody-reference', generate ? 'Generation failed' : 'Loading failed', error)
+        log.warn('fullbody-reference', 'Could not update fullbody reference', error)
         $fullbodyReference.set({
           ...base,
-          busy: false,
           history,
-          error: generate ? 'generate' : 'load',
-          // 无后端公开文案时由面板按 error 显示本地化提示。
+          busy: false,
+          error: action.kind === 'load' ? 'load' : 'generate',
           errorMessage: backendDetailMessage(error, '') || null
         })
       }
@@ -306,111 +411,25 @@ function updateReference(
     }
   }
 
-  // 跨面板保留在途请求，StrictMode 重挂载或重复点击共用同一次付费生成。
+  // 切页或重复点击不重发生成请求。
   const promise = run().finally(() => {
     if (pending?.promise === promise) {
       pending = null
     }
   })
 
-  pending = { avatarId, promise }
+  pending = { kind: action.kind, promise }
 
   return promise
 }
 
-export async function restoreFullbodyReferenceVersion(avatarId: string, versionId: string): Promise<boolean> {
+export function restoreFullbodyReferenceVersion(avatarId: string, versionId: string): Promise<boolean> {
   const current = $fullbodyReference.get()
-  const versionToRestore = current.history.find(entry => entry.id === versionId)
+  const version = current.history.find(entry => entry.id === versionId)
 
-  if (current.avatarId !== avatarId || !versionToRestore || current.busy || $activeAvatarId.get() !== avatarId) {
-    return false
-  }
-
-  const image = parseImageDataUrl(versionToRestore.previewUrl)
-
-  if (!image) {
-    return false
-  }
-
-  const isCurrent = beginOperation(avatarId)
-  $fullbodyReference.set({ ...current, busy: true, error: null, errorMessage: null })
-
-  try {
-    const response = await requestResource('companion.post_fullbody_adopt', {
-      path: { avatar_id: avatarId },
-      body: { image: image.base64, content_type: image.contentType }
-    })
-
-    if (!isCurrent()) {
-      return false
-    }
-
-    if (!response || ('avatar_id' in response ? response.avatar_id : response.id) !== avatarId) {
-      throw new Error('The active avatar changed')
-    }
-
-    const rawUrl = 'image_url' in response ? response.image_url : response.seed_fullbody_url || null
-    const candidateChoice = await readCandidateChoice('avatar_id' in response ? response : null)
-    const previewUrl = await resolvePortraitUrl(rawUrl, { preferCache: true })
-
-    if (!isCurrent()) {
-      return false
-    }
-
-    let history = current.history.filter(entry => entry.id !== versionId)
-
-    if (
-      current.error !== 'load' &&
-      current.error !== 'preview' &&
-      current.rawUrl &&
-      current.previewUrl &&
-      current.rawUrl !== rawUrl
-    ) {
-      history = appendHistory(history, {
-        id: nextHistoryId(),
-        rawUrl: current.rawUrl,
-        previewUrl: current.previewUrl
-      })
-    }
-
-    saveHistory(avatarId, history)
-
-    $fullbodyReference.set({
-      ...current,
-      rawUrl,
-      previewUrl: previewUrl ?? current.previewUrl,
-      busy: false,
-      error: rawUrl && !previewUrl ? 'preview' : null,
-      errorMessage: null,
-      candidateId: 'avatar_id' in response ? response.id : null,
-      candidateChoice,
-      candidateStatus:
-        'avatar_id' in response &&
-        (response.status === 'pending' || response.status === 'ready' || response.status === 'failed')
-          ? response.status
-          : null,
-      candidateError: 'error' in response ? response.error : null,
-      history
-    })
-
-    if ('asset_url' in response) {
-      await syncSeeds(avatarId, response, rawUrl, previewUrl)
-    }
-
-    return Boolean(rawUrl && previewUrl)
-  } catch (error) {
-    if (isCurrent()) {
-      log.warn('fullbody-reference', 'History restore failed', error)
-      $fullbodyReference.set({
-        ...current,
-        busy: false,
-        error: 'generate',
-        errorMessage: getStrings().settings.persona.fullbodyReference.restoreFailed
-      })
-    }
-
-    return false
-  }
+  return current.avatarId === avatarId && !current.busy && version
+    ? updateReference(avatarId, { kind: 'restore', version })
+    : Promise.resolve(false)
 }
 
 export function clearFullbodyReferenceHistory(avatarId: string): void {
@@ -422,8 +441,15 @@ export function clearFullbodyReferenceHistory(avatarId: string): void {
   }
 }
 
-export function hydrateFullbodyReference(avatarId: string): Promise<boolean> {
-  return updateReference(avatarId, false, '')
+export function hydrateFullbodyReference(
+  avatarId: string,
+  options?: { reload?: boolean; avatar?: AvatarAppearance }
+): Promise<boolean> {
+  if ($fullbodyReference.get().busy && !pending) {
+    return Promise.resolve(false)
+  }
+
+  return updateReference(avatarId, { kind: 'load', ...options })
 }
 
 export function regenerateFullbodyReference(
@@ -432,13 +458,24 @@ export function regenerateFullbodyReference(
   reference: PickedImage | null = null,
   mode: ImageReviseMode = 'regenerate'
 ): Promise<boolean> {
-  return updateReference(avatarId, true, feedback, reference, mode)
+  if ($fullbodyReference.get().busy && !pending) {
+    return Promise.resolve(false)
+  }
+
+  return updateReference(avatarId, { kind: 'generate', feedback, reference, mode })
 }
 
 export async function acceptFullbodyCandidate(avatarId: string): Promise<boolean> {
   const current = $fullbodyReference.get()
 
-  if (current.avatarId !== avatarId || !current.candidateId || current.busy) {
+  if (
+    current.avatarId !== avatarId ||
+    !current.candidateId ||
+    !current.rawUrl ||
+    current.error ||
+    current.busy ||
+    $activeAvatarId.get() !== avatarId
+  ) {
     return false
   }
 
@@ -470,8 +507,12 @@ export async function acceptFullbodyCandidate(avatarId: string): Promise<boolean
         }
       })
 
-      if (!result.complete) {
-        throw new Error(result.slots[0]?.error || '候选状态已变化，请刷新后重试')
+      if (!isCurrent()) {
+        return false
+      }
+
+      if (result?.id !== choice.jobId || result.complete !== true) {
+        throw new Error('Could not verify fullbody acceptance')
       }
 
       response = await requestResource('companion.get_avatar')
@@ -481,55 +522,57 @@ export async function acceptFullbodyCandidate(avatarId: string): Promise<boolean
       return false
     }
 
-    const rawUrl = response.seed_fullbody_url || null
-    const previewUrl = await resolvePortraitUrl(rawUrl)
+    const rawUrl = fullbodyImage(response, avatarId)
+
+    if (!response.is_fullbody_confirmed || assetKey(current.rawUrl) !== assetKey(rawUrl)) {
+      throw new Error('Mismatched confirmed fullbody image')
+    }
+
+    await applyPortrait(response, isCurrent)
 
     if (!isCurrent()) {
       return false
     }
 
     $fullbodyReference.set({
+      ...EMPTY_STATE,
       avatarId,
       rawUrl,
-      previewUrl,
-      busy: false,
-      error: rawUrl && !previewUrl ? 'preview' : null,
-      errorMessage: null,
-      candidateId: null,
-      candidateStatus: null,
-      candidateError: null,
+      previewUrl: current.previewUrl,
       history: current.history
     })
-    await syncSeeds(avatarId, response, rawUrl, previewUrl)
 
-    return Boolean(rawUrl && previewUrl)
+    return true
   } catch (error) {
     if (!isCurrent()) {
       return false
     }
 
-    const httpStatus = ipcErrorStatus(error)
+    log.warn('fullbody-reference', 'Fullbody acceptance did not return a matching identity', error)
+    const status = ipcErrorStatus(error)
 
-    if (httpStatus === null || httpStatus >= 500 || httpStatus === 404 || httpStatus === 409) {
+    const failedMessage = backendDetailMessage(
+      error,
+      getStrings().settings.persona.fullbodyReference.acceptCandidateFailed
+    )
+
+    if (isUncertainMutationIpc(error) || status === 404 || status === 409) {
       const epoch = currentClearEpoch()
-      const hydrated = await hydrateFullbodyReference(avatarId)
+      const hydrated = await updateReference(avatarId, { kind: 'load' })
       const latest = $fullbodyReference.get()
 
-      return (
-        hydrated &&
-        epoch === currentClearEpoch() &&
-        $activeAvatarId.get() === avatarId &&
-        latest.avatarId === avatarId &&
-        latest.candidateId === null &&
-        Boolean(current.rawUrl && latest.rawUrl?.split('?')[0] === current.rawUrl.split('?')[0])
-      )
-    }
+      if (!hydrated || epoch !== currentClearEpoch() || latest.avatarId !== avatarId || latest.busy) {
+        return false
+      }
 
-    $fullbodyReference.set({
-      ...current,
-      busy: false,
-      candidateError: backendDetailMessage(error, getStrings().settings.persona.fullbodyReference.acceptCandidateFailed)
-    })
+      if (!latest.candidateId && latest.rawUrl && assetKey(latest.rawUrl) === assetKey(current.rawUrl)) {
+        return true
+      }
+
+      $fullbodyReference.set({ ...latest, error: 'load', errorMessage: failedMessage })
+    } else {
+      $fullbodyReference.set({ ...current, busy: false, candidateError: failedMessage })
+    }
 
     return false
   }

@@ -2,97 +2,77 @@ import { useStore } from '@nanostores/react'
 import type React from 'react'
 
 import { $manualReduceTransparency, setManualReduceTransparency } from '@/shared/lib/apply-no-blur'
+import { selectByArrow } from '@/shared/lib/focus-cycle'
 import { triggerHaptic } from '@/shared/lib/haptics'
 import { Check } from '@/shared/lib/icons'
-import { cn } from '@/shared/lib/utils'
 import { $theme, setUiTheme } from '@/shared/store/theme'
 import { useStrings } from '@/shared/strings'
-import { Badge, SECTION_TITLE, SettingCard, SettingRow, SettingsSectionIntro, Toggle } from '@/ui'
+import { Badge, SettingCard, SettingRow, SettingsSectionIntro, Toggle } from '@/ui'
 import { SPIRITAGENT_UI_THEMES } from '@ipc/contracts'
 
 export function ThemePage(): React.JSX.Element {
-  const dict = useStrings()
-  const themeText = dict.settings.theme
+  const t = useStrings().settings.theme
   const active = useStore($theme)
-  const reduceTransparency = useStore($manualReduceTransparency)
+  const reduced = useStore($manualReduceTransparency)
 
   return (
-    <div className="space-y-6">
-      <SettingsSectionIntro hint={themeText.hint} title={themeText.heading} />
+    <div className="@container space-y-5">
+      <SettingsSectionIntro hint={t.hint} title={t.heading} />
+      <div
+        aria-label={t.heading}
+        className="grid grid-cols-1 gap-2 @[272px]:grid-cols-2 @[480px]:gap-3"
+        role="radiogroup"
+      >
+        {SPIRITAGENT_UI_THEMES.map(theme => {
+          const selected = theme === active
+          const { label, description } = t.themes[theme]
 
-      <section>
-        <p className={cn(SECTION_TITLE, 'mb-2.5')}>{themeText.themesHeading}</p>
-        <div aria-label={themeText.themesAriaLabel} className="grid grid-cols-1 gap-3 sm:grid-cols-2" role="radiogroup">
-          {SPIRITAGENT_UI_THEMES.map(theme => {
-            const isActive = theme === active
-
-            return (
-              <button
-                aria-checked={isActive}
-                className={cn('theme-tile select-none text-left', isActive && 'is-active')}
-                key={theme}
-                onClick={() => {
+          return (
+            <button
+              aria-checked={selected}
+              className="theme-tile min-w-0 select-none text-left"
+              key={theme}
+              onClick={() => {
+                if (!selected) {
                   triggerHaptic('open')
                   setUiTheme(theme)
-                }}
-                role="radio"
-                type="button"
-              >
-                <div className="theme-preview" data-preview={theme}>
-                  <div className="theme-preview-body">
-                    <div className="theme-preview-rail" />
-                    <div className="theme-preview-stage">
-                      <div className="theme-preview-bubble" />
-                    </div>
-                  </div>
-                  {isActive ? (
-                    <span className="theme-preview-check">
-                      <Check className="size-3 stroke-[2.5]" />
-                    </span>
-                  ) : null}
-                </div>
-
-                <div className="mt-2.5 flex items-center justify-between gap-2">
-                  <span
-                    className={cn('text-[13px] font-medium transition-colors', isActive ? 'text-strong' : 'text-body')}
-                  >
-                    {themeText.themes[theme].label}
-                  </span>
-                  {isActive && (
-                    <Badge className="gap-1 rounded-full px-1.5 font-medium" tone="accent">
-                      <Check className="size-2.5 stroke-[2.5]" />
-                      <span>{themeText.activeBadge}</span>
-                    </Badge>
-                  )}
-                </div>
-                <p className="mt-0.5 text-[11px] leading-relaxed text-muted">{themeText.themes[theme].description}</p>
-              </button>
-            )
-          })}
-        </div>
-      </section>
-
-      <section>
-        <p className={cn(SECTION_TITLE, 'mb-2')}>{themeText.materialHeading}</p>
-        <SettingCard>
-          <SettingRow description={themeText.materialTransparentDesc} label={themeText.materialTransparent}>
-            <span className="text-[11px] text-faint">{themeText.materialTransparentDayNight}</span>
-          </SettingRow>
-          <SettingRow description={themeText.materialSolidDesc} label={themeText.materialSolid}>
-            <span className="text-[11px] text-faint">{themeText.materialSolidDayNight}</span>
-          </SettingRow>
-          <SettingRow description={themeText.reduceTransparencyDesc} label={themeText.reduceTransparency}>
-            <Toggle
-              ariaLabel={themeText.reduceTransparency}
-              checked={reduceTransparency}
-              onChange={next => {
-                triggerHaptic('open')
-                setManualReduceTransparency(next)
+                }
               }}
-            />
-          </SettingRow>
-        </SettingCard>
-      </section>
+              onKeyDown={selectByArrow}
+              role="radio"
+              tabIndex={selected ? 0 : -1}
+              type="button"
+            >
+              <div aria-hidden="true" className="theme-preview" data-preview={theme}>
+                <div className="theme-preview-rail" />
+                <div className="theme-preview-stage" />
+              </div>
+              <div className="mt-2 flex w-full items-center justify-between gap-1 text-[13px] font-medium text-strong">
+                {label}
+                {selected && (
+                  <Badge className="gap-1 rounded-full px-1.5" tone="accent">
+                    <Check aria-hidden className="size-2.5 stroke-[2.5]" />
+                    <span className="hidden @[450px]:inline">{t.activeBadge}</span>
+                  </Badge>
+                )}
+              </div>
+              <p className="mt-0.5 text-[11px] leading-relaxed text-muted">{description}</p>
+            </button>
+          )
+        })}
+      </div>
+      <SettingCard>
+        <SettingRow description={t.reduceTransparencyDesc} label={t.reduceTransparency}>
+          <Toggle
+            ariaLabel={t.reduceTransparency}
+            checked={reduced}
+            onChange={next => {
+              triggerHaptic('open')
+              setManualReduceTransparency(next)
+            }}
+          />
+        </SettingRow>
+      </SettingCard>
     </div>
   )
 }

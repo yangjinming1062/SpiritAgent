@@ -2,8 +2,9 @@ import { atom } from 'nanostores'
 
 import { setStorageAccount } from '@/shared/lib/storage'
 import { accountApi } from '@/shared/platform/desktop'
+import { getStrings } from '@/shared/strings'
+import { isAccountId } from '@client-shared/accounts'
 import type { DesktopActivatePayload, DesktopAuthBroadcast, DesktopAuthSnapshot } from '@ipc/contracts'
-import { errorMessage } from '@runtime'
 
 import { setPrimaryGateway } from './gateway'
 
@@ -16,49 +17,52 @@ type AuthState =
 export const $auth = atom<AuthState>({ kind: 'pending' })
 let broadcastQueue: Promise<void> = Promise.resolve()
 
-function isExpiredSnapshot(snapshot: DesktopAuthSnapshot | null | undefined): boolean {
-  const expiresAt = snapshot?.tokenExpiresAt
+export function currentAuthSessionId(): null | string {
+  const auth = $auth.get()
 
-  return typeof expiresAt !== 'number' || !Number.isFinite(expiresAt) || expiresAt <= Date.now()
+  return auth.kind === 'authenticated' ? auth.snapshot.sessionId : null
+}
+
+function validSession(value: DesktopAuthSnapshot | null | undefined): value is DesktopAuthSnapshot {
+  return (
+    !!value &&
+    isAccountId(value.accountId) &&
+    typeof value.sessionId === 'string' &&
+    !!value.sessionId.trim() &&
+    typeof value.tokenExpiresAt === 'number' &&
+    Number.isSafeInteger(value.tokenExpiresAt) &&
+    value.tokenExpiresAt > Date.now()
+  )
 }
 
 export async function hydrateAuth(): Promise<void> {
+  let snapshot: DesktopAuthSnapshot | null
+
   try {
-    const snapshot = await accountApi().getSession()
-
-    if ($auth.get().kind !== 'pending') {
-      return
-    }
-
-    if (snapshot && snapshot.hasToken && !isExpiredSnapshot(snapshot)) {
-      await applyAuthBroadcast({ authenticated: true, snapshot })
-    } else {
-      await applyAuthBroadcast({ authenticated: false, snapshot: null })
-    }
-  } catch (error) {
-    if ($auth.get().kind !== 'pending') {
-      return
-    }
-
-    $auth.set({
-      error: errorMessage(error),
-      kind: 'unauthenticated'
-    })
+    snapshot = await accountApi().getSession()
+  } catch {
+    return updateAuth({ snapshot: null }, true, true)
   }
+
+  return updateAuth({ snapshot }, true)
 }
 
-// 串行清理账户数据和更新鉴权状态，避免水合读取其他账户的数据。
-export async function applyAuthBroadcast(payload: DesktopAuthBroadcast): Promise<void> {
+export function applyAuthBroadcast(payload: DesktopAuthBroadcast): Promise<void> {
+  return updateAuth(payload, false)
+}
+
+// 首次读取与广播串行结算，排队期间到达的旧启动结果不能切走已登录账户。
+function updateAuth(payload: DesktopAuthBroadcast, initial: boolean, failed = false): Promise<void> {
   const apply = async () => {
-    const { snapshot } = payload
     const previous = $auth.get()
 
-    const next =
-      payload.authenticated && snapshot && snapshot.hasToken && !isExpiredSnapshot(snapshot) ? snapshot : null
+    if (initial && previous.kind !== 'pending') {
+      return
+    }
 
-    const sessionChanged = previous.kind === 'authenticated' && previous.snapshot.sessionId !== next?.sessionId
+    const next = validSession(payload.snapshot) ? payload.snapshot : null
 
-    if (sessionChanged) {
+    if (previous.kind === 'authenticated' && previous.snapshot.sessionId !== next?.sessionId) {
       setPrimaryGateway(null)
     }
 
@@ -66,22 +70,29 @@ export async function applyAuthBroadcast(payload: DesktopAuthBroadcast): Promise
       $auth.set({ kind: 'switching' })
     }
 
-    await setStorageAccount(next?.accountId ?? null, payload.removedAccountId)
-    $auth.set(next ? { kind: 'authenticated', snapshot: next } : { kind: 'unauthenticated' })
+    const removed = isAccountId(payload.removedAccountId) ? payload.removedAccountId : undefined
+    await setStorageAccount(next?.accountId ?? null, removed)
+
+    if (next) {
+      $auth.set({ kind: 'authenticated', snapshot: next })
+    } else {
+      $auth.set({
+        kind: 'unauthenticated',
+        error: failed || payload.snapshot !== null ? getStrings().activation.restoreFailed : undefined
+      })
+    }
   }
 
-  const next = broadcastQueue.then(apply, apply)
-  broadcastQueue = next.catch(() => {})
+  const result = broadcastQueue.then(apply, apply)
+  broadcastQueue = result.catch(() => {})
 
-  return next
+  return result
 }
 
 export async function activate(payload: DesktopActivatePayload): Promise<void> {
-  await accountApi().activate(payload)
-}
-
-export async function refreshSession(): Promise<void> {
-  await accountApi().refreshSession()
+  if (!validSession(await accountApi().activate(payload))) {
+    throw new Error(getStrings().activation.failed)
+  }
 }
 
 export async function expireSession(sessionId: string): Promise<void> {

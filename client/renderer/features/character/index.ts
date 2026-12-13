@@ -1,12 +1,15 @@
-export { $screenLocked, startActivityMonitor } from './activity'
+export { startActivityMonitor } from './activity'
 export { pickAvatarImage, type PickedImage, resolvePortraitUrl } from './avatar-image'
-export { $avatarSeeds, hydrateAvatarSeeds, refreshAvatarSeeds } from './avatar-seeds-store'
 export {
   $companionLifecycle,
   $effectiveTier,
   $quietUntil,
+  $spriteConversation,
+  $spriteDisconnected,
+  $spriteSpeaking,
   $spriteState,
   $userPreferredTier,
+  DISTURBANCE_TIERS,
   type DisturbanceTier,
   endQuiet,
   ensureCompanionHydrated,
@@ -15,35 +18,23 @@ export {
   reportUserActivity,
   selectDisturbanceTier,
   setCompanionLifecycle,
-  setSpriteState,
   startQuiet
 } from './companion-store'
 export { FullbodyReferencePanel } from './fullbody-reference-panel'
-export { applyServerVoiceUpdate, onCharacterEvent } from './gateway-events'
+export { applyServerVoiceUpdate, onAppearanceChanged } from './gateway-events'
 export { GenerationActionsGroup } from './generation-actions'
 export { assembleCharacterPersona, MAX_IMAGE_DESCRIPTION, MAX_USER_TEXT, type OnboardingAnswers } from './persona'
-export {
-  PERSONALITY_PRESETS,
-  RELATIONSHIP_PRESETS,
-  SPEAKING_STYLE_PRESETS,
-  SPECIES_PRESETS,
-  VOICE_PRESETS
-} from './persona-presets'
-export { $persona, applyPersonaResponse, hydratePersona } from './persona-store'
+export { $persona, applyPersonaResponse, hydratePersona, validPersonaResponse } from './persona-store'
 export {
   $activeAvatarId,
-  $portraitHistory,
-  $portraitSelectedIdx,
+  $avatarAppearance,
   $portraitUrl,
   $regenFeedback,
   applyPortrait,
-  clearPortraitHistory,
   hydratePortrait,
-  hydratePortraitHistory,
-  type PortraitEntry,
-  pushPortraitEntry,
+  reloadPortraitImage,
   selectAvatar,
-  selectPortraitEntry
+  validAvatar
 } from './portrait-store'
 export {
   $autoplayVoice,
@@ -83,7 +74,7 @@ export { SPRITE_REGION_ID, SpriteStage } from './sprite-stage'
 export { $contextMenuPos, closeContextMenu, openContextMenu } from './sprite/context-menu-store'
 export { triggerFootGlowPulse } from './sprite/foot-glow'
 export { $spritePointerHeld } from './sprite/gesture'
-export { isCharacterMediaVisible, isCharacterStageVisible, observeCharacterStageVisibility } from './stage-visibility'
+export { isCharacterStageVisible, observeCharacterStageVisibility } from './stage-visibility'
 export { clearVfx, emitVfx } from './vfx'
 export { $stageOutfit, $stageOutfitPresented, setStageOutfitSource } from './wardrobe/stage-source'
 export { $windowActorMedia, $windowActorPlayback } from './window-media'

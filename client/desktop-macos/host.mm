@@ -93,16 +93,33 @@ double Intersection(Rect first, Rect second) {
          std::max(0.0, std::min(first.y + first.height, second.y + second.height) - std::max(first.y, second.y));
 }
 
-bool OnDisplay(Rect window, Rect target) {
-  const double targetArea = Intersection(window, target);
-  if (targetArea <= 0) return false;
+std::vector<Rect> DisplayBounds() {
   CGDirectDisplayID ids[64]; uint32_t count = 0;
-  if (CGGetActiveDisplayList(64, ids, &count) != kCGErrorSuccess) throw std::runtime_error("无法确认窗口所属显示器。");
+  if (CGGetActiveDisplayList(64, ids, &count) != kCGErrorSuccess)
+    throw std::runtime_error("无法确认窗口所属显示器。");
+  // 屏幕休眠时活跃列表可能为空，在线屏仍保留屏幕坐标。
+  if (!count && (CGGetOnlineDisplayList(64, ids, &count) != kCGErrorSuccess || !count))
+    throw std::runtime_error("无法确认在线显示器。");
+  std::vector<Rect> displays;
+  displays.reserve(count);
   for (uint32_t index = 0; index < count; ++index) {
-    CGRect bounds = CGDisplayBounds(ids[index]);
-    if (Intersection(window, {bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height}) > targetArea) return false;
+    const CGRect bounds = CGDisplayBounds(ids[index]);
+    if (CGRectIsEmpty(bounds)) throw std::runtime_error("显示器布局已变化，请重试。");
+    displays.push_back({bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height});
   }
-  return true;
+  return displays;
+}
+
+bool OnDisplay(Rect window, Rect target, const std::vector<Rect> &displays) {
+  const double area = Intersection(window, target);
+  if (area <= 0) return false;
+  bool present = false;
+  for (Rect display : displays) {
+    if (display.x == target.x && display.y == target.y && display.width == target.width && display.height == target.height)
+      present = true;
+    else if (Intersection(window, display) > area) return false;
+  }
+  return present;
 }
 
 std::vector<QuartzWindow> QuartzWindows() {
@@ -261,11 +278,22 @@ void Validate(Job &job, const std::shared_ptr<Window> &window) {
     throw std::runtime_error("窗口已关闭或所属应用已经改变。");
 }
 
+static Rect CurrentDisplay() {
+  std::lock_guard<std::mutex> lock(registryMutex);
+  return desktopBounds;
+}
+
+void ValidateMove(Rect area) {
+  const Rect target = CurrentDisplay();
+  if (!OnDisplay(target, target, DisplayBounds()) || area.x < target.x || area.y < target.y ||
+      area.x + area.width > target.x + target.width || area.y + area.height > target.y + target.height)
+    throw std::runtime_error("交互屏区域已变化，请重新选择。");
+}
+
 void ValidateOnDisplay(Job &job, const std::shared_ptr<Window> &window) {
   Validate(job, window);
-  Rect target;
-  { std::lock_guard<std::mutex> lock(registryMutex); target = desktopBounds; }
-  if (target.width <= 0 || !OnDisplay(AXBounds(job, window->element), target))
+  const Rect target = CurrentDisplay();
+  if (target.width <= 0 || !OnDisplay(AXBounds(job, window->element), target, DisplayBounds()))
     throw std::runtime_error("窗口已离开交互屏，请重新选择。");
 }
 

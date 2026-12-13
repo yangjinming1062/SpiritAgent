@@ -1,3 +1,5 @@
+import { hash, randomUUID } from 'node:crypto'
+
 import type { WebContents } from 'electron'
 
 import type {
@@ -9,6 +11,9 @@ import type {
 } from '@ipc/contracts'
 import { DESKTOP_EMPTY_PLAY_PREFIX } from '@ipc/contracts'
 import { errorMessage } from '@runtime'
+
+import { assetKey } from '../../shared/asset-url'
+import { CLIENT_LIMITS } from '../../shared/constants'
 
 import { emptyDesktopBackground, parseDesktopBackgroundRequest } from './desktop-background'
 
@@ -24,45 +29,148 @@ interface DesktopBackgroundOptions {
   log: (message: string) => void
 }
 
+interface MediaRead {
+  id: string
+  reload: boolean
+  asset?: DesktopMediaBytes
+  error?: Error
+}
+
+interface BackgroundLoad {
+  video?: MediaRead
+  poster?: MediaRead
+  resume?: () => void
+}
+
 export function createDesktopBackgroundRuntime(options: DesktopBackgroundOptions) {
   let accountEpoch = 0
-  let backgroundGeneration = 0
   let backgroundRevision = 0
-  let requestedBackground: DesktopBackgroundRequest | null = null
+  let requestedPause = false
+  const loading = new Map<string, MediaRead>()
+  let preparing: BackgroundLoad | undefined
   let loadedBackground: DesktopBackgroundRequest | null = null
   let currentBackground = emptyDesktopBackground(accountEpoch, backgroundRevision)
-  const dispatchedPlays = new Map<string, { accountEpoch: number; revision: number }>()
 
-  function backgroundPaused(): boolean {
-    return options.isPaused() || requestedBackground?.paused === true
+  const dispatchedPlays = new Map<string, { revision: number; status?: DesktopBackgroundPlayback['status'] }>()
+
+  // 只有最新一次选择等待素材。旧请求不随下载延迟保留整个调用栈。
+  function stopPreparing() {
+    preparing?.resume?.()
+    preparing = undefined
   }
 
-  function sendBackground(): void {
-    options.send(currentBackground)
+  async function load(
+    sender: WebContents,
+    type: 'video' | 'poster',
+    reference: DesktopMediaReference,
+    read: MediaRead
+  ) {
+    try {
+      const asset = await options.loadMedia(sender, reference)
+      const supported = type === 'video' ? /^video\/(?:mp4|quicktime)(?:;|$)/i : /^image\/(?:png|jpeg|webp|gif)(?:;|$)/i
+
+      if (!(asset?.bytes instanceof Uint8Array) || !asset.bytes.byteLength || !supported.test(asset.mime)) {
+        throw new Error(type === 'video' ? '桌面视频格式不可用。' : '桌面封面格式不可用。')
+      }
+
+      read.asset = asset
+    } catch (error) {
+      read.error = error instanceof Error ? error : new Error(String(error))
+    } finally {
+      if (loading.get(read.id) === read) {
+        loading.delete(read.id)
+        preparing?.resume?.()
+      }
+    }
   }
 
-  function sendPresentationState(): void {
-    const { accountEpoch, revision, paused, theme, layout, backgroundKind, phaseMedia, dayPhase } = currentBackground
+  function readSource(
+    sender: WebContents,
+    type: 'video' | 'poster',
+    reference: DesktopMediaReference | null
+  ): MediaRead | undefined {
+    if (!reference) {
+      return
+    }
+
+    const key = assetKey(reference.url)
+    const id = `${sender.id}:${type}:${key}`
+    const previous = preparing?.[type]
+    const existing = loading.get(id) ?? (previous?.id === id ? previous : undefined)
+    const reload = reference.reload === true
+
+    // 封面与视频可能先后到达。主题变化仍沿用同一次刷新的结果。
+    if (existing && (!reload || existing.reload)) {
+      return existing
+    }
+
+    const shown = loadedBackground?.[type]
+
+    if (!reload && shown && currentBackground[type] && assetKey(shown.url) === key) {
+      return { id, asset: currentBackground[type], reload: false }
+    }
+
+    const read: MediaRead = { id, reload }
+    loading.set(id, read)
+    void load(sender, type, reference, read)
+
+    return read
+  }
+
+  function sendPresentationState(next: typeof currentBackground) {
+    const { accountEpoch, revision, paused, theme, layout, backgroundKind, phaseMedia, dayPhase } = next
     options.send({ accountEpoch, revision, paused, theme, layout, backgroundKind, phaseMedia, dayPhase })
   }
 
-  function publishBackgroundState(): void {
-    const paused = backgroundPaused()
+  function pause(paused: boolean) {
+    if (currentBackground.paused === paused) {
+      return
+    }
 
-    if (currentBackground.paused !== paused) {
-      currentBackground = { ...currentBackground, paused }
-      sendPresentationState()
+    const next = { ...currentBackground, paused }
+
+    try {
+      sendPresentationState(next)
+      currentBackground = next
+    } catch (error) {
+      options.log(`[desktop] background pause: ${errorMessage(error)}`)
     }
   }
 
-  function interruptBackground(): void {
-    for (const [playId, dispatched] of dispatchedPlays) {
-      options.playback({ ...dispatched, playId, status: 'interrupted' })
+  function interrupt(playId: string, revision: number) {
+    dispatchedPlays.delete(playId)
+
+    try {
+      options.playback({ accountEpoch, revision, playId, status: 'interrupted' })
+    } catch (error) {
+      options.log(`[desktop] background interruption: ${errorMessage(error)}`)
+    }
+  }
+
+  function track(playId: string | null, revision: number) {
+    if (!playId) {
+      return
     }
 
-    dispatchedPlays.clear()
-    currentBackground = { ...currentBackground, paused: true }
-    sendPresentationState()
+    dispatchedPlays.delete(playId)
+    dispatchedPlays.set(playId, { revision })
+
+    // 与双缓冲播放器保留的回执窗口一致，无法再追踪的请求明确结算为中断。
+    if (dispatchedPlays.size > CLIENT_LIMITS.desktopPlaybackHistory) {
+      const oldest = dispatchedPlays.entries().next()
+
+      if (!oldest.done) {
+        interrupt(oldest.value[0], oldest.value[1].revision)
+      }
+    }
+  }
+
+  function interruptBackground() {
+    stopPreparing()
+
+    for (const [playId, play] of dispatchedPlays) {
+      interrupt(playId, play.revision)
+    }
   }
 
   async function setBackground(sender: WebContents, raw: unknown): Promise<void> {
@@ -77,19 +185,19 @@ export function createDesktopBackgroundRuntime(options: DesktopBackgroundOptions
       throw new Error('桌面背景请求已失效。')
     }
 
-    if (
-      request.playId !== currentBackground.playId &&
-      request.expiresAt &&
-      Date.parse(request.expiresAt) <= Date.now()
-    ) {
-      throw new Error('桌面播放请求已过期。')
+    const expiresAt =
+      request.expiresAt && request.playId !== currentBackground.playId ? Date.parse(request.expiresAt) : Infinity
+
+    function checkExpiry() {
+      if (expiresAt <= Date.now()) {
+        throw new Error('桌面播放请求已过期。')
+      }
     }
 
-    const generation = ++backgroundGeneration
-    const valid = (): boolean => generation === backgroundGeneration && eligible()
+    checkExpiry()
 
     if (request.clear) {
-      requestedBackground = request
+      stopPreparing()
 
       if (
         request.playId?.startsWith(DESKTOP_EMPTY_PLAY_PREFIX) &&
@@ -97,34 +205,103 @@ export function createDesktopBackgroundRuntime(options: DesktopBackgroundOptions
         request.playId === currentBackground.playId &&
         request.presentationEpoch === currentBackground.presentationEpoch
       ) {
-        currentBackground = { ...currentBackground, theme: request.theme }
-        sendPresentationState()
+        const next = { ...currentBackground, theme: request.theme }
+        sendPresentationState(next)
+        currentBackground = next
+        requestedPause = request.paused
 
         return
       }
 
-      interruptBackground()
-      loadedBackground = null
-      currentBackground = {
+      const next = {
         ...emptyDesktopBackground(accountEpoch, ++backgroundRevision, request.theme),
         playId: request.playId,
         presentationEpoch: request.presentationEpoch
       }
 
-      if (request.playId) {
-        dispatchedPlays.set(request.playId, { accountEpoch, revision: currentBackground.revision })
-      }
-
-      sendBackground()
+      options.send(next)
+      interruptBackground()
+      requestedPause = request.paused
+      loadedBackground = null
+      currentBackground = next
+      track(request.playId, next.revision)
 
       return
     }
 
-    // 资源路径不可变，签名 query 变化不触发重载。
-    const sameMedia = (a: DesktopMediaReference | null, b: DesktopMediaReference | null): boolean =>
-      !a?.reload && a?.url.split('?')[0] === b?.url.split('?')[0]
+    const pair: BackgroundLoad = { video: preparing?.video, poster: preparing?.poster }
+    preparing?.resume?.()
+    preparing = pair
+    const valid = () => preparing === pair && eligible()
+
+    function wait() {
+      return new Promise<void>(resolve => {
+        const timer = Number.isFinite(expiresAt)
+          ? setTimeout(resolve, Math.min(0x7fff_ffff, expiresAt - Date.now()))
+          : undefined
+
+        timer?.unref()
+
+        pair.resume = () => {
+          clearTimeout(timer)
+          resolve()
+        }
+      })
+    }
+
+    function check() {
+      if (!valid()) {
+        throw new Error('桌面背景请求已失效。')
+      }
+
+      checkExpiry()
+    }
+
+    try {
+      // 当前和下一组视频、封面可以并行读取。
+      while (loading.size > 2) {
+        await wait()
+        check()
+      }
+
+      pair.video = readSource(sender, 'video', request.video)
+      pair.poster = readSource(sender, 'poster', request.poster)
+
+      while ((pair.video && !pair.video.asset) || (pair.poster && !pair.poster.asset)) {
+        const error = pair.video?.error ?? pair.poster?.error
+
+        if (error) {
+          throw error
+        }
+
+        await wait()
+        check()
+      }
+    } catch (error) {
+      if (valid() && request.playId) {
+        options.playback({
+          accountEpoch,
+          revision: ++backgroundRevision,
+          playId: request.playId,
+          status: 'failed',
+          error: errorMessage(error).slice(0, 2000)
+        })
+      }
+
+      throw error
+    } finally {
+      if (preparing === pair) {
+        preparing = undefined
+      }
+    }
+
+    const video = pair.video?.asset ?? null
+    const poster = pair.poster?.asset ?? null
+    const reloaded = pair.video?.reload || pair.poster?.reload
+    const sameSource = !reloaded && video === currentBackground.video && poster === currentBackground.poster
 
     const unchanged =
+      sameSource &&
       loadedBackground &&
       request.playId === loadedBackground.playId &&
       request.presentationEpoch === loadedBackground.presentationEpoch &&
@@ -134,82 +311,63 @@ export function createDesktopBackgroundRuntime(options: DesktopBackgroundOptions
       request.kind === loadedBackground.kind &&
       request.continuity === loadedBackground.continuity &&
       request.transition === loadedBackground.transition &&
-      request.inputImageHash === loadedBackground.inputImageHash &&
-      sameMedia(request.video, loadedBackground.video) &&
-      sameMedia(request.poster, loadedBackground.poster)
+      request.inputImageHash === loadedBackground.inputImageHash
 
-    let video = currentBackground.video
-    let poster = currentBackground.poster
-
-    if (!unchanged) {
-      try {
-        ;[video, poster] = await Promise.all([
-          request.video ? options.loadMedia(sender, request.video) : null,
-          request.poster ? options.loadMedia(sender, request.poster) : null
-        ])
-
-        if (video && !/^video\/(?:mp4|quicktime)(?:;|$)/i.test(video.mime)) {
-          throw new Error('桌面视频格式不可用。')
-        }
-
-        if (poster && !/^image\/(?:png|jpeg|webp|gif)(?:;|$)/i.test(poster.mime)) {
-          throw new Error('桌面封面格式不可用。')
-        }
-      } catch (error) {
-        if (valid() && request.playId) {
-          options.playback({
-            accountEpoch,
-            revision: ++backgroundRevision,
-            playId: request.playId,
-            status: 'failed',
-            error: errorMessage(error).slice(0, 2000)
-          })
-        }
-
-        throw error
-      }
-    }
-
-    if (!valid()) {
-      options.log(`[desktop] dropped stale background request after load (playId=${String(request.playId)})`)
-      throw new Error('桌面背景请求已失效。')
-    }
-
-    if (
-      request.playId !== currentBackground.playId &&
-      request.expiresAt &&
-      Date.parse(request.expiresAt) <= Date.now()
-    ) {
-      throw new Error('桌面播放请求已过期。')
-    }
-
-    requestedBackground = request
+    const sourceId = sameSource
+      ? currentBackground.sourceId
+      : reloaded
+        ? randomUUID()
+        : hash(
+            'sha256',
+            JSON.stringify([
+              request.video && assetKey(request.video.url),
+              request.poster && assetKey(request.poster.url)
+            ])
+          )
 
     const { authSessionId: _authSessionId, video: _video, poster: _poster, ...settings } = request
 
-    if (currentBackground.clear && currentBackground.playId?.startsWith(DESKTOP_EMPTY_PLAY_PREFIX)) {
-      dispatchedPlays.delete(currentBackground.playId)
-    }
-
-    currentBackground = {
+    const target = {
       ...settings,
       accountEpoch,
-      revision: unchanged ? currentBackground.revision : ++backgroundRevision,
-      video,
-      poster
-    }
-    currentBackground.paused = backgroundPaused()
-    loadedBackground = request
-
-    if (!unchanged && request.playId && (video || poster)) {
-      dispatchedPlays.set(request.playId, { accountEpoch, revision: currentBackground.revision })
+      sourceId,
+      paused: options.isPaused() || request.paused,
+      revision: unchanged ? currentBackground.revision : ++backgroundRevision
     }
 
+    if (
+      unchanged &&
+      target.theme === currentBackground.theme &&
+      target.paused === currentBackground.paused &&
+      target.backgroundKind === currentBackground.backgroundKind &&
+      target.phaseMedia === currentBackground.phaseMedia &&
+      target.dayPhase === currentBackground.dayPhase &&
+      target.layout.fit === currentBackground.layout.fit &&
+      target.layout.safeArea.every((value, i) => value === currentBackground.layout.safeArea[i])
+    ) {
+      requestedPause = request.paused
+
+      return
+    }
+
+    const next = { ...target, video, poster }
+
+    // 发送失败时保留已显示版本。相同目标重试必须能补发素材。
     if (unchanged) {
-      sendPresentationState()
+      sendPresentationState(next)
     } else {
-      sendBackground()
+      options.send(sameSource ? target : next)
+
+      if (currentBackground.clear && currentBackground.playId) {
+        dispatchedPlays.delete(currentBackground.playId)
+      }
+
+      track(request.playId, next.revision)
     }
+
+    currentBackground = next
+    loadedBackground = request
+    requestedPause = request.paused
   }
 
   function acknowledge(raw: unknown): void {
@@ -218,24 +376,31 @@ export function createDesktopBackgroundRuntime(options: DesktopBackgroundOptions
 
     if (
       !dispatched ||
-      value?.accountEpoch !== accountEpoch ||
+      typeof value?.playId !== 'string' ||
+      value.accountEpoch !== accountEpoch ||
       value.revision !== dispatched.revision ||
-      !['first-frame', 'started', 'completed', 'interrupted', 'failed'].includes(String(value.status)) ||
+      typeof value.status !== 'string' ||
+      !['first-frame', 'started', 'completed', 'interrupted', 'failed'].includes(value.status) ||
+      dispatched.status === value.status ||
+      (dispatched.status === 'started' && value.status === 'first-frame') ||
       (value.error !== undefined && (typeof value.error !== 'string' || value.error.length > 2000))
     ) {
       return
     }
 
-    options.playback(value as DesktopBackgroundPlayback)
+    const { playId, revision, status, error } = value
+    options.playback({ accountEpoch, playId, revision, status, ...(error === undefined ? {} : { error }) })
+    dispatched.status = status
 
-    if (value.status === 'completed' || value.status === 'interrupted' || value.status === 'failed') {
-      dispatchedPlays.delete(value.playId!)
+    if (status === 'completed' || status === 'interrupted' || status === 'failed') {
+      dispatchedPlays.delete(playId)
     }
   }
 
   function reset(): void {
-    backgroundGeneration += 1
-    requestedBackground = null
+    stopPreparing()
+    requestedPause = false
+    loading.clear()
     loadedBackground = null
     dispatchedPlays.clear()
     currentBackground = emptyDesktopBackground(accountEpoch, ++backgroundRevision, options.seedTheme())
@@ -244,18 +409,18 @@ export function createDesktopBackgroundRuntime(options: DesktopBackgroundOptions
   return {
     getState: () => currentBackground,
     set: setBackground,
-    send: sendBackground,
-    publish: publishBackgroundState,
-    interrupt: interruptBackground,
-    acknowledge,
-    invalidate: () => {
-      backgroundGeneration += 1
+    send: () => options.send(currentBackground),
+    publish: () => pause(options.isPaused() || requestedPause),
+    interrupt: () => {
+      interruptBackground()
+      pause(true)
     },
+    acknowledge,
     reset,
     accountChanged: () => {
       accountEpoch += 1
       reset()
-      sendBackground()
+      options.send(currentBackground)
     }
   }
 }

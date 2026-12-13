@@ -3,11 +3,9 @@ import type React from 'react'
 import { memo, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 
 import { usePanelActivity } from '@/shared/context/panel-activity'
-import { useClipboard } from '@/shared/hooks/use-clipboard'
-import { ArrowBackUp, ChevronDown, Copy, GitFork, Pencil, RefreshCw, Search } from '@/shared/lib/icons'
+import { ArrowBackUp, ChevronDown, RefreshCw, Search } from '@/shared/lib/icons'
 import { cn } from '@/shared/lib/utils'
 import { $locale } from '@/shared/store/locale'
-import { notifyError } from '@/shared/store/notifications'
 import { useStrings } from '@/shared/strings'
 import { voicePlaybackKey } from '@ipc/contracts'
 import type { QuoteTarget } from '@protocol'
@@ -15,15 +13,15 @@ import type { QuoteTarget } from '@protocol'
 import { quoteCopy } from '../../../../shared/chat-quotes'
 
 import { CallRecordButton } from './call-surface'
-import { stripAttachmentDirectives } from './chat-display-text'
+import { displayUserText } from './chat-display-text'
 import { ChatLinkCard } from './chat-link-card'
 import { ChatMediaCard } from './chat-media-card'
-import { useMessageSessionActions } from './chat-message-session-actions'
+import { ChatMessageMenu } from './chat-message-menu'
 import { type ChatMessageBody, type ChatMessageListItem } from './chat-store'
 import { ChatVoiceBar } from './chat-voice-bar'
 import { CompanionAvatar } from './companion-avatar'
 import { formatConversationTime } from './conversation-time'
-import { useConversationView } from './conversation-view'
+import type { ConversationViewController } from './conversation-view'
 import { isContextMenuKey, MessageContextMenu, type MessageContextMenuItem } from './message-context-menu'
 import { type ConversationVariant, isMessageVisible, SYSTEM_PILL_SUBTYPES } from './message-presentation'
 import { ChatQuoteStrip, QuoteFrame, rowTarget, selectQuote } from './quoted-message'
@@ -32,6 +30,12 @@ import { ToolChipTimeline } from './tool-chip-timeline'
 export type { ConversationVariant } from './message-presentation'
 
 interface MessageBubbleProps {
+  controller: ConversationViewController
+  eligible: boolean
+  quotable: boolean
+  retryable: boolean
+  replaceable: boolean
+  replacing: boolean
   firstOfMessage?: boolean
   lastOfMessage?: boolean
   avatar?: 'show' | 'reserve'
@@ -59,30 +63,25 @@ function wrapWithTimeDivider(timeDivider: React.ReactNode, node: React.JSX.Eleme
   )
 }
 
-function MessageBubbleInner({
-  firstOfMessage = true,
-  lastOfMessage = true,
-  avatar,
-  message,
-  showTimeLabel,
-  variant = 'companion'
-}: MessageBubbleProps): React.JSX.Element {
-  const { $chatMessageBodies, $chatTurnInFlight } = useConversationView().controller
+function MessageBubbleInner(props: MessageBubbleProps): React.JSX.Element | null {
+  const {
+    controller: { $chatMessageBodies },
+    message,
+    variant = 'companion'
+  } = props
 
-  // 仅订阅本 id 的 body，避免流式增量触发全局重渲染。
   const subscribe = useCallback(
     (listener: () => void) => $chatMessageBodies.listenKey(message.id, listener),
     [$chatMessageBodies, message.id]
   )
 
   const body = useSyncExternalStore(subscribe, () => $chatMessageBodies.read(message.id))
-  // 撤回在 in-flight 时会被服务端拒绝，必须订这个 atom，否则 memo 挡掉菜单项状态。
-  const turnInFlight = useStore($chatTurnInFlight)
 
   if (!body || !isMessageVisible(message, body, variant)) {
-    return <></>
+    return null
   }
 
+  const { lastOfMessage = true } = props
   const quoteTarget = rowTarget(message, body)
 
   return (
@@ -98,16 +97,7 @@ function MessageBubbleInner({
       }
       target={quoteTarget}
     >
-      <MessageBubbleWithBody
-        avatar={avatar}
-        body={body}
-        message={message}
-        quoteTarget={quoteTarget}
-        showQuote={firstOfMessage}
-        showTimeLabel={showTimeLabel}
-        turnInFlight={turnInFlight}
-        variant={variant}
-      />
+      <MessageBubbleWithBody {...props} body={body} quoteTarget={quoteTarget} />
     </QuoteFrame>
   )
 }
@@ -117,50 +107,20 @@ function MessageBubbleWithBody({
   body,
   message,
   quoteTarget,
-  showQuote,
+  firstOfMessage = true,
   showTimeLabel,
-  turnInFlight,
-  variant
-}: {
-  avatar?: 'show' | 'reserve'
-  body: ChatMessageBody
-  message: ChatMessageListItem
-  quoteTarget: QuoteTarget | null
-  showQuote: boolean
-  showTimeLabel?: boolean
-  turnInFlight: boolean
-  variant: ConversationVariant
-}): React.JSX.Element {
-  const { controller, eligible } = useConversationView()
-
-  const {
-    $chatEditDraft,
-    $chatSessionKind,
-    $chatSessionReadOnly,
-    $pendingPromptBatch,
-    $retryableAssistantMessage,
-    $replaceableAssistantMessage,
-    $replacingReplyMessageId,
-    retryAssistantReply,
-    replaceAssistantReply,
-    startEditingMessage
-  } = controller
-
+  variant = 'companion',
+  controller,
+  eligible,
+  quotable,
+  retryable,
+  replaceable,
+  replacing
+}: MessageBubbleProps & { body: ChatMessageBody; quoteTarget: QuoteTarget | null }): React.JSX.Element {
   const dict = useStrings()
   const subtype = message.subtype || ''
   const isUser = message.role === 'user'
-  const sessionKind = useStore($chatSessionKind)
-  const readOnly = useStore($chatSessionReadOnly)
-  const pendingPromptBatch = useStore($pendingPromptBatch)
-  const editing = useStore($chatEditDraft)
-  const retryableMessage = useStore($retryableAssistantMessage)
-  const replaceableMessage = useStore($replaceableAssistantMessage)
-  const replacingReplyId = useStore($replacingReplyMessageId)
-
-  // 右键菜单是纯临时态：局部 useState，不持久化、不入 store；多窗口各自独立。
   const panelActive = usePanelActivity()
-  const { copy } = useClipboard()
-  const sessionActions = useMessageSessionActions({ messageId: message.id })
   const [summaryExpanded, setSummaryExpanded] = useState(false)
   const [menuPosition, setMenuPosition] = useState<{ x: number; y: number } | null>(null)
   const [menuSelection, setMenuSelection] = useState('')
@@ -173,7 +133,7 @@ function MessageBubbleWithBody({
   const bubbleRef = useRef<HTMLDivElement>(null)
   const keyboardMenuTrigger = useRef<HTMLElement>(null)
   const menuId = useId()
-  const canQuote = quoteTarget !== null && !readOnly && !editing
+  const canQuote = quoteTarget !== null && quotable
   const canUseMenu = eligible && panelActive
   const canFocusQuote = canQuote && canUseMenu
   const activeMenuPosition = canUseMenu ? menuPosition : null
@@ -194,7 +154,7 @@ function MessageBubbleWithBody({
   }, [eligible, panelActive, message.id, closeMenu])
 
   const timeLabel = showTimeLabel ? formatConversationTime(message.timestamp) : ''
-  const quotePreview = showQuote && body.replyTo ? <ChatQuoteStrip quote={body.replyTo} /> : null
+  const quotePreview = firstOfMessage && body.replyTo ? <ChatQuoteStrip quote={body.replyTo} /> : null
 
   const timeDivider = timeLabel ? (
     <div className="flex justify-center select-none py-1">
@@ -202,21 +162,20 @@ function MessageBubbleWithBody({
     </div>
   ) : null
 
-  const replaceAction =
-    replaceableMessage?.id === message.id ? (
-      <button
-        className="inline-flex items-center gap-1 self-start rounded-md px-2 py-1 text-xs text-muted transition hover:bg-fill-hover hover:text-strong disabled:opacity-50"
-        onClick={() => void replaceAssistantReply(message.id)}
-        type="button"
-      >
-        <RefreshCw className="size-3.5" />
-        {dict.chat.replaceReply}
-      </button>
-    ) : replacingReplyId === message.backendMessageId && body.canReplaceReply ? (
-      <span className="text-xs text-muted" role="status">
-        {dict.chat.replacingReply}
-      </span>
-    ) : null
+  const replaceAction = replaceable ? (
+    <button
+      className="inline-flex items-center gap-1 self-start rounded-md px-2 py-1 text-xs text-muted transition hover:bg-fill-hover hover:text-strong disabled:opacity-50"
+      onClick={() => void controller.replaceAssistantReply(message.id)}
+      type="button"
+    >
+      <RefreshCw className="size-3.5" />
+      {dict.chat.replaceReply}
+    </button>
+  ) : replacing && body.canReplaceReply ? (
+    <span className="text-xs text-muted" role="status">
+      {dict.chat.replacingReply}
+    </span>
+  ) : null
 
   const sourceMessageId = message.backendMessageId
 
@@ -308,8 +267,12 @@ function MessageBubbleWithBody({
       null,
       <div className="sa-quote-status" role="status">
         {body.error || dict.chat.summary.cancelled}
-        {body.error && retryableMessage?.id === message.id && (
-          <button className="ml-2 underline" onClick={() => void retryAssistantReply(message.id)} type="button">
+        {body.error && retryable && (
+          <button
+            className="ml-2 underline"
+            onClick={() => void controller.retryAssistantReply(message.id)}
+            type="button"
+          >
             {dict.common.retry}
           </button>
         )}
@@ -393,7 +356,7 @@ function MessageBubbleWithBody({
             className="w-[min(560px,calc(100%-2rem))] max-h-80 overflow-y-auto rounded-2xl border border-line-standard bg-surface-card/95 p-3.5 text-[13px] leading-relaxed text-body shadow-lg backdrop-blur-glass animate-in fade-in slide-in-from-top-1 duration-150"
             id={cardId}
           >
-            <div className="whitespace-pre-wrap break-words select-text cursor-text">
+            <div className="whitespace-pre-wrap [overflow-wrap:anywhere] select-text cursor-text">
               {summary || <span className="text-faint">{dict.chat.summary.emptyBody}</span>}
             </div>
           </div>
@@ -432,27 +395,8 @@ function MessageBubbleWithBody({
   }
 
   const isVoiceBarMode = variant === 'companion' && !isUser && body.replyType === 'voice' && Boolean(body.replyAudio)
-  const isVoicePendingOrStreaming = isVoiceBarMode && body.streaming
 
-  // 必须有后端 Message.id 才能回传；回合进行中服务端会拒绝撤回，菜单项一并隐藏。
-  const canOperate =
-    !readOnly &&
-    Boolean(message.backendMessageId) &&
-    !editing &&
-    !turnInFlight &&
-    !body.streaming &&
-    !body.error &&
-    !body.cancelled &&
-    !body.toolName
-
-  const canFork = canOperate
-
-  // 避免误点助手行变成撤回伙伴上一句。
-  const canUndo = isUser && sessionKind === 'standard' && canOperate
-  const canEdit = isUser && canOperate && pendingPromptBatch.length === 0 && message.subtype === undefined
-
-  // 用户附件渲染为可点击图片卡；正文剔除附件指令行，纯图片消息不渲染空气泡。
-  const visibleText = isUser ? stripAttachmentDirectives(body.text) : body.text
+  const visibleText = isUser ? displayUserText(body.text) : body.text
   // 流式追加时去除前导空行防撑大气泡上方，非流式时去除首尾空白、保留内部段落。
   const displayText = body.streaming ? visibleText.trimStart() : visibleText.trim()
 
@@ -463,17 +407,6 @@ function MessageBubbleWithBody({
   const toolOnly = tools.length > 0 && !displayText && !body.error && !body.cancelled
   const showToolIndicator = !isUser && tools.length > 0
   const showCompanionToolWait = variant === 'companion' && toolOnly && Boolean(body.streaming)
-
-  // 只要消息具有非空可见正文且非流式传输中，即允许一键复制
-  const canCopy = Boolean(displayText) && !body.streaming && !isVoicePendingOrStreaming
-
-  const copyToClipboard = async (text: string): Promise<void> => {
-    try {
-      await copy(text)
-    } catch (err) {
-      notifyError(err, dict.chat.copy.failed)
-    }
-  }
 
   // 右键时刻捕获选区：随后点击菜单项会清掉选区；仅当选区与本气泡相交才提供"复制所选"。
   const handleContextMenu = (event: MessageMenuEvent): void => {
@@ -487,7 +420,7 @@ function MessageBubbleWithBody({
     const selectionText = rawSelection && selection?.containsNode(event.currentTarget, true) ? rawSelection : ''
 
     // 按消息可用性装配菜单项；一项都没有（如纯流式等待）时只拦截原生菜单，不弹菜单。
-    if (!selectionText && !canCopy && !canEdit && !canUndo && !canFork && !canQuote) {
+    if (!selectionText && !(displayText && !body.streaming) && !canQuote) {
       return
     }
 
@@ -499,11 +432,6 @@ function MessageBubbleWithBody({
     <div
       className={cn('relative flex shrink-0 gap-2.5 overflow-visible', isUser ? 'justify-end' : 'justify-start')}
       data-avatar={avatar}
-      data-message-key={
-        message.backendMessageId !== undefined && body.replyIndex !== undefined
-          ? voicePlaybackKey(message.backendMessageId, body.replyIndex)
-          : undefined
-      }
       onContextMenu={handleContextMenu}
       onKeyDown={handleContextMenu}
       ref={isUser || body.replyLink ? bubbleRef : undefined}
@@ -515,7 +443,7 @@ function MessageBubbleWithBody({
         <div className={cn('flex min-w-0 flex-col', isUser ? 'items-end' : 'items-start')}>
           {quotePreview}
           {body.attachments?.length ? (
-            <div className="flex flex-col gap-1">
+            <div className="flex max-w-full flex-col gap-1">
               {body.attachments.map((a, index) => (
                 <QuoteFrame key={index} target={attachmentTarget(a.sourceIndex ?? index)}>
                   <ChatMediaCard item={{ type: a.type, url: a.url }} />
@@ -526,9 +454,9 @@ function MessageBubbleWithBody({
           ) : null}
           {showToolIndicator && variant === 'assistant' ? <ToolChipTimeline active={toolOnly} tools={tools} /> : null}
           {isVoiceBarMode ? (
-            isVoicePendingOrStreaming ? (
+            body.streaming ? (
               <div
-                className="relative select-text cursor-text whitespace-pre-wrap break-words rounded-2xl px-4 py-2.5 text-xs leading-relaxed shadow-xs backdrop-blur-md border border-line-standard bg-surface-card text-strong"
+                className="relative select-text cursor-text whitespace-pre-wrap [overflow-wrap:anywhere] rounded-2xl px-4 py-2.5 text-xs leading-relaxed shadow-xs backdrop-blur-md border border-line-standard bg-surface-card text-strong"
                 data-message-text
               >
                 <span className="animate-pulse text-faint">{dict.chat.typing}</span>
@@ -551,7 +479,7 @@ function MessageBubbleWithBody({
             <div
               aria-haspopup={canFocusQuote ? 'menu' : undefined}
               className={cn(
-                'relative select-text cursor-text whitespace-pre-wrap break-words rounded-2xl px-4 py-2.5 text-xs leading-relaxed shadow-sm',
+                'relative select-text cursor-text whitespace-pre-wrap [overflow-wrap:anywhere] rounded-2xl px-4 py-2.5 text-xs leading-relaxed shadow-sm',
                 MENU_FOCUS_STYLE,
                 isUser
                   ? 'border border-accent-line/45 text-strong shadow-[inset_0_1px_0.5px_rgba(255,255,255,0.35)] backdrop-blur-xl backdrop-saturate-180'
@@ -570,12 +498,12 @@ function MessageBubbleWithBody({
               tabIndex={canFocusQuote ? 0 : -1}
             >
               {body.error ? (
-                <span className="flex flex-wrap items-center gap-x-3 gap-y-2 text-amber-500">
+                <span className="flex flex-wrap items-center gap-x-3 gap-y-2 text-warning">
                   <span>{body.error}</span>
-                  {retryableMessage?.id === message.id && (
+                  {retryable && (
                     <button
                       className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line-standard px-2 py-1 text-strong transition hover:bg-fill-hover disabled:cursor-not-allowed disabled:opacity-50"
-                      onClick={() => void retryAssistantReply(message.id)}
+                      onClick={() => void controller.retryAssistantReply(message.id)}
                       type="button"
                     >
                       <RefreshCw className="size-3.5" />
@@ -616,7 +544,7 @@ function MessageBubbleWithBody({
             </div>
           ) : null}
           {body.media?.length ? (
-            <div className="mt-1 flex flex-col gap-1">
+            <div className="mt-1 flex max-w-full flex-col gap-1">
               {body.media.map((m, index) => (
                 <QuoteFrame key={index} target={body.replyMedia ? null : attachmentTarget(index)}>
                   <ChatMediaCard item={m} />
@@ -626,52 +554,18 @@ function MessageBubbleWithBody({
           ) : null}
           {replaceAction}
         </div>
-        {activeMenuPosition
-          ? renderMenu(activeMenuPosition, [
-              ...(menuQuoteItem ? [menuQuoteItem] : []),
-              ...(menuSelection
-                ? [
-                    {
-                      icon: Copy,
-                      label: dict.chat.contextMenu.copySelection,
-                      onSelect: () => void copyToClipboard(menuSelection)
-                    }
-                  ]
-                : []),
-              ...(canCopy
-                ? [
-                    {
-                      icon: Copy,
-                      label: dict.chat.copy.label,
-                      onSelect: () => void copyToClipboard(displayText)
-                    }
-                  ]
-                : []),
-              ...(canEdit
-                ? [{ icon: Pencil, label: dict.chat.edit.label, onSelect: () => startEditingMessage(message.id) }]
-                : []),
-              ...(canUndo && sourceMessageId !== undefined
-                ? [
-                    {
-                      disabled: sessionActions.undo.disabled,
-                      icon: ArrowBackUp,
-                      label: sessionActions.undo.label,
-                      onSelect: () => void sessionActions.runUndo(sourceMessageId)
-                    }
-                  ]
-                : []),
-              ...(canFork && sourceMessageId !== undefined
-                ? [
-                    {
-                      disabled: sessionActions.fork.disabled,
-                      icon: GitFork,
-                      label: sessionActions.fork.label,
-                      onSelect: () => void sessionActions.runFork(sourceMessageId)
-                    }
-                  ]
-                : [])
-            ])
-          : null}
+        {activeMenuPosition ? (
+          <ChatMessageMenu
+            body={body}
+            id={menuId}
+            message={message}
+            onClose={closeMenu}
+            position={activeMenuPosition}
+            quote={menuQuoteItem}
+            selection={menuSelection}
+            text={displayText}
+          />
+        ) : null}
       </div>
     </div>
   )
@@ -723,7 +617,7 @@ function ReasoningBlock({
         />
       </button>
       {expanded ? (
-        <div className="mt-1.5 max-h-60 max-w-full overflow-y-auto rounded-xl border border-line-standard bg-surface-card p-3 text-[11px] leading-relaxed text-body shadow-inner backdrop-blur-md select-text cursor-text whitespace-pre-wrap break-words font-sans">
+        <div className="mt-1.5 max-h-60 max-w-full overflow-y-auto rounded-xl border border-line-standard bg-surface-card p-3 text-[11px] leading-relaxed text-body shadow-inner backdrop-blur-md select-text cursor-text whitespace-pre-wrap [overflow-wrap:anywhere] font-sans">
           {trimmed ? trimmed : <span className="text-faint italic">{dict.chat.reasoning.thinkingStreaming}</span>}
         </div>
       ) : null}
@@ -731,5 +625,4 @@ function ReasoningBlock({
   )
 }
 
-// React.memo 保证历史气泡不会随 ConversationSurface 的其他状态变化重渲染。
 export const MessageBubble = memo(MessageBubbleInner)

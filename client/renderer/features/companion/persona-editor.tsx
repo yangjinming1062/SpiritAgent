@@ -6,7 +6,6 @@ import { Chip, FIELD_LABEL, INPUT_CLASS } from '@/ui'
 import type { PersonaEditableField } from '@protocol'
 
 import {
-  FIELD_PRESETS,
   fieldMaxLength,
   isMultilineField,
   PERSONA_GROUPS,
@@ -29,13 +28,19 @@ export function PersonaEditor({
   onChange: (key: PersonaEditableField, value: string) => void
   values: PersonaValues
 }): React.JSX.Element {
-  const t = useStrings().settings.persona
+  const strings = useStrings()
+  const t = strings.settings.persona
   const meta = personaFieldMeta(t)
 
   const field = (key: PersonaEditableField): React.JSX.Element => {
     const { label, placeholder } = meta[key]
     const id = `persona-field-${key}`
-    const presets = FIELD_PRESETS[key]
+
+    const presets =
+      key === 'relationship' || key === 'personality' || key === 'speaking_style'
+        ? strings.onboarding.presets[key]
+        : undefined
+
     const error = errors[key]
     const multiline = isMultilineField(key)
 
@@ -87,7 +92,8 @@ export function PersonaEditor({
 }
 
 export function PersonaReadout({ values }: { values: PersonaValues }): React.JSX.Element {
-  const t = useStrings().settings.persona
+  const strings = useStrings()
+  const t = strings.settings.persona
   const meta = personaFieldMeta(t)
 
   return (

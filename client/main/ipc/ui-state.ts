@@ -1,14 +1,14 @@
 import { randomUUID } from 'node:crypto'
 
-import type { BrowserWindow, IpcMain, WebContents } from 'electron'
+import type { BrowserWindow, WebContents } from 'electron'
 
 import {
   type AppNavigationTarget,
-  IPC,
   isActionsUiSnapshot,
   isAppearanceUiSnapshot,
   isCompanionEditorUiSnapshot,
   isDiaryUiSnapshot,
+  isPendingAttachment,
   isSceneUiSnapshot,
   isVisualsUiSnapshot,
   isWardrobeDesignUiSnapshot,
@@ -17,12 +17,14 @@ import {
   type MainUiStateUpdate,
   normalizeAppNavigation,
   type UiInputBusyState,
-  type UiStateReply,
   type UiStateRequest
 } from '@ipc/contracts'
 
 import { isMessageQuote } from '../../../shared/chat-quote-data'
 import { isLifeReaderState } from '../../../shared/life-reader-state'
+import { isResourceId } from '../../../shared/resource-id'
+import { type MainIpc, scopedHandlers } from '../shared/ipc'
+import { sendToSender } from '../shared/utils'
 
 interface UiStateOptions {
   accountId: () => string | null
@@ -37,12 +39,105 @@ interface UiStateOptions {
 interface WaitingReply {
   sender: WebContents
   authSessionId: string
-  request: UiStateRequest
-  resolve: () => void
-  reject: (error: Error) => void
+  kind: UiStateRequest['kind']
+  finish: (error?: Error) => void
 }
 
-function stateData(raw: MainUiStateData): MainUiStateData {
+type Draft = MainUiStateData['conversation']['drafts'][number]
+
+function validEdit(edit: Draft['editing'], sessionId: string | null): boolean {
+  if (edit === null) {
+    return true
+  }
+
+  if (
+    !sessionId ||
+    edit?.sessionId !== sessionId ||
+    !isResourceId(edit.sourceMessageId) ||
+    typeof edit.text !== 'string'
+  ) {
+    return false
+  }
+
+  const files = edit.attachments
+
+  return (
+    files === undefined ||
+    (Array.isArray(files) &&
+      files.every(
+        file =>
+          (file?.type === 'image' || file?.type === 'video' || file?.type === 'audio') &&
+          typeof file.url === 'string' &&
+          !!file.url.trim() &&
+          (file.sourceIndex === undefined || (Number.isSafeInteger(file.sourceIndex) && file.sourceIndex >= 0)) &&
+          (file.duration === undefined || (Number.isFinite(file.duration) && file.duration >= 0)) &&
+          (file.transcript === undefined || typeof file.transcript === 'string')
+      ))
+  )
+}
+
+function validAnchor(anchor: Draft['scrollAnchor']): boolean {
+  return (
+    anchor === null ||
+    (Number.isFinite(anchor?.top) &&
+      Number.isFinite(anchor.offset) &&
+      (anchor.height === undefined || (Number.isFinite(anchor.height) && anchor.height > 0)) &&
+      typeof anchor.followBottom === 'boolean' &&
+      (anchor.messageKey === undefined || typeof anchor.messageKey === 'string'))
+  )
+}
+
+function conversationData(
+  conversation: MainUiStateUpdate['conversation'],
+  previous?: MainUiStateSnapshot
+): MainUiStateData['conversation'] {
+  if (
+    !conversation ||
+    !(conversation.selectedSessionId === null || isResourceId(conversation.selectedSessionId)) ||
+    !Array.isArray(conversation.drafts)
+  ) {
+    throw new Error('对话状态无效。')
+  }
+
+  const sessions = new Set<string | null>()
+  const saved = new Map(previous?.conversation.drafts.map(draft => [draft.sessionId, draft.pending]))
+
+  const drafts = conversation.drafts.map(draft => {
+    const { sessionId, editing, scrollAnchor } = draft
+
+    if (
+      !(sessionId === null || isResourceId(sessionId)) ||
+      sessions.has(sessionId) ||
+      typeof draft.text !== 'string' ||
+      (draft.quote != null && !isMessageQuote(draft.quote)) ||
+      !validEdit(editing, sessionId) ||
+      !validAnchor(scrollAnchor)
+    ) {
+      throw new Error('对话草稿无效。')
+    }
+
+    sessions.add(sessionId)
+    let pending = draft.pending
+
+    if (typeof pending === 'number') {
+      const files = saved.get(sessionId)
+
+      if (!files || previous?.revision !== pending) {
+        throw new Error('附件列表已变化，请重新保存。')
+      }
+
+      pending = files
+    } else if (!Array.isArray(pending) || !pending.every(file => isPendingAttachment(file, sessionId))) {
+      throw new Error('附件列表无效。')
+    }
+
+    return { ...draft, pending }
+  })
+
+  return { selectedSessionId: conversation.selectedSessionId, drafts }
+}
+
+function stateData(raw: MainUiStateUpdate, previous?: MainUiStateSnapshot): MainUiStateData {
   if (!isLifeReaderState(raw?.life)) {
     throw new Error('生活页状态无效。')
   }
@@ -51,31 +146,9 @@ function stateData(raw: MainUiStateData): MainUiStateData {
     throw new Error('日记页状态无效。')
   }
 
-  const conversation = raw?.conversation
+  const conversation = conversationData(raw.conversation, previous)
 
-  if (
-    !conversation ||
-    !(conversation.selectedSessionId === null || typeof conversation.selectedSessionId === 'string') ||
-    !Array.isArray(conversation.drafts) ||
-    !conversation.drafts.every(
-      draft =>
-        draft &&
-        (draft.sessionId === null || typeof draft.sessionId === 'string') &&
-        typeof draft.text === 'string' &&
-        (draft.quote == null || isMessageQuote(draft.quote)) &&
-        Array.isArray(draft.externalPaths) &&
-        draft.externalPaths.every(path => typeof path === 'string') &&
-        (draft.pending === null || ['image', 'video', 'file', 'folder'].includes(draft.pending?.type)) &&
-        (draft.editing === null || typeof draft.editing?.text === 'string') &&
-        (draft.scrollAnchor === null || Number.isFinite(draft.scrollAnchor?.top))
-    )
-  ) {
-    throw new Error('对话状态无效。')
-  }
-
-  const visuals = raw.visuals
-
-  if (!isVisualsUiSnapshot(visuals)) {
+  if (!isVisualsUiSnapshot(raw.visuals)) {
     throw new Error('影像页状态无效。')
   }
 
@@ -95,27 +168,37 @@ function stateData(raw: MainUiStateData): MainUiStateData {
     throw new Error('造型制作状态无效。')
   }
 
-  const companionEditors = raw.companionEditors
-
-  if (!isCompanionEditorUiSnapshot(companionEditors)) {
+  if (!isCompanionEditorUiSnapshot(raw.companionEditors)) {
     throw new Error('伙伴编辑状态无效。')
   }
 
-  return structuredClone({
+  return {
     navigation: normalizeAppNavigation(raw.navigation),
     life: raw.life,
     diary: raw.diary,
     conversation,
-    visuals,
+    visuals: raw.visuals,
     actions: raw.actions,
     appearance: raw.appearance,
     scene: raw.scene,
     wardrobeDesign: raw.wardrobeDesign,
-    companionEditors
-  })
+    companionEditors: raw.companionEditors
+  }
 }
 
-// 仅在本机进程内保留账户视图；字节和文件授权仍由既有资源入口管理。
+function checkedInput(state: UiInputBusyState): UiInputBusyState {
+  if (
+    typeof state?.recording !== 'boolean' ||
+    typeof state.uploading !== 'boolean' ||
+    typeof state.submitting !== 'boolean'
+  ) {
+    throw new Error('输入状态无效。')
+  }
+
+  return state
+}
+
+// IPC 已复制入参和回执，进程内以不可变快照保留每个账户的最后一份视图。
 export function createUiStateBridge(options: UiStateOptions) {
   const states = new Map<string, MainUiStateSnapshot>()
 
@@ -143,7 +226,7 @@ export function createUiStateBridge(options: UiStateOptions) {
 
       if (!sender.isDestroyed()) {
         try {
-          sender.send(IPC.event.uiStateOwnerChanged, { authSessionId, owned: false })
+          sendToSender(sender, 'spiritagent:ui-state:owner-changed', { authSessionId, owned: false })
         } catch (error) {
           options.log(`[ui-state] 界面交接资格撤销通知失败：${String(error)}`)
         }
@@ -177,7 +260,7 @@ export function createUiStateBridge(options: UiStateOptions) {
 
   function assignOwner(sender: WebContents, authSessionId: string): void {
     const accountId = assertSession(sender, authSessionId)
-    sender.send(IPC.event.uiStateOwnerChanged, { authSessionId, owned: true })
+    sendToSender(sender, 'spiritagent:ui-state:owner-changed', { authSessionId, owned: true })
 
     if (isOwner(sender)) {
       return
@@ -196,6 +279,8 @@ export function createUiStateBridge(options: UiStateOptions) {
       disposed ||
       sender.isDestroyed() ||
       !accountId ||
+      typeof authSessionId !== 'string' ||
+      !authSessionId ||
       options.authIdentity() !== authSessionId ||
       !(input ? options.isInputSender(sender) : options.isViewSender(sender))
     ) {
@@ -205,11 +290,9 @@ export function createUiStateBridge(options: UiStateOptions) {
     return accountId
   }
 
-  function write(sender: WebContents, update: MainUiStateUpdate): MainUiStateSnapshot {
-    const accountId = assertSession(sender, update.authSessionId)
-
+  function write(accountId: string, update: MainUiStateUpdate, previous?: MainUiStateSnapshot): number {
     const snapshot = {
-      ...stateData(update),
+      ...stateData(update, previous),
       accountId,
       authSessionId: update.authSessionId,
       revision: ++revision
@@ -217,7 +300,7 @@ export function createUiStateBridge(options: UiStateOptions) {
 
     states.set(accountId, snapshot)
 
-    return snapshot
+    return snapshot.revision
   }
 
   function getSnapshot(): MainUiStateSnapshot | null {
@@ -225,7 +308,7 @@ export function createUiStateBridge(options: UiStateOptions) {
     const authSessionId = options.authIdentity()
     const saved = accountId ? states.get(accountId) : null
 
-    return saved && authSessionId ? structuredClone({ ...saved, authSessionId }) : null
+    return saved && authSessionId ? { ...saved, authSessionId } : null
   }
 
   function request(win: BrowserWindow, message: UiStateRequest, signal?: AbortSignal): Promise<void> {
@@ -271,14 +354,13 @@ export function createUiStateBridge(options: UiStateOptions) {
       waiting.set(message.requestId, {
         sender,
         authSessionId,
-        request: message,
-        resolve: () => finish(),
-        reject: error => finish(error)
+        kind: message.kind,
+        finish
       })
       signal?.addEventListener('abort', onAbort, { once: true })
 
       try {
-        sender.send(IPC.event.uiStateRequest, message)
+        sendToSender(sender, 'spiritagent:ui-state:request', message)
       } catch (error) {
         finish(error instanceof Error ? error : new Error('界面状态发送失败。'))
       }
@@ -307,13 +389,7 @@ export function createUiStateBridge(options: UiStateOptions) {
     return activities.some(state => state.submitting) ? '请等待消息发送或核对提交结果后切换运行模式。' : null
   }
 
-  function reportInput(sender: WebContents, authSessionId: string, raw: UiInputBusyState): void {
-    const state = {
-      recording: raw?.recording === true,
-      uploading: raw?.uploading === true,
-      submitting: raw?.submitting === true
-    }
-
+  function reportInput(sender: WebContents, authSessionId: string, state: UiInputBusyState): void {
     const existing = inputs.get(sender)
 
     if (existing) {
@@ -349,8 +425,9 @@ export function createUiStateBridge(options: UiStateOptions) {
     options.onBusyChanged()
   }
 
-  function register(ipcMain: IpcMain): () => void {
-    ipcMain.handle(IPC.invoke.uiStateGet, (event, authSessionId: string) => {
+  function register(ipcMain: MainIpc): () => void {
+    const { handle, dispose } = scopedHandlers(ipcMain)
+    handle('spiritagent:ui-state:get', (event, authSessionId) => {
       if (disposed) {
         return null
       }
@@ -359,16 +436,18 @@ export function createUiStateBridge(options: UiStateOptions) {
 
       return getSnapshot()
     })
-    ipcMain.handle(IPC.invoke.uiStateUpdate, (event, update: MainUiStateUpdate) => {
-      assertSession(event.sender, update?.authSessionId)
+    handle('spiritagent:ui-state:update', (event, update) => {
+      const accountId = assertSession(event.sender, update?.authSessionId)
 
       if (!isOwner(event.sender) || !options.isActiveSender(event.sender)) {
         throw new Error('当前界面已失去状态保存资格。')
       }
 
-      write(event.sender, update)
+      const previous = states.get(accountId)
+
+      return write(accountId, update, previous?.authSessionId === update.authSessionId ? previous : undefined)
     })
-    ipcMain.handle(IPC.invoke.uiStateReady, (event, authSessionId: string, restoredRevision: number) => {
+    handle('spiritagent:ui-state:ready', (event, authSessionId, restoredRevision) => {
       if (disposed) {
         return false
       }
@@ -385,15 +464,15 @@ export function createUiStateBridge(options: UiStateOptions) {
 
       return true
     })
-    ipcMain.handle(IPC.invoke.uiStateInputBusy, (event, authSessionId: string, raw: UiInputBusyState) => {
+    handle('spiritagent:ui-state:input-busy', (event, authSessionId, raw) => {
       if (disposed) {
         return
       }
 
       assertSession(event.sender, authSessionId, true)
-      reportInput(event.sender, authSessionId, raw)
+      reportInput(event.sender, authSessionId, checkedInput(raw))
     })
-    ipcMain.handle(IPC.invoke.uiStateReply, (event, reply: UiStateReply) => {
+    handle('spiritagent:ui-state:reply', (event, reply) => {
       const pending = waiting.get(reply?.requestId)
 
       if (!pending || pending.sender !== event.sender) {
@@ -401,45 +480,34 @@ export function createUiStateBridge(options: UiStateOptions) {
       }
 
       try {
-        assertSession(event.sender, reply.authSessionId)
+        const accountId = assertSession(event.sender, reply.authSessionId)
 
-        if (pending.authSessionId !== reply.authSessionId || reply.kind !== pending.request.kind) {
+        if (pending.authSessionId !== reply.authSessionId || reply.kind !== pending.kind) {
           throw new Error('界面交接账户已变化。')
         }
 
-        if (reply.kind === 'capture') {
-          if ('error' in reply) {
-            throw new Error(reply.error)
-          }
+        if ('error' in reply) {
+          throw new Error(typeof reply.error === 'string' && reply.error.trim() ? reply.error : '界面交接失败。')
+        }
 
+        if (reply.kind === 'capture') {
           if (!isOwner(event.sender)) {
             throw new Error('来源界面已失去状态交接资格。')
           }
 
-          write(event.sender, { ...reply.data, authSessionId: reply.authSessionId })
+          const busy = checkedInput(reply.inputBusy)
+          write(accountId, { ...reply.data, authSessionId: reply.authSessionId })
           // 同一个捕获回复确认当前输入资格，避免模式切换早于独立的忙状态 IPC。
-          reportInput(event.sender, reply.authSessionId, reply.inputBusy)
-        } else if (reply.error) {
-          throw new Error(reply.error)
+          reportInput(event.sender, reply.authSessionId, busy)
         }
 
-        pending.resolve()
+        pending.finish()
       } catch (error) {
-        pending.reject(error instanceof Error ? error : new Error('界面交接失败。'))
+        pending.finish(error instanceof Error ? error : new Error('界面交接失败。'))
       }
     })
 
-    unregister = () => {
-      for (const channel of [
-        IPC.invoke.uiStateGet,
-        IPC.invoke.uiStateUpdate,
-        IPC.invoke.uiStateReady,
-        IPC.invoke.uiStateInputBusy,
-        IPC.invoke.uiStateReply
-      ]) {
-        ipcMain.removeHandler(channel)
-      }
-    }
+    unregister = dispose
 
     return unregister
   }
@@ -453,7 +521,7 @@ export function createUiStateBridge(options: UiStateOptions) {
     releaseOwner()
 
     for (const pending of waiting.values()) {
-      pending.reject(new Error('应用正在退出。'))
+      pending.finish(new Error('应用正在退出。'))
     }
 
     states.clear()
@@ -479,7 +547,7 @@ export function createUiStateBridge(options: UiStateOptions) {
       snapshot.navigation = next
 
       if (next.focus.page === 'chat' && next.focus.sessionId) {
-        snapshot.conversation.selectedSessionId = next.focus.sessionId
+        snapshot.conversation = { ...snapshot.conversation, selectedSessionId: next.focus.sessionId }
       }
     }
 
@@ -509,7 +577,7 @@ export function createUiStateBridge(options: UiStateOptions) {
     getSnapshot,
     isOwner,
     releaseOwner,
-    capture: async (win: BrowserWindow, signal?: AbortSignal): Promise<MainUiStateSnapshot | null> => {
+    capture: async (win: BrowserWindow, signal?: AbortSignal): Promise<void> => {
       if (!isOwner(win.webContents)) {
         throw new Error('当前界面状态尚未恢复，不能交接。')
       }
@@ -519,8 +587,6 @@ export function createUiStateBridge(options: UiStateOptions) {
         { kind: 'capture', requestId: randomUUID(), authSessionId: options.authIdentity() ?? '' },
         signal
       )
-
-      return getSnapshot()
     },
     prepareRestore,
     restore: async (win: BrowserWindow, target?: AppNavigationTarget): Promise<void> => {
@@ -532,7 +598,7 @@ export function createUiStateBridge(options: UiStateOptions) {
       clearInputs()
 
       for (const pending of waiting.values()) {
-        pending.reject(new Error('界面交接账户已变化。'))
+        pending.finish(new Error('界面交接账户已变化。'))
       }
     },
     forgetAccount: (accountId: string): void => {

@@ -34,11 +34,10 @@ struct Window {
   AXUIElementRef element;
   Application application;
   uint32_t number;
-  Rect bounds;
   std::string id;
   std::atomic<int64_t> lastActive;
-  Window(AXUIElementRef value, const Application &app, uint32_t num, Rect rect, std::string key)
-      : element((AXUIElementRef)CFRetain(value)), application(app), number(num), bounds(rect),
+  Window(AXUIElementRef value, const Application &app, uint32_t num, std::string key)
+      : element((AXUIElementRef)CFRetain(value)), application(app), number(num),
         id(std::move(key)), lastActive(0) {}
   ~Window() { CFRelease(element); }
 };
@@ -87,7 +86,8 @@ std::string CanonicalPath(NSURL *url);
 std::vector<Application> Applications();
 bool Intersects(Rect first, Rect second);
 double Intersection(Rect first, Rect second);
-bool OnDisplay(Rect window, Rect target);
+std::vector<Rect> DisplayBounds();
+bool OnDisplay(Rect window, Rect target, const std::vector<Rect> &displays);
 std::vector<QuartzWindow> QuartzWindows();
 void InstallSpaceObserver();
 NSWindow *WindowForHandle(napi_env env, napi_value value);
@@ -134,6 +134,7 @@ void SetAXTimeout(AXUIElementRef element);
 Rect AXBounds(Job &job, AXUIElementRef element);
 void SetAttribute(Job &job, AXUIElementRef element, CFStringRef attribute, CFTypeRef value, const char *action);
 void Validate(Job &job, const std::shared_ptr<Window> &window);
+void ValidateMove(Rect area);
 void ValidateOnDisplay(Job &job, const std::shared_ptr<Window> &window);
 void NoModal(Job &job, const std::shared_ptr<Window> &window);
 std::shared_ptr<Window> ResolveWindow(const std::string &id);

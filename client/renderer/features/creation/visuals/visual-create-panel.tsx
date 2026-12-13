@@ -1,10 +1,11 @@
 import { useStore } from '@nanostores/react'
 import type React from 'react'
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 
 import { $appNavigationRevision, openCreation } from '@/app/navigation/app-navigation'
 import { MediaPreview } from '@/features/media'
 import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
+import { useAsyncLoader } from '@/shared/hooks/use-async-loader'
 import { ArrowLeft, ImagePlus } from '@/shared/lib/icons'
 import { failureText, ipcErrorCode, isUncertainMutationIpc } from '@/shared/lib/ipc-error'
 import { cn } from '@/shared/lib/utils'
@@ -19,8 +20,8 @@ import {
   FIELD_LABEL,
   INPUT_CLASS
 } from '@/ui'
-import type { PageFocus } from '@ipc/contracts'
-import type { VisualDetail, VisualInterpretation, VisualJob } from '@protocol'
+import { type PageFocus, VIDEO_UPLOAD_MAX_MIB } from '@ipc/contracts'
+import type { VisualDetail, VisualJob } from '@protocol'
 
 import { composeDescribedInput } from '../../../../../shared/described-input'
 import {
@@ -34,31 +35,12 @@ import {
 } from '../../../../../shared/visuals'
 
 import { visualsApi } from './api'
-import { $visualsUi, beginStudioInterpretation, captureStudioDraft, updateStudio } from './visuals-state'
+import { $visualsUi, captureStudioDraft, updateStudio } from './visuals-state'
 
 type CreationFocus = Extract<PageFocus, { page: 'creation' }>
 
-const VISUAL_ACCEPT = 'image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm,video/quicktime,.mov'
+const VISUAL_ACCEPT = visualReferenceAccept(true) + ',video/webm,.webm'
 
-const ACCEPTED_MIME = [
-  'image/png',
-  'image/jpeg',
-  'image/webp',
-  'image/gif',
-  'video/mp4',
-  'video/webm',
-  'video/quicktime'
-]
-
-/** 文件校验：先按 MIME，再按扩展名兜底（MOV 部分系统不回报 MIME）。 */
-function acceptedFile(file: File): boolean {
-  return ACCEPTED_MIME.includes(file.type) || /\.(png|jpe?g|webp|gif|mp4|webm|mov)$/i.test(file.name)
-}
-
-/**
- * 创建影像专注视图：描述 → 预览 → 确认；上传是独立入口，拖放或选文件后提交。
- * 客户端不解析草稿字段，只展示服务端给出的摘要与细节。
- */
 export function VisualCreatePanel({
   editor,
   returnTo,
@@ -83,9 +65,10 @@ export function VisualCreatePanel({
   const videoMode = editor === 'create' && studio.intent === 'video'
   const heading = uploadMode ? v.composer.upload : section === 'sprite' ? v.composer.createSprite : v.composer.create
 
-  const preview = studio.preview as VisualInterpretation | null
+  const preview = studio.preview
   const [busy, setBusy] = useState<'interpret' | 'create' | 'upload' | 'reference' | null>(null)
-  const [referenceVideo, setReferenceVideo] = useState<boolean | null>(null)
+  const options = useAsyncLoader(videoMode && !preview ? visualsApi.creationOptions : null)
+  const referenceVideo = options.data?.reference_video
   const [error, setError] = useState('')
   const [file, setFile] = useState<File | null>(null)
   const [dragOver, setDragOver] = useState(false)
@@ -99,30 +82,6 @@ export function VisualCreatePanel({
   useLayoutEffect(() => {
     headingRef.current?.focus({ preventScroll: true })
   }, [])
-
-  useEffect(() => {
-    if (!videoMode) {
-      return
-    }
-
-    let current = true
-    void visualsApi.creationOptions().then(
-      result => {
-        if (current) {
-          setReferenceVideo(result.reference_video)
-        }
-      },
-      () => {
-        if (current) {
-          setReferenceVideo(null)
-        }
-      }
-    )
-
-    return () => {
-      current = false
-    }
-  }, [videoMode])
 
   const patch = (next: Partial<typeof studio>): void => {
     updateStudio(section, next)
@@ -162,22 +121,19 @@ export function VisualCreatePanel({
       return
     }
 
-    // 结果只在请求代次与草稿修订都未变时落地：改描述、换类型或退出都会作废在途整理。
-    const accept = beginStudioInterpretation(section)
     setBusy('interpret')
     setError('')
 
     try {
       const result = await visualsApi.interpret({ description, intent: studio.intent, reference_id: reference?.id })
 
-      if (!request.currentView() || !accept()) {
+      if (!request.currentView() || !request.currentDraft()) {
         return
       }
 
       patch({ preview: result, description, refinement: '', submissionUncertain: false })
     } catch (failure) {
-      // 过期失败不替换当前提示，也不清草稿。
-      if (request.currentView() && accept()) {
+      if (request.currentView() && request.currentDraft()) {
         if (ipcErrorCode(failure) === 'reference_missing') {
           updateStudio(section, { reference: null, preview: null, description, refinement: '' })
         }
@@ -206,7 +162,7 @@ export function VisualCreatePanel({
     setError('')
 
     try {
-      const job = await visualsApi.create(preview.draft as Record<string, unknown>)
+      const job = await visualsApi.create(preview.draft)
 
       if (!request.currentDraft()) {
         return
@@ -343,10 +299,6 @@ export function VisualCreatePanel({
 
       chooseFile(null)
 
-      if (fileInput.current) {
-        fileInput.current.value = ''
-      }
-
       onUploaded(result)
     } catch (failure) {
       if (current()) {
@@ -364,30 +316,49 @@ export function VisualCreatePanel({
     setFile(next)
   }
 
-  const acceptFiles = (list: FileList | File[]): void => {
+  const acceptFiles = (list: FileList): void => {
     if (busy) {
       return
     }
 
-    const files = Array.from(list)
+    const file = list[0]
 
-    if (files.length === 0) {
+    if (!file) {
       return
     }
 
-    if (files.length > 1) {
+    chooseFile(null)
+
+    if (list.length !== 1) {
       setError(v.composer.multipleFiles)
 
       return
     }
 
-    if (!acceptedFile(files[0])) {
+    const kind =
+      visualReferenceKind(file, true) ?? (file.type === 'video/webm' || /\.webm$/i.test(file.name) ? 'video' : null)
+
+    if (!kind) {
       setError(v.composer.unsupportedFile)
 
       return
     }
 
-    chooseFile(files[0])
+    if (!file.name.trim() || Array.from(file.name).length > 255) {
+      setError(v.composer.invalidFileName)
+
+      return
+    }
+
+    const limit = kind === 'image' ? 50 : VIDEO_UPLOAD_MAX_MIB
+
+    if (!file.size || file.size > limit * 1024 ** 2) {
+      setError(v.composer.fileSize(limit))
+
+      return
+    }
+
+    chooseFile(file)
     setError('')
   }
 
@@ -415,11 +386,13 @@ export function VisualCreatePanel({
     <div className="flex min-w-0 items-center gap-3">
       <MediaPreview key={reference.id} type={reference.media_kind} url={reference.preview_url}>
         {state => {
-          if (state.failed) {
+          if (state.status === 'failed') {
             return (
-              <p className="text-xs text-muted" role="status">
-                {t.referencePreviewFailed}
-              </p>
+              <ErrorBanner
+                message={t.referencePreviewFailed}
+                onRetry={state.onRetry}
+                retryLabel={strings.common.retry}
+              />
             )
           }
 
@@ -534,6 +507,13 @@ export function VisualCreatePanel({
                       </span>
                     )}
                   </div>
+                  {videoMode && options.error != null && (
+                    <ErrorBanner
+                      message={t.referenceOptionsFailed}
+                      onRetry={options.reload}
+                      retryLabel={strings.common.retry}
+                    />
+                  )}
                   <p className="text-xs text-muted">
                     {acceptsVideo
                       ? t.videoReferenceHint
@@ -737,7 +717,13 @@ export function VisualCreatePanel({
             <input
               accept={VISUAL_ACCEPT}
               className="hidden"
-              onChange={event => acceptFiles(event.currentTarget.files ?? [])}
+              onChange={event => {
+                if (event.currentTarget.files) {
+                  acceptFiles(event.currentTarget.files)
+                }
+
+                event.currentTarget.value = ''
+              }}
               ref={fileInput}
               type="file"
             />
@@ -759,18 +745,7 @@ export function VisualCreatePanel({
                 >
                   {v.composer.replaceFile}
                 </button>
-                <button
-                  className={BTN_GHOST}
-                  disabled={busy !== null}
-                  onClick={() => {
-                    chooseFile(null)
-
-                    if (fileInput.current) {
-                      fileInput.current.value = ''
-                    }
-                  }}
-                  type="button"
-                >
+                <button className={BTN_GHOST} disabled={busy !== null} onClick={() => chooseFile(null)} type="button">
                   {v.composer.removeFile}
                 </button>
               </div>

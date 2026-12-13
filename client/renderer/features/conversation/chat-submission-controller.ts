@@ -1,24 +1,17 @@
 import { computed } from 'nanostores'
 
 import type { SessionMessage } from '@protocol'
+import { trimOldest } from '@runtime'
 
 import type { ChatMessageController } from './chat-message-controller'
 import type { ConversationState } from './chat-runtime-state'
 import { beginConversationInputActivity } from './conversation-input-busy'
 import { createTurnControl } from './submission/cancel'
-import type {
-  PendingQueueProjection,
-  PromptSubmissionProjection,
-  SubmissionBase,
-  SubmissionPeers,
-  TurnControlProjection,
-  TurnRecoveryProjection
-} from './submission/context'
+import type { SubmissionBase } from './submission/context'
 import { createPromptSubmission } from './submission/prompt'
 import { createPendingQueue } from './submission/queue'
 import { createTurnRecovery } from './submission/recovery'
 
-/** 提交控制器：按能力装配取消、落库对齐、恢复与连发队列，对外保持单一命令面。 */
 export function createChatSubmissionController(
   state: ConversationState,
   messages: ChatMessageController,
@@ -27,44 +20,36 @@ export function createChatSubmissionController(
 ) {
   const settledRequests = new Set<string>()
 
-  function rememberSettled(requestId: string): void {
-    settledRequests.add(requestId)
-
-    if (settledRequests.size > 500) {
-      settledRequests.delete(settledRequests.values().next().value!)
+  const base: SubmissionBase = {
+    state,
+    messages,
+    isCurrent,
+    onReplyReplaced,
+    settledRequests,
+    // 各模块在命令执行时才能调用其他模块，统一从装配后的同一份命令读取。
+    get actions() {
+      return actions
     }
   }
 
-  const base: SubmissionBase = { state, messages, isCurrent, onReplyReplaced, settledRequests }
+  const { cancellation, observeRejectedSubmission, ...control } = createTurnControl(base)
 
-  let prompts: PromptSubmissionProjection
-  let queue: PendingQueueProjection
-  let control: TurnControlProjection
-  let recovery: TurnRecoveryProjection
-
-  // 协作面只做转发，模块之间的调用都发生在装配完成之后。
-  const peers: SubmissionPeers = {
-    get cancellation() {
-      return control.cancellation
-    },
-    rememberSettled,
-    submitPendingBatch: () => queue.submitPendingBatch(),
-    recoverUnconfirmedSubmission: () => recovery.recoverUnconfirmedSubmission(),
-    cancelPendingFlush: () => queue.cancelPendingFlush(),
-    preparePromptSubmission: (params, bubbleIds) => prompts.preparePromptSubmission(params, bubbleIds),
-    mergePersistedUserMessages: (list, requestId, ids, trackActive) =>
-      prompts.mergePersistedUserMessages(list, requestId, ids, trackActive),
-    applySessionState: event => prompts.applySessionState(event),
-    acceptPromptSubmission: result => prompts.acceptPromptSubmission(result),
-    cancellationRequested: requestId => control.cancellationRequested(requestId),
-    observeRejectedSubmission: (params, error) => control.observeRejectedSubmission(params, error),
-    isPromptUnconfirmed: requestId => recovery.isPromptUnconfirmed(requestId)
+  const commands = {
+    ...control,
+    ...createPromptSubmission(base),
+    ...createPendingQueue(base),
+    ...createTurnRecovery(base)
   }
 
-  prompts = createPromptSubmission(base, peers)
-  queue = createPendingQueue(base, peers)
-  control = createTurnControl(base, peers)
-  recovery = createTurnRecovery(base, peers)
+  const actions = {
+    ...commands,
+    cancellation,
+    observeRejectedSubmission,
+    rememberSettled(requestId: string) {
+      settledRequests.add(requestId)
+      trimOldest(settledRequests, 500)
+    }
+  }
 
   const { $pendingPromptBatch, $unconfirmedSubmission } = state.stores
 
@@ -87,33 +72,14 @@ export function createChatSubmissionController(
   return {
     activeRequestId: (): string | null => state.submission.activeRequestId,
     hasUnconfirmedSubmission: (): boolean => $unconfirmedSubmission.get() !== null,
-    stopActiveTurn: control.stopActiveTurn,
-    cancellationRequested: control.cancellationRequested,
-    submissionFailed: control.submissionFailed,
+    ...commands,
     disposeSubmission: () => {
-      queue.cancelPendingFlush()
-      control.cancellation.close()
+      commands.cancelPendingFlush()
+      cancellation.close()
       stopSubmissionActivity()
       finishSubmissionActivity?.()
       state.stores.$stoppingRequestId.set(null)
-    },
-    retryAssistantReply: control.retryAssistantReply,
-    replaceAssistantReply: control.replaceAssistantReply,
-    bindTrailingUserMessageIds: prompts.bindTrailingUserMessageIds,
-    preparePromptSubmission: prompts.preparePromptSubmission,
-    mergePersistedUserMessages: prompts.mergePersistedUserMessages,
-    applySessionState: prompts.applySessionState,
-    acceptPromptSubmission: prompts.acceptPromptSubmission,
-    recoverUnconfirmedSubmission: recovery.recoverUnconfirmedSubmission,
-    confirmTurnSettlement: recovery.confirmTurnSettlement,
-    acceptsTurnEvent: recovery.acceptsTurnEvent,
-    isPromptUnconfirmed: recovery.isPromptUnconfirmed,
-    pushPendingPrompt: queue.pushPendingPrompt,
-    clearPendingPrompts: queue.clearPendingPrompts,
-    schedulePendingFlush: queue.schedulePendingFlush,
-    cancelPendingFlush: queue.cancelPendingFlush,
-    submitPendingBatch: queue.submitPendingBatch,
-    pauseSubmissionRecovery: recovery.pauseSubmissionRecovery
+    }
   }
 }
 

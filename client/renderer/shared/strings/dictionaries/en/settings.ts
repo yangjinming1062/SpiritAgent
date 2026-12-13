@@ -2,13 +2,7 @@ import type { Dictionary } from '../zh'
 export const settings: Pick<Dictionary, 'settings' | 'toolsets'> = {
   settings: {
     nav: {
-      about: 'About',
-      theme: 'Theme',
-      interaction: 'Interaction',
-      persona: 'Persona',
-      shortcuts: 'Shortcuts',
-      voice: 'Voice',
-      companion: 'Companion'
+      about: 'About'
     },
     companion: {
       heading: 'Size and position',
@@ -17,6 +11,8 @@ export const settings: Pick<Dictionary, 'settings' | 'toolsets'> = {
       companionSizeHint: 'Default display scale of your companion.',
       scaleAria: 'Companion size',
       resetPosition: 'Reset companion position',
+      positionFailed: 'Couldn’t save your companion’s position. Please try again.',
+      scaleFailed: 'Couldn’t sync your companion’s size across windows.',
       resetPositionDesc: 'Move your companion back to its default position on the current display.'
     },
     shortcuts: {
@@ -33,6 +29,8 @@ export const settings: Pick<Dictionary, 'settings' | 'toolsets'> = {
       editAria: 'Click to edit shortcut',
       cancelHint: 'Esc to cancel',
       registeredOk: 'Global hotkey registered',
+      invalid: 'Invalid shortcut. Record it again.',
+      occupied: 'This shortcut is already in use.',
       registerFailed: 'Hotkey registration failed',
       clearAria: 'Clear shortcut',
       clearTitle: 'Disable / clear shortcut',
@@ -50,11 +48,10 @@ export const settings: Pick<Dictionary, 'settings' | 'toolsets'> = {
       refreshCode: 'New QR code',
       cancelCode: 'Cancel QR code',
       copyLink: 'Copy link',
-      copied: 'Copied',
-      copyFailed: 'Could not copy the link',
       connectFailed: 'Could not create a QR code',
       cancelFailed: 'Could not cancel the QR code',
       qrPrompt: 'Scan with your phone camera and open in the browser',
+      confirming: 'Checking the phone connection…',
       expiry: (seconds: number) =>
         `QR code expires in ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`,
       expired: 'QR code expired. Create a new one.',
@@ -72,8 +69,8 @@ export const settings: Pick<Dictionary, 'settings' | 'toolsets'> = {
       revokeAll: 'Revoke all access',
       revokeTitle: 'Revoke device access?',
       revokeAllTitle: 'Revoke access for all devices?',
-      revokeDescription:
-        'Phones will be signed out and their active conversations and local calls stopped. Completed actions will remain.',
+      revokeDescription: 'Devices will be signed out. Conversations and local tasks already accepted may continue.',
+      revokeUnconfirmed: 'Access is no longer listed. Connection closure is unconfirmed.',
       revokeFailed: 'Could not revoke access'
     },
     about: {
@@ -84,7 +81,7 @@ export const settings: Pick<Dictionary, 'settings' | 'toolsets'> = {
     },
     runner: {
       title: 'Runner configuration',
-      intro: 'Configure the local runner. Changes are saved automatically and take effect after the runner restarts.',
+      intro: 'Changes are saved automatically. New tasks use the updated settings once confirmed by the runner.',
       loading: 'Loading runner configuration…',
       failedLoad: 'Failed to load runner configuration',
       save: 'Save configuration',
@@ -95,6 +92,7 @@ export const settings: Pick<Dictionary, 'settings' | 'toolsets'> = {
       envLocal: 'Local',
       ssh: 'SSH connection',
       sshHost: 'Host',
+      portRange: 'Enter a whole number between 1 and 65535.',
       sshPort: 'Port',
       sshUser: 'Username',
       sshPassword: 'Password',
@@ -114,10 +112,10 @@ export const settings: Pick<Dictionary, 'settings' | 'toolsets'> = {
       emptyDescription: 'Try a broader search term.',
       enabledCount: (enabled: number, total: number) => `${enabled}/${total} toolsets enabled`,
       loadFailed: "Couldn't load toolsets",
-      loadFailedDescription: 'Try again.',
       saveFailed: "Couldn't save the toolset toggle"
     },
     inference: {
+      refreshFailed: 'Settings saved. Could not refresh this conversation.',
       heading: 'Inference & chat',
       intro:
         'Configure default parameters, reasoning depth, and context compression for all conversations without their own settings. Changes are saved automatically.',
@@ -214,6 +212,7 @@ export const settings: Pick<Dictionary, 'settings' | 'toolsets'> = {
       qrHint: (platform: string) =>
         `Scan with the ${platform} app and confirm. An ongoing login can finish after you close this page.`,
       qrResumed: 'A login is in progress. Check its status or get a new QR code.',
+      confirming: 'Checking sign-in status…',
       expiresIn: (seconds: number) => `The QR code and verification session expire in ${seconds} seconds`,
       check: 'Check login status',
       cancel: 'Cancel this login',
@@ -241,6 +240,7 @@ export const settings: Pick<Dictionary, 'settings' | 'toolsets'> = {
       speechHabits: 'Speaking habits',
       profilePortrait: 'Portrait',
       profileFullbody: 'Full-body image',
+      profileLoadFailed: 'Some profile images could not be loaded.',
       profileImageUnavailable: 'Image unavailable',
       viewPortrait: 'View portrait',
       viewFullbody: 'View full-body image',
@@ -300,10 +300,8 @@ export const settings: Pick<Dictionary, 'settings' | 'toolsets'> = {
           'The confirmed portrait defines the face and species. This description applies only to this generation.',
         feedbackLabel: 'What should change? (optional)',
         feedbackPlaceholder: 'Describe any changes to the body or pose, or leave blank to generate.',
-        generate: 'Generate full-body image',
         regenerate: 'Regenerate full-body image',
         editDisabledByReference: 'Refine is unavailable while a reference image is attached — remove it first',
-        reload: 'Reload',
         enlarge: 'Enlarge full-body image',
         historyTitle: 'Previous images',
         historyVersion: 'Version',
@@ -333,8 +331,6 @@ export const settings: Pick<Dictionary, 'settings' | 'toolsets'> = {
       backgroundHint:
         'These settings inform personality and daily life without changing confirmed appearance. Leave them blank or add them later.',
       skipBackground: 'Skip for now',
-      portraitLabel: 'Confirmed portrait',
-      fullbodyLabel: 'Confirmed full-body appearance',
       preparationWorking: 'Preparing transparent appearance and the initial outfit. You can continue other activities.',
       preparationRetry: 'Retry preparation',
       nameLabel: 'Name',
@@ -357,34 +353,17 @@ export const settings: Pick<Dictionary, 'settings' | 'toolsets'> = {
     },
     theme: {
       heading: 'Interface theme',
-      hint: "Themes apply to the main window, whisper and desktop mode interfaces; the companion's appearance is unaffected.",
-      themesHeading: 'Theme presets',
-      themesAriaLabel: 'Theme presets',
+      hint: 'One theme for the main window, Whisper and desktop mode. Your companion’s appearance stays the same.',
       activeBadge: 'Active',
       themes: {
-        night: { label: 'Night', description: 'Deep and calm — made for nighttime use' },
-        day: { label: 'Day', description: 'Warm and bright, full of energy' },
-        'night-clear': {
-          label: 'Night clear',
-          description: 'Dark translucent surface — the scene shows through the shell'
-        },
-        'day-clear': {
-          label: 'Day clear',
-          description: 'Light translucent surface — the scene shows through the shell'
-        }
+        night: { label: 'Night', description: 'Solid graphite for low light' },
+        day: { label: 'Day', description: 'Solid warm white for reading' },
+        'night-clear': { label: 'Night clear', description: 'Dark frosted glass' },
+        'day-clear': { label: 'Day clear', description: 'Light frosted glass' }
       },
-      materialHeading: 'Material effects',
-      materialTransparent: 'Clear mode (transparent)',
-      materialTransparentDesc:
-        'Enables liquid glass and frosted translucency — the scene flows with light, and the companion stays airy in window mode.',
-      materialTransparentDayNight: 'Day transparent / Night transparent',
-      materialSolid: 'Solid mode (classic)',
-      materialSolidDesc:
-        'Opaque surfaces in graphite and warm paper, with strong contrast — fits busier desktop backgrounds.',
-      materialSolidDayNight: 'Day / Night',
       reduceTransparency: 'Reduce transparency',
       reduceTransparencyDesc:
-        'Turns off glass blur and solidifies panels to cut compositing cost; true transparency outside the window is unaffected.'
+        'Make panels more opaque and turn off blur. Areas outside the window stay transparent. System settings and performance can also limit blur.'
     },
     memory: {
       filters: 'Filters',
@@ -425,15 +404,12 @@ export const settings: Pick<Dictionary, 'settings' | 'toolsets'> = {
       loading: 'Loading…',
       loadFailedHint: 'Failed to load',
       loadFailedToast: 'Failed to load long-term memory',
-      saveFailedHint: 'Save failed. Try again.',
+      saveFailedHint: 'Changes could not be saved.',
       saveFailedToast: 'Failed to save memory',
-      deleteFailedHint: 'Could not forget this memory. Please retry.',
+      deleteFailedHint: 'Could not forget this memory.',
       deleteFailedToast: 'Failed to delete memory',
-      charCount: (count: number) => `${count} character${count === 1 ? '' : 's'}`,
       empty: 'No memories here. Ordinary conversation does not need to become long-term memory.',
-      saved: 'Saved',
-      saving: 'Saving…',
-      delete: 'Delete'
+      saved: 'Saved'
     },
 
     application: {
@@ -450,10 +426,10 @@ export const settings: Pick<Dictionary, 'settings' | 'toolsets'> = {
       categoriesAria: 'Settings categories',
       sections: {
         companionship: 'Companionship',
-        appearance: 'Appearance and display',
+        appearance: 'Appearance',
         sources: 'News sources',
         devices: 'Mobile access',
-        advanced: 'Application and advanced'
+        advanced: 'Advanced'
       }
     },
 

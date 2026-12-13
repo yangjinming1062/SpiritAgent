@@ -1,10 +1,16 @@
 import { useStore } from '@nanostores/react'
 import { useEffect, useRef, useState } from 'react'
 
-import { appearanceDrawingInstructions, type DrawingInstructions, type PickedImage } from '@/features/character'
+import {
+  appearanceDrawingInstructions,
+  type DrawingInstructions,
+  type PickedImage,
+  resolvePortraitUrl
+} from '@/features/character'
 import type { LocalSearch } from '@/shared/hooks/use-local-search'
 import { requestResource } from '@/shared/lib/resource-request'
 import { useStrings } from '@/shared/strings'
+import { assetKey } from '@client-shared/asset-url'
 import type { ImageReviseMode } from '@protocol'
 
 import { $appearanceUi, selectAppearanceDraft, updateAppearanceUi } from './appearance-ui-state'
@@ -52,7 +58,6 @@ export function useOutfitSection({
       })
       setDesigning(false)
       onSelectOutfit(id)
-      void hydrateWardrobe()
     },
     (id, submittedText) => {
       const current = $appearanceUi.get()
@@ -74,13 +79,18 @@ export function useOutfitSection({
 
   const currentDraft = session.draft
   const adoptDraft = session.adoptDraft
+  const saved = draftId ? outfits.find(item => item.id === draftId) : undefined
+  const draftUrl = saved?.status === 'draft' ? saved.fullbody_url : ''
+  const [retryImage, setRetryImage] = useState<string | null>(null)
+  const draftKey = draftUrl ? assetKey(draftUrl) : null
+
+  const draftLoading =
+    saved?.status === 'draft' && (!currentDraft || currentDraft.sourcePath !== draftKey || retryImage === draftUrl)
 
   useEffect(() => {
     if (draftId === null) {
       return
     }
-
-    const saved = outfits.find(outfit => outfit.id === draftId)
 
     if (wardrobeStatus === 'loaded' && !session.busy && saved?.status !== 'draft') {
       updateAppearanceUi({
@@ -96,10 +106,33 @@ export function useOutfitSection({
       return
     }
 
-    if (saved?.status === 'draft' && (!currentDraft || (wardrobeStatus === 'loaded' && !session.busy))) {
-      adoptDraft(saved.id, saved.fullbodyUrl ?? '', saved.fullbodyPath)
+    if (!draftLoading || session.busy || !saved) {
+      return
     }
-  }, [adoptDraft, currentDraft, draftId, onSelectOutfit, outfits, session.busy, wardrobeStatus])
+
+    let stopped = false
+    void resolvePortraitUrl(draftUrl, { preferCache: true, reload: retryImage === draftUrl }).then(src => {
+      if (!stopped) {
+        setRetryImage(null)
+        adoptDraft(saved.id, src ?? '', draftKey)
+      }
+    })
+
+    return () => {
+      stopped = true
+    }
+  }, [
+    adoptDraft,
+    draftId,
+    onSelectOutfit,
+    saved,
+    draftLoading,
+    retryImage,
+    draftKey,
+    draftUrl,
+    session.busy,
+    wardrobeStatus
+  ])
 
   useEffect(() => {
     messagesRef.current?.scrollTo?.({ top: messagesRef.current.scrollHeight })
@@ -113,12 +146,20 @@ export function useOutfitSection({
 
   const previewUrl = session.draft?.previewUrl ?? null
   const previewFailed = session.previewError || Boolean(previewUrl && failedPreview === previewUrl)
-  const creationLocked = session.busy || session.resultUnknown || previewFailed
+
+  const creationLocked =
+    session.busy || session.resultUnknown || previewFailed || draftLoading || (draftId !== null && !currentDraft)
+
   const latestMessage = session.messages.at(-1)
   const hasInput = !!text.trim() || !!session.refImage
 
   const viewWardrobe = (): void => {
-    void hydrateWardrobe({ revalidateAssets: previewFailed })
+    if (previewFailed && draftUrl) {
+      setFailedPreview(null)
+      setRetryImage(draftUrl)
+    }
+
+    void hydrateWardrobe()
     setDesigning(false)
   }
 

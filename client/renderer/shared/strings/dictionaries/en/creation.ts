@@ -16,8 +16,6 @@ export const creation: Pick<Dictionary, 'creation' | 'creationHome' | 'selfSourc
   creation: {
     working: 'Creating',
     review: 'Created, awaiting confirmation',
-    success: 'In use',
-    paused: 'Creation paused',
     cancelled: 'Creation cancelled',
     unknown: 'Verifying the creation result',
     slow: 'This is taking longer. We are still waiting for the result.',
@@ -93,9 +91,7 @@ export const creation: Pick<Dictionary, 'creation' | 'creationHome' | 'selfSourc
   studio: {
     steps: {
       describe: 'Describe the idea',
-      pick: 'Choose an image',
-      confirm: 'Review and confirm',
-      done: 'Creation done'
+      confirm: 'Review and confirm'
     },
     intents: {
       photo: 'A photo',
@@ -119,6 +115,7 @@ export const creation: Pick<Dictionary, 'creation' | 'creationHome' | 'selfSourc
     imageOnlyReferenceHint: 'Reference video is currently unavailable. Use a description, a reference image, or both.',
     referenceUploading: 'Uploading reference…',
     referenceFailed: 'The reference could not be uploaded. Try again.',
+    referenceOptionsFailed: 'Couldn’t check whether video references are available.',
     referencePreviewFailed: 'The reference preview is unavailable',
     referenceSize: maxMiB => `Choose a nonempty reference file up to ${maxMiB} MB.`,
     intentLabel: 'Work type',
@@ -133,7 +130,6 @@ export const creation: Pick<Dictionary, 'creation' | 'creationHome' | 'selfSourc
     confirm: 'Start creating',
     checkSubmission: 'Check creation status',
     submissionUncertain: "We couldn't confirm whether creation started. You can check the original request.",
-    uploadConfirm: 'Add to library',
     editDescription: 'Edit description',
     editInputs: 'Edit description and reference',
     refineLabel: 'Anything to add',

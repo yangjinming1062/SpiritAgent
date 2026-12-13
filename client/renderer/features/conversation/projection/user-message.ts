@@ -2,11 +2,12 @@ import type { ChatMediaItem } from '@protocol'
 
 import type { ChatMessageBody, ChatMessageListItem } from '../chat-runtime-types'
 
-import type { ProjectionShared, RowWriter, UserMessageProjection } from './context'
+import type { RowWriter } from './base'
+import type { ProjectionShared } from './context'
 
 /** 用户消息与历史对账：活气泡按后端消息快照替换，保持历史位置。 */
-export function createUserMessageProjection(shared: ProjectionShared, rows: RowWriter): UserMessageProjection {
-  const { $chatMessageBodies, $chatMessageList, $chatSessionPresetId } = shared.state.stores
+export function createUserMessageProjection(shared: ProjectionShared, rows: RowWriter) {
+  const { $chatMessageBodies, $chatSessionPresetId } = shared.state.stores
 
   // 后台视频完成的实时送达行，只带媒体；历史水合的同类 system 行同样不显示正文。
   function pushMediaMessage(media: ChatMediaItem[]): string {
@@ -26,7 +27,11 @@ export function createUserMessageProjection(shared: ProjectionShared, rows: RowW
   }
 
   // 历史可能先于落库事件返回；活气泡替换同一后端消息的快照，沿用历史位置。
-  function reconcilePersistedMessages(list: ChatMessageListItem[], boundIds: Set<string>): void {
+  function reconcilePersistedMessages(
+    list: ChatMessageListItem[],
+    boundIds: Set<string>,
+    updated: Record<string, ChatMessageBody> = {}
+  ): void {
     const groups = new Map<string, ChatMessageListItem[]>()
 
     for (const item of list) {
@@ -38,6 +43,7 @@ export function createUserMessageProjection(shared: ProjectionShared, rows: RowW
     }
 
     const inserted = new Set<string>()
+    const removed = new Set<string>()
 
     const merged = list.flatMap(item => {
       const group = item.backendMessageId === undefined ? undefined : groups.get(item.backendMessageId)
@@ -47,7 +53,7 @@ export function createUserMessageProjection(shared: ProjectionShared, rows: RowW
       }
 
       if (!boundIds.has(item.id)) {
-        $chatMessageBodies.setKey(item.id, undefined)
+        removed.add(item.id)
       }
 
       if (inserted.has(item.backendMessageId)) {
@@ -59,8 +65,10 @@ export function createUserMessageProjection(shared: ProjectionShared, rows: RowW
       return group
     })
 
-    $chatMessageList.set(merged)
+    $chatMessageBodies.patchRows(merged, updated, removed)
   }
 
   return { pushMediaMessage, pushUserMessage, splitUserBubblesEnabled, reconcilePersistedMessages }
 }
+
+export type UserMessageProjection = ReturnType<typeof createUserMessageProjection>

@@ -1,8 +1,9 @@
 import { captureAuthScope } from '@/shared/lib/authed-api'
-import { ipcErrorStatus } from '@/shared/lib/ipc-error'
+import { ipcErrorStatus, isUncertainMutationIpc } from '@/shared/lib/ipc-error'
 import { log } from '@/shared/lib/log'
 import { requestResource } from '@/shared/lib/resource-request'
 import { visualSurface } from '@/shared/store/surfaces'
+import { sleep } from '@runtime'
 
 import type { ApiSchemas } from '../../../../../shared/api.generated'
 import { ApiError } from '../../../../../shared/errors'
@@ -18,7 +19,7 @@ import {
   performanceSettled,
   performanceStarted
 } from './performance-scheduler'
-import { $visualPlayback, $visualsPresentation, playClients, receiptKinds, receiptQueues } from './state'
+import { $visualPlayback, $visualsPresentation, playClients } from './state'
 import { commandTargetsSurface, type VisualTargetSurface } from './types'
 
 export function visualPerformancePorts(surface: VisualTargetSurface): Omit<PerformancePorts, 'valid'> {
@@ -47,25 +48,16 @@ export function visualPerformancePorts(surface: VisualTargetSurface): Omit<Perfo
         return
       }
 
-      const clientId = playClients.get(command.play_id) ?? crypto.randomUUID()
-
-      if (!playClients.has(command.play_id)) {
-        if (visualSurface() !== surface) {
-          return
-        }
-
-        const result = await visualsApi.claimPlay(command.play_id, { client_id: clientId, target_surface: surface })
-
-        if (!scope() || !result.claimed) {
-          return
-        }
-
-        playClients.set(command.play_id, clientId)
+      if (
+        !playClients.has(command.play_id) &&
+        (visualSurface() !== surface || !(await claimVisualPlay(command.play_id, crypto.randomUUID(), surface)))
+      ) {
+        return
       }
 
       await sendVisualReceipt(command.play_id, {
         status: 'interrupted',
-        receipt_kind: receiptKinds.get(command.play_id) ?? command.media_kind,
+        receipt_kind: playClients.get(command.play_id)?.kind ?? command.media_kind,
         error: reason
       })
     },
@@ -77,97 +69,124 @@ export function visualPerformancePorts(surface: VisualTargetSurface): Omit<Perfo
   }
 }
 
-/**
- * 成品库与制作区一起刷新。并发调用合并为排队中的一次读取（后到的筛选生效），
- * 无参刷新沿用上次筛选；执行中的旧筛选结果不回写。
- */
+// 后端按 play_id 和 client_id 幂等处理认领与回执。点播本身不能重发。
+async function deliverPlayback<T>(current: () => boolean, send: () => Promise<T>) {
+  for (let attempt = 0; current(); attempt++) {
+    try {
+      return await send()
+    } catch (error) {
+      if (attempt >= 2 || !isUncertainMutationIpc(error)) {
+        throw error
+      }
+
+      await sleep(attempt === 0 ? 120 : 480)
+    }
+  }
+}
+
+function checkReceipt(response: ApiSchemas['VisualReceiptResponse']) {
+  if (response?.ok !== true) {
+    throw new Error('Playback receipt not acknowledged')
+  }
+}
+
 export async function claimVisualPlay(
   playId: string,
   clientId: string,
   surface: VisualTargetSurface
 ): Promise<boolean> {
-  const scope = captureAuthScope()
+  const current = captureAuthScope()
+
+  if (!current) {
+    return false
+  }
 
   try {
-    const result = await visualsApi.claimPlay(playId, { client_id: clientId, target_surface: surface })
+    const claimed = await deliverPlayback(current, async () => {
+      const result = await visualsApi.claimPlay(playId, { client_id: clientId, target_surface: surface })
 
-    if (!scope?.()) {
+      if (typeof result?.claimed !== 'boolean') {
+        throw new Error('Invalid playback claim response')
+      }
+
+      return result.claimed
+    })
+
+    if (!current() || !claimed) {
       return false
     }
 
-    if (result.claimed) {
-      playClients.set(playId, clientId)
-    } else {
-      performanceSettled(playId)
+    if (!playClients.has(playId)) {
+      playClients.set(playId, { id: clientId })
     }
 
-    return result.claimed
-  } catch (error) {
-    if (scope?.()) {
+    return playClients.get(playId)?.id === clientId
+  } finally {
+    if (current() && !playClients.has(playId)) {
       performanceSettled(playId)
     }
-
-    throw error
   }
 }
 
 export async function sendVisualReceipt(playId: string, body: Omit<VisualReceiptBody, 'client_id'>): Promise<void> {
   const scope = captureAuthScope()
-  const command = $performance.get().command
+  const play = playClients.get(playId)
 
-  if (scope?.() && body.status === 'started') {
-    receiptKinds.set(playId, body.receipt_kind)
+  if (!scope || !play) {
+    return
+  }
+
+  const starting = body.status === 'started'
+
+  if (play.terminal || (starting && play.started)) {
+    return play.terminal ?? play.started
+  }
+
+  const command = $performance.get().command
+  const loop = starting && command?.play_id === playId && command.loop
+  const current = () => scope() && playClients.get(playId) === play
+
+  const send = (status: VisualReceiptBody['status']) =>
+    deliverPlayback(current, async () => {
+      checkReceipt(await visualsApi.receiptPlay(playId, { ...body, status, client_id: play.id }))
+    })
+
+  const report = async () => {
+    try {
+      await send(body.status)
+
+      if (loop) {
+        await send('finished')
+      }
+    } catch (error) {
+      if (current() && starting && !play.terminal) {
+        interruptPerformance(playId, 'Playback acknowledgment failed')
+      }
+
+      throw error
+    } finally {
+      // 释放本地播放槽；服务器是否接受由响应和播放事件判定。
+      if (current() && (!starting || loop)) {
+        playClients.delete(playId)
+        performanceSettled(playId, body.status === 'failed')
+      }
+    }
+  }
+
+  const previous = play.started ?? Promise.resolve()
+  const delivery = previous.then(report, report)
+
+  if (!starting || loop) {
+    play.terminal = delivery
+  }
+
+  if (starting) {
+    play.started = delivery
+    play.kind = body.receipt_kind
     performanceStarted(playId)
   }
 
-  const previous = receiptQueues.get(playId) ?? Promise.resolve()
-
-  const request = previous
-    .catch(() => undefined)
-    .then(async () => {
-      const clientId = playClients.get(playId)
-
-      if (!scope?.() || !clientId) {
-        return
-      }
-
-      let terminal = body.status !== 'started'
-
-      try {
-        await visualsApi.receiptPlay(playId, { ...body, client_id: clientId })
-
-        // 持续媒体只结算本次切换，之后由基础舞台继续播放。
-        if (body.status === 'started' && command?.play_id === playId && command.loop && scope()) {
-          await visualsApi.receiptPlay(playId, {
-            status: 'finished',
-            receipt_kind: body.receipt_kind,
-            client_id: clientId
-          })
-          terminal = true
-        }
-      } catch (error) {
-        if (scope() && body.status === 'started') {
-          interruptPerformance(playId, 'Playback acknowledgment failed')
-        }
-
-        throw error
-      } finally {
-        if (scope() && terminal) {
-          playClients.delete(playId)
-          receiptKinds.delete(playId)
-          performanceSettled(playId, body.status === 'failed')
-        }
-      }
-    })
-    .finally(() => {
-      if (receiptQueues.get(playId) === request) {
-        receiptQueues.delete(playId)
-      }
-    })
-
-  receiptQueues.set(playId, request)
-
-  return request
+  return delivery
 }
 
 export function staticPresentationKey(
@@ -198,9 +217,11 @@ export function reportLocalFrame(
       }
 
       try {
-        await requestResource('companion_visuals.local_receipt', {
-          body: { ...frame, state_revision: projection.state_revision }
-        })
+        checkReceipt(
+          await requestResource('companion_visuals.local_receipt', {
+            body: { ...frame, state_revision: projection.state_revision }
+          })
+        )
 
         if (scope() && isCurrent()) {
           await refreshVisualPresentation()
@@ -242,7 +263,7 @@ export async function sendStaticReceipt(body: ApiSchemas['StageReceipt']): Promi
     }
 
     try {
-      await visualsApi.receiptStatic(body)
+      checkReceipt(await visualsApi.receiptStatic(body))
 
       return true
     } catch (error) {
@@ -253,11 +274,11 @@ export async function sendStaticReceipt(body: ApiSchemas['StageReceipt']): Promi
       const status = ipcErrorStatus(error)
 
       if (status !== 409) {
-        if (attempt >= 2 || (status !== null && status < 500)) {
+        if (attempt >= 2 || !isUncertainMutationIpc(error)) {
           throw error
         }
 
-        await new Promise<void>(resolve => window.setTimeout(resolve, 1000 * (attempt + 1)))
+        await sleep(1000 * (attempt + 1))
 
         continue
       }

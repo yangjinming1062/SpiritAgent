@@ -1,18 +1,8 @@
 import { useStore } from '@nanostores/react'
-// 对话输入胶囊：陪伴对话、专业对话与轻语共用。默认单行胶囊，内容超过一行自动换行增高、封顶后内部滚动；编辑消息，或专业对话聚焦、挂附件、长文本时展开为多行指挥台。此组件是受控组件：父组件持有 text/pending/sending/recording 等状态，这里只渲染 + 把事件转回父组件。命令弹层的筛选与高亮由本组件维护。
 import type React from 'react'
-import {
-  type ClipboardEvent,
-  type Dispatch,
-  type PointerEvent,
-  type SetStateAction,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState
-} from 'react'
+import { type ClipboardEvent, useCallback, useEffect, useId, useRef, useState } from 'react'
 
+import { useActionMenu } from '@/shared/hooks/use-anchored-menu'
 import {
   FileText,
   FolderOpen,
@@ -30,30 +20,32 @@ import {
   $slashCommandMeta,
   fetchSlashCommandMeta,
   fuzzyFilterCommands,
-  type SlashCommandMeta
+  type SlashCommandMeta,
+  slashQuery
 } from '@/shared/lib/slash-commands'
 import { cn } from '@/shared/lib/utils'
 import { $locale } from '@/shared/store/locale'
 import { useStrings } from '@/shared/strings'
+import type { PendingAttachment } from '@client-shared/ipc/ui-state'
 import type { ChatAttachment } from '@protocol'
 
 import { LoadingQuote, quoteCopy } from '../../../../shared/chat-quotes'
 
-import { attachVideoFile, pickFile, pickFolder, pickImage, pickVideo } from './chat-attach-picker'
+import { pickAttachment, retryVideo } from './chat-attach-picker'
 import type { ConversationVariant } from './chat-dock-message-bubble'
 import { EditRetainedAttachments, PendingAttachmentView } from './chat-pending-attachment'
-import { type PendingAttachment } from './chat-store'
 import { useConversationView } from './conversation-view'
 import { ChatQuoteStrip } from './quoted-message'
 import { SlashCommandPopover } from './slash-command-popover'
 
-export interface ChatSubmitState {
+interface ChatSubmitState {
+  checkSubmission: boolean
   canStop: boolean
   editAttachments?: ChatAttachment[]
   editMessageId?: string
   isGenerating: boolean
   isReadOnlySession: boolean
-  pending: PendingAttachment | null
+  pending: PendingAttachment[]
   recording: boolean
   uploadingVoice: boolean
   sending: boolean
@@ -62,17 +54,13 @@ export interface ChatSubmitState {
 }
 
 export interface ConversationInputProps {
-  attachMenuOpen: boolean
-  externalPaths: string[]
-  onAttachMenuToggle: Dispatch<SetStateAction<boolean>>
   onCancelEdit: () => void
   onDrop: (e: React.DragEvent) => void
   onPaste: (e: ClipboardEvent) => void | Promise<void>
-  onRecordingPointerCancel: (e: PointerEvent<HTMLButtonElement>) => void
-  onRecordingPointerDown: (e: PointerEvent<HTMLButtonElement>) => void
-  onRecordingPointerUp: (e: PointerEvent<HTMLButtonElement>) => void
+  cancelRecording: () => void
+  startRecording: () => void
+  stopRecording: () => void
   onSend: () => void
-  onSetPending: Dispatch<SetStateAction<PendingAttachment | null>>
   onSetText: (next: string) => void
   onStop: () => void
   onStartCall?: (element: HTMLButtonElement) => void
@@ -84,29 +72,26 @@ export interface ConversationInputProps {
 const COMMAND_LINE_THRESHOLD = 80
 
 const ATTACH_MENU = [
-  { Icon: FileText, iconClass: 'text-accent', labelKey: 'addFile', pick: pickFile },
-  { Icon: FolderOpen, iconClass: 'text-amber-400', labelKey: 'addFolder', pick: pickFolder },
-  { Icon: ImageIcon, iconClass: 'text-emerald-400', labelKey: 'addImage', pick: pickImage },
-  { Icon: Video, iconClass: 'text-rose-400', labelKey: 'addVideo', pick: pickVideo }
+  { Icon: FileText, iconClass: 'text-accent', labelKey: 'addFile', kind: 'file' },
+  { Icon: FolderOpen, iconClass: 'text-warning', labelKey: 'addFolder', kind: 'folder' },
+  { Icon: ImageIcon, iconClass: 'text-success', labelKey: 'addImage', kind: 'image' },
+  { Icon: Video, iconClass: 'text-danger-fg', labelKey: 'addVideo', kind: 'video' }
 ] as const
 
 export function ConversationInput(props: ConversationInputProps): React.JSX.Element {
-  const { controller, eligible, scoped } = useConversationView()
-  const waitingForSession = scoped && !controller.$historyHydrated.get()
+  const view = useConversationView()
+  const { controller, eligible } = view
+  const waitingForSession = !useStore(controller.$historyHydrated)
   const { schedulePendingFlush } = controller
 
   const {
-    attachMenuOpen,
-    externalPaths,
-    onAttachMenuToggle,
     onCancelEdit,
     onDrop,
     onPaste,
-    onRecordingPointerCancel,
-    onRecordingPointerDown,
-    onRecordingPointerUp,
+    cancelRecording,
+    startRecording,
+    stopRecording,
     onSend,
-    onSetPending,
     onSetText,
     onStop,
     onStartCall,
@@ -128,10 +113,37 @@ export function ConversationInput(props: ConversationInputProps): React.JSX.Elem
     text
   } = submit
 
+  const press = useRef<string | number | null>(null)
+
+  const endPress = useCallback(
+    (send: boolean) => {
+      if (press.current === null) {
+        return
+      }
+
+      press.current = null
+
+      if (send) {
+        stopRecording()
+      } else {
+        cancelRecording()
+      }
+    },
+    [stopRecording, cancelRecording]
+  )
+
+  useEffect(() => {
+    const cancel = () => endPress(false)
+    window.addEventListener('blur', cancel)
+
+    return () => window.removeEventListener('blur', cancel)
+  }, [endPress])
+
   const quote = useStore(controller.$quote)
   const pendingQuote = useStore(controller.$pendingQuote)
   const quoteStrings = quoteCopy[useStore($locale)]
   const isEditing = editMessageId !== undefined
+  const attachments = useActionMenu(!isEditing && eligible && !isReadOnlySession, 'left')
 
   const [slashDismissed, setSlashDismissed] = useState(false)
   const [highlightIdx, setHighlightIdx] = useState(0)
@@ -143,13 +155,9 @@ export function ConversationInput(props: ConversationInputProps): React.JSX.Elem
 
   // 专业对话输入在编辑或有附件时展开。
   const expanded =
-    isEditing || (variant === 'assistant' && (focused || Boolean(pending) || text.length >= COMMAND_LINE_THRESHOLD))
+    isEditing || (variant === 'assistant' && (focused || pending.length > 0 || text.length >= COMMAND_LINE_THRESHOLD))
 
   const editorRef = useRef<HTMLTextAreaElement | null>(null)
-
-  const setEditorRef = useCallback((node: HTMLTextAreaElement | null): void => {
-    editorRef.current = node
-  }, [])
 
   const focusedEditRef = useRef<string | undefined>(undefined)
 
@@ -165,51 +173,28 @@ export function ConversationInput(props: ConversationInputProps): React.JSX.Elem
     }
   }, [editMessageId, eligible])
 
-  // 仅前导 / 且尚未键入参数时，空 query 仍算命令模式，弹层展示全量。
-  const slashContext = useMemo<{ active: boolean; query: string }>(() => {
-    if (isEditing) {
-      return { active: false, query: '' }
-    }
-
-    if (slashPaletteForced) {
-      return { active: true, query: '' }
-    }
-
-    const trimmed = text.trim()
-
-    if (!trimmed.startsWith('/')) {
-      return { active: false, query: '' }
-    }
-
-    const body = trimmed.slice(1)
-    const spaceIdx = body.search(/\s/)
-
-    if (spaceIdx !== -1) {
-      return { active: false, query: '' }
-    }
-
-    return { active: true, query: body }
-  }, [isEditing, slashPaletteForced, text])
-
-  const items = slashContext.active ? fuzzyFilterCommands(slashContext.query, 8) : []
-  const isOpen = eligible && !isEditing && slashContext.active && !slashDismissed && items.length > 0
+  const slashId = useId()
+  const query = slashPaletteForced ? '' : slashQuery(text)
+  const requested = eligible && focused && !isReadOnlySession && !isEditing && !slashDismissed && query !== null
+  const items = requested && slashMeta ? fuzzyFilterCommands(slashMeta, query) : []
+  const isOpen = requested && (!slashMeta?.length || items.length > 0)
+  const highlighted = Math.min(highlightIdx, items.length - 1)
 
   useEffect(() => {
-    if (!slashContext.active || slashMeta.length > 0) {
-      return
+    if (requested) {
+      void fetchSlashCommandMeta()
     }
-
-    void fetchSlashCommandMeta()
-  }, [slashContext.active, slashMeta.length])
+  }, [requested])
 
   const handleSlashSelect = (cmd: SlashCommandMeta): void => {
+    const draft = slashPaletteForced && slashQuery(text) === null ? text : ''
     setSlashPaletteForced(false)
-    onSetText(`/${cmd.name} `)
+    onSetText(`/${cmd.name} ${draft}`)
     editorRef.current?.focus()
     setSlashDismissed(true)
   }
 
-  const showStop = canStop && (isEditing ? sending : !text.trim() && !pending && externalPaths.length === 0)
+  const showStop = canStop && (isEditing ? sending : !text.trim() && pending.length === 0)
 
   const sendDisabled =
     waitingForSession ||
@@ -219,8 +204,9 @@ export function ConversationInput(props: ConversationInputProps): React.JSX.Elem
     (!showStop &&
       (sending ||
         (!isEditing && Boolean(pendingQuote)) ||
-        (!text.trim() && !pending && externalPaths.length === 0) ||
-        (pending?.type === 'video' && pending.status !== 'ready')))
+        (!text.trim() && pending.length === 0) ||
+        (!isEditing && text.trim() === '/') ||
+        pending.some(file => file.type === 'video' && file.status !== 'ready')))
 
   const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>): void => {
     if (!eligible) {
@@ -251,55 +237,46 @@ export function ConversationInput(props: ConversationInputProps): React.JSX.Elem
       schedulePendingFlush()
     }
 
-    if (isOpen) {
-      if (e.key === 'ArrowDown') {
+    if (e.nativeEvent.isComposing) {
+      return
+    }
+
+    if (isOpen && e.key === 'Escape') {
+      e.preventDefault()
+      e.stopPropagation()
+      setSlashDismissed(true)
+      setSlashPaletteForced(false)
+
+      return
+    }
+
+    if (isOpen && slashMeta === null && e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault()
+      void fetchSlashCommandMeta()
+
+      return
+    }
+
+    if (isOpen && items.length) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault()
-        setHighlightIdx((highlightIdx + 1) % items.length)
+        setHighlightIdx((highlighted + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length)
 
         return
       }
 
-      if (e.key === 'ArrowUp') {
+      if ((e.key === 'Tab' || e.key === 'Enter') && !e.shiftKey) {
         e.preventDefault()
-        setHighlightIdx((highlightIdx - 1 + items.length) % items.length)
+        handleSlashSelect(items[highlighted])
 
         return
-      }
-
-      if (e.key === 'Tab') {
-        e.preventDefault()
-        const chosen = items[highlightIdx]
-
-        if (chosen) {
-          handleSlashSelect(chosen)
-        }
-
-        return
-      }
-
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        setSlashDismissed(true)
-
-        return
-      }
-
-      if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-        const chosen = items[highlightIdx]
-
-        if (chosen) {
-          e.preventDefault()
-          handleSlashSelect(chosen)
-
-          return
-        }
       }
     }
 
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+    if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
 
-      if (sendDisabled || (!isEditing && text.trim() === '/')) {
+      if (sendDisabled) {
         return
       }
 
@@ -309,7 +286,10 @@ export function ConversationInput(props: ConversationInputProps): React.JSX.Elem
 
   const commonEditorProps = {
     disabled: !eligible || waitingForSession || isReadOnlySession || (isEditing && sending),
-    onBlur: () => setFocused(false),
+    onBlur: () => {
+      setFocused(false)
+      setSlashPaletteForced(false)
+    },
     onChange: handleChange,
     onCompositionUpdate: () => schedulePendingFlush(),
     onFocus: () => setFocused(true),
@@ -327,12 +307,15 @@ export function ConversationInput(props: ConversationInputProps): React.JSX.Elem
   const editorElement = (
     <textarea
       {...commonEditorProps}
+      aria-activedescendant={isOpen && highlighted >= 0 ? `${slashId}-${highlighted}` : undefined}
+      aria-autocomplete="list"
+      aria-controls={isOpen ? slashId : undefined}
       className={cn(
         'w-full flex-1 resize-none bg-transparent border-0 outline-none text-xs text-strong placeholder:text-faint px-1.5 leading-snug field-sizing-content overflow-y-auto max-h-[7.2em]',
         expanded ? 'py-1.5 min-h-[2.4em]' : 'py-0.5 min-h-[1.5em]'
       )}
       data-conversation-input="true"
-      ref={setEditorRef}
+      ref={editorRef}
     />
   )
 
@@ -351,32 +334,64 @@ export function ConversationInput(props: ConversationInputProps): React.JSX.Elem
       }}
       onDrop={onDrop}
     >
+      {isOpen && (
+        <SlashCommandPopover
+          highlightedIndex={highlighted}
+          id={slashId}
+          items={items}
+          onHighlight={setHighlightIdx}
+          onSelect={handleSlashSelect}
+          state={slashMeta === null ? 'error' : slashMeta ? 'ready' : 'loading'}
+        />
+      )}
+
+      {submit.checkSubmission && (
+        <div className="flex flex-wrap items-center justify-between gap-x-2 px-1 text-xs text-warning" role="status">
+          <span>{dict.chat.input.unconfirmed}</span>
+          <button
+            className="min-h-6 rounded px-1 font-medium text-accent hover:bg-accent-soft"
+            disabled={!eligible}
+            onClick={() => void controller.recoverUnconfirmedSubmission()}
+            type="button"
+          >
+            {dict.chat.input.checkSubmission}
+          </button>
+        </div>
+      )}
       {!isEditing && pendingQuote && <LoadingQuote copy={quoteStrings} onRemove={controller.clearQuote} />}
       {!isEditing && quote && <ChatQuoteStrip onRemove={controller.clearQuote} quote={quote} />}
       {isReadOnlySession && <p className="text-center text-[10px] text-faint">{dict.chat.input.readOnlyHint}</p>}
 
-      {pending && (
-        <div className="px-1">
-          <PendingAttachmentView
-            onRemove={() => onSetPending(null)}
-            onRetry={
-              pending.type === 'video' ? () => void attachVideoFile(pending.path, onSetPending, controller) : undefined
-            }
-            pending={pending}
-            sending={sending}
-          />
+      {pending.length > 0 && (
+        <div className="space-y-1 px-1">
+          {pending.length > 1 && (
+            <p className="text-[11px] text-muted tabular-nums" role="status">
+              {dict.chat.attachment.count(pending.length)}
+            </p>
+          )}
+          <div className="max-h-[clamp(3.125rem,22vh,9.875rem)] space-y-1 overflow-y-auto overscroll-contain">
+            {pending.map((item, index) => (
+              <PendingAttachmentView
+                key={index}
+                onRemove={() => controller.$pending.set(controller.$pending.get().filter(file => file !== item))}
+                onRetry={() => void retryVideo(view, item)}
+                pending={item}
+                sending={sending}
+              />
+            ))}
+          </div>
         </div>
       )}
 
       {editAttachments?.length ? (
-        <div className="px-1">
+        <div className="max-h-[min(24vh,10rem)] overflow-y-auto px-1">
           <EditRetainedAttachments attachments={editAttachments} />
         </div>
       ) : null}
 
       <div
         className={cn(
-          'relative flex w-full items-center px-3 transition',
+          'relative flex w-full items-center px-3 transition has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-[var(--ui-focus-line)]',
           variant === 'companion'
             ? cn(
                 'border border-line-hairline bg-fill-faint focus-within:border-accent focus-within:bg-fill-hover/40 shadow-none',
@@ -388,15 +403,6 @@ export function ConversationInput(props: ConversationInputProps): React.JSX.Elem
               )
         )}
       >
-        {isOpen && (
-          <SlashCommandPopover
-            highlightedIndex={highlightIdx}
-            items={items}
-            onHighlight={setHighlightIdx}
-            onSelect={handleSlashSelect}
-          />
-        )}
-
         {editorElement}
       </div>
 
@@ -407,28 +413,41 @@ export function ConversationInput(props: ConversationInputProps): React.JSX.Elem
           </span>
         )}
         <div className={cn('flex items-center gap-1.5', isEditing && 'hidden')}>
-          <div className="relative shrink-0">
+          <div className="relative shrink-0" ref={attachments.rootRef}>
             <button
+              {...attachments.trigger}
               aria-label={dict.chat.input.addAttachment}
               className={cn(
                 'inline-flex size-7 items-center justify-center rounded-full border border-line-hairline bg-fill-faint text-muted transition hover:border-line-standard hover:bg-fill-hover hover:text-strong disabled:pointer-events-none disabled:opacity-40',
-                attachMenuOpen && 'border-line-strong bg-fill-hover text-strong'
+                attachments.open && 'border-line-strong bg-fill-hover text-strong'
               )}
-              disabled={isReadOnlySession}
-              onClick={() => onAttachMenuToggle(!attachMenuOpen)}
+              disabled={!eligible || isReadOnlySession}
+              onClick={() => {
+                setSlashDismissed(true)
+                attachments.trigger.onClick()
+              }}
               title={dict.chat.input.addAttachment}
               type="button"
             >
               <Plus className="size-4" />
             </button>
 
-            {attachMenuOpen && !isEditing && (
-              <div className="absolute bottom-full mb-2 left-0 z-50 flex w-36 flex-col gap-0.5 rounded-xl border border-line-standard bg-surface-card p-1 shadow-2xl backdrop-blur-md animate-in fade-in zoom-in-95 duration-150">
-                {ATTACH_MENU.map(({ Icon, iconClass, labelKey, pick }) => (
+            {attachments.open && (
+              <div
+                className="fixed inset-auto m-0 flex w-36 overflow-y-auto overscroll-contain flex-col gap-0.5 rounded-xl border border-line-standard bg-surface-card p-1 shadow-2xl backdrop-blur-md animate-in fade-in zoom-in-95 duration-150"
+                {...attachments.menu}
+                aria-label={dict.chat.input.addAttachment}
+              >
+                {ATTACH_MENU.map(({ Icon, iconClass, labelKey, kind }) => (
                   <button
                     className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-body transition hover:bg-fill-hover hover:text-strong text-left"
                     key={labelKey}
-                    onClick={() => void pick(onSetPending, controller)}
+                    onClick={() => {
+                      attachments.close()
+                      void pickAttachment(kind, view)
+                    }}
+                    role="menuitem"
+                    tabIndex={-1}
                     type="button"
                   >
                     <Icon className={cn('size-3.5', iconClass)} />
@@ -441,14 +460,18 @@ export function ConversationInput(props: ConversationInputProps): React.JSX.Elem
 
           <div className="relative shrink-0">
             <button
+              aria-controls={isOpen ? slashId : undefined}
+              aria-expanded={isOpen}
               aria-label={dict.chat.input.slashShortcut}
               className={cn(
                 'inline-flex size-7 items-center justify-center rounded-full border border-line-hairline bg-fill-faint text-muted transition hover:border-accent-line/60 hover:bg-accent-soft hover:text-accent disabled:pointer-events-none disabled:opacity-40',
                 isOpen && 'border-accent-line bg-accent-soft text-accent'
               )}
-              disabled={isReadOnlySession}
+              disabled={!eligible || isReadOnlySession || waitingForSession}
               onClick={() => {
-                onAttachMenuToggle(false)
+                if (attachments.open) {
+                  attachments.close()
+                }
 
                 if (isOpen) {
                   setSlashPaletteForced(false)
@@ -458,6 +481,7 @@ export function ConversationInput(props: ConversationInputProps): React.JSX.Elem
                 }
 
                 setSlashPaletteForced(true)
+                setHighlightIdx(0)
                 setSlashDismissed(false)
 
                 if (!text.trim()) {
@@ -466,6 +490,7 @@ export function ConversationInput(props: ConversationInputProps): React.JSX.Elem
 
                 editorRef.current?.focus()
               }}
+              onMouseDown={event => event.preventDefault()}
               title={dict.chat.input.slashShortcutHint}
               type="button"
             >
@@ -501,15 +526,58 @@ export function ConversationInput(props: ConversationInputProps): React.JSX.Elem
           )}
           <button
             aria-busy={uploadingVoice || undefined}
+            aria-label={recording ? dict.chat.input.releaseToSendVoice : dict.chat.input.pressToRecordVoice}
+            aria-pressed={recording}
             className={cn(
               'inline-flex size-7 items-center justify-center rounded-full border border-line-hairline bg-fill-faint text-muted transition hover:border-line-standard hover:bg-fill-hover hover:text-strong disabled:pointer-events-none disabled:opacity-40',
               isEditing && 'hidden',
-              recording && 'border-rose-400/70 bg-rose-500/25 text-rose-300 animate-pulse'
+              recording && 'border-rose-400/70 bg-danger-bg text-danger-fg'
             )}
-            disabled={isReadOnlySession || uploadingVoice || (!recording && Boolean(pendingQuote))}
-            onPointerCancel={onRecordingPointerCancel}
-            onPointerDown={onRecordingPointerDown}
-            onPointerUp={onRecordingPointerUp}
+            disabled={!eligible || isReadOnlySession || uploadingVoice || (!recording && Boolean(pendingQuote))}
+            onBlur={() => endPress(false)}
+            onKeyDown={event => {
+              if (event.key === 'Escape' && press.current !== null) {
+                event.stopPropagation()
+                event.preventDefault()
+                endPress(false)
+              } else if (event.key === ' ' || event.key === 'Enter') {
+                event.preventDefault()
+
+                if (!event.repeat && press.current === null) {
+                  press.current = event.key
+                  startRecording()
+                }
+              }
+            }}
+            onKeyUp={event => {
+              if (press.current === event.key) {
+                endPress(true)
+              }
+            }}
+            onLostPointerCapture={event => {
+              if (press.current === event.pointerId) {
+                endPress(false)
+              }
+            }}
+            onPointerCancel={event => {
+              if (press.current === event.pointerId) {
+                endPress(false)
+              }
+            }}
+            onPointerDown={event => {
+              if (!event.isPrimary || event.button !== 0 || press.current !== null) {
+                return
+              }
+
+              event.currentTarget.setPointerCapture(event.pointerId)
+              press.current = event.pointerId
+              startRecording()
+            }}
+            onPointerUp={event => {
+              if (press.current === event.pointerId) {
+                endPress(true)
+              }
+            }}
             title={
               uploadingVoice
                 ? dict.chat.attachment.uploading

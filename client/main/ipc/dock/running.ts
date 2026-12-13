@@ -2,10 +2,14 @@ import { randomUUID } from 'node:crypto'
 
 import type { DockEntry } from '@ipc/contracts'
 
-import type { RunningApplicationsState, RunningApplicationWindow } from '../../shared/desktop-applications'
+import {
+  type RunningApplicationsState,
+  type RunningApplicationWindow,
+  sameRunningWindows
+} from '../../shared/desktop-applications'
 import { isPackagedAppTarget } from '../windows-installed-apps'
 
-import { executableAliasName, sameApplicationTarget } from './registry'
+import { ApplicationIndex } from './registry'
 
 export interface RunningDockApplication {
   id: string
@@ -29,16 +33,11 @@ export function windowsFor(application: RunningDockApplication | undefined): Doc
 
 /** 运行中程序清单：按 appId 归并窗口，同一目标的不同启动器视为一个程序。 */
 export function createRunningRegistry() {
-  const running = new Map<string, RunningDockApplication>()
+  let running = new ApplicationIndex<RunningDockApplication>()
   let runtime: RunningApplicationsState = { status: 'inactive', error: null, windows: [] }
-  let signature = ''
 
   function findTarget(identity: string): RunningDockApplication | undefined {
-    if (!executableAliasName(identity)) {
-      return running.get(identity)
-    }
-
-    const applications = [...running.values()].filter(item => sameApplicationTarget(identity, item.key))
+    const applications = running.matching(identity)
     const application = applications[0]
 
     if (!application || applications.length === 1) {
@@ -52,60 +51,27 @@ export function createRunningRegistry() {
   }
 
   function apply(next: RunningApplicationsState): boolean {
-    const nextSignature = JSON.stringify(next)
-
-    if (nextSignature === signature) {
+    if (
+      runtime !== next &&
+      runtime.status === next.status &&
+      runtime.error === next.error &&
+      sameRunningWindows(runtime.windows, next.windows)
+    ) {
       return false
     }
 
-    signature = nextSignature
     runtime = next
 
     if (next.status === 'inactive' || next.status === 'loading') {
-      running.clear()
+      running = new ApplicationIndex()
 
       return true
     }
 
     const seen = new Set<string>()
-    let aliases: Map<string, RunningDockApplication[]> | undefined
-
-    function addAlias(application: RunningDockApplication): void {
-      const name = executableAliasName(application.key)
-
-      if (!aliases || !name) {
-        return
-      }
-
-      const bucket = aliases.get(name)
-
-      if (bucket) {
-        bucket.push(application)
-      } else {
-        aliases.set(name, [application])
-      }
-    }
-
-    function findAlias(identity: string): RunningDockApplication | undefined {
-      const name = executableAliasName(identity)
-
-      if (!name) {
-        return undefined
-      }
-
-      if (!aliases) {
-        aliases = new Map()
-
-        for (const application of running.values()) {
-          addAlias(application)
-        }
-      }
-
-      return aliases.get(name)?.find(application => sameApplicationTarget(identity, application.key))
-    }
 
     for (const window of next.windows) {
-      let application = running.get(window.appId) ?? findAlias(window.appId)
+      let application = running.find(window.appId)
 
       if (!application) {
         application = {
@@ -118,7 +84,6 @@ export function createRunningRegistry() {
           enriched: false
         }
         running.set(window.appId, application)
-        addAlias(application)
       }
 
       if (!seen.has(application.key)) {
@@ -129,7 +94,7 @@ export function createRunningRegistry() {
       application.windows.push(window)
     }
 
-    for (const [key, application] of running) {
+    for (const [key, application] of running.targets) {
       if (!seen.has(key)) {
         running.delete(key)
       } else {
@@ -147,9 +112,9 @@ export function createRunningRegistry() {
 
   return {
     apply,
-    getByKey: (key: string): RunningDockApplication | undefined => running.get(key),
+    getByKey: (key: string): RunningDockApplication | undefined => running.targets.get(key),
     findTarget,
     state: (): RunningApplicationsState => runtime,
-    values: (): RunningDockApplication[] => [...running.values()]
+    values: (): RunningDockApplication[] => [...running.targets.values()]
   }
 }

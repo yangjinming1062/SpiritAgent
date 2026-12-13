@@ -6,6 +6,7 @@ import type {
   CompanionEditorUiSnapshot,
   DiaryUiSnapshot,
   MainConversationDraftSnapshot,
+  PendingAttachment,
   SceneUiSnapshot,
   VisualsUiSnapshot,
   WardrobeDesignUiSnapshot
@@ -32,8 +33,10 @@ export interface MainUiStateSnapshot extends MainUiStateData {
   revision: number
 }
 
-export interface MainUiStateUpdate extends MainUiStateData {
+export interface MainUiStateUpdate extends Omit<MainUiStateData, 'conversation'> {
   authSessionId: string
+  // 仅增量保存可引用同会话已确认的附件版本。跨窗交接始终携带完整列表。
+  conversation: MainConversationDraftSnapshot<PendingAttachment[] | number>
 }
 
 export interface UiInputBusyState {
@@ -46,13 +49,8 @@ export type UiStateRequest =
   | { kind: 'capture'; requestId: string; authSessionId: string }
   | { kind: 'restore'; requestId: string; authSessionId: string; snapshot: MainUiStateSnapshot | null }
 
-export type UiStateReply =
-  | {
-      kind: 'capture'
-      requestId: string
-      authSessionId: string
-      data: MainUiStateData
-      inputBusy: UiInputBusyState
-    }
-  | { kind: 'capture'; requestId: string; authSessionId: string; error: string }
-  | { kind: 'restore'; requestId: string; authSessionId: string; error?: string }
+export type UiStateReply = { requestId: string; authSessionId: string } & (
+  | { kind: 'capture'; data: MainUiStateData; inputBusy: UiInputBusyState }
+  | { kind: 'restore' }
+  | { kind: UiStateRequest['kind']; error: string }
+)

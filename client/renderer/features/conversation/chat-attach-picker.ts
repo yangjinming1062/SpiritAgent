@@ -1,162 +1,235 @@
-import { captureAuthScope } from '@/shared/lib/authed-api'
-import { log } from '@/shared/lib/log'
-import { fileApi } from '@/shared/platform/desktop'
+import { blobToDataUrl } from '@/shared/lib/blob-data-url'
+import { failureText } from '@/shared/lib/ipc-error'
+import { fileApi, resolveDroppedFiles } from '@/shared/platform/desktop'
 import { $auth } from '@/shared/store/auth'
-import { notifyError } from '@/shared/store/notifications'
+import { notify, notifyError } from '@/shared/store/notifications'
 import { getStrings } from '@/shared/strings'
-import type { SpiritAgentSelectPathsOptions } from '@ipc/contracts'
-import { errorMessage } from '@runtime'
+import { isPendingAttachment, MAX_IMAGE_URL_LENGTH, type PendingAttachment } from '@client-shared/ipc/ui-state'
+import { isChatUploadUrl } from '@ipc/contracts'
 
+import { checkedImage } from './chat-attachment-content'
 import { basename } from './chat-path'
-import type { ConversationRuntime } from './chat-runtime'
-import { type PendingAttachment, retainConversationRuntime } from './chat-store'
+import { retainConversationRuntime } from './chat-store'
 import { beginConversationInputActivity } from './conversation-input-busy'
-import { ensureChatSession } from './sessions/selection'
+import type { ConversationViewController, ConversationViewState } from './conversation-view'
 
-// 附件扩展名分拣：视频容器与后端白名单一致（mp4/mov，供应商实测 webb 被拒）；图片同步支持 HEIC/HEIF（iPhone 截图）/TIFF/AVIF/JXL（next-gen）。
 const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'heic', 'heif', 'tiff', 'tif', 'avif', 'jxl']
 const VIDEO_EXTENSIONS = ['mp4', 'mov']
 
-const extensionPattern = (extensions: string[]): RegExp => new RegExp(`\\.(${extensions.join('|')})$`, 'i')
-const IMAGE_EXT = extensionPattern(IMAGE_EXTENSIONS)
-const VIDEO_EXT = extensionPattern(VIDEO_EXTENSIONS)
-
-type SetPending = React.Dispatch<React.SetStateAction<PendingAttachment | null>>
-
-// 取消选择返回空列表，不会走到这里；这里只处理打开选择框本身的失败。
-function reportPickerError(err: unknown): void {
-  log.warn('chat-attach-picker', 'selectPaths failed', err)
-  notifyError(err, getStrings().chat.picker.openFailed)
-}
-
-function getVideoUploadOptions() {
-  const picker = getStrings().chat.picker
-
-  return {
-    filters: [{ extensions: VIDEO_EXTENSIONS, name: picker.videoFilterName }],
-    title: picker.selectVideo
-  }
-}
-
-function getImagePickOptions() {
-  const picker = getStrings().chat.picker
-
-  return {
-    filters: [{ extensions: IMAGE_EXTENSIONS, name: picker.imageFilterName }],
-    title: picker.selectImage
-  }
-}
-
-async function pickPath(
-  options: SpiritAgentSelectPathsOptions,
-  apply: (path: string) => Promise<void> | void,
-  runtime: ConversationRuntime
-): Promise<void> {
-  const authCurrent = captureAuthScope()
-
-  if (!authCurrent || !runtime.isCurrent()) {
-    return
+function fromPath(path: string, kind: PendingAttachment['type']): PendingAttachment {
+  if (kind === 'image') {
+    return { type: 'image', value: path, fileName: basename(path) }
   }
 
-  const releaseRuntime = retainConversationRuntime(runtime)
-
-  try {
-    const [path] = await fileApi().selectPaths(options)
-
-    if (!path || !authCurrent()) {
-      return
-    }
-
-    await apply(path)
-  } catch (err) {
-    if (authCurrent()) {
-      reportPickerError(err)
-    }
-  } finally {
-    releaseRuntime()
+  if (kind === 'video') {
+    return { type: 'video', path, status: 'uploading' }
   }
+
+  return { type: kind, path }
 }
 
-export function pickFile(setPending: SetPending, runtime: ConversationRuntime): Promise<void> {
-  return pickPath(
-    { title: getStrings().chat.picker.selectFile },
-    async path => {
-      if (VIDEO_EXT.test(path)) {
-        await attachVideoFile(path, setPending, runtime)
-      } else if (IMAGE_EXT.test(path)) {
-        setPending({ type: 'image', value: path, fileName: basename(path) })
-      } else {
-        setPending({ type: 'file', fileName: basename(path), path })
-      }
-    },
-    runtime
+function append(controller: ConversationViewController, items: PendingAttachment[]) {
+  const files = items.filter(item => isPendingAttachment(item, controller.$chatSessionId.get()))
+
+  if (files.length !== items.length) {
+    notify({ kind: 'error', message: getStrings().chat.filesHandoffFailed })
+  }
+
+  if (files.length) {
+    controller.$pending.set([...controller.$pending.get(), ...files])
+  }
+
+  return files
+}
+
+export function receiveFiles(controller: ConversationViewController, paths: readonly string[]): void {
+  const files = append(
+    controller,
+    paths.map(path => fromPath(path, 'file'))
   )
+
+  if (files.length) {
+    notify({ message: getStrings().chat.filesReceived(files.length) })
+  }
 }
 
-export function pickFolder(setPending: SetPending, runtime: ConversationRuntime): Promise<void> {
-  return pickPath(
-    { directories: true, title: getStrings().chat.picker.selectFolder },
-    path => setPending({ type: 'folder', folderName: basename(path), path }),
-    runtime
-  )
-}
-
-export function pickImage(setPending: SetPending, runtime: ConversationRuntime): Promise<void> {
-  return pickPath(
-    getImagePickOptions(),
-    path => setPending({ type: 'image', value: path, fileName: basename(path) }),
-    runtime
-  )
-}
-
-export function pickVideo(setPending: SetPending, runtime: ConversationRuntime): Promise<void> {
-  return pickPath(getVideoUploadOptions(), path => attachVideoFile(path, setPending, runtime), runtime)
-}
-
-// 上传结果仅回填来源草稿中本次加入的附件；移除或重新选择后不再覆盖。
-export async function attachVideoFile(
-  path: string,
-  setPending: SetPending,
-  runtime: ConversationRuntime
-): Promise<void> {
+// 草稿独占占位项。用户删除后，迟到的上传回执不会再写入列表。
+async function uploadVideos(view: ConversationViewState, files: PendingAttachment[]) {
   const auth = $auth.get()
-  const authCurrent = captureAuthScope()
+  const current = view.controller.captureDraft()
+  const { $pending } = view.controller
 
-  if (auth.kind !== 'authenticated' || !authCurrent || !runtime.isCurrent()) {
+  if (!current() || auth.kind !== 'authenticated') {
     return
   }
 
-  const fileName = basename(path)
-  const uploading: PendingAttachment = { type: 'video', fileName, path, status: 'uploading' }
+  for (const item of files) {
+    if (item.type !== 'video' || item.status !== 'uploading' || !$pending.get().includes(item)) {
+      continue
+    }
 
-  setPending(uploading)
-  const finishUpload = beginConversationInputActivity('uploading')
-  const releaseRuntime = retainConversationRuntime(runtime)
+    if (!current()) {
+      return
+    }
+
+    let replacement: PendingAttachment
+
+    try {
+      const sessionId = view.controller.requireSessionId()
+
+      if (!current() || !$pending.get().includes(item)) {
+        continue
+      }
+
+      const { url } = await fileApi().uploadVideoForAttach({
+        path: item.path,
+        sessionId,
+        authSessionId: auth.snapshot.sessionId
+      })
+
+      if (!isChatUploadUrl(url, sessionId, 'video')) {
+        throw new Error(getStrings().chat.submit.videoUploadFailed)
+      }
+
+      replacement = { ...item, status: 'ready', url }
+    } catch (error) {
+      replacement = { ...item, status: 'error', error: failureText(error, getStrings().chat.submit.videoUploadFailed) }
+    }
+
+    if (current() && $pending.get().includes(item)) {
+      $pending.set($pending.get().map(file => (file === item ? replacement : file)))
+    }
+  }
+}
+
+export function retryVideo(view: ConversationViewState, item: PendingAttachment) {
+  if (item.type !== 'video' || item.status !== 'error') {
+    return
+  }
+
+  return prepare(view, async () => [fromPath(item.path, 'video')], getStrings().chat.submit.videoUploadFailed, item)
+}
+
+async function prepare(
+  view: ConversationViewState,
+  read: () => Promise<PendingAttachment[]>,
+  fallback: string,
+  retry?: PendingAttachment
+) {
+  const current = view.controller.captureDraft()
+
+  if (!view.eligible || !current()) {
+    return
+  }
+
+  const finish = beginConversationInputActivity('uploading')
+  const release = retainConversationRuntime(view.runtime)
+  const { $reading, $pending } = view.controller
+  $reading.set($reading.get() + 1)
 
   try {
-    const sessionId = await ensureChatSession(runtime)
+    const items = await read().finally(() => $reading.set($reading.get() - 1))
 
-    if (!authCurrent()) {
+    if (!current()) {
       return
     }
 
-    const result = await fileApi().uploadVideoForAttach({ path, sessionId, authSessionId: auth.snapshot.sessionId })
-
-    if (!authCurrent()) {
-      return
+    if (retry) {
+      $pending.set($pending.get().map(file => (file === retry ? items[0] : file)))
+    } else {
+      append(view.controller, items)
     }
 
-    setPending(prev =>
-      prev === uploading ? { type: 'video', fileName, path, status: 'ready', url: result.url } : prev
-    )
-  } catch (err) {
-    if (authCurrent()) {
-      setPending(prev =>
-        prev === uploading ? { type: 'video', fileName, path, status: 'error', error: errorMessage(err) } : prev
-      )
+    await uploadVideos(view, items)
+  } catch (error) {
+    if (current()) {
+      notifyError(error, fallback)
     }
   } finally {
-    finishUpload()
-    releaseRuntime()
+    finish()
+    release()
   }
+}
+
+export function pickAttachment(kind: PendingAttachment['type'], view: ConversationViewState) {
+  const picker = getStrings().chat.picker
+
+  return prepare(
+    view,
+    async () => {
+      const options = {
+        file: { title: picker.selectFile },
+        folder: { title: picker.selectFolder, directories: true },
+        image: { title: picker.selectImage, filters: [{ extensions: IMAGE_EXTENSIONS, name: picker.imageFilterName }] },
+        video: { title: picker.selectVideo, filters: [{ extensions: VIDEO_EXTENSIONS, name: picker.videoFilterName }] }
+      }
+
+      const paths = await fileApi().selectPaths({ ...options[kind], multiple: true })
+
+      return paths.map(path => {
+        if (kind === 'file') {
+          const ext = path.split('.').at(-1)?.toLowerCase() ?? ''
+
+          if (VIDEO_EXTENSIONS.includes(ext)) {
+            return fromPath(path, 'video')
+          }
+
+          if (IMAGE_EXTENSIONS.includes(ext)) {
+            return fromPath(path, 'image')
+          }
+        }
+
+        return fromPath(path, kind)
+      })
+    },
+    picker.openFailed
+  )
+}
+
+export function attachFiles(view: ConversationViewState, files: File[], source: 'drop' | 'paste') {
+  const chat = getStrings().chat
+
+  return prepare(
+    view,
+    async () => {
+      const auth = $auth.get()
+
+      if (auth.kind !== 'authenticated') {
+        throw new Error(chat.filesHandoffFailed)
+      }
+
+      if (source === 'drop') {
+        const paths = await resolveDroppedFiles(files, auth.snapshot.sessionId)
+
+        return paths.map(path => fromPath(path, 'file'))
+      }
+
+      const items: PendingAttachment[] = []
+
+      for (const file of files) {
+        if (file.type.startsWith('image/')) {
+          if (!file.size) {
+            throw new Error(chat.submit.imageReadFailed(file.name))
+          }
+
+          if ((file.size * 4) / 3 > MAX_IMAGE_URL_LENGTH) {
+            throw new Error(chat.submit.imageTooLarge)
+          }
+
+          items.push({ type: 'image', fileName: file.name, value: checkedImage(await blobToDataUrl(file)) })
+        } else {
+          const [path] = await resolveDroppedFiles([file], auth.snapshot.sessionId)
+
+          if (!path) {
+            throw new Error(chat.filesHandoffFailed)
+          }
+
+          items.push(fromPath(path, file.type.startsWith('video/') ? 'video' : 'file'))
+        }
+      }
+
+      return items
+    },
+    chat.filesHandoffFailed
+  )
 }

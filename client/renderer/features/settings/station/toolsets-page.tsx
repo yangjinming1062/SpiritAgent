@@ -1,109 +1,151 @@
-import { useMemo, useState } from 'react'
+import { useState } from 'react'
 
 import { useAsyncLoader } from '@/shared/hooks/use-async-loader'
 import { useLocalSearch } from '@/shared/hooks/use-local-search'
-import { TOOLSET_CATALOG, type ToolsetCatalogEntry } from '@/shared/lib/toolset-catalog'
+import { captureAuthScope } from '@/shared/lib/authed-api'
+import {
+  Activity,
+  Brain,
+  Clock,
+  Command,
+  Cpu,
+  Eye,
+  FileText,
+  Globe,
+  type IconComponent,
+  Monitor,
+  Search,
+  Send,
+  Terminal,
+  Users
+} from '@/shared/lib/icons'
 import { runnerApi } from '@/shared/platform/desktop'
+import { currentAuthSessionId } from '@/shared/store/auth'
 import { notifyError } from '@/shared/store/notifications'
 import { useStrings } from '@/shared/strings'
-import { EmptyState, LoadingBlock, Pill, SearchField, SettingCard, SettingsSectionIntro, Toggle } from '@/ui'
-import type { ToolsetItem } from '@ipc/contracts'
+import { AsyncSection, EmptyState, Pill, SearchField, SettingCard, SettingsSectionIntro, Toggle } from '@/ui'
+import { TOOLSET_IDS, type ToolsetId, type ToolsetResult } from '@ipc/contracts'
+import { awaitLocalIpc } from '@runtime'
 
-type ToolsetView = {
-  catalog: ToolsetCatalogEntry
-  label: string
-  description: string
-  roster: ToolsetItem | undefined
+import { APPLY_TIMEOUT_MS, readLocalSettings } from './runner-settings'
+
+const ICONS: Record<ToolsetId, IconComponent> = {
+  browser_automation: Globe,
+  file_operations: FileText,
+  terminal: Terminal,
+  code_execution: Command,
+  process_management: Cpu,
+  memory: Brain,
+  web_tools: Search,
+  messaging: Send,
+  scheduled_tasks: Clock,
+  agent_delegation: Users,
+  computer_use: Monitor,
+  media_analysis: Eye,
+  system_awareness: Activity
 }
 
-const EMPTY_TOOLSETS: ToolsetItem[] = []
+function roster(result: ToolsetResult) {
+  if (!result.ok) {
+    throw new Error(result.error)
+  }
+
+  const rows = result.toolsets
+
+  if (
+    !Array.isArray(rows) ||
+    rows.length !== TOOLSET_IDS.length ||
+    !TOOLSET_IDS.every((id, i) => {
+      const row = rows[i]
+
+      return (
+        row?.id === id &&
+        typeof row.enabled === 'boolean' &&
+        Array.isArray(row.toolNames) &&
+        row.toolNames.every(name => typeof name === 'string' && name) &&
+        new Set(row.toolNames).size === row.toolNames.length
+      )
+    })
+  ) {
+    throw new Error('Invalid toolset list')
+  }
+
+  return rows
+}
 
 export function ToolsetsPage(): React.JSX.Element {
   const t = useStrings()
   const s = t.settings.toolsets
-  const toolsetText = t.toolsets
 
-  const loader = useAsyncLoader<ToolsetItem[]>(async () => {
-    const res = await runnerApi().toolsets.list()
-
-    if (!res.ok) {
-      notifyError(res.error ?? 'load-failed', s.loadFailed)
-
-      throw new Error(res.error ?? 'toolsets list failed')
-    }
-
-    return res.toolsets ?? []
-  })
-
-  const toolsets = loader.data ?? EMPTY_TOOLSETS
-  const loading = loader.isLoading
-  const loadFailed = loader.error !== null
+  const loader = useAsyncLoader(() =>
+    readLocalSettings(async session => roster(await runnerApi().toolsets.list(session)))
+  )
 
   const search = useLocalSearch()
-  const [savingId, setSavingId] = useState<string | null>(null)
+  const [saving, setSaving] = useState<Partial<Record<ToolsetId, boolean>>>({})
+  const toolsets = loader.data ?? []
 
-  const rosterById = useMemo(() => {
-    const map = new Map<string, ToolsetItem>()
+  const visibleEntries = toolsets.filter(({ id, toolNames }) => {
+    const { label, description } = t.toolsets[id]
 
-    for (const t of toolsets) {
-      map.set(t.id, t)
-    }
-
-    return map
-  }, [toolsets])
-
-  const visibleEntries = TOOLSET_CATALOG.flatMap<ToolsetView>(entry => {
-    const roster = rosterById.get(entry.id)
-
-    const texts = (toolsetText as Record<string, { description: string; label: string }>)[entry.id] ?? {
-      description: '',
-      label: entry.id
-    }
-
-    const toolNames = roster?.toolNames ?? []
-
-    const matches = search.matches(entry.id, texts.label, texts.description, ...toolNames)
-
-    return matches ? [{ catalog: entry, label: texts.label, description: texts.description, roster }] : []
+    return search.matches(id, label, description, ...toolNames)
   })
 
-  const enabledCount = useMemo(() => toolsets.filter(t => t.enabled).length, [toolsets])
+  // 同时切换不同工具集时，只采纳本次开关的回执。
+  const toggle = async (id: ToolsetId, enabled: boolean) => {
+    const authSessionId = currentAuthSessionId()
+    const current = captureAuthScope()
 
-  // 开关不做乐观更新，列表只取主进程返回的全量结果；失败时界面仍是点击前的状态，只需提示。
-  const toggle = async (id: string, nextEnabled: boolean) => {
-    setSavingId(id)
+    if (!authSessionId || !current || saving[id]) {
+      return
+    }
+
+    setSaving(prev => ({ ...prev, [id]: true }))
 
     try {
-      const res = await runnerApi().toolsets.setEnabled({ id, enabled: nextEnabled })
+      const result = await awaitLocalIpc(
+        runnerApi().toolsets.setEnabled({ authSessionId, id, enabled }),
+        APPLY_TIMEOUT_MS
+      )
 
-      if (!res.ok || !res.toolsets) {
-        notifyError(res.error ?? 'save-failed', s.saveFailed)
-
+      if (!current()) {
         return
       }
 
-      loader.setData(res.toolsets)
-    } catch (err) {
-      notifyError(err, s.saveFailed)
+      const item = roster(result).find(row => row.id === id)
+
+      if (!item || item.enabled !== enabled) {
+        throw new Error(s.saveFailed)
+      }
+
+      loader.setData(previous => previous?.map(row => (row.id === id ? item : row)) ?? null)
+    } catch (error) {
+      if (current()) {
+        notifyError(error, s.saveFailed)
+      }
     } finally {
-      setSavingId(null)
+      if (current()) {
+        setSaving(prev => ({ ...prev, [id]: false }))
+      }
     }
   }
 
   const hasEntries = visibleEntries.length > 0
-  let body: React.ReactNode
 
-  if (loading) {
-    body = <LoadingBlock label={s.loading} />
-  } else if (loadFailed && toolsets.length === 0) {
-    body = <EmptyState description={s.loadFailedDescription} title={s.loadFailed} />
-  } else {
-    body = (
-      <>
+  return (
+    <div className="space-y-5">
+      <SettingsSectionIntro hint={s.intro} title={s.title} />
+      <AsyncSection
+        error={loader.error}
+        errorTitle={s.loadFailed}
+        isLoading={loader.isLoading}
+        loadingLabel={s.loading}
+        onRetry={loader.reload}
+      >
         <div className="space-y-3">
           {hasEntries && (
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <Pill tone="primary">{s.enabledCount(enabledCount, toolsets.length)}</Pill>
+              <Pill tone="primary">{s.enabledCount(toolsets.filter(row => row.enabled).length, toolsets.length)}</Pill>
             </div>
           )}
           <div>
@@ -118,31 +160,30 @@ export function ToolsetsPage(): React.JSX.Element {
 
         {hasEntries ? (
           <div className="flex flex-col gap-3">
-            {visibleEntries.map(({ catalog, label, description, roster }) => {
-              const Icon = catalog.icon
-              const enabled = roster?.enabled ?? true
-              const toolNames = roster?.toolNames ?? []
+            {visibleEntries.map(({ id, enabled, toolNames }) => {
+              const Icon = ICONS[id]
+              const { label, description } = t.toolsets[id]
 
               return (
-                <SettingCard className="p-4" divided={false} key={catalog.id}>
+                <SettingCard className="p-4" divided={false} key={id}>
                   <div className="flex items-start gap-3">
                     <Icon className="mt-0.5 size-5 shrink-0 text-muted" />
                     <div className="min-w-0 flex-1">
-                      <div className="text-[13px] font-medium text-strong">{label || catalog.id}</div>
+                      <div className="text-[13px] font-medium text-strong">{label}</div>
                       <div className="mt-1 text-[11px] leading-relaxed text-muted">{description}</div>
                     </div>
                     <Toggle
-                      ariaLabel={label || catalog.id}
+                      ariaLabel={label}
                       checked={enabled}
-                      disabled={savingId === catalog.id}
-                      onChange={value => void toggle(catalog.id, value)}
+                      disabled={saving[id]}
+                      onChange={value => void toggle(id, value)}
                     />
                   </div>
                   {toolNames.length > 0 && (
                     <div className="mt-3 flex flex-wrap gap-1.5 pl-8">
                       {toolNames.map(name => (
                         <span
-                          className="rounded-md border border-line-standard bg-fill-faint px-1.5 py-0.5 font-mono text-[0.65rem] text-muted"
+                          className="max-w-full wrap-anywhere rounded-md border border-line-standard bg-fill-faint px-1.5 py-0.5 font-mono text-[0.65rem] text-muted"
                           key={name}
                         >
                           {name}
@@ -157,14 +198,7 @@ export function ToolsetsPage(): React.JSX.Element {
         ) : (
           <EmptyState description={s.emptyDescription} title={s.emptyTitle} />
         )}
-      </>
-    )
-  }
-
-  return (
-    <div className="space-y-5">
-      <SettingsSectionIntro hint={s.intro} title={s.title} />
-      {body}
+      </AsyncSection>
     </div>
   )
 }

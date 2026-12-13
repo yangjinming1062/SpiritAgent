@@ -1,8 +1,8 @@
 import type { SafeStorage } from 'electron'
 
-import { errorMessage } from '@runtime'
+import type { DesktopAuthSnapshot } from '@ipc/contracts'
 
-import type { BackendSessionPort, SessionSnapshotPort } from '../shared/backend-port'
+import type { BackendSessionPort, GetCurrentAuth } from '../shared/backend-port'
 import { buildClientContext } from '../shared/client-context'
 
 import type { BackendSessionOptions } from './session'
@@ -10,17 +10,16 @@ import type { BackendSessionOptions } from './session'
 export interface SessionRuntime {
   buildClientContext: () => ReturnType<typeof buildClientContext>
   ensureBackendSession: () => BackendSessionPort
-  /** 当前会话 ID 与 token；任一缺失时为 null。 */
-  getCurrentAuth: () => null | { sessionId: string; token: string }
-  getSessionAfterRestore: () => Promise<null | SessionSnapshotPort>
+  getCurrentAuth: GetCurrentAuth
+  getSessionAfterRestore: () => Promise<null | DesktopAuthSnapshot>
 }
 
 export interface SessionRuntimeDeps {
   createSession: (options: BackendSessionOptions) => BackendSessionPort
   fetchImpl: BackendSessionOptions['fetchImpl']
   log: (chunk: string) => void
-  onExpired: (previous: SessionSnapshotPort) => void
-  onRestored: (snapshot: null | SessionSnapshotPort) => void
+  onExpired: (previous: DesktopAuthSnapshot) => void
+  onRestored: (snapshot: null | DesktopAuthSnapshot) => void
   safeStorage: SafeStorage
   spiritagentHome: string
   userDataDir: string
@@ -30,6 +29,7 @@ export interface SessionRuntimeDeps {
 export function createSessionRuntime(deps: SessionRuntimeDeps): SessionRuntime {
   let session: null | BackendSessionPort = null
   let restorePromise: Promise<void> = Promise.resolve()
+  let restoreFailure: Error | undefined
 
   function ensureBackendSession(): BackendSessionPort {
     if (session) {
@@ -45,31 +45,34 @@ export function createSessionRuntime(deps: SessionRuntimeDeps): SessionRuntime {
     })
 
     restorePromise = session.restoreSession().then(deps.onRestored, (error: unknown) => {
-      deps.log(`[session] restore failed: ${errorMessage(error)}`)
+      deps.log(`[session] Restore failed (${error instanceof Error ? error.name : 'unknown'})`)
+      restoreFailure = new Error('Could not restore the saved account')
       deps.onRestored(null)
     })
 
     return session
   }
 
-  async function getSessionAfterRestore(): Promise<null | SessionSnapshotPort> {
+  async function getSessionAfterRestore(): Promise<null | DesktopAuthSnapshot> {
     const current = ensureBackendSession()
 
     await restorePromise
 
-    return current.getSession()
+    const snapshot = current.getSession()
+
+    if (!snapshot && restoreFailure) {
+      throw restoreFailure
+    }
+
+    restoreFailure = undefined
+
+    return snapshot
   }
 
   return {
     buildClientContext: () => buildClientContext(deps.spiritagentHome),
     ensureBackendSession,
-    getCurrentAuth: () => {
-      const current = ensureBackendSession()
-      const sessionId = current.getSession()?.sessionId
-      const token = current.getToken()
-
-      return sessionId && token ? { sessionId, token } : null
-    },
+    getCurrentAuth: () => ensureBackendSession().getCurrentAuth(),
     getSessionAfterRestore
   }
 }

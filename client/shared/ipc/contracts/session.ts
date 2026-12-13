@@ -1,3 +1,4 @@
+import type { BusinessError } from '../../../../shared/errors'
 import type { GatewayEvent, RpcRequest } from '../../../../shared/gateway'
 import type { SessionMessage, SessionRuntimeInfo } from '../../../../shared/protocol'
 
@@ -13,9 +14,21 @@ export interface DesktopGatewaySnapshot {
   state: DesktopGatewayState
   error: string | null
   hasConnected: boolean
-  activeToolCount: number
+  hasActiveTools: boolean
   recovery: 'replayed' | 'snapshot_required' | null
   streamId: string | null
+}
+
+export function sameGatewaySnapshot(previous: DesktopGatewaySnapshot | undefined, next: DesktopGatewaySnapshot) {
+  return (
+    previous !== undefined &&
+    next.state === previous.state &&
+    next.error === previous.error &&
+    next.hasConnected === previous.hasConnected &&
+    next.hasActiveTools === previous.hasActiveTools &&
+    next.recovery === previous.recovery &&
+    next.streamId === previous.streamId
+  )
 }
 
 export type DesktopGatewayEvent = GatewayEvent
@@ -25,7 +38,8 @@ export type DesktopApiResult<T = unknown> =
   | {
       ok: false
       status: number | null
-      error: { code: string; message: string; details: unknown; request_id: string }
+      retryAfterMs?: number
+      error: BusinessError
     }
 
 export interface DesktopPresenceRequest {

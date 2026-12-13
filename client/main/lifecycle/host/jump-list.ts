@@ -1,17 +1,17 @@
+import { isRecord } from '../../../../shared/is-record'
 import type { DesktopJumpListTask, DesktopJumpListTaskReference } from '../../shared/desktop-jump-list'
 
 const JUMP_LIST_SUFFIX = '.customdestinations-ms'
 
 export function isValidJumpListTaskReference(value: unknown): value is DesktopJumpListTaskReference {
-  if (!value || typeof value !== 'object') {
+  if (!isRecord(value)) {
     return false
   }
 
-  const { id, sourceName } = value as Partial<DesktopJumpListTaskReference>
+  const { id, sourceName } = value
 
   return (
     typeof id === 'string' &&
-    id.length === 16 &&
     /^[0-9a-f]{16}$/.test(id) &&
     typeof sourceName === 'string' &&
     sourceName.length > JUMP_LIST_SUFFIX.length &&
@@ -23,28 +23,26 @@ export function isValidJumpListTaskReference(value: unknown): value is DesktopJu
 }
 
 export function parseJumpListTasks(value: unknown): DesktopJumpListTask[] {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error('Desktop helper returned invalid Jump List tasks')
-  }
-
-  const tasks = (value as { tasks?: unknown }).tasks
+  const tasks = isRecord(value) ? value.tasks : undefined
 
   if (!Array.isArray(tasks) || tasks.length > 64) {
     throw new Error('Desktop helper returned invalid Jump List task count')
   }
 
-  return tasks.map(raw => {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+  const seen = new Set<string>()
+
+  return tasks.map((raw: unknown) => {
+    if (!isRecord(raw)) {
       throw new Error('Desktop helper returned invalid Jump List task')
     }
 
-    const { title, description, iconPath, iconIndex } = raw as Partial<DesktopJumpListTask>
+    const { title, description, iconPath, iconIndex } = raw
 
     if (
       !isValidJumpListTaskReference(raw) ||
       typeof title !== 'string' ||
-      title.length < 1 ||
       title.length > 255 ||
+      !title.trim() ||
       typeof description !== 'string' ||
       description.length > 2048 ||
       typeof iconPath !== 'string' ||
@@ -57,6 +55,12 @@ export function parseJumpListTasks(value: unknown): DesktopJumpListTask[] {
       throw new Error('Desktop helper returned invalid Jump List task fields')
     }
 
+    if (seen.has(raw.id)) {
+      throw new Error('Desktop helper returned duplicate Jump List tasks')
+    }
+
+    seen.add(raw.id)
+
     return {
       id: raw.id,
       sourceName: raw.sourceName,
@@ -66,8 +70,4 @@ export function parseJumpListTasks(value: unknown): DesktopJumpListTask[] {
       iconIndex
     }
   })
-}
-
-export function isValidJumpListTarget(value: unknown): value is string {
-  return typeof value === 'string' && value.length >= 1 && value.length <= 32_768
 }

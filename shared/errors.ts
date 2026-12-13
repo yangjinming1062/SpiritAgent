@@ -1,32 +1,41 @@
 import { isRecord } from './is-record'
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
 
-/** 校验值可安全 JSON 序列化；ancestors 记录在途对象，循环引用按非法处理而不是递归溢出。 */
-export function isJsonValue(value: unknown, ancestors = new Set<object>()): value is JsonValue {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') {
+// Runner 的 JsonValue 在第 255 层拒绝递归。数组空位会被 JSON 编码成 null，不能冒充有效值。
+export function isJsonValue(value: unknown): value is JsonValue {
+  const ancestors = new Set<object>()
+  function valid(item: unknown): boolean {
+    if (item === null || typeof item === 'string' || typeof item === 'boolean') {
+      return true
+    }
+    if (typeof item === 'number') {
+      return Number.isFinite(item)
+    }
+    if (typeof item !== 'object' || ancestors.size >= 255 || ancestors.has(item)) {
+      return false
+    }
+    ancestors.add(item)
+    if (Array.isArray(item)) {
+      for (let index = 0; index < item.length; index++) {
+        if (!Object.hasOwn(item, index) || !valid(item[index])) {
+          return false
+        }
+      }
+    } else {
+      const prototype = Object.getPrototypeOf(item)
+      if (prototype !== Object.prototype && prototype !== null) {
+        return false
+      }
+      for (const key in item) {
+        if (Object.hasOwn(item, key) && !valid((item as Record<string, unknown>)[key])) {
+          return false
+        }
+      }
+    }
+    ancestors.delete(item)
     return true
   }
-  if (typeof value === 'number') {
-    return Number.isFinite(value)
-  }
-  if (typeof value !== 'object' || ancestors.has(value)) {
-    return false
-  }
-
-  ancestors.add(value)
-
-  let valid: boolean
-  if (Array.isArray(value)) {
-    valid = value.every(item => isJsonValue(item, ancestors))
-  } else if (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) {
-    valid = Object.values(value).every(item => isJsonValue(item, ancestors))
-  } else {
-    valid = false
-  }
-
-  ancestors.delete(value)
-
-  return valid
+  return valid(value)
 }
 
 export interface BusinessError {

@@ -1,9 +1,10 @@
 import type { CallAudioFrameMeta, RealtimeCallController } from './realtime-call'
+import { FRAME_BYTES, FRAME_MS, FRAME_SAMPLES, MAX_PACKET_FRAMES } from './realtime-pcm'
 import workletUrl from './realtime-worklet.ts?worker&url'
+import { isCount } from './validation'
 
-const MAX_AUDIO_FRAME_BYTES = 9600
-// 出站音频按 100 ms 合帧：50 帧/秒的逐帧 IPC 在开场抖动时容易顶满发送队列。
-const AUDIO_SEND_FRAME_BYTES = 4800
+// 每 100 ms 批量发送，降低跨进程队列的压力。
+const SEND_FRAMES = 100 / FRAME_MS
 // 结束判定：静音达标即收口；句末标点已明确时提前收口，最长发言沿用协议上限。
 const TURN_END_SILENCE_MS = 450
 const TURN_END_EARLY_SILENCE_MS = 250
@@ -13,17 +14,6 @@ const SENTENCE_END = /[。！？!?]$/
 export interface CallLevels {
   microphone: number
   playback: number
-}
-
-function pcm16(samples: Float32Array): ArrayBuffer {
-  const bytes = new ArrayBuffer(samples.length * 2),
-    view = new DataView(bytes)
-
-  for (let i = 0; i < samples.length; i++) {
-    view.setInt16(i * 2, Math.round(Math.max(-1, Math.min(1, samples[i])) * 32767), true)
-  }
-
-  return bytes
 }
 
 /** 单一通话的音频设备，异步授权完成前结束也会回收迟到的音轨。 */
@@ -44,9 +34,7 @@ export class RealtimeAudioBridge {
   private quietMs = 0
   private speakingMs = 0
   private noiseFloor = 0.008
-  private preRoll: Float32Array[] = []
-  private outgoing: Uint8Array[] = []
-  private outgoingBytes = 0
+  private frames: Float32Array[] = []
   private acknowledgements = new Set<ReturnType<typeof setTimeout>>()
   constructor(private readonly controller: RealtimeCallController) {}
 
@@ -60,6 +48,11 @@ export class RealtimeAudioBridge {
 
   async start(): Promise<void> {
     const revision = ++this.revision
+    const fail = (message: string) => {
+      if (revision === this.revision) {
+        this.controller.fail(message)
+      }
+    }
 
     try {
       await this.unlockOutput()
@@ -86,7 +79,7 @@ export class RealtimeAudioBridge {
       this.stream = stream
 
       for (const track of stream.getTracks()) {
-        track.addEventListener('ended', () => this.controller.fail('麦克风已断开'), { once: true })
+        track.addEventListener('ended', () => fail('麦克风已断开'), { once: true })
       }
 
       await context.audioWorklet.addModule(workletUrl)
@@ -100,12 +93,40 @@ export class RealtimeAudioBridge {
       this.output = new AudioWorkletNode(context, 'spiritagent-output', {
         outputChannelCount: [1]
       })
-      this.input.port.onmessage = (event: MessageEvent<ArrayBuffer>) => this.capture(new Float32Array(event.data))
+      this.input.port.onmessage = ({ data }: MessageEvent<unknown>) => {
+        if (revision !== this.revision) {
+          return
+        }
+        if (!(data instanceof ArrayBuffer) || data.byteLength !== FRAME_SAMPLES * Float32Array.BYTES_PER_ELEMENT) {
+          fail('麦克风音频帧损坏')
+          return
+        }
+        this.capture(new Float32Array(data))
+      }
 
       this.output.port.onmessage = (event: MessageEvent<CallAudioFrameMeta & { type: string }>) => {
-        if (event.data.type === 'overflow') {
-          this.controller.fail('音频播放积压，通话已结束')
+        if (revision !== this.revision) {
+          return
+        }
 
+        const frame = event.data
+        if (frame?.type === 'overflow') {
+          fail('音频播放积压，通话已结束')
+
+          return
+        }
+
+        if (
+          frame?.type !== 'played' ||
+          !isCount(frame.sequence) ||
+          !frame.sequence ||
+          !isCount(frame.turnSeq) ||
+          !isCount(frame.playbackEpoch)
+        ) {
+          fail('音频播放回执无效')
+          return
+        }
+        if (!this.controller.current(frame)) {
           return
         }
 
@@ -115,7 +136,7 @@ export class RealtimeAudioBridge {
             this.acknowledgements.delete(timer)
 
             if (revision === this.revision) {
-              this.controller.played(event.data)
+              this.controller.played(frame)
             }
           },
           Math.max(0, (context.baseLatency + (context.outputLatency || 0)) * 1000) + 10
@@ -124,8 +145,8 @@ export class RealtimeAudioBridge {
         this.acknowledgements.add(timer)
       }
 
-      this.input.addEventListener('processorerror', () => this.controller.fail('音频采集失败'))
-      this.output.addEventListener('processorerror', () => this.controller.fail('音频播放失败'))
+      this.input.addEventListener('processorerror', () => fail('音频采集失败'))
+      this.output.addEventListener('processorerror', () => fail('音频播放失败'))
       this.source.connect(this.input)
       // 采集节点需要接入渲染图才能持续运行，但不能把麦克风送回扬声器。
       this.sink = context.createGain()
@@ -138,7 +159,9 @@ export class RealtimeAudioBridge {
       this.analyser.connect(context.destination)
       this.started = true
     } catch (error) {
-      await this.stop()
+      if (revision === this.revision) {
+        await this.stop()
+      }
       throw error
     }
   }
@@ -147,14 +170,7 @@ export class RealtimeAudioBridge {
       return
     }
 
-    const pcm = new DataView(frame),
-      samples = new Float32Array(frame.byteLength / 2)
-
-    for (let i = 0; i < samples.length; i++) {
-      samples[i] = pcm.getInt16(i * 2, true) / 32768
-    }
-
-    this.output.port.postMessage({ type: 'audio', ...meta, samples: samples.buffer }, [samples.buffer])
+    this.output.port.postMessage({ type: 'audio', ...meta, pcm: frame }, [frame])
   }
   levels(): CallLevels {
     let energy = 0
@@ -181,15 +197,16 @@ export class RealtimeAudioBridge {
     this.stream?.getAudioTracks().forEach(track => {
       track.enabled = !muted
     })
+    this.resetCapture()
+    this.controller.mute(muted)
+  }
+  private resetCapture() {
     this.speaking = false
-    this.preRoll = []
-    this.outgoing = []
-    this.outgoingBytes = 0
+    this.frames.length = 0
     this.voicedMs = 0
     this.quietMs = 0
     this.noiseFloor = 0.008
     this.microphone = 0
-    this.controller.mute(muted)
   }
   async stop(): Promise<void> {
     ++this.revision
@@ -203,7 +220,7 @@ export class RealtimeAudioBridge {
     this.sink?.disconnect()
     this.analyser?.disconnect()
     this.analyser = null
-    this.microphone = 0
+    this.resetCapture()
     this.stream?.getTracks().forEach(track => track.stop())
     this.stream = null
     this.source = null
@@ -216,44 +233,26 @@ export class RealtimeAudioBridge {
     if (context && context.state !== 'closed') {
       await context.close()
     }
-
-    this.preRoll = []
-    this.outgoing = []
-    this.outgoingBytes = 0
-    this.speaking = false
-    this.noiseFloor = 0.008
   }
 
-  /** 说话期间先缓冲，攒够一帧再交给发送队列；实时音频过期即可丢弃。 */
-  private queueAudio(pcm: Uint8Array): void {
-    this.outgoing.push(pcm)
-    this.outgoingBytes += pcm.byteLength
-
-    if (this.outgoingBytes >= AUDIO_SEND_FRAME_BYTES) {
-      this.flushAudio()
-    }
-  }
-
+  // 采集固定 20 ms 一帧。合并与量化一次完成，预录段按协议最大长度分包。
   private flushAudio(): void {
-    if (this.outgoingBytes === 0) {
-      return
+    const frames = this.frames
+    for (let first = 0; first < frames.length; first += MAX_PACKET_FRAMES) {
+      const end = Math.min(first + MAX_PACKET_FRAMES, frames.length)
+      const pcm = new ArrayBuffer((end - first) * FRAME_BYTES)
+      const view = new DataView(pcm)
+      let offset = 0
+      for (let i = first; i < end; i++) {
+        const samples = frames[i]
+        for (let j = 0; j < FRAME_SAMPLES; j++) {
+          view.setInt16(offset, Math.round(Math.max(-1, Math.min(1, samples[j])) * 32767), true)
+          offset += 2
+        }
+      }
+      this.controller.sendAudio(pcm)
     }
-
-    const merged = new ArrayBuffer(this.outgoingBytes)
-    const view = new Uint8Array(merged)
-    let offset = 0
-
-    for (const chunk of this.outgoing) {
-      view.set(chunk, offset)
-      offset += chunk.byteLength
-    }
-
-    this.outgoing = []
-    this.outgoingBytes = 0
-
-    for (let start = 0; start < merged.byteLength; start += MAX_AUDIO_FRAME_BYTES) {
-      this.controller.sendAudio(merged.slice(start, start + MAX_AUDIO_FRAME_BYTES))
-    }
+    this.frames.length = 0
   }
 
   private capture(samples: Float32Array): void {
@@ -262,17 +261,17 @@ export class RealtimeAudioBridge {
       return
     }
 
-    if (samples.length === 0) {
-      return
-    }
-
     let energy = 0
 
-    for (const value of samples) {
-      energy += value * value
+    for (let i = 0; i < samples.length; i++) {
+      energy += samples[i] * samples[i]
     }
 
-    const level = Math.sqrt(energy / samples.length)
+    if (!Number.isFinite(energy)) {
+      this.controller.fail('麦克风音频帧损坏')
+      return
+    }
+    const level = Math.sqrt(energy / FRAME_SAMPLES)
     this.microphone = level
     const threshold = Math.min(0.05, Math.max(0.018, this.noiseFloor * 2.8))
     const voiced = level >= (this.speaking ? Math.max(0.012, threshold * 0.65) : threshold)
@@ -283,13 +282,13 @@ export class RealtimeAudioBridge {
         this.noiseFloor = Math.min(0.04, this.noiseFloor * 0.96 + level * 0.04)
       }
 
-      this.preRoll.push(samples)
+      this.frames.push(samples)
 
-      if (this.preRoll.length > 15) {
-        this.preRoll.shift()
+      if (this.frames.length > 15) {
+        this.frames.shift()
       }
 
-      this.voicedMs = voiced ? this.voicedMs + 20 : 0
+      this.voicedMs = voiced ? this.voicedMs + FRAME_MS : 0
 
       if (this.voicedMs < 160) {
         return
@@ -300,29 +299,16 @@ export class RealtimeAudioBridge {
       this.quietMs = 0
       this.controller.beginInputTurn()
 
-      // 把预录样本合并成协议允许的较大帧，避免刚开口就耗尽发送队列。
-      const preRoll = new Float32Array(this.preRoll.reduce((length, frame) => length + frame.length, 0))
-      let offset = 0
-
-      for (const frame of this.preRoll) {
-        preRoll.set(frame, offset)
-        offset += frame.length
-      }
-
-      const pcm = pcm16(preRoll)
-
-      for (let start = 0; start < pcm.byteLength; start += MAX_AUDIO_FRAME_BYTES) {
-        this.controller.sendAudio(pcm.slice(start, start + MAX_AUDIO_FRAME_BYTES))
-      }
-
-      this.preRoll = []
-
+      this.flushAudio()
       return
     }
 
-    this.queueAudio(new Uint8Array(pcm16(samples)))
-    this.speakingMs += 20
-    this.quietMs = voiced ? 0 : this.quietMs + 20
+    this.frames.push(samples)
+    if (this.frames.length >= SEND_FRAMES) {
+      this.flushAudio()
+    }
+    this.speakingMs += FRAME_MS
+    this.quietMs = voiced ? 0 : this.quietMs + FRAME_MS
 
     const sentenceClosed =
       this.quietMs >= TURN_END_EARLY_SILENCE_MS && SENTENCE_END.test(this.controller.snapshot().transcript.trim())

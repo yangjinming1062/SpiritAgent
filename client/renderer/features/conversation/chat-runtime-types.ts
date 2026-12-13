@@ -1,3 +1,4 @@
+import type { PendingAttachment } from '@client-shared/ipc/ui-state'
 import type {
   ChatAttachment,
   ChatMediaItem,
@@ -9,14 +10,20 @@ import type {
   ReplyAudio
 } from '@protocol'
 
+export interface ReasoningSource {
+  id: string
+  text: string
+}
+
 export interface ChatMessageListItem {
   id: string
   role: 'user' | 'assistant'
   subtype?: string
   /** 后端 Message.id——fork/undo 回传 source_message_id；hydrate 历史行与活路径绑定后都有值。 */
   backendMessageId?: string
-  /** 并入此行的历史推理来源，独立推理行用它定位页内顺序。 */
-  reasoningMessageIds?: string[]
+  fromSystem?: boolean
+  /** 工具前的独立片段可能跨越分页或快照边界，不能从合并后的正文反拆。 */
+  reasoningSources?: ReasoningSource[]
   inboxPosition?: string
   timestamp?: number
 }
@@ -58,6 +65,7 @@ export interface ConversationHistorySync {
 export type ChatSessionKind = 'special' | 'standard'
 
 export interface PendingPromptItem {
+  draft?: { text: string; pending: PendingAttachment[] }
   replyTo?: QuoteTarget
   text: string
   attachments?: ChatAttachment[]
@@ -76,8 +84,7 @@ export interface ChatUndoDraft {
   replyTo?: MessageQuote | null
   session_id: string
   text: string
-  attachments?: ChatAttachment[]
-  /** 追加到输入框现有草稿之后，不回写已有内容。 */
+  pending?: PendingAttachment[]
   merge?: boolean
 }
 
@@ -95,35 +102,8 @@ export interface SessionContextUsage {
   contextLimit: number
 }
 
-export type PendingAttachment =
-  | { type: 'image'; value: string; fileName?: string }
-  | {
-      type: 'video'
-      fileName: string
-      path: string
-      status: 'error' | 'ready' | 'uploading'
-      url?: string
-      error?: string
-    }
-  | {
-      type: 'file'
-      fileName: string
-      path: string
-    }
-  | {
-      type: 'folder'
-      folderName: string
-      path: string
-    }
-
 // 伙伴主动说出的瞬时消息，聊天面板收起时以气泡浮出，说完清空；sessionId 存在时点击切到该会话（媒体送达跳转用）。
 export interface ProactiveBubbleState {
   text: string
   sessionId?: string
-}
-
-// 外部投喂（DESIGN「拖拽与直接交互」）：精灵拖入或经主进程信箱转交的文件路径，对话输入订阅后并入待发附件。
-export interface PendingExternalAttachment {
-  paths: string[]
-  nonce: number
 }

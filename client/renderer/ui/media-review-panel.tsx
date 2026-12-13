@@ -13,7 +13,6 @@ const VERDICT_TONE: Record<ApiSchemas['ReviewDecision']['verdict'], PillTone> = 
   fail: 'danger'
 }
 
-/** 复核候选的纯展示：媒体、检查结论与操作状态由所属功能提供，面板只排布。 */
 export function MediaReviewPanel({
   approve,
   busy,
@@ -38,6 +37,7 @@ export function MediaReviewPanel({
   return (
     <span aria-busy={busy || (!job && !error)} className="flex w-full flex-col gap-2">
       {!job && !error ? <span className="text-xs text-muted">{copy.loading}</span> : null}
+      {job && !job.slots.length ? <span>{copy.noCandidate}</span> : null}
       {job?.slots.map(slot => (
         <span className="flex flex-col gap-2" key={slot.slot}>
           {slot.label ? <span className="text-xs font-medium">{slot.label}</span> : null}

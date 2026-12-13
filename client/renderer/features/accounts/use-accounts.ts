@@ -1,103 +1,79 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useRef, useState } from 'react'
 
 import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
-import { useLatestRef } from '@/shared/hooks/use-latest-ref'
+import { useAsyncLoader } from '@/shared/hooks/use-async-loader'
 import { captureAuthScope } from '@/shared/lib/authed-api'
 import { shellApi } from '@/shared/platform/desktop'
 import { notifyError } from '@/shared/store/notifications'
 import { useStrings } from '@/shared/strings'
-import type { DesktopBridge } from '@client-shared/ipc/bridge'
+import { isAccountId, labelAccounts } from '@client-shared/accounts'
 
-export type Accounts = Awaited<ReturnType<DesktopBridge['desktop']['accounts']>>
-type Account = Accounts[number]
+export function useAccounts() {
+  const { data, error, reload } = useAsyncLoader(async () => {
+    const accounts = await shellApi().desktop.accounts()
+    const ids = new Set<string>()
+    let active = false
 
-// 同一用户名出现在多个后端时补充后端地址，避免账户列表无法区分。
-export function accountDetail(account: Account, accounts: Accounts | null): string | null {
-  return (accounts ?? []).some(item => item.id !== account.id && item.username === account.username)
-    ? account.baseUrl
-    : null
-}
-
-export function useAccounts({
-  onLoadError
-}: {
-  onLoadError?: (error: unknown) => void
-} = {}): {
-  accounts: Accounts | null
-  failed: boolean
-  reload: () => void
-} {
-  const [accounts, setAccounts] = useState<Accounts | null>(null)
-  const [failed, setFailed] = useState(false)
-  const [attempt, setAttempt] = useState(0)
-  const onLoadErrorRef = useLatestRef(onLoadError)
-
-  useEffect(() => {
-    let disposed = false
-    setAccounts(null)
-    setFailed(false)
-
-    void shellApi()
-      .desktop.accounts()
-      .then(value => {
-        if (!disposed) {
-          setAccounts(value)
-          setFailed(false)
-        }
-      })
-      .catch(error => {
-        if (!disposed) {
-          setFailed(true)
-          onLoadErrorRef.current?.(error)
-        }
-      })
-
-    return () => {
-      disposed = true
+    if (!Array.isArray(accounts)) {
+      throw new Error('Missing account list')
     }
-  }, [attempt, onLoadErrorRef])
 
-  const reload = useCallback((): void => setAttempt(value => value + 1), [])
-
-  return { accounts, failed, reload }
-}
-
-export function useAccountAction(): {
-  busy: boolean
-  run: (action: () => Promise<unknown>, before?: () => void) => Promise<void>
-} {
-  const strings = useStrings()
-  const [busy, setBusy] = useState(false)
-  const beginAsync = useAsyncGuard()
-
-  const run = useCallback(
-    (action: () => Promise<unknown>, before?: () => void): Promise<void> => {
-      const isCurrent = captureAuthScope()
-
-      if (!isCurrent) {
-        return Promise.resolve()
+    for (const row of accounts) {
+      if (
+        !isAccountId(row?.id) ||
+        ids.has(row.id) ||
+        typeof row.active !== 'boolean' ||
+        (active && row.active) ||
+        typeof row.username !== 'string' ||
+        !row.username.trim() ||
+        typeof row.baseUrl !== 'string' ||
+        !row.baseUrl.trim()
+      ) {
+        throw new Error('Invalid account list')
       }
 
-      const isLive = beginAsync()
-      setBusy(true)
-      before?.()
+      active ||= row.active
+      ids.add(row.id)
+    }
 
-      return (async () => {
-        try {
-          await action()
-        } catch (error) {
-          if (isCurrent()) {
-            notifyError(error, strings.common.operationFailed)
-          }
-        } finally {
-          if (isLive()) {
-            setBusy(false)
-          }
-        }
-      })()
-    },
-    [beginAsync, strings.common.operationFailed]
-  )
+    return labelAccounts(accounts)
+  })
+
+  return { accounts: data, failed: error !== null, reload }
+}
+
+export function useAccountAction() {
+  const t = useStrings()
+  const [busy, setBusy] = useState(false)
+  const begin = useAsyncGuard()
+  const pending = useRef(false)
+
+  async function run(action: () => Promise<unknown>, close: () => void) {
+    const scope = captureAuthScope()
+
+    if (!scope || pending.current) {
+      return
+    }
+
+    const live = begin()
+    pending.current = true
+    setBusy(true)
+
+    try {
+      close()
+      await action()
+    } catch (error) {
+      if (scope()) {
+        notifyError(error, t.common.operationFailed)
+      }
+    } finally {
+      pending.current = false
+
+      if (live()) {
+        setBusy(false)
+      }
+    }
+  }
 
   return { busy, run }
 }

@@ -1,16 +1,16 @@
-import type { App, IpcMain } from 'electron'
+import type { App } from 'electron'
 
-import { IPC } from '@ipc/contracts'
+import type { MainIpc } from '../shared/ipc'
 
 interface SystemIpcDeps {
   electron: { app: App }
-  ipcMain: IpcMain
+  ipcMain: MainIpc
 }
 
 export function registerSystemIpc({ electron, ipcMain }: SystemIpcDeps): void {
   const { app } = electron
 
-  ipcMain.handle(IPC.invoke.version, async () => ({
+  ipcMain.handle('spiritagent:version', async () => ({
     appVersion: app.getVersion(),
     electronVersion: process.versions.electron,
     nodeVersion: process.versions.node,

@@ -6,7 +6,9 @@ import { useStrings } from '@/shared/strings'
 
 import {
   BTN_ICON,
+  HINT_TEXT,
   INPUT_CLASS,
+  SECTION_TITLE,
   SETTINGS_INTRO_HINT,
   SETTINGS_INTRO_TITLE,
   SETTINGS_ROW_DESC,
@@ -50,6 +52,24 @@ export function SettingCard({
   )
 }
 
+export function SettingGroup({
+  children,
+  heading,
+  intro
+}: {
+  children: ReactNode
+  heading: string
+  intro?: string
+}): React.JSX.Element {
+  return (
+    <section>
+      <p className={cn(SECTION_TITLE, intro ? 'mb-1' : 'mb-2')}>{heading}</p>
+      {intro ? <p className={cn(HINT_TEXT, 'mb-2')}>{intro}</p> : null}
+      <SettingCard>{children}</SettingCard>
+    </section>
+  )
+}
+
 export function SettingRow({
   label,
   description,
@@ -66,7 +86,9 @@ export function SettingRow({
     <div
       className={cn(
         'grid gap-2 px-4 py-3',
-        stacked ? 'grid-cols-1' : 'sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center'
+        stacked
+          ? 'grid-cols-1'
+          : 'items-center has-[[role=switch]]:grid-cols-[minmax(0,1fr)_auto] sm:grid-cols-[minmax(0,1fr)_auto]'
       )}
     >
       <div className="min-w-0">
@@ -87,14 +109,14 @@ export function Toggle({
   checked: boolean
   onChange: (next: boolean) => void
   disabled?: boolean
-  ariaLabel?: string
+  ariaLabel: string
 }): React.JSX.Element {
   return (
     <button
       aria-checked={checked}
       aria-label={ariaLabel}
       className={cn(
-        'relative h-5 w-9 shrink-0 rounded-full border transition-colors disabled:pointer-events-none disabled:opacity-40',
+        'relative h-6 w-10 shrink-0 rounded-full border transition-colors disabled:pointer-events-none disabled:opacity-40',
         checked ? 'border-transparent bg-accent' : 'border-line-strong bg-fill-faint'
       )}
       disabled={disabled}
@@ -104,8 +126,8 @@ export function Toggle({
     >
       <span
         className={cn(
-          'absolute top-1/2 size-4 -translate-y-1/2 rounded-full transition-[left,background-color] duration-150',
-          checked ? 'left-[calc(100%-1.125rem)] bg-on-accent' : 'left-0.5 bg-text-muted'
+          'absolute top-1/2 size-[18px] -translate-y-1/2 rounded-full transition-[left,background-color] duration-150',
+          checked ? 'left-[calc(100%-1.25rem)] bg-on-accent' : 'left-0.5 bg-muted'
         )}
       />
     </button>
@@ -248,7 +270,6 @@ export function SearchField({
   value: string
   onChange: (next: string) => void
   placeholder?: string
-  /** 搜索框的无障碍名称。必填，避免出现没有名称的搜索输入。 */
   ariaLabel: string
   className?: string
   inputRef?: Ref<HTMLInputElement>
@@ -262,7 +283,7 @@ export function SearchField({
       <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-faint" />
       <input
         aria-label={ariaLabel}
-        className={cn(INPUT_CLASS, 'py-1.5 pl-8 pr-8')}
+        className={cn(INPUT_CLASS, 'py-1.5 pl-8 pr-8 [&::-webkit-search-cancel-button]:hidden')}
         onChange={e => onChange(e.currentTarget.value)}
         onKeyDown={onKeyDown}
         placeholder={placeholder}
@@ -274,7 +295,11 @@ export function SearchField({
         <button
           aria-label={t.ui.search.clear}
           className="absolute right-1.5 top-1/2 flex size-6 -translate-y-1/2 items-center justify-center rounded-md text-faint transition hover:bg-fill-hover hover:text-strong"
-          onClick={() => onChange('')}
+          onClick={event => {
+            event.currentTarget.parentElement?.querySelector('input')?.focus()
+            onChange('')
+          }}
+          onMouseDown={event => event.preventDefault()}
           type="button"
         >
           <X className="size-3.5" />

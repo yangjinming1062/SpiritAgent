@@ -1,18 +1,17 @@
-import { presentationPorts } from '@/shared/presentation-ports'
 import { getStrings } from '@/shared/strings'
 import type { PromptSubmissionResult, SessionMessage } from '@protocol'
 
 import type { GatewayEventPayloads } from '../../../../../shared/api.generated'
 import { isResourceId } from '../../../../../shared/resource-id'
-import { extractMessageContent, splitUserText } from '../chat-message-rules'
+import { splitUserText } from '../chat-message-rules'
 import type { ConversationSubmission } from '../chat-requests'
-import type { ChatMessageListItem } from '../chat-runtime-types'
+import type { ChatMessageBody, ChatMessageListItem } from '../chat-runtime-types'
 import { nextChatMessageId } from '../conversation-state'
 
-import type { PromptSubmissionProjection, SubmissionBase, SubmissionPeers } from './context'
+import type { SubmissionBase } from './context'
 
 /** 用户消息落库对齐：把待确认气泡绑定到服务端消息 ID，并合并迟到水合。 */
-export function createPromptSubmission(base: SubmissionBase, peers: SubmissionPeers): PromptSubmissionProjection {
+export function createPromptSubmission(base: SubmissionBase) {
   const {
     $chatSessionId,
     $chatMessageList,
@@ -24,7 +23,7 @@ export function createPromptSubmission(base: SubmissionBase, peers: SubmissionPe
     $replacingReplyMessageId
   } = base.state.stores
 
-  const { splitUserBubblesEnabled, reconcilePersistedMessages } = base.messages.internal
+  const { projectHistory, splitUserBubblesEnabled, reconcilePersistedMessages } = base.messages.internal
   const { finalizeAssistantMessage, markAssistantTerminal } = base.messages.api
 
   function bindTrailingUserMessageIds(ids: string[], requestId?: string): void {
@@ -39,75 +38,54 @@ export function createPromptSubmission(base: SubmissionBase, peers: SubmissionPe
       return
     }
 
-    const list = $chatMessageList.get()
-    const unboundIndexes: number[] = []
-
-    for (let i = 0; i < list.length; i++) {
-      const item = list[i]
-
-      if (
-        item.backendMessageId === undefined &&
-        item.role === 'user' &&
-        base.state.submission.submittedBubbleIds.has(item.id)
-      ) {
-        unboundIndexes.push(i)
-      }
-    }
-
-    // 编辑已水合的落库通知不属于本窗口待确认的提交。
-    if (unboundIndexes.length === 0) {
-      return
-    }
-
-    const messageIdsByRow = new Map(
-      unboundIndexes.map((rowIndex, index) => [rowIndex, validIds[index] ?? validIds[validIds.length - 1]])
-    )
-
+    const next: ChatMessageListItem[] = []
+    const updated: Record<string, ChatMessageBody> = {}
+    const split = splitUserBubblesEnabled()
     const boundIds = new Set<string>()
-    const bodies = $chatMessageBodies.get()
+    let cursor = 0
 
-    const next = list.flatMap((item, index) => {
-      const messageId = messageIdsByRow.get(index)
+    for (const item of $chatMessageList.get()) {
+      if (item.backendMessageId || item.role !== 'user' || !base.state.submission.submittedBubbleIds.has(item.id)) {
+        next.push(item)
 
-      if (messageId === undefined) {
-        return [item]
+        continue
       }
 
-      const body = bodies[item.id]
-      const segments = splitUserBubblesEnabled() ? splitUserText(body.text) : [body.text]
+      const messageId = validIds[Math.min(cursor++, validIds.length - 1)]
+      const body = $chatMessageBodies.get()[item.id]
+      const segments = split ? splitUserText(body.text) : [body.text]
 
-      return (segments.length ? segments : ['']).map((text, segmentIndex) => {
-        const id = segmentIndex === 0 ? item.id : nextChatMessageId()
-        $chatMessageBodies.setKey(id, {
+      for (const [index, text] of (segments.length ? segments : ['']).entries()) {
+        const id = index === 0 ? item.id : nextChatMessageId()
+        updated[id] = {
           ...body,
           editableText: body.editableText ?? body.text,
-          paragraphIndex: splitUserBubblesEnabled() && text ? segmentIndex : undefined,
+          paragraphIndex: split && text ? index : undefined,
           text,
-          attachments: segmentIndex === 0 ? body.attachments : undefined
-        })
+          attachments: index === 0 ? body.attachments : undefined
+        }
         boundIds.add(id)
+        next.push({ ...item, id, backendMessageId: messageId })
+      }
+    }
 
-        return { ...item, id, backendMessageId: messageId }
-      })
-    })
-
-    reconcilePersistedMessages(next, boundIds)
+    if (boundIds.size) {
+      reconcilePersistedMessages(next, boundIds, updated)
+    }
   }
 
   function preparePromptSubmission(
     params: Omit<ConversationSubmission, 'request_id'>,
     bubbleIds: string[] = []
   ): ConversationSubmission {
-    const fingerprint = JSON.stringify(params)
-
-    const unconfirmed = $unconfirmedSubmission.get()
-    const requestId = unconfirmed?.fingerprint === fingerprint ? unconfirmed.requestId : crypto.randomUUID()
+    // 仅新提交分配编号，回执查询和重发直接复用同一份请求。
+    const requestId = crypto.randomUUID()
 
     base.state.submission.submittedRequestId = requestId
     base.state.submission.activeRequestId = requestId
     base.state.submission.submittedBubbleIds = new Set(bubbleIds)
     const prepared = { ...params, request_id: requestId }
-    $unconfirmedSubmission.set({ params: prepared, fingerprint, requestId })
+    $unconfirmedSubmission.set(prepared)
 
     return prepared
   }
@@ -125,49 +103,39 @@ export function createPromptSubmission(base: SubmissionBase, peers: SubmissionPe
         base.state.submission.activeRequestId ??= requestId
       }
 
-      if (peers.isPromptUnconfirmed(requestId)) {
+      if (base.actions.isPromptUnconfirmed(requestId)) {
         $unconfirmedSubmission.set(null)
       }
     }
 
+    if (!messages.length) {
+      return
+    }
+
     const original = $chatMessageList.get()
     const seen = new Set(original.map(item => item.backendMessageId))
-    const added: ChatMessageListItem[] = []
 
-    for (const message of messages) {
+    const missing = messages.filter(message => {
       if (message.role !== 'user' || !isResourceId(message.id) || seen.has(message.id)) {
-        continue
+        return false
       }
 
       seen.add(message.id)
-      const content = extractMessageContent(message)
-      const segments = !message.subtype && splitUserBubblesEnabled() ? splitUserText(content.text) : [content.text]
 
-      for (const [index, text] of (segments.length ? segments : ['']).entries()) {
-        const id = nextChatMessageId()
-        $chatMessageBodies.setKey(id, {
-          text,
-          editableText: content.text,
-          replyTo: message.reply_to ?? undefined,
-          paragraphIndex: splitUserBubblesEnabled() && text ? index : undefined,
-          attachments: index === 0 ? content.attachments : undefined,
-          streaming: false,
-          toolName: null
-        })
-        added.push({ id, role: 'user', backendMessageId: message.id, timestamp: message.timestamp })
-      }
-    }
+      return true
+    })
 
-    if (added.length) {
-      const pendingIndex = original.findIndex(item => item.role === 'user' && item.backendMessageId === undefined)
-      const index = pendingIndex < 0 ? original.length : pendingIndex
-      $chatMessageList.set([...original.slice(0, index), ...added, ...original.slice(index)])
+    if (missing.length) {
+      const page = projectHistory(missing)
+      const pending = original.findIndex(item => item.role === 'user' && item.backendMessageId === undefined)
+      const index = pending < 0 ? original.length : pending
+      $chatMessageBodies.patchRows(original.slice(0, index).concat(page.items, original.slice(index)), page.bodies)
     }
   }
 
   function applySessionState(event: Partial<GatewayEventPayloads['session.state']>): void {
     if (event.request_id && event.running === false) {
-      peers.rememberSettled(event.request_id)
+      base.actions.rememberSettled(event.request_id)
 
       if ($stoppingRequestId.get() === event.request_id) {
         $stoppingRequestId.set(null)
@@ -196,7 +164,7 @@ export function createPromptSubmission(base: SubmissionBase, peers: SubmissionPe
     if (event.running) {
       base.state.submission.activeRequestId = event.request_id ?? base.state.submission.activeRequestId
 
-      if (peers.isPromptUnconfirmed(event.request_id)) {
+      if (base.actions.isPromptUnconfirmed(event.request_id)) {
         $unconfirmedSubmission.set(null)
       }
 
@@ -222,7 +190,7 @@ export function createPromptSubmission(base: SubmissionBase, peers: SubmissionPe
 
     const stopped =
       event.request_id && $chatSessionId.get()
-        ? peers.cancellation.settled({ sessionId: $chatSessionId.get()!, requestId: event.request_id })
+        ? base.actions.cancellation.settled({ sessionId: $chatSessionId.get()!, requestId: event.request_id })
         : false
 
     if (event.request_id === base.state.submission.activeRequestId) {
@@ -230,7 +198,7 @@ export function createPromptSubmission(base: SubmissionBase, peers: SubmissionPe
       base.state.submission.activeRequestId = null
     }
 
-    if (peers.isPromptUnconfirmed(event.request_id)) {
+    if (base.actions.isPromptUnconfirmed(event.request_id)) {
       $unconfirmedSubmission.set(null)
     }
 
@@ -238,8 +206,7 @@ export function createPromptSubmission(base: SubmissionBase, peers: SubmissionPe
     $replacingReplyMessageId.set(null)
 
     if (stopped) {
-      presentationPorts().setSpriteState('idle', { force: true })
-      peers.submitPendingBatch()
+      base.actions.submitPendingBatch()
     }
   }
 
@@ -247,7 +214,7 @@ export function createPromptSubmission(base: SubmissionBase, peers: SubmissionPe
     const sessionId = $chatSessionId.get()
 
     if (sessionId) {
-      peers.cancellation.observe({ sessionId, requestId: result.request_id }, result)
+      base.actions.cancellation.observe({ sessionId, requestId: result.request_id }, result)
     }
 
     if (!base.isCurrent() || result.request_id !== base.state.submission.submittedRequestId) {
@@ -265,7 +232,7 @@ export function createPromptSubmission(base: SubmissionBase, peers: SubmissionPe
 
     if (result.status !== 'accepted' && result.status !== 'running') {
       applySessionState({ ...result, running: false })
-    } else if (peers.isPromptUnconfirmed(result.request_id)) {
+    } else if (base.actions.isPromptUnconfirmed(result.request_id)) {
       $unconfirmedSubmission.set(null)
     }
   }

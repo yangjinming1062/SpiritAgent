@@ -19,7 +19,7 @@ import styles from './onboarding.module.css'
 
 type BackgroundField = 'gender' | 'personality' | 'relationship' | 'age' | 'occupation' | 'background'
 
-export function OnboardingConflictNotice({
+function OnboardingConflictNotice({
   conflict,
   onReview,
   busy = false
@@ -90,7 +90,7 @@ export function BackgroundPage({
   const t = strings.settings.persona
   const first = useRef<HTMLTextAreaElement>(null)
   useEffect(() => {
-    first.current?.focus()
+    first.current?.focus({ preventScroll: true })
   }, [])
 
   const fields: { key: BackgroundField; label: string; placeholder: string }[] = [
@@ -146,7 +146,11 @@ export function BackgroundPage({
               maxLength={key === 'background' ? 2000 : 500}
               onBlur={() => onBlur(key)}
               onChange={event => onChange(key, event.target.value)}
-              onKeyDown={event => submitOnEnter(event, () => onContinue(false))}
+              onKeyDown={event => {
+                if (!busy && !conflict) {
+                  submitOnEnter(event, () => onContinue(false))
+                }
+              }}
               placeholder={placeholder}
               ref={index === 0 ? first : undefined}
               rows={key === 'background' ? 4 : 1}

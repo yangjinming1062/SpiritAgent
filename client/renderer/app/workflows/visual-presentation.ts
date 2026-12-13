@@ -11,6 +11,7 @@ import type {
   VisualPlayCommand,
   VisualsPresentation
 } from '@/features/creation/visuals'
+import { assetKey } from '@client-shared/asset-url'
 import { DEFAULT_STAGE_LAYOUT, DESKTOP_EMPTY_PLAY_PREFIX, type DesktopBackgroundRequest } from '@ipc/contracts'
 
 interface FullPresentationInput {
@@ -141,7 +142,7 @@ export function deriveFullPresentationTarget({
   const presentationEpoch = projection?.presentation_epoch ?? 0
 
   const localPlayId = rawScene
-    ? `render:complete:scene:${presentationEpoch}:${rawScene.content_hash}:${rawScene.path.split('?')[0]}`
+    ? `render:complete:scene:${presentationEpoch}:${rawScene.content_hash}:${assetKey(rawScene.path)}`
     : visualId && visualVersion
       ? `render:complete:${visualId}:${visualVersion}:${video ? 'video' : 'image'}:${presentationEpoch}`
       : null
@@ -175,8 +176,8 @@ export function deriveVisualPresentationTarget(
   input: DesktopPresentationInput
 ): DesktopBackgroundRequest & { localSceneHash: string | null; sceneHash: string | null } {
   const target = deriveFullPresentationTarget({ ...input, surface: 'desktop' })
-  const video = target.video?.split('?')[0] ?? null
-  const poster = target.poster?.split('?')[0] ?? null
+  const video = target.video ? assetKey(target.video) : null
+  const poster = target.poster ? assetKey(target.poster) : null
   const clear = !video && !poster
 
   const emptyPlay =

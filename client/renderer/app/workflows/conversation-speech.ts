@@ -1,12 +1,12 @@
 import { $autoplayVoice, setAutoplayVoice } from '@/features/character'
 import {
-  $chatSessionId,
   $conversationViews,
   $voiceBarFailedIds,
   activeVoiceMessageId,
   bindVoicePlaybackUpdates,
   captureVoiceProgress,
   type ChatMessageBody,
+  type ChatMessageListItem,
   findConversationRuntime,
   getVoicePlaybackStore,
   isConversationActive,
@@ -28,8 +28,6 @@ import {
   refreshVoiceAutoplay,
   refreshVoiceBarVisibility,
   restartVoiceBar,
-  setVoiceRecording,
-  setVoiceSurfaceMounted,
   toggleVoiceBar
 } from '@/features/speech'
 import { requestResource } from '@/shared/lib/resource-request'
@@ -37,7 +35,29 @@ import { $auth } from '@/shared/store/auth'
 import { $gatewayState } from '@/shared/store/gateway'
 import { voicePlaybackKey } from '@ipc/contracts'
 
+import { validReplyBubble } from '../../../../shared/message-content'
+
 let dispose: (() => void) | undefined
+
+const messageIds = new WeakMap<ChatMessageListItem[], Map<string, string>>()
+
+function sourceId(rows: ChatMessageListItem[], id: string) {
+  let ids = messageIds.get(rows)
+
+  if (!ids) {
+    ids = new Map()
+
+    for (const row of rows) {
+      if (row.backendMessageId) {
+        ids.set(row.id, row.backendMessageId)
+      }
+    }
+
+    messageIds.set(rows, ids)
+  }
+
+  return ids.get(id)
+}
 
 function savedVoiceBubble(messageId: string | undefined, body: ChatMessageBody | undefined) {
   return messageId && body?.replyType === 'voice' && body.replyIndex !== undefined
@@ -47,16 +67,17 @@ function savedVoiceBubble(messageId: string | undefined, body: ChatMessageBody |
 
 function voiceReference(id: string) {
   const runtime = runtimeForMessage(id)
-  const item = runtime?.$chatMessageList.get().find(message => message.id === id)
-  const bubble = savedVoiceBubble(item?.backendMessageId, runtime?.$chatMessageBodies.get()[id])
+
+  const bubble =
+    runtime && savedVoiceBubble(sourceId(runtime.$chatMessageList.get(), id), runtime.$chatMessageBodies.read(id))
+
   const sessionId = runtime?.$chatSessionId.get()
 
   return runtime && sessionId && bubble
     ? {
         ...bubble,
         runtime,
-        sessionId,
-        key: voicePlaybackKey(bubble.messageId, bubble.bubbleIndex)
+        sessionId
       }
     : null
 }
@@ -64,28 +85,17 @@ function voiceReference(id: string) {
 export function bindConversationSpeech(): void {
   dispose?.()
   bindVoiceBarProjection({
-    isActive: sessionId => $conversationViews.get().length === 0 || isConversationActive(sessionId),
-    getVisibleSessionIds: () => {
-      const views = $conversationViews.get()
+    isActive: isConversationActive,
+    getVisibleSessionIds: () =>
+      $conversationViews.get().flatMap(({ visible, runtime }) => {
+        const sessionId = runtime.$chatSessionId.get()
 
-      return views.length
-        ? views.flatMap(({ visible, runtime }) => {
-            const sessionId = runtime.$chatSessionId.get()
-
-            return visible && sessionId && runtime.isCurrent() ? [sessionId] : []
-          })
-        : undefined
-    },
-    getSelectedSessionId: () => $chatSessionId.get(),
+        return visible && sessionId && runtime.isCurrent() ? [sessionId] : []
+      }),
     needsMediaRetry: id => $voiceBarFailedIds.get()[id] === 'media-error',
     getAudio: id => runtimeForMessage(id)?.$chatMessageBodies.get()[id]?.replyAudio,
-    getRecord: id => {
-      const reference = voiceReference(id)
-
-      return reference
-        ? getVoicePlaybackStore(reference.sessionId).$voicePlaybackRecords.get()[reference.key]
-        : undefined
-    },
+    getRecord: ({ sessionId, messageId, bubbleIndex }) =>
+      getVoicePlaybackStore(sessionId).recordFor(voicePlaybackKey(messageId, bubbleIndex)),
     getTarget: id => {
       const reference = voiceReference(id)
       const auth = $auth.get()
@@ -146,16 +156,8 @@ export function bindConversationSpeech(): void {
         return [{ authSessionId, sessionId, messageId, bubbleIndex }]
       })
     },
-    ready: id => voicePlaybackReady(voiceReference(id)?.sessionId ?? null),
-    captureProgress: id => {
-      const reference = voiceReference(id)
-
-      if (!reference) {
-        throw new Error('Voice message is not saved')
-      }
-
-      return captureVoiceProgress(reference.messageId, reference.bubbleIndex, reference.sessionId)
-    },
+    ready: ({ sessionId }) => voicePlaybackReady(sessionId),
+    captureProgress: ({ sessionId, messageId, bubbleIndex }) => captureVoiceProgress(messageId, bubbleIndex, sessionId),
     isAutoplay: () => $autoplayVoice.get(),
     retry: async id => {
       const reference = voiceReference(id)
@@ -170,7 +172,7 @@ export function bindConversationSpeech(): void {
         path: { message_id: reference.messageId, bubble_index: reference.bubbleIndex }
       })
 
-      if (!result.audio) {
+      if (!validReplyBubble(result) || result.type !== 'voice' || !result.audio) {
         throw new Error('Voice audio is unavailable')
       }
 
@@ -207,9 +209,7 @@ export function bindConversationSpeech(): void {
         cancelVoiceBar()
       }
     },
-    enqueue: enqueueVoiceBars,
-    setVisible: setVoiceSurfaceMounted,
-    setRecording: setVoiceRecording
+    enqueue: enqueueVoiceBars
   })
   setVoiceBarControl({
     $autoplay: $autoplayVoice,
@@ -232,7 +232,6 @@ export function bindConversationSpeech(): void {
     bindVoicePlaybackUpdates(),
     bindVoiceBarListeners(),
     $autoplayVoice.listen(refreshVoiceAutoplay),
-    $chatSessionId.listen(refreshVoiceBarVisibility),
     $conversationViews.listen(() => {
       if (viewUpdateQueued) {
         return

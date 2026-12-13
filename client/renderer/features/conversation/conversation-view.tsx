@@ -1,27 +1,35 @@
 import { useStore } from '@nanostores/react'
 import { atom, computed } from 'nanostores'
-import { createContext, type ReactNode, useContext, useEffect, useMemo } from 'react'
+import { createContext, type ReactNode, useContext, useLayoutEffect, useMemo } from 'react'
 
+import { captureAuthScope } from '@/shared/lib/authed-api'
 import { registerStorageClearHandler } from '@/shared/lib/storage'
-import { presentationPorts } from '@/shared/presentation-ports'
+import { $surfaceScreenLocked } from '@/shared/store/surfaces'
 import { getStrings } from '@/shared/strings'
-import type { ConversationScrollAnchor, MainConversationDraftSnapshot } from '@client-shared/ipc/ui-state'
+import type {
+  ConversationScrollAnchor,
+  MainConversationDraftSnapshot,
+  PendingAttachment
+} from '@client-shared/ipc/ui-state'
 import type { ChatAttachment, MessageQuote, QuoteTarget } from '@protocol'
+
+import { isResourceId } from '../../../../shared/resource-id'
 
 import { stripAttachmentDirectives } from './chat-display-text'
 import { type ConversationRuntime } from './chat-runtime'
 import { $chatSessionId, getConversationRuntime, retainConversationRuntime } from './chat-store'
-import type { ChatEditDraft, PendingAttachment } from './chat-store'
+import type { ChatEditDraft } from './chat-store'
 
 function createViewDraft() {
   return {
+    version: 0,
     $chatEditDraft: atom<ChatEditDraft | null>(null),
     $text: atom(''),
     $quote: atom<MessageQuote | null>(null),
     $pendingQuote: atom<QuoteTarget | null>(null),
-    $pending: atom<PendingAttachment | null>(null),
-    $externalPaths: atom<string[]>([]),
+    $pending: atom<PendingAttachment[]>([]),
     $sending: atom(false),
+    $reading: atom(0),
     $scrollAnchor: atom<ConversationScrollAnchor | null>(null)
   }
 }
@@ -29,7 +37,7 @@ function createViewDraft() {
 type ConversationViewDraft = ReturnType<typeof createViewDraft>
 
 function createViewController(runtime: ConversationRuntime, draft: ConversationViewDraft) {
-  const { $chatEditDraft, $text, $pending, $externalPaths, $sending, $scrollAnchor } = draft
+  const { $chatEditDraft, $text, $pending, $sending, $scrollAnchor } = draft
 
   const $retryableAssistantMessage = computed(
     [runtime.$retryableAssistantMessage, $chatEditDraft],
@@ -65,11 +73,8 @@ function createViewController(runtime: ConversationRuntime, draft: ConversationV
     // 用户消息按空行拆泡时所有分段共用一个 backend id，附件只挂首个分段；从首段取回原附件供编辑期只读展示。
     const bodies = runtime.$chatMessageBodies.get()
 
-    const attachments = runtime.$chatMessageList
-      .get()
-      .filter(item => item.backendMessageId === message.backendMessageId)
-      .map(item => bodies[item.id]?.attachments)
-      .find(Boolean)
+    const first = runtime.$chatMessageList.get().find(item => item.backendMessageId === message.backendMessageId)
+    const attachments = first && bodies[first.id]?.attachments
 
     $chatEditDraft.set({
       sessionId,
@@ -79,16 +84,26 @@ function createViewController(runtime: ConversationRuntime, draft: ConversationV
     })
   }
 
+  function requireSessionId(): string {
+    const id = runtime.$chatSessionId.get()
+
+    if (!isResourceId(id) || !runtime.isCurrent() || !runtime.$historyHydrated.get()) {
+      throw new Error(getStrings().chat.openMainSessionFailed)
+    }
+
+    return id
+  }
+
   function enqueueDraftMessage(
-    sessionId: string,
     input: { text: string; attachments?: ChatAttachment[] },
     quote: MessageQuote | null,
-    display = input
+    display = input,
+    original?: { text: string; pending: PendingAttachment[] }
   ): void {
-    const target = runtime.$chatSessionId.get() === sessionId ? runtime : getConversationRuntime(sessionId)
-    const messageId = target.pushUserMessage({ ...display, editableText: input.text, replyTo: quote ?? undefined })
-    target.pushPendingPrompt({ ...input, messageId, replyTo: quote?.target })
-    target.schedulePendingFlush()
+    requireSessionId()
+    const messageId = runtime.pushUserMessage({ ...display, editableText: input.text, replyTo: quote ?? undefined })
+    runtime.pushPendingPrompt({ ...input, messageId, replyTo: quote?.target, draft: original })
+    runtime.schedulePendingFlush()
 
     if (draft.$quote.get() === quote) {
       draft.$quote.set(null)
@@ -97,7 +112,14 @@ function createViewController(runtime: ConversationRuntime, draft: ConversationV
 
   return {
     ...runtime,
+    captureDraft() {
+      const version = draft.version
+      const current = captureAuthScope()
+
+      return () => version === draft.version && runtime.isCurrent() && Boolean(current?.())
+    },
     enqueueDraftMessage,
+    requireSessionId,
     $quote: draft.$quote,
     $pendingQuote: draft.$pendingQuote,
     clearQuote() {
@@ -109,8 +131,8 @@ function createViewController(runtime: ConversationRuntime, draft: ConversationV
     $replaceableAssistantMessage,
     $text,
     $pending,
-    $externalPaths,
     $sending,
+    $reading: draft.$reading,
     $scrollAnchor,
     startEditingMessage
   }
@@ -125,11 +147,9 @@ export interface ConversationViewState {
   visible: boolean
   foreground: boolean
   eligible: boolean
-  scoped: boolean
   receiveExternalAttachments: boolean
 }
 const ConversationViewContext = createContext<ConversationViewState | null>(null)
-const drafts = new Map<string, ConversationViewDraft>()
 const mainDrafts = new Map<string | null, ConversationViewDraft>()
 export const $conversationViews = atom<ConversationViewState[]>([])
 export const $mainConversationDraftRevision = atom(0)
@@ -144,14 +164,7 @@ function mainDraftFor(sessionId: string | null, migratePending = true): Conversa
     if (pendingDraft) {
       mainDrafts.delete(null)
     } else {
-      for (const store of [
-        draft.$text,
-        draft.$quote,
-        draft.$pending,
-        draft.$externalPaths,
-        draft.$chatEditDraft,
-        draft.$scrollAnchor
-      ]) {
+      for (const store of [draft.$text, draft.$quote, draft.$pending, draft.$chatEditDraft, draft.$scrollAnchor]) {
         store.listen(() => $mainConversationDraftRevision.set($mainConversationDraftRevision.get() + 1))
       }
     }
@@ -163,47 +176,51 @@ function mainDraftFor(sessionId: string | null, migratePending = true): Conversa
 }
 
 export function exportMainConversationDraftSnapshot(): MainConversationDraftSnapshot {
-  return structuredClone({
+  return {
     selectedSessionId: $chatSessionId.get(),
     drafts: [...mainDrafts].map(([sessionId, draft]) => ({
       sessionId,
       text: draft.$text.get(),
       quote: draft.$quote.get(),
       pending: draft.$pending.get(),
-      externalPaths: draft.$externalPaths.get(),
       editing: draft.$chatEditDraft.get(),
       scrollAnchor: draft.$scrollAnchor.get()
     }))
-  })
+  }
 }
 
 export function importMainConversationDraftSnapshot(snapshot: MainConversationDraftSnapshot): void {
   const incomingSessions = new Set(snapshot.drafts.map(entry => entry.sessionId))
 
   for (const [sessionId, draft] of mainDrafts) {
+    draft.version++
+
     if (!incomingSessions.has(sessionId)) {
-      mainDrafts.delete(sessionId)
+      if (!$conversationViews.get().some(view => view.controller.$text === draft.$text)) {
+        mainDrafts.delete(sessionId)
+      }
+
       draft.$text.set('')
       draft.$pendingQuote.set(null)
       draft.$quote.set(null)
-      draft.$pending.set(null)
-      draft.$externalPaths.set([])
+      draft.$pending.set([])
       draft.$chatEditDraft.set(null)
       draft.$scrollAnchor.set(null)
     }
   }
 
-  for (const entry of structuredClone(snapshot.drafts)) {
+  for (const entry of snapshot.drafts) {
     const draft = mainDraftFor(entry.sessionId, false)
     draft.$text.set(entry.text)
     draft.$pendingQuote.set(null)
     draft.$quote.set(entry.quote ?? null)
     draft.$pending.set(
-      entry.pending?.type === 'video' && entry.pending.status === 'uploading'
-        ? { ...entry.pending, status: 'error', error: getStrings().chat.attachment.uploadInterrupted }
-        : entry.pending
+      entry.pending.map(file =>
+        file.type === 'video' && file.status === 'uploading'
+          ? { ...file, status: 'error', error: getStrings().chat.attachment.uploadInterrupted }
+          : file
+      )
     )
-    draft.$externalPaths.set(entry.externalPaths)
     draft.$chatEditDraft.set(entry.editing)
     draft.$scrollAnchor.set(entry.scrollAnchor)
   }
@@ -212,37 +229,7 @@ export function importMainConversationDraftSnapshot(snapshot: MainConversationDr
 export function forgetConversationDraft(sessionId: string): void {
   mainDrafts.delete(sessionId)
 
-  for (const key of drafts.keys()) {
-    if (key.endsWith(`:${sessionId}`)) {
-      drafts.delete(key)
-    }
-  }
-
   $mainConversationDraftRevision.set($mainConversationDraftRevision.get() + 1)
-}
-
-function controllerFor(viewId: string, runtime: ConversationRuntime, draftScope?: 'main'): ConversationViewController {
-  if (draftScope === 'main') {
-    return createViewController(runtime, mainDraftFor(runtime.$chatSessionId.get()))
-  }
-
-  const key = `${viewId}:${runtime.$chatSessionId.get() ?? 'pending'}`
-  let draft = drafts.get(key)
-
-  if (!draft) {
-    const pendingKey = `${viewId}:pending`
-    draft = runtime.$chatSessionId.get() === null ? undefined : drafts.get(pendingKey)
-
-    if (draft) {
-      drafts.delete(pendingKey)
-    } else {
-      draft = createViewDraft()
-    }
-
-    drafts.set(key, draft)
-  }
-
-  return createViewController(runtime, draft)
 }
 
 export function ConversationViewProvider({
@@ -252,7 +239,6 @@ export function ConversationViewProvider({
   visible = true,
   foreground = true,
   receiveExternalAttachments = false,
-  draftScope,
   children
 }: {
   viewId: string
@@ -261,13 +247,12 @@ export function ConversationViewProvider({
   visible?: boolean
   foreground?: boolean
   receiveExternalAttachments?: boolean
-  draftScope?: 'main'
   children: ReactNode
 }): React.JSX.Element {
-  const locked = useStore(presentationPorts().$screenLocked)
+  const locked = useStore($surfaceScreenLocked)
   const runtime = getConversationRuntime(sessionId)
   const historyHydrated = useStore(runtime.$historyHydrated)
-  const controller = useMemo(() => controllerFor(viewId, runtime, draftScope), [viewId, runtime, draftScope])
+  const controller = useMemo(() => createViewController(runtime, mainDraftFor(sessionId)), [runtime, sessionId])
 
   const state = useMemo<ConversationViewState>(
     () => ({
@@ -278,7 +263,6 @@ export function ConversationViewProvider({
       visible,
       foreground,
       eligible: sessionId !== null && historyHydrated && active && visible && foreground && !locked,
-      scoped: true,
       receiveExternalAttachments
     }),
     [
@@ -295,8 +279,8 @@ export function ConversationViewProvider({
     ]
   )
 
-  useEffect(() => retainConversationRuntime(runtime), [runtime])
-  useEffect(() => {
+  useLayoutEffect(() => retainConversationRuntime(runtime), [runtime])
+  useLayoutEffect(() => {
     $conversationViews.set([...$conversationViews.get().filter(view => view.viewId !== viewId), state])
 
     return () => {
@@ -308,30 +292,13 @@ export function ConversationViewProvider({
 }
 
 export function useConversationView(): ConversationViewState {
-  const provided = useContext(ConversationViewContext)
-  const sessionId = useStore(provided?.runtime.$chatSessionId ?? $chatSessionId)
-  const runtime = provided?.runtime ?? getConversationRuntime(sessionId)
+  const view = useContext(ConversationViewContext)
 
-  const controller = useMemo(
-    () => provided?.controller ?? controllerFor('window', runtime),
-    [provided?.controller, runtime]
-  )
+  if (!view) {
+    throw new Error('ConversationViewProvider is missing')
+  }
 
-  useEffect(() => (provided ? undefined : retainConversationRuntime(runtime)), [provided, runtime])
-
-  return (
-    provided ?? {
-      viewId: 'window',
-      runtime,
-      controller,
-      active: true,
-      visible: true,
-      foreground: true,
-      eligible: true,
-      scoped: false,
-      receiveExternalAttachments: true
-    }
-  )
+  return view
 }
 
 export function isConversationActive(sessionId: string | null): boolean {
@@ -339,7 +306,6 @@ export function isConversationActive(sessionId: string | null): boolean {
 }
 
 registerStorageClearHandler(() => {
-  drafts.clear()
   mainDrafts.clear()
   $mainConversationDraftRevision.set(0)
   $conversationViews.set([])

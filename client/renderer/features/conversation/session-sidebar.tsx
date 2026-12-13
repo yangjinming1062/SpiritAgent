@@ -1,7 +1,8 @@
 import { useStore } from '@nanostores/react'
 import type React from 'react'
-import { useEffect, useId, useRef, useState } from 'react'
+import { memo, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 
+import { captureAuthScope } from '@/shared/lib/authed-api'
 import {
   Archive,
   ArchiveOff,
@@ -20,15 +21,14 @@ import {
 import { cn } from '@/shared/lib/utils'
 import { $auth } from '@/shared/store/auth'
 import { useStrings } from '@/shared/strings'
-import { Badge, ErrorBanner, IconAction, INPUT_CLASS, Pager, SearchField, Spinner } from '@/ui'
+import { Badge, confirmAction, ErrorBanner, IconAction, INPUT_CLASS, Pager, SearchField, Spinner } from '@/ui'
 import type { SessionInfo } from '@protocol'
 
 import { $chatSessionId } from './chat-store'
-import { getConversationRuntime, retainConversationRuntime } from './chat-store'
+import { $busySessions } from './chat-store'
 import { CompanionAvatar } from './companion-avatar'
-import { forgetConversationDraft } from './conversation-view'
 import { isContextMenuKey, MessageContextMenu } from './message-context-menu'
-import { markAllConversationsRead, pendingMessages } from './pending-messages'
+import { $pendingSessionIds, markAllConversationsRead } from './pending-messages'
 import { sessionDisplayTitle } from './preset-labels'
 import { presetIcon, PresetPickerModal } from './preset-picker-modal'
 import { archiveSession, createNewSession, deleteSession, pinSession, renameSession } from './sessions/actions'
@@ -36,23 +36,14 @@ import { fetchArchived, fetchSessions, runSessionSearch, setSessionSort } from '
 import { fetchSystemPresets } from './sessions/presets'
 import { switchSession } from './sessions/selection'
 import {
-  $archivedLoading,
-  $archivedNextCursor,
-  $archivedSessions,
   $archiveOpen,
-  $searchLoading,
-  $searchNextCursor,
-  $searchResults,
-  $sessions,
   $sessionSearch,
-  $sessionsError,
-  $sessionsLoading,
-  $sessionsNextCursor,
   $sessionSort,
   $systemPresets,
   $systemPresetsFetched,
   $systemPresetsLoading,
   isCompanionSession,
+  sessionLists,
   type SessionSort,
   TITLE_MAX_CHARS
 } from './sessions/state'
@@ -112,18 +103,19 @@ export function SessionSidebar({
 }): React.JSX.Element {
   const auth = useStore($auth)
   const authSessionId = auth.kind === 'authenticated' ? auth.snapshot.sessionId : null
-  const sessions = useStore($sessions)
-  const loading = useStore($sessionsLoading)
-  const sessionsNextCursor = useStore($sessionsNextCursor)
-  const searchNextCursor = useStore($searchNextCursor)
-  const archivedNextCursor = useStore($archivedNextCursor)
-  const sessionsError = useStore($sessionsError)
-  const sort = useStore($sessionSort)
   const search = useStore($sessionSearch)
-  const searchResults = useStore($searchResults)
-  const searchLoading = useStore($searchLoading)
-  const archivedSessions = useStore($archivedSessions)
-  const archivedLoading = useStore($archivedLoading)
+  const searchActive = Boolean(search.trim())
+  const sort = useStore($sessionSort)
+  const list = searchActive ? sessionLists.search : sessionLists.sessions
+  const status = useStore(list.status)
+  const results = useStore(list.rows)
+  const waiting = searchActive && status.query !== search.trim()
+  const sessions = waiting ? [] : results
+  const loading = waiting || status.loading
+  const sessionsError = waiting ? null : status.error
+  const archivedSessions = useStore(sessionLists.archived.rows)
+  const archive = useStore(sessionLists.archived.status)
+  const loadPage = (append: boolean) => (searchActive ? runSessionSearch(search, append) : fetchSessions(append))
   const archiveOpen = useStore($archiveOpen)
   const activeSessionId = useStore($chatSessionId)
   const presets = useStore($systemPresets)
@@ -137,21 +129,18 @@ export function SessionSidebar({
   const [listMenuPosition, setListMenuPosition] = useState<{ x: number; y: number } | null>(null)
   const listMenuOrigin = useRef<HTMLElement | null>(null)
   const listMenuId = useId()
-  const strings = useStrings()
-  const conversationStrings = strings.chat.nav
+  const conversationStrings = dict.chat.nav
 
-  const handleSelect = async (sessionId: string): Promise<void> => {
-    onSessionSelected?.()
-    await switchSession(sessionId)
-  }
-
-  const handleDelete = async (sessionId: string): Promise<void> => {
-    if (await deleteSession(sessionId)) {
-      forgetConversationDraft(sessionId)
-    }
-  }
-
-  const searchActive = search.trim().length > 0
+  const sessionRow = (session: SessionInfo, searchResult = false) => (
+    <SessionRow
+      isActive={session.id === activeSessionId}
+      key={session.id}
+      onSessionSelected={onSessionSelected}
+      searchResult={searchResult}
+      session={session}
+      unread={companionUnread && session.id === companionSessionId}
+    />
+  )
 
   useEffect(() => {
     if (!authSessionId) {
@@ -192,8 +181,10 @@ export function SessionSidebar({
 
   const handlePickerConfirm = async (presetId: string): Promise<void> => {
     setPickerOpen(false)
-    await createNewSession(presetId)
-    onSessionSelected?.()
+
+    if (await createNewSession(presetId)) {
+      onSessionSelected?.()
+    }
   }
 
   const chatRowOf = (target: EventTarget | null): HTMLElement | null => {
@@ -301,30 +292,21 @@ export function SessionSidebar({
         {sessionsError && (
           <ErrorBanner
             detail={sessionsError}
-            message={conversationStrings.loadFailed}
-            onRetry={() => void fetchSessions()}
-            retryLabel={strings.common.retry}
+            message={conversationStrings.listFailed}
+            onRetry={() => void loadPage(Boolean(status.cursor))}
+            retryLabel={dict.common.retry}
             tone="danger"
           />
         )}
-        {searchActive ? (
+        {sessionsError && !sessions.length ? null : searchActive ? (
           <div>
             <div className="mb-1 px-1.5 text-[11px] font-medium text-muted">{t.searchResultsHeading}</div>
-            {searchLoading && searchResults.length === 0 ? (
+            {loading && sessions.length === 0 ? (
               <div className="py-6 text-center text-muted">{t.searching}</div>
-            ) : searchResults.length === 0 ? (
+            ) : sessions.length === 0 ? (
               <div className="py-6 text-center text-muted">{t.noMatch}</div>
             ) : (
-              searchResults.map(s => (
-                <SessionRow
-                  badge={s.archived ? t.badgeArchived : undefined}
-                  isActive={s.id === activeSessionId}
-                  key={s.id}
-                  onSwitch={handleSelect}
-                  session={s}
-                  unread={companionUnread && s.id === companionSessionId}
-                />
-              ))
+              sessions.map(row => sessionRow(row, true))
             )}
           </div>
         ) : (
@@ -341,17 +323,7 @@ export function SessionSidebar({
                   {t.noSystem}
                 </div>
               ) : (
-                <div className="space-y-0.5">
-                  {systemSessions.map(s => (
-                    <SessionRow
-                      isActive={s.id === activeSessionId}
-                      key={s.id}
-                      onSwitch={handleSelect}
-                      session={s}
-                      unread={companionUnread && s.id === companionSessionId}
-                    />
-                  ))}
-                </div>
+                <div className="space-y-0.5">{systemSessions.map(row => sessionRow(row))}</div>
               )}
             </div>
 
@@ -372,80 +344,31 @@ export function SessionSidebar({
                   {pinnedOrdinarySessions.length > 0 && (
                     <div className="px-1.5 pt-1 text-[11px] font-semibold text-muted">{conversationStrings.pinned}</div>
                   )}
-                  {pinnedOrdinarySessions.map(s => (
-                    <SessionRow
-                      actions={
-                        <>
-                          <IconAction
-                            icon={PinOff}
-                            label={tActions.unpin}
-                            onClick={() => void pinSession(s.id, false)}
-                          />
-                          <IconAction
-                            icon={Archive}
-                            label={tActions.archive}
-                            onClick={() => void archiveSession(s.id, true)}
-                          />
-                          <IconAction
-                            danger
-                            icon={Trash2}
-                            label={tActions.delete}
-                            onClick={() => void handleDelete(s.id)}
-                          />
-                        </>
-                      }
-                      isActive={s.id === activeSessionId}
-                      key={s.id}
-                      onSwitch={handleSelect}
-                      session={s}
-                    />
-                  ))}
+                  {pinnedOrdinarySessions.map(row => sessionRow(row))}
                   {pinnedOrdinarySessions.length > 0 && unpinnedOrdinarySessions.length > 0 && (
                     <div className="my-1 border-t border-line-hairline opacity-40" />
                   )}
                   {unpinnedOrdinarySessions.length > 0 && (
                     <div className="px-1.5 pt-1 text-[11px] font-semibold text-muted">{conversationStrings.recent}</div>
                   )}
-                  {unpinnedOrdinarySessions.map(s => (
-                    <SessionRow
-                      actions={
-                        <>
-                          <IconAction icon={Pin} label={tActions.pin} onClick={() => void pinSession(s.id, true)} />
-                          <IconAction
-                            icon={Archive}
-                            label={tActions.archive}
-                            onClick={() => void archiveSession(s.id, true)}
-                          />
-                          <IconAction
-                            danger
-                            icon={Trash2}
-                            label={tActions.delete}
-                            onClick={() => void handleDelete(s.id)}
-                          />
-                        </>
-                      }
-                      isActive={s.id === activeSessionId}
-                      key={s.id}
-                      onSwitch={handleSelect}
-                      session={s}
-                    />
-                  ))}
+                  {unpinnedOrdinarySessions.map(row => sessionRow(row))}
                 </div>
               )}
             </div>
           </>
         )}
         <Pager
-          busy={searchActive ? searchLoading : loading}
+          busy={loading}
           className="w-full"
-          hasMore={Boolean(searchActive ? searchNextCursor : sessionsNextCursor)}
+          hasMore={Boolean(!waiting && !sessionsError && status.cursor)}
           mode="more"
-          onLoadMore={() => void (searchActive ? runSessionSearch(search, true) : fetchSessions(true))}
+          onLoadMore={() => void loadPage(true)}
         />
       </div>
 
       <div className="border-t border-line-hairline bg-transparent p-2.5">
         <button
+          aria-expanded={archiveOpen}
           className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-line-standard bg-fill-faint py-1.5 text-xs text-muted transition hover:border-line-strong hover:bg-fill-hover hover:text-strong active:scale-98"
           onClick={() => $archiveOpen.set(!archiveOpen)}
           type="button"
@@ -459,39 +382,25 @@ export function SessionSidebar({
             onContextMenu={openListMenu}
             onKeyDown={openListMenuFromKeyboard}
           >
-            {archivedLoading && archivedSessions.length === 0 ? (
+            {archive.error && (
+              <ErrorBanner
+                detail={archive.error}
+                message={conversationStrings.listFailed}
+                onRetry={() => void fetchArchived(Boolean(archive.cursor))}
+                retryLabel={dict.common.retry}
+              />
+            )}
+            {archive.error && !archivedSessions.length ? null : archive.loading && archivedSessions.length === 0 ? (
               <div className="py-2 text-center text-muted">{t.archive.loading}</div>
             ) : archivedSessions.length === 0 ? (
               <div className="py-2 text-center text-muted">{t.archive.empty}</div>
             ) : (
-              archivedSessions.map(s => (
-                <SessionRow
-                  actions={
-                    <>
-                      <IconAction
-                        icon={ArchiveOff}
-                        label={tActions.restore}
-                        onClick={() => void archiveSession(s.id, false)}
-                      />
-                      <IconAction
-                        danger
-                        icon={Trash2}
-                        label={tActions.delete}
-                        onClick={() => void handleDelete(s.id)}
-                      />
-                    </>
-                  }
-                  isActive={s.id === activeSessionId}
-                  key={s.id}
-                  onSwitch={handleSelect}
-                  session={s}
-                />
-              ))
+              archivedSessions.map(row => sessionRow(row))
             )}
             <Pager
-              busy={archivedLoading}
+              busy={archive.loading}
               className="w-full"
-              hasMore={Boolean(archivedNextCursor)}
+              hasMore={Boolean(archive.cursor && !archive.error)}
               mode="more"
               onLoadMore={() => void fetchArchived(true)}
             />
@@ -527,42 +436,59 @@ export function SessionSidebar({
   )
 }
 
-function SessionRow({
-  unread: companionUnread = false,
+const SessionRow = memo(function SessionRow({
+  unread: companionUnread,
   session,
   isActive,
-  actions,
-  badge,
-  onSwitch
+  searchResult,
+  onSessionSelected
 }: {
-  unread?: boolean
+  unread: boolean
   session: SessionInfo
   isActive: boolean
-  actions?: React.ReactNode
-  badge?: string
-  onSwitch: (id: string) => Promise<void> | void
+  searchResult: boolean
+  onSessionSelected?: () => void
 }): React.JSX.Element {
-  const special = session.kind === 'special'
-  const canRename = !special
+  const { id, archived, pinned } = session
   const [editing, setEditing] = useState(false)
-  const pending = useStore(pendingMessages.$atom)
-  const runtime = getConversationRuntime(session.id)
-  const turnInFlight = useStore(runtime.$chatTurnInFlight)
-  const pendingBatch = useStore(runtime.$pendingPromptBatch)
-  const running = turnInFlight || pendingBatch.length > 0
-  const unread = companionUnread || pending.some(message => message.sessionId === session.id)
+  const [showActions, setShowActions] = useState(false)
+  const running = useSyncExternalStore($busySessions.listen, () => !!$busySessions.get()[session.id])
+  const hasPending = useSyncExternalStore($pendingSessionIds.listen, () => $pendingSessionIds.get().has(id))
+  const unread = companionUnread || hasPending
   const dict = useStrings()
   const tSidebar = dict.conversation.sessionSidebar
-  const strings = useStrings()
-  const conversationStrings = strings.chat.nav
-
-  useEffect(() => retainConversationRuntime(runtime), [runtime])
+  const actions = tSidebar.actions
+  const conversationStrings = dict.chat.nav
 
   const title = sessionDisplayTitle(dict, session) ?? tSidebar.newSessionFallback
 
   const timeStr = formatSessionTime(session.last_active || session.started_at, tSidebar.time)
   const msgCount = session.message_count ?? 0
   const RowIcon = presetIcon(session.system_preset_icon_key)
+
+  const select = () => {
+    onSessionSelected?.()
+    void switchSession(id)
+  }
+
+  async function remove() {
+    const current = captureAuthScope()
+
+    if (!current) {
+      return
+    }
+
+    const confirmed = await confirmAction({
+      title: tSidebar.confirmDelete(title),
+      description: tSidebar.deleteHint,
+      variant: 'destructive',
+      confirmLabel: actions.delete
+    })
+
+    if (confirmed && current()) {
+      await deleteSession(id)
+    }
+  }
 
   return (
     <div
@@ -577,19 +503,32 @@ function SessionRow({
         'min-h-[76px] rounded-lg py-3 pl-14 pr-3'
       )}
       data-chat-row
-      onClick={() => {
-        if (!editing) {
-          void onSwitch(session.id)
+      onBlur={e => {
+        if (!e.currentTarget.contains(e.relatedTarget) && !e.currentTarget.matches(':hover')) {
+          setShowActions(false)
         }
       }}
+      onClick={() => {
+        if (!editing) {
+          select()
+        }
+      }}
+      onFocus={() => setShowActions(true)}
       onKeyDown={event => {
         if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
           event.preventDefault()
-          void onSwitch(session.id)
+          select()
+        }
+      }}
+      onPointerEnter={() => setShowActions(true)}
+      onPointerLeave={e => {
+        if (!e.currentTarget.matches(':focus-within')) {
+          setShowActions(false)
         }
       }}
       role="button"
       tabIndex={0}
+      title={title}
     >
       <div className="absolute left-3 top-3">
         {isCompanionSession(session) ? (
@@ -629,15 +568,29 @@ function SessionRow({
               tone="accent"
             />
           )}
-          {canRename && !editing && (
-            <div className="opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+          {showActions && session.kind !== 'special' && !editing && (
+            <div className="pointer-events-none absolute bottom-1 right-2 flex items-center gap-0.5 rounded-lg bg-[var(--ui-app-bg)] px-0.5 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
               <IconAction icon={Pencil} label={dict.chat.sessionRename.action} onClick={() => setEditing(true)} />
+              {!searchResult && (
+                <>
+                  {!archived && (
+                    <IconAction
+                      icon={pinned ? PinOff : Pin}
+                      label={pinned ? actions.unpin : actions.pin}
+                      onClick={() => void pinSession(id, !pinned)}
+                    />
+                  )}
+                  <IconAction
+                    icon={archived ? ArchiveOff : Archive}
+                    label={archived ? actions.restore : actions.archive}
+                    onClick={() => void archiveSession(id, !archived)}
+                  />
+                  <IconAction danger icon={Trash2} label={actions.delete} onClick={() => void remove()} />
+                </>
+              )}
             </div>
           )}
-          <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
-            {actions}
-          </div>
-          {badge && <Badge tone="count">{badge}</Badge>}
+          {searchResult && archived && <Badge tone="count">{tSidebar.badgeArchived}</Badge>}
         </div>
       </div>
 
@@ -652,7 +605,7 @@ function SessionRow({
       <span className="mt-0.5 text-[10px] text-faint">{timeStr}</span>
     </div>
   )
-}
+})
 
 function SessionTitleInput({
   initialTitle,

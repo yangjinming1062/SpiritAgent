@@ -11,6 +11,7 @@ export const living = {
       mainNavAria: '功能导航'
     },
     diary: {
+      readFailed: '已读状态未同步',
       intro: '按日期翻阅伙伴留下的记录与感受。',
       previousMonth: '上个月',
       nextMonth: '下个月',
@@ -30,6 +31,7 @@ export const living = {
       backToWardrobe: '返回衣柜',
       saved: '已入柜',
       currentOutfit: '当前穿着',
+      loadFailed: '衣柜加载失败，请重试。',
       noCurrentOutfit: '暂无当前穿着',
       empty: '暂无着装，先设计第一套吧。',
       loading: '加载着装中…',
@@ -51,8 +53,6 @@ export const living = {
       } as Record<string, string>,
       actions: {
         continueDesign: '继续设计',
-        continueDesignTitle: '微调重绘这套着装',
-        retry: '重试',
         delete: '删除',
         deleteTitle: '删除这套着装',
         wear: '换上这套'
@@ -75,7 +75,6 @@ export const living = {
       placeholderInitial: '描述想要的着装…（Enter 发送，Shift+Enter 换行）',
       attachImage: '附参考图',
       attachImageTitle: '附参考图（可选，仅首次生成）',
-      send: '开始制作',
       design: {
         byReference: '（按参考图设计）',
         pickReferenceTitle: '选择服装参考图',
@@ -105,22 +104,16 @@ export const living = {
       referenceError: '图片无法读取，请选择有效的 PNG / JPEG / WebP / GIF 图片。',
       notesLabel: '环境描述',
       notesPlaceholder: '例如：傍晚的海边，柔和霞光映在沙滩与海面上。',
-      targetSize: (width: number, height: number) => `场景尺寸：${width} × ${height}`,
       generationTargetSize: (width: number, height: number) => `生成目标：${width} × ${height}`,
       sourceSize: (width: number, height: number) => `原图尺寸：${width} × ${height}`,
       imageSize: (width: number, height: number) => `图片尺寸：${width} × ${height}`,
-      uploadHint: '建议选用不重复包含伙伴的背景图。上传源文件保留，展示图按场景尺寸等比裁切。',
       noScene: '暂无环境素材',
       pendingOverlay: '场景正在准备…',
       pendingOverlayHint: '图片保存并完成描述后进入环境库。',
-      waitingUploadOverlay: '等待上传场景图片',
       waitingUploadHint: '上传后保留源文件并适配环境尺寸，保存后即可作为素材使用。',
-      waitingUploadAction: '选择图片上传',
-      generateButton: '创建背景',
       generatingButton: '创建中…',
       emptyLibrary: '场景库还是空的，创建或上传一个场景开始布置生活空间。',
       emptySearch: '没有找到匹配的场景。',
-      loading: '读取场景库中…',
       loadFailed: '场景库加载失败，请重试',
       detailLoadFailed: '场景信息暂时无法读取，可能已被删除。',
       openDetails: '查看场景详情',
@@ -165,8 +158,6 @@ export const living = {
         dusk: '黄昏',
         night: '夜间'
       },
-      previous: '上一页',
-      next: '下一页',
       untitled: '待命名环境',
       needsDescription: '描述待补全。',
       statuses: {

@@ -1,0 +1,54 @@
+.controls {
+  container-type: inline-size;
+  position: absolute;
+  inset: auto 0 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 36px;
+  padding: 6px 4px 2px;
+  background: linear-gradient(transparent, rgb(0 0 0 / 78%) 52%);
+  color: white;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  --ui-focus-line: white;
+}
+
+.controls[data-below] {
+  position: static;
+  padding: 3px 6px;
+  background: #191a1e;
+}
+
+.controls button {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+}
+
+.controls button:hover {
+  background: rgb(255 255 255 / 20%);
+}
+
+.controls input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  cursor: pointer;
+  accent-color: white;
+}
+
+@container (width < 240px) {
+  .controls time {
+    display: none;
+  }
+}
+
+@container (width < 142px) {
+  .controls button {
+    width: 24px;
+  }
+}

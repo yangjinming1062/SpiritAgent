@@ -9,6 +9,21 @@ export const boot = {
     }
   },
   onboarding: {
+    presets: {
+      relationship: ['爱人', '灵魂伴侣', '赛博管家', '知己好友', '宠物', '伙伴'],
+      personality: ['温柔体贴', '活泼好动', '阳光开朗', '优雅知性', '冷静理性', '毒舌傲娇', '腹黑呆萌', '高冷清冷'],
+      biological_type: ['人类', '猫', '狗', '鸟', '鱼', '龙'],
+      speaking_style: ['温柔亲切', '俏皮带点小傲娇', '沉稳简洁', '轻快活泼', '专业干练'],
+      voice: ['甜美女声', '温柔女声', '活泼少女', '清冷御姐', '沉稳男声', '磁性男声', '活力男声', '少年音']
+    },
+    draftSaveFailed: '引导草稿还没有保存，输入仍在当前窗口。检查网络后可继续。',
+    personaSaveFailed: '人物设定未能保存，请核对内容后重试。',
+    noPortrait: '暂未找到头像，可以重新生成或使用自己的图片。',
+    portraitHistoryFailed: '历史头像加载失败',
+    portraitSaved: '头像已保存，预览加载失败，请重新加载。',
+    portraitUnknown: '已保留描述。请重新加载头像，核对结果后再决定是否重试。',
+    portraitRequired: '请先选择头像。',
+    bodyConfirmFailed: '未能确认全身图，请重新加载后重试。',
     fields: {
       name: { label: '伙伴的名字', placeholder: '输入名字' },
       biological_type: { label: '生灵描述', placeholder: '选择一个类型或自由描述' },
@@ -43,11 +58,9 @@ export const boot = {
     resumeFailed: '没能读取之前保存的进度，请重试',
     retrying: '重试中…',
     stepVoice: '选择声音',
-    portraitPreviewHint: '预览并确认您的头像',
     portraitGenerating: '生成头像中…',
     portraitFailed: '头像操作未能完成',
     portraitBack: '上一步',
-    portraitTitle: '为伙伴画头像',
     portraitConfirm: '满意，准备全身形象',
     portraitIdeaTitle: '想象伙伴的样子',
     portraitIdeaHint: '描述喜欢的面容、发型或颜色，AI 会为伙伴画出头像。暂时没有想法也可以直接开始。',
@@ -60,7 +73,6 @@ export const boot = {
     removeReference: '移除',
     previousAvatarAlt: '之前制作的头像',
     keepAvatar: '继续使用这个头像',
-    useOwnImage: '使用自己的图片',
     confirmTitle: '确认伙伴的头像',
     defaultName: '伙伴',
     adjustSummary: '不满意？调整头像',
@@ -74,7 +86,6 @@ export const boot = {
     compositionReference: '＋ 光线与构图参考',
     replaceCompositionReference: '更换构图参考',
     ownImageHint: '请使用单个角色、纯白背景的图片，采纳后将直接作为头像。',
-    ownImageTitle: '使用自己的图片',
     environmentTitle: '为伙伴布置一个环境',
     environmentHint: '描述伙伴生活的空间，或上传一张喜欢的图片作为初始环境。也可以先用默认环境，之后随时在环境库更换。',
     environmentReadFailed: '暂时无法读取环境，可重试或先用默认环境。',
@@ -85,9 +96,7 @@ export const boot = {
     environmentNotesLabel: '描述你想要的环境',
     environmentNotesPlaceholder: '比如：洒满阳光的木质小屋，窗外是一片竹林…',
     environmentGenerate: '按描述生成',
-    environmentUpload: '上传图片',
     environmentSkip: '先用默认环境',
-    environmentPickTitle: '选择一张环境图片',
     environmentCreateFailed: '环境创建未能完成，请重试'
   }
 }

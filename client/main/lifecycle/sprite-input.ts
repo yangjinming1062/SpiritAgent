@@ -1,8 +1,8 @@
 import { type BrowserWindow, screen } from 'electron'
 
-import { IPC } from '@ipc/contracts'
 import { errorMessage } from '@runtime'
 
+import { spriteCursor } from '../shared/sprite-position'
 import { sendToWindow, setWindowIgnoreMouseEvents } from '../shared/utils'
 
 interface SpriteInputOptions {
@@ -14,13 +14,7 @@ interface SpriteInputOptions {
 // 光标换算成窗口内容坐标；窗口不可用或读取失败时返回 null，调用方只保留穿透。
 function spritePointer(win: BrowserWindow, log: (message: string) => void): null | { x: number; y: number } {
   try {
-    const cursor = screen.getCursorScreenPoint()
-    const bounds = win.getContentBounds()
-    // 渲染层的 clientX/clientY 是页面缩放后的 CSS 像素，DIP 差值要按缩放因子换算。
-    const zoom = win.webContents.getZoomFactor()
-    const scale = Number.isFinite(zoom) && zoom > 0 ? zoom : 1
-
-    return { x: (cursor.x - bounds.x) / scale, y: (cursor.y - bounds.y) / scale }
+    return spriteCursor(win, screen.getCursorScreenPoint())
   } catch (error) {
     log(`[sprite] reading cursor failed: ${errorMessage(error)}`)
 
@@ -43,7 +37,7 @@ export function resetSpriteInput(win: BrowserWindow | null | undefined, options:
   const point = spritePointer(win, options.log)
 
   if (point) {
-    sendToWindow(win, IPC.event.spriteInputSync, { ...point, reset: true })
+    sendToWindow(win, 'spiritagent:sprite:input-sync', { ...point, reset: true })
   }
 }
 
@@ -56,6 +50,6 @@ export function sampleSpritePointer(win: BrowserWindow | null | undefined, log: 
   const point = spritePointer(win, log)
 
   if (point) {
-    sendToWindow(win, IPC.event.spriteInputSync, { ...point, reset: false })
+    sendToWindow(win, 'spiritagent:sprite:input-sync', { ...point, reset: false })
   }
 }

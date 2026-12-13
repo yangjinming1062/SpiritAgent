@@ -1,1 +1,1 @@
-export { getSpiritAgentConfig, saveSpiritAgentConfig } from './config'
+export { getSpiritAgentConfig, saveSpiritAgentConfig, useRecordingLimit } from './config'

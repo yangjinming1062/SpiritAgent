@@ -1,12 +1,10 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 
 import { errorMessage } from '@runtime'
 
 import { assertUserSelectedPath } from './user-selected-paths'
 
-export const DEFAULT_FETCH_TIMEOUT_MS = 15_000
 export const ASSET_FETCH_TIMEOUT_MS = 60_000
 export const DATA_URL_READ_MAX_BYTES = 16 * 1024 * 1024
 
@@ -41,9 +39,7 @@ export interface SafeStorageApi {
 }
 
 function sensitiveFileBlockReason(filePath: string): null | string {
-  const normalized = String(filePath || '')
-    .replace(/\\/g, '/')
-    .toLowerCase()
+  const normalized = filePath.replace(/\\/g, '/').toLowerCase()
 
   const basename = path.basename(normalized)
   const ext = path.extname(basename)
@@ -91,39 +87,12 @@ function sensitiveFileBlockReason(filePath: string): null | string {
   return null
 }
 
-function resolveRequestedFilePath(filePath: string, purpose = 'File read'): string {
-  const raw = String(filePath || '').trim()
-
-  if (!raw) {
-    throw new Error(`${purpose} failed: file path is required.`)
-  }
-
-  if (raw.includes('\0')) {
-    throw new Error(`${purpose} failed: file path is invalid.`)
-  }
-
-  if (/^file:/i.test(raw)) {
-    try {
-      return fileURLToPath(raw)
-    } catch {
-      throw new Error(`${purpose} failed: file URL is invalid.`)
-    }
-  }
-
-  return path.resolve(raw)
-}
-
-interface ResolveReadableFileOptions {
-  maxBytes: number
-  purpose: string
-}
-
-async function resolveReadableFileForIpc(
+/** 授权、敏感路径检查和打开文件共用同一路径。 */
+export async function readUserSelectedFile(
   filePath: string,
-  { maxBytes, purpose }: ResolveReadableFileOptions
-): Promise<{ realPath: string; resolvedPath: string; stat: fs.Stats }> {
-  const resolvedPath = resolveRequestedFilePath(filePath, purpose)
-
+  { purpose, maxBytes, authSessionId }: { purpose: string; maxBytes: number; authSessionId: string | null }
+): Promise<{ data: Buffer; resolvedPath: string }> {
+  const resolvedPath = assertUserSelectedPath(filePath, purpose, authSessionId)
   const blockReason = sensitiveFileBlockReason(resolvedPath)
 
   if (blockReason) {
@@ -167,17 +136,6 @@ async function resolveReadableFileForIpc(
     throw new Error(`${purpose} failed: file is too large (${stat.size} bytes; limit ${maxBytes} bytes).`)
   }
 
-  return { realPath, resolvedPath, stat }
-}
-
-/** 读取经选择器或拖拽登记的文件，校验打开后的描述符并按已核准大小读取。 */
-export async function readUserSelectedFile(
-  filePath: string,
-  options: ResolveReadableFileOptions
-): Promise<{ data: Buffer; resolvedPath: string }> {
-  assertUserSelectedPath(filePath, options.purpose)
-  const { realPath, resolvedPath, stat } = await resolveReadableFileForIpc(filePath, options)
-
   const file = await fs.promises.open(
     realPath,
     fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0)
@@ -187,7 +145,7 @@ export async function readUserSelectedFile(
     const opened = await file.stat()
 
     if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size !== stat.size) {
-      throw new Error(`${options.purpose} failed: the selected file changed. Select it again.`)
+      throw new Error(`${purpose} failed: the selected file changed. Select it again.`)
     }
 
     const { size } = opened
@@ -212,7 +170,7 @@ export async function readUserSelectedFile(
       finished.mtimeMs !== opened.mtimeMs ||
       finished.ctimeMs !== opened.ctimeMs
     ) {
-      throw new Error(`${options.purpose} failed: the selected file changed. Select it again.`)
+      throw new Error(`${purpose} failed: the selected file changed. Select it again.`)
     }
 
     return { data, resolvedPath }

@@ -1,5 +1,5 @@
 import { useStore } from '@nanostores/react'
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import {
   $spatialPos,
@@ -9,30 +9,34 @@ import {
   computeOverlayAnchorBesideSprite
 } from '@/features/character'
 import {
-  $chatSessionId,
   $companionSessionId,
   CallSurface,
   ConversationInput,
   ConversationSurface,
-  openMainSession,
+  ConversationViewProvider,
+  ensureCompanionSession,
+  getConversationRuntime,
   useChatInput,
   useIsReadOnlySession
 } from '@/features/conversation'
+import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
 import { usePointerDrag } from '@/shared/hooks/use-pointer-drag'
+import { useReconnectReload } from '@/shared/hooks/use-reconnect-reload'
 import { Home, X } from '@/shared/lib/icons'
 import { useInteractiveRegion } from '@/shared/lib/interactive-regions'
 import { $whisperOpen } from '@/shared/store/chat-visibility'
 import { $gatewayState } from '@/shared/store/gateway'
-import { notifyError } from '@/shared/store/notifications'
-import { $surfaceOpen, requestOpenSurface } from '@/shared/store/surfaces'
-import { getStrings } from '@/shared/strings'
+import { $spriteStageShown, $surfaceOpen, requestOpenSurface } from '@/shared/store/surfaces'
+import { useStrings } from '@/shared/strings'
+import { ErrorBanner } from '@/ui'
+import { clamp } from '@runtime'
 
-import { $whisperOffset, closeWhisper, setWhisperOffset } from './whisper-store'
+import { $whisperOffset } from './whisper-store'
 
 const WHISPER_WIDTH = 380
 const WHISPER_HEIGHT = 540
 const WHISPER_GAP = 12
-const HEADER_HEIGHT = 28
+const HEADER_HEIGHT = 34
 
 // 外层只负责可见性判定；所有 hook 集中在内层，仅在打开时挂载。
 export function WhisperOverlay(): React.JSX.Element | null {
@@ -47,29 +51,68 @@ export function WhisperOverlay(): React.JSX.Element | null {
 }
 
 function WhisperOverlayContent(): React.JSX.Element {
-  const sessionId = useStore($chatSessionId)
-  const companionSessionId = useStore($companionSessionId)
-  const gatewayState = useStore($gatewayState)
+  const sessionId = useStore($companionSessionId)
+  const runtime = getConversationRuntime(sessionId)
+  const kind = useStore(runtime.$chatSessionKind)
+  const preset = useStore(runtime.$chatSessionPresetId)
+  const hydrated = useStore(runtime.$historyHydrated)
+  const ready = !!sessionId && hydrated && kind === 'special' && preset === 'companion'
+  const visible = useStore($spriteStageShown)
+  const [failedAt, setFailedAt] = useState<number | null>(null)
+  const { reloadKey, reload } = useReconnectReload()
+  const begin = useAsyncGuard()
+  const dict = useStrings()
 
-  const scrollRef = useRef<HTMLDivElement>(null)
-
-  const isReadOnlySession = useIsReadOnlySession()
-  const input = useChatInput({ isReadOnlySession })
-
-  // 轻语加载唯一的陪伴会话；未加载或当前不在陪伴会话时定位到主陪伴会话。
   useEffect(() => {
-    if (gatewayState !== 'open') {
+    if (!visible || failedAt === reloadKey || (ready && failedAt === null)) {
       return
     }
 
-    if (!companionSessionId || sessionId !== companionSessionId) {
-      void openMainSession()
-    }
-  }, [gatewayState, companionSessionId, sessionId])
+    const current = begin()
+    void ensureCompanionSession().then(id => {
+      if (current()) {
+        setFailedAt(id ? null : reloadKey)
+      }
+    })
+  }, [visible, ready, reloadKey, failedAt, begin])
+
+  const notice = failedAt === reloadKey && (
+    <ErrorBanner
+      message={dict.chat.nav.loadFailed}
+      onRetry={reload}
+      retryLabel={dict.common.retry}
+      tone="danger"
+      variant="bar"
+    />
+  )
+
+  if (!ready) {
+    return (
+      <WhisperPositioner>
+        <div className="grid flex-1 place-items-center p-4 text-sm text-muted">
+          {notice || <span role="status">{dict.common.loading}</span>}
+        </div>
+      </WhisperPositioner>
+    )
+  }
+
+  return (
+    <ConversationViewProvider receiveExternalAttachments sessionId={sessionId} viewId="whisper" visible={visible}>
+      <WhisperThread notice={notice} />
+    </ConversationViewProvider>
+  )
+}
+
+function WhisperThread({ notice }: { notice: React.ReactNode }): React.JSX.Element {
+  const gatewayState = useStore($gatewayState)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const isReadOnlySession = useIsReadOnlySession()
+  const input = useChatInput({ isReadOnlySession })
 
   return (
     <WhisperPositioner onDrop={input.handleDrop}>
-      <CallSurface enabled={!isReadOnlySession && sessionId === companionSessionId && gatewayState === 'open'}>
+      {notice}
+      <CallSurface enabled={!isReadOnlySession && gatewayState === 'open'}>
         {(onStartCall, callOpen) => (
           <div className={`flex min-h-0 flex-1 flex-col ${callOpen ? 'sa-call-covered' : ''}`} inert={callOpen}>
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -91,7 +134,7 @@ function WhisperPositioner({
   onDrop
 }: {
   children: React.ReactNode
-  onDrop: (e: React.DragEvent) => void
+  onDrop?: (e: React.DragEvent) => void
 }): React.JSX.Element {
   const pos = useStore($spatialPos)
   const scale = useStore($spatialScale)
@@ -103,10 +146,15 @@ function WhisperPositioner({
 
   useInteractiveRegion('whisper-overlay', containerRef)
 
+  const dict = useStrings()
+  const margin = 8
+  const width = clamp(viewport.width - margin * 2, 1, WHISPER_WIDTH)
+  const height = clamp(viewport.height - margin * 2, 1, WHISPER_HEIGHT)
+
   const anchor = computeOverlayAnchorBesideSprite({
     gap: WHISPER_GAP,
-    overlayH: WHISPER_HEIGHT,
-    overlayW: WHISPER_WIDTH,
+    overlayH: height,
+    overlayW: width,
     anchorRect: contentRect,
     pos,
     scale,
@@ -115,63 +163,64 @@ function WhisperPositioner({
     vw: viewport.width
   })
 
-  // baseOffset 持久化在 atom，松手时把累计 delta 加进去；新 baseOffset 用于下一次渲染。
-  const { delta, onPointerDown: onHeaderPointerDown } = usePointerDrag({
-    onCommit: ({ dx, dy }) => {
-      setWhisperOffset({ dx: baseOffset.dx + dx, dy: baseOffset.dy + dy })
-    }
+  // 先约束上次拖拽的偏移，换屏后第一次拖动不会跳回旧视口。
+  const fit = (dx: number, dy: number) => ({
+    dx: clamp(dx, margin - anchor.left, viewport.width - margin - width - anchor.left),
+    dy: clamp(dy, margin - anchor.top, viewport.height - margin - height - anchor.top)
   })
 
-  const translateX = baseOffset.dx + delta.dx
-  const translateY = baseOffset.dy + delta.dy
+  const offset = fit(baseOffset.dx, baseOffset.dy)
+
+  const { delta, onPointerDown: onHeaderPointerDown } = usePointerDrag({
+    onCommit: ({ dx, dy }) => $whisperOffset.set(fit(offset.dx + dx, offset.dy + dy))
+  })
+
+  const { dx, dy } = fit(offset.dx + delta.dx, offset.dy + delta.dy)
 
   return (
     <div
       className="fixed z-40 flex flex-col overflow-hidden rounded-2xl border border-line-hairline bg-surface-card/85 shadow-2xl backdrop-blur-glass backdrop-saturate-180"
       onDragOver={e => {
-        if (e.dataTransfer.types.includes('Files')) {
+        if (onDrop && e.dataTransfer.types.includes('Files')) {
           e.preventDefault()
         }
       }}
       onDrop={onDrop}
       ref={containerRef}
       style={{
-        height: `${WHISPER_HEIGHT}px`,
+        height,
         left: `${anchor.left}px`,
         pointerEvents: 'auto',
         top: `${anchor.top}px`,
-        transform: `translate3d(${translateX}px, ${translateY}px, 0)`,
-        width: `${WHISPER_WIDTH}px`
+        transform: `translate3d(${dx}px, ${dy}px, 0)`,
+        width
       }}
     >
       <div
-        className="flex shrink-0 cursor-move items-center justify-end px-2"
+        className="flex shrink-0 cursor-move touch-none items-center justify-end px-2"
         onPointerDown={onHeaderPointerDown}
         style={{ height: `${HEADER_HEIGHT}px` }}
       >
         <button
-          aria-label={getStrings().life.title}
+          aria-label={dict.life.title}
           className="mr-auto flex items-center gap-1 rounded px-1 text-xs text-muted hover:bg-fill-hover"
           onClick={() => {
-            closeWhisper()
-            void requestOpenSurface({ location: { page: 'life', section: 'now' }, focus: { page: 'life' } }).catch(
-              error => notifyError(error, getStrings().life.title)
-            )
+            void requestOpenSurface({ location: { page: 'life', section: 'now' }, focus: { page: 'life' } })
           }}
           onPointerDown={event => event.stopPropagation()}
           type="button"
         >
           <Home size={13} />
-          {getStrings().life.title}
+          {dict.life.title}
         </button>
         <button
-          aria-label={getStrings().whisper.close}
-          className="flex size-5 items-center justify-center rounded text-faint transition hover:bg-fill-hover hover:text-strong"
-          onClick={closeWhisper}
+          aria-label={dict.whisper.close}
+          className="flex size-7 items-center justify-center rounded-lg text-muted transition hover:bg-fill-hover hover:text-strong"
+          onClick={() => $whisperOpen.set(false)}
           onPointerDown={e => e.stopPropagation()}
           type="button"
         >
-          <X className="size-3.5" />
+          <X className="size-4" />
         </button>
       </div>
       {children}

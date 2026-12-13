@@ -15,8 +15,6 @@ export const creation = {
   creation: {
     working: '制作中',
     review: '制作完成，等待确认',
-    success: '已生效',
-    paused: '制作已暂停',
     cancelled: '已取消本次制作',
     unknown: '核对制作结果中',
     slow: '这次制作耗时较长，仍在等待结果。',
@@ -88,7 +86,7 @@ export const creation = {
     regenerateHint: '按参考与要求整体重绘'
   },
   studio: {
-    steps: { describe: '描述想法', pick: '选择图片', confirm: '预览确认', done: '完成制作' },
+    steps: { describe: '描述想法', confirm: '预览确认' },
     intents: {
       photo: '一张照片',
       photoHint: '记录此刻的画面',
@@ -111,6 +109,7 @@ export const creation = {
     imageOnlyReferenceHint: '当前无法使用参考视频。文字和参考图可单独使用，也可以一起用。',
     referenceUploading: '正在上传素材…',
     referenceFailed: '素材上传失败，请重试',
+    referenceOptionsFailed: '暂时无法确认是否支持参考视频。',
     referencePreviewFailed: '素材暂时无法预览',
     referenceSize: (maxMiB: number) => `请选择有内容且不超过 ${maxMiB} MB 的参考素材`,
     intentLabel: '作品类型',
@@ -125,7 +124,6 @@ export const creation = {
     confirm: '开始制作',
     checkSubmission: '核对制作结果',
     submissionUncertain: '暂时无法确认是否已开始制作。可以核对原请求。',
-    uploadConfirm: '加入影像库',
     editDescription: '修改描述',
     editInputs: '修改描述和素材',
     refineLabel: '还需要补充什么',

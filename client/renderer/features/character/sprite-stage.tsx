@@ -1,32 +1,29 @@
 import { useStore } from '@nanostores/react'
-import { type PointerEvent, type ReactNode, useCallback, useEffect, useRef } from 'react'
+import { type PointerEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef } from 'react'
 
-import { $companionSessionId, clearExternalAttachment, pushExternalAttachment } from '@/features/conversation'
-import { openWhisper } from '@/features/conversation'
+import { $companionSessionId, ensureCompanionSession, pushExternalAttachment } from '@/features/conversation'
 import { captureAuthScope } from '@/shared/lib/authed-api'
 import { holdWindowMouseCapture, useInteractiveRegion } from '@/shared/lib/interactive-regions'
-import { currentClearEpoch } from '@/shared/lib/storage'
 import { resolveDroppedFiles, shellApi } from '@/shared/platform/desktop'
 import { $auth } from '@/shared/store/auth'
+import { $whisperOpen } from '@/shared/store/chat-visibility'
 import { notifyError } from '@/shared/store/notifications'
 import { $surfaceOpen, requestOpenSurface } from '@/shared/store/surfaces'
 import { getStrings } from '@/shared/strings'
 
-import { setSpriteState } from './companion-store'
-import { useMediaPixelHitTest } from './rendering/media-hit-test'
+import { holdInteracting } from './companion-store'
+import { hitSpriteMedia } from './rendering/media-hit-test'
 import {
-  $expressionBoost,
-  $homePosition,
   $spatialLocomotion,
   $spatialPos,
   $spatialScale,
   $spriteContentRect,
   $spriteFootAnchor,
+  $viewport,
+  baseSpriteSize,
   cancelMovement,
   endDragAt,
-  EXPRESSION_BOOST_SCALE,
-  getBaseSpriteHeight,
-  getBaseSpriteWidth,
+  settlePosition,
   startDrag,
   updateDragPosition
 } from './spatial'
@@ -41,7 +38,6 @@ interface SpriteStageProps {
   onDoubleTap?: () => void
   onContextMenu?: (e: React.MouseEvent) => void
   hidden?: boolean
-  windowId?: number
 }
 
 // 12px 是为了避免触控板微抖动被误判为拖拽、把双击吞掉。
@@ -57,52 +53,78 @@ const DISPLAY_SWITCH_PROBE_MS = 200
 
 export const SPRITE_REGION_ID = 'sprite-stage'
 
+interface Drag {
+  startX: number
+  startY: number
+  grabX: number
+  grabY: number
+  moved: boolean
+  lastX: number
+  lastY: number
+  pointerId: number
+  target: HTMLDivElement
+  releaseCapture: () => void
+  longPressed: boolean
+
+  probeAt: number
+  probing: boolean
+}
+
+// 多屏尺寸可能不同。按相对抓取点定位，缩放和换屏时仍抓住同一处。
+function dragPosition(d: Drag) {
+  const size = baseSpriteSize(window.innerHeight)
+  const scale = $spatialScale.get()
+
+  return {
+    x: Math.round(d.lastX - d.grabX * size.width * scale),
+    y: Math.round(d.lastY - d.grabY * size.height * scale)
+  }
+}
+
 export function SpriteStage({
   children,
   onTap,
   onDoubleTap,
   onContextMenu,
-  hidden = false,
-  windowId = 0
+  hidden = false
 }: SpriteStageProps): React.JSX.Element {
   const mountRef = useRef<HTMLDivElement>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
 
-  const dragRef = useRef<{
-    startX: number
-    startY: number
-    originX: number
-    originY: number
-    moved: boolean
-    lastX: number
-    lastY: number
-    pointerId: number
-    target: HTMLDivElement
-    releaseCapture: () => void
-    longPressed: boolean
-  } | null>(null)
-
+  const dragRef = useRef<Drag | null>(null)
   const gestureGenerationRef = useRef(0)
-  const displayProbePendingRef = useRef(false)
-
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   // 单击延迟执行，给双击让路：避免双击首击误触发单击动作。
   const tapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const lastTapRef = useRef(0)
-  const pos = useStore($spatialPos)
-  const scale = useStore($spatialScale)
-  const expressionBoost = useStore($expressionBoost)
+  const size = baseSpriteSize(useStore($viewport).height)
+  useLayoutEffect(() => {
+    const node = mountRef.current
+
+    if (!node) {
+      return
+    }
+
+    const apply = () => {
+      const { x, y } = $spatialPos.get()
+      node.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${$spatialScale.get()})`
+    }
+
+    apply()
+    const position = $spatialPos.listen(apply)
+    const scale = $spatialScale.listen(apply)
+
+    return () => {
+      position()
+      scale()
+    }
+  }, [])
   const content = useStore($spriteContentRect)
   const foot = useStore($spriteFootAnchor)
-  const stageHitTest = useMediaPixelHitTest(windowId)
 
-  const pendingPosRef = useRef<{ x: number; y: number } | null>(null)
   const dragRafRef = useRef<number | null>(null)
-  const displayProbeAtRef = useRef(0)
-  const lastDragPositionRef = useRef<{ x: number; y: number } | null>(null)
-  const lastDragPointRef = useRef<{ x: number; y: number } | null>(null)
 
   const stageRect = useCallback(
     (el: HTMLElement): DOMRect | null => {
@@ -117,8 +139,7 @@ export function SpriteStage({
     [hidden]
   )
 
-  // 命中按渲染路径精化：视频走 alpha 遮罩查表，缺席才回退整矩形——否则空白区会挡住底下应用的点击。
-  useInteractiveRegion(SPRITE_REGION_ID, mountRef, stageRect, stageHitTest, windowId)
+  useInteractiveRegion(SPRITE_REGION_ID, mountRef, stageRect, hitSpriteMedia)
   useSpriteBodyGesture(bodyRef)
 
   const finishGesture = useCallback((cancelled: boolean) => {
@@ -145,27 +166,17 @@ export function SpriteStage({
       lastTapRef.current = 0
     }
 
-    if (!drag) {
-      pendingPosRef.current = null
+    if (cancelled) {
+      gestureGenerationRef.current++
+    }
 
+    if (!drag) {
       return null
     }
 
-    lastDragPointRef.current = drag.moved ? { x: drag.lastX, y: drag.lastY } : null
-
-    lastDragPositionRef.current = drag.moved
-      ? { x: drag.originX + drag.lastX - drag.startX, y: drag.originY + drag.lastY - drag.startY }
-      : null
-
     if (drag.moved) {
-      if (pendingPosRef.current) {
-        updateDragPosition(pendingPosRef.current)
-      }
-
-      endDragAt(cancelled ? $spatialPos.get() : (lastDragPositionRef.current ?? $spatialPos.get()), cancelled)
+      endDragAt(dragPosition(drag), cancelled)
     }
-
-    pendingPosRef.current = null
 
     // 先清空手势再释放 DOM 捕获，避免 lostpointercapture 重复提交。
     try {
@@ -189,7 +200,6 @@ export function SpriteStage({
     return () => {
       window.removeEventListener('blur', cancel)
       finishGesture(true)
-      gestureGenerationRef.current += 1
     }
   }, [finishGesture])
 
@@ -199,18 +209,16 @@ export function SpriteStage({
     }
   }, [hidden, finishGesture])
 
-  // 精灵窗只占一块显示器，搬精灵须移动窗口并对齐光标所在显示器；只有 POSITION 按原点 delta 平移，拖拽参考点不能动—— pointer 事件已在新视口空间，再平移 start 会把精灵钉在旧坐标上。
-  const probeDisplaySwitch = useCallback((): void => {
+  const probeDisplaySwitch = (drag: Drag) => {
     const now = performance.now()
 
-    if (displayProbePendingRef.current || now - displayProbeAtRef.current < DISPLAY_SWITCH_PROBE_MS) {
+    if (drag.probing || now - drag.probeAt < DISPLAY_SWITCH_PROBE_MS) {
       return
     }
 
-    displayProbeAtRef.current = now
-    displayProbePendingRef.current = true
+    drag.probing = true
+    drag.probeAt = now
     const generation = gestureGenerationRef.current
-
     void shellApi()
       .sprite.moveToCursorDisplay()
       .then(switched => {
@@ -218,63 +226,42 @@ export function SpriteStage({
           return
         }
 
-        const { cursor, from, to } = switched
-        const dx = from.x - to.x
-        const dy = from.y - to.y
-        const d = dragRef.current
+        const { from, to } = switched
+        // 新视口可能先于 IPC 回包发出指针事件，只换算仍在旧视口的采样。
+        const distance = (point: { x: number; y: number }) => Math.hypot(drag.lastX - point.x, drag.lastY - point.y)
 
-        // 窗口跳转前后坐标分属旧/新空间（相差原点 delta）；最新拖拽点已在新空间时拖拽公式自会算出平移位置，再平移一次会在一帧内双重应用 delta。
-        const point = d?.moved ? { x: d.lastX, y: d.lastY } : lastDragPointRef.current
-
-        if (
-          point &&
-          Math.hypot(point.x - (cursor.x - to.x), point.y - (cursor.y - to.y)) <=
-            Math.hypot(point.x - (cursor.x - from.x), point.y - (cursor.y - from.y))
-        ) {
+        if (distance(to) <= distance(from)) {
           return
         }
 
-        const dragging = d?.moved === true
+        drag.lastX += to.x - from.x
+        drag.lastY += to.y - from.y
+        const next = dragPosition(drag)
 
-        // 拖拽释放比显示器切换早到时也要重映射静止位置，否则精灵停在旧视口坐标上；自主移动已算出新空间位置时跳过。
-        if (!dragging && ($spatialLocomotion.get() !== 'still' || $surfaceOpen.get())) {
-          return
-        }
-
-        if (pendingPosRef.current) {
-          pendingPosRef.current.x += dx
-          pendingPosRef.current.y += dy
-        }
-
-        // 旧屏位置可能已被边界钳制；使用指针计算的原始位置，避免把丢失的位移带入新屏。
-        const raw = d?.moved
-          ? { x: d.originX + d.lastX - d.startX, y: d.originY + d.lastY - d.startY }
-          : lastDragPositionRef.current
-
-        if (!raw) {
-          return
-        }
-
-        updateDragPosition({ x: raw.x + dx, y: raw.y + dy })
-
-        if (!dragging) {
-          const next = $spatialPos.get()
-          $homePosition.set(next)
-          void shellApi().sprite.setPosition(next)
+        if (dragRef.current === drag) {
+          updateDragPosition(next)
+        } else if ($spatialLocomotion.get() === 'still' && !$surfaceOpen.get()) {
+          settlePosition(next)
         }
       })
       .catch(error => console.warn('Sprite display switch failed', error))
       .finally(() => {
-        displayProbePendingRef.current = false
+        drag.probing = false
       })
-  }, [])
+  }
 
   // 文件投喂：纯媒体进轻语，含非媒体文件时整批进入主对话。
   const handleDrop = async (fileList: FileList): Promise<void> => {
-    const epoch = currentClearEpoch()
-    const paths = await resolveDroppedFiles(fileList)
+    const isCurrent = captureAuthScope()
+    const auth = $auth.get()
 
-    if (!paths.length || epoch !== currentClearEpoch() || !mountRef.current) {
+    if (!fileList.length || !isCurrent || auth.kind !== 'authenticated') {
+      return
+    }
+
+    const paths = await resolveDroppedFiles(fileList, auth.snapshot.sessionId)
+
+    if (!isCurrent() || !mountRef.current) {
       return
     }
 
@@ -282,27 +269,26 @@ export function SpriteStage({
     emitVfx('heart', { nx: 0.5, ny: 0.25, count: 3 })
     emitVfx('music_notes', { nx: 0.35, ny: 0.15, count: 3 })
     playSpriteGesture({ kind: 'catch' })
-    setSpriteState('interacting', { durationMs: 2000 })
-    clearExternalAttachment()
+    holdInteracting(2000)
 
     if (paths.every(path => MEDIA_DROP_PATH_RE.test(path))) {
-      // 同窗轻语：先推本地附件再打开，订阅挂载时按 nonce 消费。
       pushExternalAttachment(paths)
-      openWhisper()
+      $whisperOpen.set(true)
 
       return
     }
 
-    const isCurrent = captureAuthScope()
-    const auth = $auth.get()
+    const sessionId = $companionSessionId.get() ?? (await ensureCompanionSession())
 
-    if (!isCurrent || auth.kind !== 'authenticated') {
+    if (!isCurrent() || !mountRef.current) {
       return
     }
 
-    const sessionId = $companionSessionId.get() ?? undefined
-    // 文件经账户信箱交给主对话，仍由原文件白名单裁决访问。
-    await shellApi().chat.setPendingFeed(paths, auth.snapshot.sessionId)
+    if (!sessionId) {
+      throw new Error(getStrings().chat.nav.loadFailed)
+    }
+
+    await shellApi().chat.setPendingFeed(paths, auth.snapshot.sessionId, sessionId)
 
     if (isCurrent()) {
       await requestOpenSurface({ location: { page: 'chat' }, focus: { page: 'chat', sessionId } })
@@ -310,7 +296,7 @@ export function SpriteStage({
   }
 
   const onPointerDown = (e: PointerEvent<HTMLDivElement>): void => {
-    if (hidden || dragRef.current || !stageHitTest(e.clientX, e.clientY)) {
+    if (hidden || dragRef.current || !hitSpriteMedia(e.clientX, e.clientY)) {
       return
     }
 
@@ -320,17 +306,16 @@ export function SpriteStage({
 
     e.preventDefault()
     e.currentTarget.setPointerCapture(e.pointerId)
-    const releaseCapture = holdWindowMouseCapture(windowId)
+    const releaseCapture = holdWindowMouseCapture()
     gestureGenerationRef.current += 1
-    lastDragPointRef.current = null
-    lastDragPositionRef.current = null
-    pendingPosRef.current = null
     const origin = $spatialPos.get()
     dragRef.current = {
       startX: e.clientX,
       startY: e.clientY,
-      originX: origin.x,
-      originY: origin.y,
+      grabX: (e.clientX - origin.x) / (size.width * $spatialScale.get()),
+      grabY: (e.clientY - origin.y) / (size.height * $spatialScale.get()),
+      probeAt: -Infinity,
+      probing: false,
       moved: false,
       lastX: e.clientX,
       lastY: e.clientY,
@@ -342,7 +327,6 @@ export function SpriteStage({
     $spritePointerHeld.set(true)
     cancelMovement()
 
-    // 启动独立 long-press 计时器：与 drag 完全解耦，drag 触发后会清掉。
     if (longPressTimerRef.current) {
       clearTimeout(longPressTimerRef.current)
     }
@@ -356,7 +340,7 @@ export function SpriteStage({
         // 长按形变 + 粒子，与拖拽释放的落地形变区分；属本地机械反馈，不调用推理。
         emitVfx('heart', { nx: 0.5, ny: 0.25, count: 2 })
         playSpriteGesture({ kind: 'squeeze' })
-        setSpriteState('interacting', { durationMs: 800 })
+        holdInteracting(800)
       }
     }, LONG_PRESS_MS)
   }
@@ -391,7 +375,6 @@ export function SpriteStage({
         tapTimerRef.current = null
       }
 
-      // drag 一旦开始就放弃 long-press 等待：与拖拽是互斥的两条交互通道。
       if (longPressTimerRef.current) {
         clearTimeout(longPressTimerRef.current)
         longPressTimerRef.current = null
@@ -399,25 +382,19 @@ export function SpriteStage({
     }
 
     if (d.moved) {
-      if (e.clientX < 0 || e.clientX > window.innerWidth || e.clientY < 0 || e.clientY > window.innerHeight) {
-        probeDisplaySwitch()
-      }
-
       d.lastX = e.clientX
       d.lastY = e.clientY
 
-      const nextX = Math.round(d.originX + dx)
-      const nextY = Math.round(d.originY + dy)
-
-      pendingPosRef.current = { x: nextX, y: nextY }
+      if (e.clientX < 0 || e.clientX >= window.innerWidth || e.clientY < 0 || e.clientY >= window.innerHeight) {
+        probeDisplaySwitch(d)
+      }
 
       if (dragRafRef.current === null) {
         dragRafRef.current = requestAnimationFrame(() => {
           dragRafRef.current = null
 
-          if (pendingPosRef.current) {
-            updateDragPosition(pendingPosRef.current)
-            pendingPosRef.current = null
+          if (dragRef.current === d) {
+            updateDragPosition(dragPosition(d))
           }
         })
       }
@@ -434,10 +411,6 @@ export function SpriteStage({
     if (active.moved) {
       active.lastX = e.clientX
       active.lastY = e.clientY
-      pendingPosRef.current = {
-        x: Math.round(active.originX + e.clientX - active.startX),
-        y: Math.round(active.originY + e.clientY - active.startY)
-      }
     }
 
     const drag = finishGesture(hidden)
@@ -462,7 +435,6 @@ export function SpriteStage({
 
     lastTapRef.current = now
 
-    // 存在双击回调时，单击延迟一拍再触发；在窗口内到达的第二次抬起会取消本计时器。
     if (onDoubleTap) {
       if (tapTimerRef.current !== null) {
         clearTimeout(tapTimerRef.current)
@@ -479,16 +451,13 @@ export function SpriteStage({
     onTap?.()
   }
 
-  // 指针被系统取消或捕获丢失时，按取消收尾当前手势。
   const onPointerInterrupted = (e: PointerEvent<HTMLDivElement>): void => {
     if (dragRef.current?.pointerId === e.pointerId) {
       finishGesture(true)
     }
   }
 
-  const spriteW = getBaseSpriteWidth()
-  const spriteH = getBaseSpriteHeight()
-  // 形变与情绪放大以内容脚底中点为原点，透明留白不参与。
+  // 手势形变以内容脚底中点为原点，透明留白不参与。
   const bodyOrigin = `${(foot?.x ?? ((content?.left ?? 0) + (content?.right ?? 1)) / 2) * 100}% ${(foot?.y ?? content?.bottom ?? 1) * 100}%`
 
   return (
@@ -520,28 +489,19 @@ export function SpriteStage({
         style={{
           left: 0,
           top: 0,
-          width: `${spriteW}px`,
-          height: `${spriteH}px`,
+          width: size.width,
+          height: size.height,
           pointerEvents: hidden ? 'none' : 'auto',
           touchAction: 'none',
           visibility: hidden ? 'hidden' : 'visible',
           opacity: hidden ? 0 : 1,
-          transform: `translate3d(${pos.x}px, ${pos.y}px, 0px) scale(${scale})`,
           transformOrigin: 'top left',
           willChange: 'transform, opacity'
         }}
       >
         <FootGlow />
-        <div
-          className="sprite-body"
-          style={{
-            transformOrigin: bodyOrigin,
-            transform: expressionBoost ? `scale(${EXPRESSION_BOOST_SCALE})` : undefined
-          }}
-        >
-          <div className="absolute inset-0" ref={bodyRef} style={{ transformOrigin: bodyOrigin }}>
-            {children}
-          </div>
+        <div className="absolute inset-0" ref={bodyRef} style={{ transformOrigin: bodyOrigin }}>
+          {children}
         </div>
         <SpriteVfxOverlay />
       </div>

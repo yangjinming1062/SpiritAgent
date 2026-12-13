@@ -1,29 +1,15 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 
-import { IPC } from '@ipc/contracts'
-
 import { createDesktopBridge } from '../shared/ipc/bridge'
 
-async function getDroppedPaths(files: File[]): Promise<string[]> {
-  const paths: string[] = []
+function droppedPaths(files: File[]) {
+  const paths = files.map(file => webUtils.getPathForFile(file))
 
-  for (const file of files) {
-    try {
-      const path = webUtils.getPathForFile(file)
-
-      if (path) {
-        paths.push(path)
-      }
-    } catch {
-      // 单个文件无法解析不影响同批的其他文件。
-    }
-  }
-
-  if (paths.length) {
-    await ipcRenderer.invoke(IPC.invoke.registerUserSelectedPaths, paths)
+  if (!paths.length || paths.some(path => !path)) {
+    throw new Error('Cannot resolve dropped files')
   }
 
   return paths
 }
 
-contextBridge.exposeInMainWorld('spiritagent', createDesktopBridge(ipcRenderer, process.platform, getDroppedPaths))
+contextBridge.exposeInMainWorld('spiritagent', createDesktopBridge(ipcRenderer, process.platform, droppedPaths))

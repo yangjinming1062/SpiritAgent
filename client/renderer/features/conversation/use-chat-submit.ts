@@ -1,59 +1,21 @@
 import { useStore } from '@nanostores/react'
-import { type Dispatch, type SetStateAction, useCallback, useRef } from 'react'
 
-import { captureAuthScope } from '@/shared/lib/authed-api'
-import { parseSlashInput } from '@/shared/lib/slash-commands'
-import { currentClearEpoch } from '@/shared/lib/storage'
+import { $slashCommandMeta, fetchSlashCommandMeta, parseSlashInput } from '@/shared/lib/slash-commands'
 import { presentationPorts } from '@/shared/presentation-ports'
 import { notify, notifyError } from '@/shared/store/notifications'
 import { $presentation } from '@/shared/store/presentation'
 import { $surfaceRole } from '@/shared/store/surfaces'
 import { getStrings } from '@/shared/strings'
 import { confirmAction } from '@/ui'
-import { errorMessage } from '@runtime'
 
-import { appendLine, prepareChatAttachmentContent } from './chat-attachment-content'
-import { basename } from './chat-path'
-import { submitConversationTurn } from './chat-requests'
-import type { ConversationRuntime } from './chat-runtime'
-import { executeSlashCommand, slashPreCheck } from './chat-slash'
-import {
-  $chatSessionId as $selectedChatSessionId,
-  type ChatEditDraft,
-  getConversationRuntime,
-  type PendingAttachment
-} from './chat-store'
+import { prepareChatAttachmentContent } from './chat-attachment-content'
+import { executeSlashCommand } from './chat-slash'
+import { retainConversationRuntime } from './chat-store'
 import { beginConversationInputActivity } from './conversation-input-busy'
-import { useConversationView } from './conversation-view'
-import { ensureChatSession } from './sessions/selection'
+import { $conversationViews, useConversationView } from './conversation-view'
 import { conversationVoiceSink } from './voice-link'
 
-interface UseChatSubmitOptions {
-  externalPaths: string[]
-  isReadOnlySession: boolean
-  onClearExternalPaths: () => void
-  onPreCheckFail: (message: string) => void
-}
-
-export interface ChatSubmit {
-  cancelEdit: () => void
-  editing: ChatEditDraft | null
-  handleStop: () => Promise<void>
-  pending: PendingAttachment | null
-  sending: boolean
-  stopping: boolean
-  send: () => Promise<void>
-  setPending: Dispatch<SetStateAction<PendingAttachment | null>>
-  setText: Dispatch<SetStateAction<string>>
-  text: string
-}
-
-export function useChatSubmit({
-  externalPaths,
-  isReadOnlySession,
-  onClearExternalPaths,
-  onPreCheckFail
-}: UseChatSubmitOptions): ChatSubmit {
+export function useChatSubmit(isReadOnlySession: boolean) {
   const view = useConversationView()
   const controller = view.controller
 
@@ -64,46 +26,22 @@ export function useChatSubmit({
   const sending = useStore(controller.$sending)
   const stoppingRequestId = useStore(controller.$stoppingRequestId)
 
-  const setText: Dispatch<SetStateAction<string>> = useCallback(
-    next => {
-      controller.$text.set(typeof next === 'function' ? next(controller.$text.get()) : next)
-    },
-    [controller]
-  )
-
-  const setSending = useCallback((value: boolean) => controller.$sending.set(value), [controller])
-  const ownerRef = useRef(controller)
-  ownerRef.current = controller
-  const controllerEpoch = currentClearEpoch()
+  const setSending = (sending: boolean) => controller.$sending.set(sending)
   const editing = useStore($chatEditDraft)
 
-  const setPending: Dispatch<SetStateAction<PendingAttachment | null>> = useCallback(
-    next => {
-      if (currentClearEpoch() !== controllerEpoch) {
-        return
-      }
+  async function send() {
+    const requestCurrent = controller.captureDraft()
+    const eligible = () => requestCurrent() && view.eligible && $conversationViews.get().includes(view)
 
-      controller.$pending.set(typeof next === 'function' ? next(controller.$pending.get()) : next)
-    },
-    [controller, controllerEpoch]
-  )
-
-  // externalPaths 已是值类型，但仍走 ref：send 是异步的，期间用户继续拖入文件会改变 externalPaths 的引用。回调创建时闭包里的快照已过期，必须读 ref 才能拿到发送瞬间的最新列表。
-  const externalPathsRef = useRef(externalPaths)
-  externalPathsRef.current = externalPaths
-
-  const send = useCallback(async (): Promise<void> => {
-    const authScope = captureAuthScope()
-
-    if (!view.eligible || !controller.isCurrent() || !authScope) {
+    if (!eligible()) {
       return
     }
 
-    const requestCurrent = authScope
+    const onPreCheckFail = (message: string) => notifyError(message, getStrings().common.operationFailed)
 
     const edit = $chatEditDraft.get()
     const currentText = edit?.text ?? controller.$text.get()
-    const currentPending = edit ? null : controller.$pending.get()
+    const currentPending = edit ? [] : controller.$pending.get()
     const currentSending = controller.$sending.get()
 
     if (isReadOnlySession) {
@@ -112,22 +50,23 @@ export function useChatSubmit({
 
     const trimmed = currentText.trim()
 
-    if (currentSending || (!edit && controller.$pendingQuote.get())) {
+    if (currentSending || controller.$reading.get() || (!edit && controller.$pendingQuote.get())) {
       return
     }
 
-    if (currentPending?.type === 'video' && currentPending.status !== 'ready') {
+    const video = currentPending.find(file => file.type === 'video' && file.status !== 'ready')
+
+    if (video?.type === 'video') {
       const submit = getStrings().chat.submit
       notify({
-        durationMs: 3000,
-        kind: currentPending.status === 'error' ? 'error' : 'info',
-        message: currentPending.status === 'error' ? submit.videoUploadFailed : submit.videoUploading
+        kind: video.status === 'error' ? 'error' : 'info',
+        message: video.status === 'error' ? submit.videoUploadFailed : submit.videoUploading
       })
 
       return
     }
 
-    if (!trimmed && !currentPending && externalPathsRef.current.length === 0) {
+    if (!trimmed && !currentPending.length) {
       return
     }
 
@@ -190,7 +129,7 @@ export function useChatSubmit({
           ? presentation.effectiveMode === 'desktop' && presentation.status === 'active'
           : presentation.windowInputEnabled
 
-      if (!requestCurrent() || !controller.isCurrent() || !inputEnabled) {
+      if (!eligible() || !inputEnabled || $chatEditDraft.get() !== edit || controller.$sending.get()) {
         return
       }
 
@@ -212,7 +151,7 @@ export function useChatSubmit({
       })
 
       try {
-        controller.acceptPromptSubmission(await submitConversationTurn(submission))
+        await controller.submitPrepared(submission)
 
         if ($chatEditDraft.get() === edit) {
           $chatEditDraft.set(null)
@@ -221,7 +160,6 @@ export function useChatSubmit({
         // 已收到修订事件时，服务端已接受；迟到的请求失败不能中止新回合。
         if (
           requestCurrent() &&
-          controller.isCurrent() &&
           $chatSessionId.get() === edit.sessionId &&
           $chatEditDraft.get() === edit &&
           controller.isPromptUnconfirmed(submission.request_id) &&
@@ -242,28 +180,27 @@ export function useChatSubmit({
     const parsed = parseSlashInput(trimmed)
 
     if (parsed) {
-      const preCheck = slashPreCheck(currentPending, currentSending)
-
-      if (preCheck) {
-        onPreCheckFail(preCheck)
+      if (currentPending.length) {
+        onPreCheckFail(getStrings().chat.slash.pendingAttachment)
 
         return
       }
 
       if (parsed.command) {
-        await executeSlashCommand(parsed.command, parsed.args, {
-          onFinish: () => setSending(false),
-          onStart: () => {
-            setSending(true)
-            setText('')
-          },
-          runtime: controller
-        })
+        await executeSlashCommand(parsed.command, parsed.args, controller, eligible)
 
         return
       }
 
-      onPreCheckFail(getStrings().chat.submit.unknownCommand(parsed.name))
+      const commands = $slashCommandMeta.get()
+      const dict = getStrings()
+
+      if (!commands) {
+        onPreCheckFail(commands === null ? dict.chat.slash.loadFailed : dict.common.loading)
+        void fetchSlashCommandMeta()
+      } else {
+        onPreCheckFail(dict.chat.submit.unknownCommand(parsed.name))
+      }
 
       return
     }
@@ -272,102 +209,68 @@ export function useChatSubmit({
     conversationVoiceSink().cancel($chatSessionId.get())
 
     const quote = controller.$quote.get()
-    let id: string | null = null
-    const initialSessionId = $chatSessionId.get()
-    const epoch = currentClearEpoch()
-    let target: ConversationRuntime = view.runtime
+
+    const release = retainConversationRuntime(view.runtime)
 
     const finishPreparation = beginConversationInputActivity(
-      currentPending?.type === 'image' ? 'uploading' : 'submitting'
+      currentPending.some(file => file.type === 'image') ? 'uploading' : 'submitting'
     )
 
     try {
-      const submit = getStrings().chat.submit
-      id = await ensureChatSession(controller)
-      target = initialSessionId === null ? getConversationRuntime(id) : view.runtime
-      const content = await prepareChatAttachmentContent(trimmed, currentPending)
-      let fullText = content.displayText
-      let promptText = content.promptText
+      const content = await prepareChatAttachmentContent(trimmed, currentPending, controller)
 
-      // 等待期间切走会话时不提交，正文与附件仍归来源会话的草稿。
-      if (
-        !requestCurrent() ||
-        !target.isCurrent() ||
-        epoch !== currentClearEpoch() ||
-        (ownerRef.current !== controller && ownerRef.current.$text !== controller.$text) ||
-        target.$chatSessionId.get() !== id ||
-        (initialSessionId === null && !view.scoped && $selectedChatSessionId.get() !== id)
-      ) {
+      if (!content) {
         return
       }
 
-      const extra = externalPathsRef.current
-
-      if (extra.length > 0) {
-        const names = extra.map(basename).join(submit.attachmentsJoiner)
-        const heading = submit.attachmentsHeading(names)
-        fullText = appendLine(fullText, heading)
-        const extraDirectives = extra.map(p => `@file:${p}`).join('\n')
-        promptText = appendLine(promptText, extraDirectives)
+      // 等待期间切走会话时不提交，正文与附件仍归来源会话的草稿。
+      if (!eligible()) {
+        return
       }
 
-      externalPathsRef.current = []
-      onClearExternalPaths()
+      // 读取期间可以追加附件；移除、替换或恢复其他草稿时不能发送旧文件。
+      const attached = controller.$pending.get()
 
+      if (currentPending.some((file, index) => attached[index] !== file)) {
+        notify({ kind: 'info', message: getStrings().chat.submit.attachmentsChanged })
+
+        return
+      }
+
+      const { attachments, displayText, promptText } = content
       controller.enqueueDraftMessage(
-        id,
-        { text: promptText || content.promptFallback || '', attachments: content.attachments },
+        { text: promptText, attachments },
         quote,
-        { text: fullText || content.displayFallback || '', attachments: content.displayAttachments }
+        { text: displayText, attachments },
+        currentPending.length ? { text: currentText, pending: currentPending } : undefined
       )
 
-      setText('')
-      controller.$pending.set(null)
+      if (controller.$text.get() === currentText) {
+        controller.$text.set('')
+      }
 
-      if (!target.$chatTurnInFlight.get()) {
-        presentationPorts().setSpriteState('listening')
+      if (currentPending.length) {
+        controller.$pending.set(attached.slice(currentPending.length))
       }
     } catch (err) {
-      if (
-        requestCurrent() &&
-        target.isCurrent() &&
-        epoch === currentClearEpoch() &&
-        (ownerRef.current === controller || ownerRef.current.$text === controller.$text) &&
-        (id === null || target.$chatSessionId.get() === id)
-      ) {
-        target.markAssistantTerminal({ error: errorMessage(err, getStrings().chat.sendFailed) })
-        presentationPorts().setSpriteState('idle')
+      if (eligible()) {
+        notifyError(err, getStrings().chat.sendFailed)
       }
     } finally {
+      release()
       finishPreparation()
       setSending(false)
     }
-  }, [
-    controller,
-    view.eligible,
-    view.scoped,
-    view.runtime,
-    externalPathsRef,
-    isReadOnlySession,
-    onClearExternalPaths,
-    onPreCheckFail,
-    setSending,
-    setText,
-    $chatEditDraft,
-    $chatMessageList,
-    $chatSessionId,
-    $chatTurnInFlight,
-    $pendingPromptBatch
-  ])
+  }
 
-  const handleStop = useCallback(async () => {
+  async function handleStop() {
     if (!controller.isCurrent() || !view.eligible) {
       return
     }
 
     conversationVoiceSink().cancel($chatSessionId.get())
     await controller.stopActiveTurn()
-  }, [controller, view.eligible, $chatSessionId])
+  }
 
   return {
     cancelEdit: () => {
@@ -383,14 +286,13 @@ export function useChatSubmit({
     stopping:
       stoppingRequestId !== null &&
       (!controller.activeRequestId() || stoppingRequestId === controller.activeRequestId()),
-    setPending,
-    setText: next => {
+    setText: (text: string) => {
       const edit = $chatEditDraft.get()
 
       if (edit) {
-        $chatEditDraft.set({ ...edit, text: typeof next === 'function' ? next(edit.text) : next })
+        $chatEditDraft.set({ ...edit, text })
       } else {
-        setText(next)
+        controller.$text.set(text)
       }
     },
     text: editing?.text ?? text

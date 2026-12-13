@@ -1,8 +1,11 @@
 import { apiSucceeded, captureAuthScope } from '@/shared/lib/authed-api'
+import { log } from '@/shared/lib/log'
 import { authedResource } from '@/shared/lib/resource-request'
 import { registerStorageClearHandler } from '@/shared/lib/storage'
 import { $gatewayState } from '@/shared/store/gateway'
 import { $presentation } from '@/shared/store/presentation'
+
+import { isReactionVisual } from '../../../../../shared/visuals'
 
 import { enqueueInteraction } from './director'
 
@@ -36,7 +39,7 @@ function eligible(gesture: PendingGesture): boolean {
   return (
     gesture.isCurrent() &&
     $gatewayState.get() === 'open' &&
-    stage.stageVisible &&
+    stage.effectiveMode === 'window' &&
     stage.stageEpoch === gesture.stageEpoch &&
     Date.now() - gesture.at < GESTURE_TTL_MS
   )
@@ -61,8 +64,12 @@ async function dispatchGesture(gesture: PendingGesture): Promise<void> {
     return
   }
 
-  if (result.value?.visual) {
-    enqueueInteraction(result.value.visual, requestId, gesture.at)
+  const visual = result.value?.visual
+
+  if (isReactionVisual(visual)) {
+    enqueueInteraction(visual, requestId, gesture.at)
+  } else if (visual !== null) {
+    log.warn('companion-gesture', 'Invalid gesture response')
   }
 }
 

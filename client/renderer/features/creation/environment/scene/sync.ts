@@ -1,15 +1,17 @@
 import { atom, computed } from 'nanostores'
 
-import { apiSucceeded, captureAuthScope } from '@/shared/lib/authed-api'
+import { captureAuthScope, refreshOnSignal } from '@/shared/lib/authed-api'
 import { log } from '@/shared/lib/log'
-import { authedResource } from '@/shared/lib/resource-request'
-import { currentClearEpoch, registerStorageClearHandler } from '@/shared/lib/storage'
+import { requestResource } from '@/shared/lib/resource-request'
+import { registerStorageClearHandler } from '@/shared/lib/storage'
 import { notify } from '@/shared/store/notifications'
 import { getStrings } from '@/shared/strings'
 
+import { orderedRows } from '../../../../../../shared/paged-rows'
+
 import { fetchSceneDetail, loadSceneDetail } from './detail'
 import { loadSceneLibrary } from './library'
-import { cacheSceneDetails, detailCache, detailReads, resolveScene, type SceneAsset, sceneIO } from './state'
+import { cacheSceneDetails, detailCache, detailReads, type SceneAsset, sceneIO, validScene } from './state'
 
 export const $sceneTasks = atom<SceneAsset[]>([])
 export const $pendingScene = computed($sceneTasks, tasks => tasks.find(scene => scene.status === 'pending') ?? null)
@@ -23,52 +25,50 @@ export const $sceneTaskStatus = computed($pendingScene, scene =>
 )
 export const $sceneTaskSlow = atom(false)
 
-const POLL_INTERVAL_MS = 3500
-const SLOW_POLL_COUNT = 40
+export const $sceneTaskLoadFailed = atom(false)
 
-let pollTimer: ReturnType<typeof setInterval> | null = null
+let pollTimer: ReturnType<typeof setTimeout> | undefined
 let pollCount = 0
 let taskListRead = 0
 
-/** 轮询只在存在待处理任务或重做时运行，慢速阶段降频但不停止。 */
-function startPoll(): void {
-  if (pollTimer !== null) {
+function schedulePoll(): void {
+  if ($sceneTaskStatus.get() !== 'pending' && !$sceneRegenerating.get()) {
+    clearTimeout(pollTimer)
+    pollTimer = undefined
+    pollCount = 0
+    $sceneTaskSlow.set(false)
+
     return
   }
 
-  pollTimer = setInterval(() => {
-    pollCount++
-
-    if (pollCount > SLOW_POLL_COUNT) {
-      $sceneTaskSlow.set(true)
-
-      if (pollCount % 4 !== 0) {
-        return
-      }
-    }
-
-    void hydrateScene()
-  }, POLL_INTERVAL_MS)
-}
-
-function stopPoll(): void {
-  if (pollTimer !== null) {
-    clearInterval(pollTimer)
+  if (pollTimer !== undefined) {
+    return
   }
 
-  pollTimer = null
-  pollCount = 0
+  const timer = setTimeout(
+    async () => {
+      if (++pollCount >= 40) {
+        $sceneTaskSlow.set(true)
+      }
+
+      try {
+        await hydrateScene()
+      } finally {
+        if (pollTimer === timer) {
+          pollTimer = undefined
+          schedulePoll()
+        }
+      }
+    },
+    $sceneTaskSlow.get() ? 14_000 : 3500
+  )
+
+  pollTimer = timer
 }
 
 function updateTasks(tasks: SceneAsset[]): void {
   $sceneTasks.set(tasks)
-
-  if ($sceneTaskStatus.get() === 'pending' || $sceneRegenerating.get()) {
-    startPoll()
-  } else {
-    stopPoll()
-    $sceneTaskSlow.set(false)
-  }
+  schedulePoll()
 }
 
 function isSceneTask(scene: SceneAsset): boolean {
@@ -80,39 +80,33 @@ export function updateSceneTask(scene: SceneAsset): void {
   updateTasks(isSceneTask(scene) ? [scene, ...others] : others)
 }
 
-export async function hydrateScene(options: { skipLibraryRefresh?: boolean } = {}): Promise<boolean> {
-  const scope = captureAuthScope()
-
-  if (!scope) {
-    return false
-  }
-
+const readTasks = refreshOnSignal(async current => {
   const read = ++sceneIO.nextRead
-  const request = ++sceneIO.stateRequest
-  const epoch = currentClearEpoch()
-  const isCurrent = (): boolean => scope() && request === sceneIO.stateRequest && epoch === currentClearEpoch()
-  const result = await authedResource('companion_scenes.read_scene_state', { query: { tasks_only: true } })
-
-  if (!apiSucceeded(result, 'scene', 'Scene state could not be loaded:') || !result.value) {
-    return false
-  }
-
-  const state = result.value
-  const stale = (): boolean => !isCurrent()
-
-  if (stale()) {
-    return false
-  }
+  const revision = sceneIO.revision
+  const isCurrent = () => current() && revision === sceneIO.revision
 
   try {
-    const tasks = await Promise.all(state.materials.map(scene => resolveScene(scene)))
+    const state = await requestResource('companion_scenes.read_scene_state', { query: { tasks_only: true } })
 
-    if (stale()) {
+    if (!isCurrent()) {
       return false
     }
 
+    const tasks = state?.materials
+
+    if (
+      !orderedRows(tasks, validScene) ||
+      !tasks.every(isSceneTask) ||
+      state.generation_pending !==
+        tasks.some(scene => scene.status === 'pending' || scene.regeneration?.status === 'pending')
+    ) {
+      throw new Error('Invalid scene task list')
+    }
+
+    $sceneTaskLoadFailed.set(false)
+
     // 较新的单项读取只覆盖对应环境，其他任务仍以本次账户快照为准。
-    const current = new Map(tasks.map(task => [task.id, task]))
+    const merged = new Map(tasks.map(task => [task.id, task]))
 
     for (const [id, detail] of detailCache) {
       if ((detailReads.get(id) ?? 0) <= read) {
@@ -120,15 +114,15 @@ export async function hydrateScene(options: { skipLibraryRefresh?: boolean } = {
       }
 
       if (isSceneTask(detail)) {
-        current.set(id, detail)
+        merged.set(id, detail)
       } else {
-        current.delete(id)
+        merged.delete(id)
       }
     }
 
-    const finishedTasks = $sceneTasks.get().filter(task => !current.has(task.id))
+    const finishedTasks = $sceneTasks.get().filter(task => !merged.has(task.id))
     taskListRead = read
-    updateTasks([...current.values()])
+    updateTasks([...merged.values()])
     cacheSceneDetails(tasks, read)
 
     await Promise.all(
@@ -154,22 +148,36 @@ export async function hydrateScene(options: { skipLibraryRefresh?: boolean } = {
       })
     )
 
-    if (isCurrent() && !options.skipLibraryRefresh) {
-      await loadSceneLibrary()
-    }
-
     return isCurrent()
   } catch (error) {
-    log.warn('scene', 'Scene hydration failed:', error)
+    if (isCurrent()) {
+      log.warn('scene', 'Could not refresh scene tasks', error)
+      $sceneTaskLoadFailed.set(true)
+    }
 
     return false
   }
+})
+
+export async function hydrateScene({ skipLibraryRefresh = false } = {}): Promise<boolean> {
+  const scope = captureAuthScope()
+
+  if (!scope) {
+    return false
+  }
+
+  const ok = await readTasks()
+
+  if (!scope()) {
+    return false
+  }
+
+  return skipLibraryRefresh ? ok : (await loadSceneLibrary()) && ok
 }
 
-/** 刷新单个场景的最新状态；不等待场景列表或图片字节，业务错误交给页面显示。 */
 export async function refreshSceneStatus(sceneId: string): Promise<SceneAsset | null> {
   const scope = captureAuthScope()
-  let detail = await fetchSceneDetail(sceneId, 'defer')
+  let detail = await fetchSceneDetail(sceneId)
 
   if (!scope?.() || !detail) {
     return null
@@ -177,7 +185,7 @@ export async function refreshSceneStatus(sceneId: string): Promise<SceneAsset | 
 
   if ((detailReads.get(sceneId) ?? 0) < taskListRead && isSceneTask(detail)) {
     // 更新的任务快照已移除此项；重新读取其终态，避免迟到的详情把它恢复为制作中。
-    detail = await fetchSceneDetail(sceneId, 'defer')
+    detail = await fetchSceneDetail(sceneId)
   }
 
   if (!scope() || !detail) {
@@ -192,11 +200,12 @@ export async function refreshSceneStatus(sceneId: string): Promise<SceneAsset | 
 }
 
 export function onSceneEvent(): void {
-  sceneIO.eventVersion += 1
+  sceneIO.revision++
   void hydrateScene()
 }
 
 registerStorageClearHandler(() => {
   taskListRead = 0
+  $sceneTaskLoadFailed.set(false)
   updateTasks([])
 })

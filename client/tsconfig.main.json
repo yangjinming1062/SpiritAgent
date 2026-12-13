@@ -1,7 +1,7 @@
 {
   "compilerOptions": {
     "target": "ES2023",
-    "lib": ["ES2023"],
+    "lib": ["ES2023", "ES2024.ArrayBuffer"],
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "allowJs": false,

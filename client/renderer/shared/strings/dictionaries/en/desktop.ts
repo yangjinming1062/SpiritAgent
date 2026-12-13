@@ -35,6 +35,8 @@ export const desktop: Pick<Dictionary, 'desktopShell'> = {
     minimizedWindow: 'Minimized',
     closeWindow: 'Close window',
     closeAllWindows: 'Close all windows',
+    pinnedUnreadable:
+      'Some pinned apps could not be loaded. The original file will be backed up before your next change.',
     runningUnavailable: 'Running apps are temporarily unavailable. Try again.',
     accessibilityTitle: 'Accessibility permission',
     accessibilityRequest: 'Allow app window management',
@@ -75,7 +77,7 @@ export const desktop: Pick<Dictionary, 'desktopShell'> = {
       'mac-system': 'System apps',
       'mac-user': 'User apps'
     },
-    pickSourceFailed: 'Could not read',
+    pickSourceFailed: (sources: string[]) => `Some apps may be missing from ${sources.join(', ')}.`,
     minimize: 'Minimize',
     maximize: 'Maximize',
     restore: 'Restore',

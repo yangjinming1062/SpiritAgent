@@ -27,11 +27,9 @@ export default defineConfig({
           if (id.includes('node_modules/react/') || id.includes('node_modules/react-dom/')) {
             return 'vendor-react'
           }
-          if (
-            id.includes('node_modules/nanostores/') ||
-            id.includes('node_modules/@nanostores/') ||
-            id.includes('node_modules/@tabler/icons-react/')
-          ) {
+          // 背景播放器只用状态订阅，独立分包避免经图标组件拉入 React。
+          if (id.includes('node_modules/nanostores/')) return 'nanostores'
+          if (id.includes('node_modules/@nanostores/') || id.includes('node_modules/@tabler/icons-react/')) {
             return 'vendor-utils'
           }
         }

@@ -19,7 +19,7 @@ import { CopyButton } from './copy-button'
 // toast 是各窗口共用的瞬时浮层，样式只取随主题换肤的 --ui-* token。
 const tone: Record<NotificationKind, { icon: IconComponent; iconClass: string }> = {
   error: { icon: AlertCircle, iconClass: 'text-danger-fg' },
-  warning: { icon: AlertTriangle, iconClass: 'text-amber-400' },
+  warning: { icon: AlertTriangle, iconClass: 'text-warning' },
   info: { icon: Info, iconClass: 'text-muted' },
   success: { icon: CheckCircle2, iconClass: 'text-success' }
 }

@@ -1,12 +1,12 @@
 export { $callScreenOpen } from './call-screen'
 export { CallSurface } from './call-surface'
 export type { ConversationRuntime } from './chat-runtime'
-export type { ChatMessageBody } from './chat-runtime-types'
+export type { ChatMessageBody, ChatMessageListItem } from './chat-runtime-types'
 export {
+  $busySessions,
   $chatSessionId,
   $companionSessionId,
   $proactiveBubble,
-  clearExternalAttachment,
   pushExternalAttachment,
   setChatSession,
   setCompanionSessionId,
@@ -17,11 +17,15 @@ export { conversationRuntimes, findConversationRuntime, getConversationRuntime, 
 export { ConversationInput } from './conversation-input'
 export { $conversationInputBusy, beginConversationInputActivity } from './conversation-input-busy'
 export { ConversationSurface } from './conversation-surface'
-export { $conversationViews, type ConversationViewController, isConversationActive } from './conversation-view'
+export {
+  $conversationViews,
+  type ConversationViewController,
+  ConversationViewProvider,
+  isConversationActive
+} from './conversation-view'
 
 export { handleConversationEvent } from './gateway-events'
 
-export { openWhisper } from './open-whisper'
 export {
   consumePendingMessages,
   pendingMessages,
@@ -33,18 +37,13 @@ export {
 } from './pending-messages'
 export { pendingReplyText } from './pending-reply'
 export { presetDisplayName } from './preset-labels'
-export {
-  invalidateSessionHistory,
-  loadLocalSessionHistory,
-  requestSessionSnapshot,
-  SessionHistoryChangedError,
-  syncSessionHistory
-} from './session-history-cache'
+export { invalidateSessionHistory } from './session-history-cache'
 export { onSessionListChanged } from './sessions/events'
 export { fetchSystemPresets } from './sessions/presets'
 export {
   ensureCompanionSession,
   openMainSession,
+  refreshConversation,
   restoreConversationSelection,
   switchSession
 } from './sessions/selection'

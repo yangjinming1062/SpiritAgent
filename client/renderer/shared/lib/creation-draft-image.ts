@@ -1,11 +1,12 @@
 import { isRecord } from '../../../../shared/is-record'
 
-import { log } from './log'
 import {
   accountStorageKey,
+  currentClearEpoch,
   persistString,
   registerAccountCacheRemovalHandler,
-  registerCompanionStorageKey
+  registerCompanionStorageKey,
+  storageFailure
 } from './storage'
 
 interface CreationDraftImage {
@@ -15,117 +16,189 @@ interface CreationDraftImage {
 }
 
 const IMAGE_CACHE_KEY = registerCompanionStorageKey('da.creation.references.v1')
-const pendingWrites = new Map<string, Promise<void>>()
+interface PendingWrite {
+  next: CreationDraftImage | null | undefined
+  task: Promise<void>
+}
+const pendingWrites = new Map<string, PendingWrite>()
 const removingAccounts = new Set<string>()
 
-// 图片字节放入 IndexedDB，避免占满保存导航与文字的 localStorage。
-async function withImageStore<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
-  const db = await new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open('spiritagent_creation_drafts', 1)
-    request.onupgradeneeded = () => request.result.createObjectStore('images')
-    request.onsuccess = () => resolve(request.result)
-    request.onerror = () => reject(request.error)
-  })
+// IndexedDB 的打开请求无法取消，超时后到达的连接也必须关闭。
+function withImageStore<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const open = indexedDB.open('spiritagent_creation_drafts', 1)
+    let transaction: IDBTransaction | undefined
+    let stopped = false
+    const timer = setTimeout(() => fail(new Error('Image cache timeout')), 10000)
 
-  try {
-    return await new Promise<T>((resolve, reject) => {
-      const transaction = db.transaction('images', mode)
-      const request = run(transaction.objectStore('images'))
-      transaction.oncomplete = () => resolve(request.result)
-      transaction.onerror = () => reject(transaction.error ?? request.error)
-      transaction.onabort = () => reject(transaction.error ?? request.error)
-    })
-  } finally {
-    db.close()
-  }
+    function fail(error: unknown) {
+      if (stopped) {
+        return
+      }
+
+      stopped = true
+      clearTimeout(timer)
+      reject(error)
+
+      if (transaction) {
+        try {
+          transaction.abort()
+        } catch {
+          /* 已结算。 */
+        }
+      }
+    }
+
+    open.onupgradeneeded = () => open.result.createObjectStore('images')
+    open.onerror = () => fail(open.error)
+    open.onblocked = () => fail(new Error('Image cache blocked'))
+
+    open.onsuccess = () => {
+      const db = open.result
+
+      try {
+        if (stopped) {
+          return
+        }
+
+        transaction = db.transaction('images', mode)
+        const request = run(transaction.objectStore('images'))
+        transaction.onabort = () => fail(transaction?.error)
+
+        transaction.oncomplete = () => {
+          stopped = true
+          clearTimeout(timer)
+          resolve(request.result)
+        }
+      } catch (error) {
+        fail(error)
+      } finally {
+        db.close()
+      }
+    }
+  })
 }
 
-export async function saveCreationDraftImage(slot: string, image: CreationDraftImage | null): Promise<void> {
+// 同一槽位只需要最后一次选择，进行中的事务结束后再写入新值。
+export function saveCreationDraftImage(slot: string, image: CreationDraftImage | null): Promise<void> {
   const accountKey = accountStorageKey(IMAGE_CACHE_KEY)
 
   if (!accountKey || removingAccounts.has(accountKey)) {
-    return
+    return Promise.resolve()
   }
 
   const key = `${accountKey}:${slot}`
+  const pending = pendingWrites.get(key)
 
-  const write = (pendingWrites.get(key) ?? Promise.resolve()).then(async () => {
-    if (removingAccounts.has(accountKey)) {
-      return
-    }
+  if (pending) {
+    pending.next = image
 
-    try {
-      if (image) {
-        await withImageStore('readwrite', store =>
-          store.put({ base64: image.base64, contentType: image.contentType }, key)
-        )
-      } else {
-        await withImageStore('readwrite', store => store.delete(key))
+    return pending.task
+  }
+
+  const write: PendingWrite = {
+    next: image,
+    task: Promise.resolve().then(async () => {
+      try {
+        while (write.next !== undefined && !removingAccounts.has(accountKey)) {
+          const value = write.next
+          write.next = undefined
+
+          try {
+            if (value) {
+              await withImageStore('readwrite', store =>
+                store.put({ base64: value.base64, contentType: value.contentType }, key)
+              )
+            } else {
+              await withImageStore('readwrite', store => store.delete(key))
+            }
+
+            if (accountKey === accountStorageKey(IMAGE_CACHE_KEY) && !removingAccounts.has(accountKey)) {
+              persistString(IMAGE_CACHE_KEY, JSON.stringify({ slot, revision: crypto.randomUUID() }))
+            }
+          } catch (error) {
+            if (accountKey === accountStorageKey(IMAGE_CACHE_KEY)) {
+              storageFailure(value ? 'write' : 'remove', error)
+            }
+          }
+        }
+      } finally {
+        pendingWrites.delete(key)
       }
-
-      if (accountKey === accountStorageKey(IMAGE_CACHE_KEY)) {
-        persistString(IMAGE_CACHE_KEY, JSON.stringify({ slot, revision: crypto.randomUUID() }))
-      }
-    } catch (error) {
-      log.warn('creation-draft', 'Could not save reference image', error)
-    }
-  })
+    })
+  }
 
   pendingWrites.set(key, write)
-  await write
 
-  if (pendingWrites.get(key) === write) {
-    pendingWrites.delete(key)
-  }
+  return write.task
 }
 
 export async function loadCreationDraftImage(slot: string): Promise<CreationDraftImage | null> {
   const accountKey = accountStorageKey(IMAGE_CACHE_KEY)
 
-  if (!accountKey) {
+  if (!accountKey || removingAccounts.has(accountKey)) {
     return null
   }
 
+  const epoch = currentClearEpoch()
+
   try {
     const key = `${accountKey}:${slot}`
-    await pendingWrites.get(key)
+    await pendingWrites.get(key)?.task
+
+    if (epoch !== currentClearEpoch()) {
+      return null
+    }
+
     const image: unknown = await withImageStore('readonly', store => store.get(key))
+
+    if (epoch !== currentClearEpoch() || image === undefined) {
+      return null
+    }
 
     if (
       !isRecord(image) ||
       typeof image.base64 !== 'string' ||
+      !image.base64 ||
       typeof image.contentType !== 'string' ||
-      !image.contentType.startsWith('image/')
+      !/^image\/[\w+.-]+$/i.test(image.contentType)
     ) {
-      return null
+      throw new Error('Invalid reference image')
     }
 
     return {
+      ...image,
       base64: image.base64,
       contentType: image.contentType,
       previewUrl: `data:${image.contentType};base64,${image.base64}`
     }
   } catch (error) {
-    log.warn('creation-draft', 'Could not restore reference image', error)
+    if (epoch === currentClearEpoch()) {
+      storageFailure('read', error)
+    }
 
     return null
   }
 }
 
 export function subscribeCreationDraftImage(slot: string, onChange: () => void): () => void {
-  const changed = (event: StorageEvent): void => {
+  const changed = (event: StorageEvent) => {
     if (event.key !== accountStorageKey(IMAGE_CACHE_KEY) || !event.newValue) {
       return
     }
 
-    try {
-      const notification: unknown = JSON.parse(event.newValue)
+    let notification: unknown
 
-      if (isRecord(notification) && notification.slot === slot) {
-        onChange()
-      }
-    } catch {
+    try {
+      notification = JSON.parse(event.newValue)
+    } catch (error) {
+      storageFailure('read', error)
+
       return
+    }
+
+    if (isRecord(notification) && notification.slot === slot) {
+      onChange()
     }
   }
 
@@ -145,26 +218,9 @@ registerAccountCacheRemovalHandler(async accountId => {
   removingAccounts.add(accountKey)
 
   try {
-    await Promise.all([...pendingWrites].filter(([key]) => key.startsWith(prefix)).map(([, write]) => write))
-    await withImageStore('readwrite', store => {
-      const request = store.openCursor()
-
-      request.onsuccess = () => {
-        const cursor = request.result
-
-        if (!cursor) {
-          return
-        }
-
-        if (String(cursor.key).startsWith(prefix)) {
-          cursor.delete()
-        }
-
-        cursor.continue()
-      }
-
-      return request
-    })
+    await Promise.all([...pendingWrites].filter(([key]) => key.startsWith(prefix)).map(([, write]) => write.task))
+    // “;” 紧邻 “:”，区间只包含该账户的所有槽位，不遍历其他账户的图像。
+    await withImageStore('readwrite', store => store.delete(IDBKeyRange.bound(prefix, `${accountKey};`, false, true)))
   } finally {
     removingAccounts.delete(accountKey)
   }

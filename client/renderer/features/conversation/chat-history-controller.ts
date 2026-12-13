@@ -4,17 +4,16 @@ import type { ActiveTurnSnapshot, MessageQuote, SessionMessage, SessionRuntimeIn
 
 import { compareResourceIds, isResourceId } from '../../../../shared/resource-id'
 
-import {
-  historyRowMessageId,
-  mergeLiveHistoryRows,
-  preserveLiveHistoryRows,
-  projectSessionMessages
-} from './chat-history-projection'
+import { historyRowMessageId, mergeLiveHistoryRows, preserveLiveHistoryRows } from './chat-history-projection'
 import type { ChatMessageController } from './chat-message-controller'
 import type { ConversationState } from './chat-runtime-state'
-import type { ChatMessageListItem, ConversationHistorySync } from './chat-runtime-types'
+import type {
+  ChatMessageBody,
+  ChatMessageListItem,
+  ConversationHistorySync,
+  ReasoningSource
+} from './chat-runtime-types'
 import type { ChatSubmissionController } from './chat-submission-controller'
-import { nextChatMessageId } from './conversation-state'
 import { rememberSessionSnapshot } from './session-history-cache'
 import { activeVoiceMessageId, conversationVoiceSink } from './voice-link'
 
@@ -50,14 +49,15 @@ export function createChatHistoryController(
     appendAssistantDelta,
     appendAssistantReasoningDelta,
     finalizeAssistantMessage,
-    appendCompanionBubble,
+    appendCompanionBubbles,
     setAssistantTool
   } = messages.api
 
-  const { companionBubbleBody, splitUserBubblesEnabled, clearReplyState, clearInflightReply } = messages.internal
+  const { projectHistory, clearReplyState, clearInflightReply } = messages.internal
   const { bindTrailingUserMessageIds, mergePersistedUserMessages } = submission
 
   let lastSnapshotReadId = 0
+  let baselineStream: string | null = null
   let lastSnapshotMessageId: string | undefined
 
   let snapshotVoiceTurns: {
@@ -94,7 +94,7 @@ export function createChatHistoryController(
       return true
     })
 
-    const projected = projectHistory([message])
+    const projected = projectHistory([message], original)
 
     const pendingIndex = keep.findIndex(item => item.role === 'user' && item.backendMessageId === undefined)
 
@@ -131,23 +131,15 @@ export function createChatHistoryController(
     forgetDeletedVoiceMessages(messages)
     state.historyEditRevision++
     state.stores.$olderCursor.set(null)
-    const pendingIds = new Set($pendingPromptBatch.get().map(item => item.messageId))
-
-    const pendingRows = $chatMessageList
-      .get()
-      .filter(
-        item =>
-          pendingIds.has(item.id) ||
-          (state.submission.submittedBubbleIds.has(item.id) && item.backendMessageId === undefined)
-      )
-
     $chatTurnInFlight.set(true)
-    hydrateChatMessages(messages, info, pendingRows)
+    hydrateChatMessages(messages, info)
   }
 
-  function mergeHistoryPage(incoming: SessionMessage[]): void {
-    const list = $chatMessageList.get()
+  function mergeHistoryPage(incoming: SessionMessage[], beforeId?: string): void {
+    let list = $chatMessageList.get()
     const missing = new Map<string, SessionMessage>()
+    const boundaries = new Map<string, number>()
+    const removed = new Set<string>()
 
     for (const message of incoming) {
       if (isResourceId(message.id)) {
@@ -155,9 +147,11 @@ export function createChatHistoryController(
       }
     }
 
+    let prefix: ReasoningSource[] | undefined
     let hasReplacement = false
+    let afterPage = -1
 
-    for (const row of list) {
+    for (const [index, row] of list.entries()) {
       if (!missing.size) {
         return
       }
@@ -165,43 +159,122 @@ export function createChatHistoryController(
       const id = row.backendMessageId
       const incomingRow = id && missing.get(id)
 
+      // 只有向前连续翻页时，页尾才与游标后的消息相接。
+      if (beforeId && afterPage < 0 && !row.fromSystem) {
+        const rowId = historyRowMessageId(row)
+
+        if (rowId && compareResourceIds(rowId, beforeId) >= 0) {
+          afterPage = index
+        }
+      }
+
+      // 旧页止于工具调用时，带上本页起点以前的片段，重新合并到这次读到的后文。
+      const tail = row.reasoningSources?.at(-1)
+
+      if (!id && tail && missing.has(tail.id)) {
+        prefix ??= row.reasoningSources?.filter(source => compareResourceIds(source.id, incoming[0].id) < 0)
+        removed.add(row.id)
+
+        continue
+      }
+
       if (id && incomingRow) {
         const position = incomingRow.inbox_position
 
         if (!position || (row.inboxPosition && compareResourceIds(position, row.inboxPosition) <= 0)) {
           missing.delete(id)
+
+          if (!row.fromSystem) {
+            boundaries.set(id, index)
+          }
         } else {
           hasReplacement = true
         }
       }
 
-      if (row.reasoningMessageIds) {
-        for (const reasoningId of row.reasoningMessageIds) {
-          if (!missing.get(reasoningId)?.inbox_position) {
-            missing.delete(reasoningId)
-          }
+      for (const source of row.reasoningSources ?? []) {
+        const message = missing.get(source.id)
+
+        if (message && !message.inbox_position) {
+          missing.delete(source.id)
+          boundaries.set(source.id, index)
         }
       }
     }
 
-    const page = projectHistory([...missing.values()].sort((left, right) => compareResourceIds(left.id, right.id)))
+    const items: ChatMessageListItem[] = []
+    const bodies: Record<string, ChatMessageBody> = {}
+    const batch: SessionMessage[] = []
 
-    if (!page.items.length) {
+    // 引用跳转可能已经加载页内的整段对话。按原页中的已知行分段，避免去重后跨回合拼接推理。
+    function appendBatch(index: number) {
+      if (!batch.length) {
+        return
+      }
+
+      const part = projectHistory(batch, [], prefix)
+      prefix = undefined
+      batch.length = 0
+      const last = part.items.at(-1)
+      const target = list[index]
+
+      if (target && last && !last.backendMessageId && last.reasoningSources) {
+        if (target.role === 'assistant') {
+          const body = $chatMessageBodies.read(target.id)!
+          const reasoning = part.bodies[last.id].reasoning
+          part.items.pop()
+          delete part.bodies[last.id]
+          bodies[target.id] = {
+            ...body,
+            reasoning: body.reasoning ? `${reasoning}\n\n${body.reasoning}` : reasoning
+          }
+          list = list.with(index, {
+            ...target,
+            reasoningSources: last.reasoningSources.concat(target.reasoningSources ?? [])
+          })
+        } else {
+          last.timestamp = target.timestamp
+        }
+      }
+
+      items.push(...part.items)
+      Object.assign(bodies, part.bodies)
+    }
+
+    for (const message of incoming) {
+      const index = boundaries.get(message.id)
+
+      if (index !== undefined) {
+        appendBatch(index)
+      } else if (missing.delete(message.id)) {
+        batch.push(message)
+      }
+    }
+
+    appendBatch(afterPage)
+
+    if (removed.size) {
+      list = list.filter(row => !removed.has(row.id))
+    }
+
+    if (!items.length) {
+      if (list !== $chatMessageList.get()) {
+        $chatMessageBodies.patchRows(list, bodies, removed)
+      }
+
       return
     }
 
-    const removed = new Set<string>()
     const firstId = list[0] && historyRowMessageId(list[0])
-    const last = page.items[page.items.length - 1]
-    const lastId = historyRowMessageId(last)
+    const lastId = historyRowMessageId(items[items.length - 1])
 
     if (!hasReplacement && (!firstId || (lastId && compareResourceIds(lastId, firstId) < 0))) {
-      $chatMessageBodies.patchRows(page.items.concat(list), page.bodies, removed)
+      $chatMessageBodies.patchRows(items.concat(list), bodies, removed)
 
       return
     }
 
-    const replaceIds = new Set(page.items.map(row => row.backendMessageId))
+    const replaceIds = new Set(items.map(row => row.backendMessageId))
     const next = []
     let pageIndex = 0
 
@@ -213,11 +286,11 @@ export function createChatHistoryController(
         continue
       }
 
-      if (pageIndex < page.items.length) {
+      if (pageIndex < items.length) {
         const rowId = historyRowMessageId(row)
 
-        while (pageIndex < page.items.length) {
-          const item = page.items[pageIndex]
+        while (pageIndex < items.length) {
+          const item = items[pageIndex]
           const itemId = historyRowMessageId(item)
 
           if (rowId && (!itemId || compareResourceIds(rowId, itemId) <= 0)) {
@@ -232,11 +305,11 @@ export function createChatHistoryController(
       next.push(row)
     }
 
-    for (; pageIndex < page.items.length; pageIndex++) {
-      next.push(page.items[pageIndex])
+    for (; pageIndex < items.length; pageIndex++) {
+      next.push(items[pageIndex])
     }
 
-    $chatMessageBodies.patchRows(next, page.bodies, removed)
+    $chatMessageBodies.patchRows(next, bodies, removed)
   }
 
   function setReplyQuote(id: string, quote?: MessageQuote | null): void {
@@ -244,26 +317,21 @@ export function createChatHistoryController(
       return
     }
 
-    for (const row of $chatMessageList.get()) {
+    const list = $chatMessageList.get()
+    const changed: Record<string, ChatMessageBody> = {}
+
+    for (const row of list) {
       if (row.backendMessageId === id) {
-        $chatMessageBodies.setKey(row.id, { ...$chatMessageBodies.get()[row.id], replyTo: quote })
+        changed[row.id] = { ...$chatMessageBodies.get()[row.id], replyTo: quote }
       }
+    }
+
+    if (Object.keys(changed).length) {
+      $chatMessageBodies.patchRows(list.slice(), changed)
     }
   }
 
-  type HistoryProjection = ReturnType<typeof projectSessionMessages>
-
-  /** 历史投影：不落库，由调用方决定合并活行后一次性写入。 */
-  function projectHistory(messages: SessionMessage[]): HistoryProjection {
-    return projectSessionMessages(messages, {
-      splitUserBubbles: splitUserBubblesEnabled(),
-      nextMessageId: nextChatMessageId,
-      projectBubble: companionBubbleBody
-    })
-  }
-
-  /** 投影结果一次性落库：消息列表、气泡体、上下文用量与水合标记。 */
-  function commitHistory(projection: HistoryProjection, info?: SessionRuntimeInfo): void {
+  function commitHistory(projection: ReturnType<typeof projectHistory>, info?: SessionRuntimeInfo): void {
     $chatMessageBodies.replaceRows(projection.items, projection.bodies)
     $lastAssistantStreaming.set(false)
 
@@ -274,12 +342,9 @@ export function createChatHistoryController(
     $historyHydrated.set(true)
   }
 
-  function hydrateChatMessages(
-    messages: SessionMessage[],
-    info?: SessionRuntimeInfo,
-    pendingRows: ChatMessageListItem[] = []
-  ): void {
+  function hydrateChatMessages(messages: SessionMessage[], info?: SessionRuntimeInfo): void {
     state.historyReplacementRevision++
+    baselineStream = null
     lastSnapshotMessageId = undefined
     conversationVoiceSink().cancel($chatSessionId.get())
 
@@ -287,8 +352,19 @@ export function createChatHistoryController(
       hydrateSessionInfo(info)
     }
 
-    const projection = projectHistory(messages)
+    const projection = projectHistory(messages, $chatMessageList.get())
     const previousBodies = $chatMessageBodies.get()
+
+    // 历史更新只替换已落库的内容，保留输入框送出、尚未收到消息编号的行。
+    const pendingIds = new Set($pendingPromptBatch.get().map(item => item.messageId))
+
+    const pendingRows = $chatMessageList
+      .get()
+      .filter(
+        item =>
+          pendingIds.has(item.id) ||
+          (state.submission.submittedBubbleIds.has(item.id) && item.backendMessageId === undefined)
+      )
 
     for (const row of pendingRows) {
       projection.items.push(row)
@@ -332,7 +408,7 @@ export function createChatHistoryController(
       !hydrateSyncedChatMessages(
         snapshot.messages,
         snapshot.info,
-        historySync ?? captureHistorySync(),
+        historySync ?? historyState($chatMessageBodies.get()),
         snapshot.truncated === true
       )
     ) {
@@ -392,6 +468,7 @@ export function createChatHistoryController(
       lastSnapshotReadId = readId
     }
 
+    baselineStream = snapshot.stream_id
     rememberSessionSnapshot(snapshot)
 
     return true
@@ -428,7 +505,7 @@ export function createChatHistoryController(
 
     const bodies = $chatMessageBodies.get()
     const previousRequestId = state.submission.activeRequestId
-    const restoredRequestId = snapshot?.request_id ?? $unconfirmedSubmission.get()?.requestId ?? null
+    const restoredRequestId = snapshot?.request_id ?? $unconfirmedSubmission.get()?.request_id ?? null
 
     if (restoredRequestId !== previousRequestId && $unconfirmedSubmission.get()) {
       submission.pauseSubmissionRecovery()
@@ -475,7 +552,7 @@ export function createChatHistoryController(
     const assistantMessageId = snapshot.assistant_message_id
 
     if (isResourceId(assistantMessageId)) {
-      snapshot.bubbles.forEach((bubble, index) => appendCompanionBubble(assistantMessageId, index, bubble))
+      appendCompanionBubbles(assistantMessageId, 0, snapshot.bubbles)
       setReplyQuote(assistantMessageId, snapshot.reply_to)
     } else {
       for (const bubble of snapshot.bubbles) {
@@ -521,6 +598,7 @@ export function createChatHistoryController(
     conversationVoiceSink().cancel($chatSessionId.get())
     $chatMessageBodies.replaceRows([], {})
     state.stores.$olderCursor.set(undefined)
+    baselineStream = null
     lastSnapshotMessageId = undefined
     $chatSessionPresetId.set(null)
     $lastAssistantStreaming.set(false)
@@ -531,13 +609,15 @@ export function createChatHistoryController(
 
   const historyRevision = (): number => state.historyReplacementRevision
 
-  const captureHistorySync = (): ConversationHistorySync => ({
+  const historyState = (bodies: ConversationHistorySync['bodies']): ConversationHistorySync => ({
     revision: $runtimeRevision.get(),
     historyRevision: historyRevision(),
     replayReadId: lastSnapshotReadId,
     messages: $chatMessageList.get(),
-    bodies: $chatMessageBodies.snapshot()
+    bodies
   })
+
+  const captureHistorySync = () => historyState($chatMessageBodies.snapshot())
 
   const hydrateSyncedChatMessages = (
     messages: SessionMessage[],
@@ -570,16 +650,32 @@ export function createChatHistoryController(
       hydrateSessionInfo(info)
     }
 
-    const projection = projectHistory(messages)
+    const previous = $chatMessageList.get()
     const boundary = truncated && messages[0]?.id
+    const prefix: ReasoningSource[] = []
 
-    if (boundary) {
-      const earlier = $chatMessageList.get().filter(row => {
+    const earlier =
+      boundary &&
+      previous.filter(row => {
         const id = historyRowMessageId(row)
 
-        return id && compareResourceIds(id, boundary) < 0
+        if (id && compareResourceIds(id, boundary) < 0) {
+          return true
+        }
+
+        // 新快照从已合并的段落中间开始，只带回边界以前的片段。
+        for (const source of row.reasoningSources ?? []) {
+          if (compareResourceIds(source.id, boundary) < 0) {
+            prefix.push(source)
+          }
+        }
+
+        return false
       })
 
+    const projection = projectHistory(messages, previous, prefix)
+
+    if (earlier) {
       projection.items = earlier.concat(projection.items)
 
       for (const row of earlier) {
@@ -601,6 +697,7 @@ export function createChatHistoryController(
   }
 
   return {
+    hasHistoryBaseline: (stream: string) => baselineStream === stream,
     mergeHistoryPage,
     setReplyQuote,
     hydrateEditedChatMessages,

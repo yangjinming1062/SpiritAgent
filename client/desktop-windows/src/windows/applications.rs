@@ -1,6 +1,5 @@
 use super::*;
 use super::identity::{SHELL_POPUPS, class_units, has_class, shell_process_image};
-use crate::emit_frame;
 use super::workspace::WindowRelocation;
 use std::collections::{HashMap, HashSet};
 use windows::Win32::Foundation::{HWND as ComHwnd, PROPERTYKEY};
@@ -184,21 +183,6 @@ struct ApplicationSnapshot<'a> {
     status: &'static str,
     error: Option<&'a str>,
     windows: &'a [&'a RunningWindow],
-}
-
-struct SnapshotBytes(Vec<u8>);
-
-impl Write for SnapshotBytes {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > (2 * 1024 * 1024 - 1) - self.0.len() {
-            return Err(io::Error::other("application snapshot exceeds 2 MiB"));
-        }
-        self.0.write(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 pub(super) struct Applications {
@@ -479,11 +463,10 @@ impl Applications {
             error: self.scan_error.as_deref(),
             windows: &windows,
         };
-        let mut output = SnapshotBytes(Vec::new());
-        match serde_json::to_writer(&mut output, &snapshot) {
-            Ok(()) => {
+        match crate::snapshot::encode(&snapshot) {
+            Ok(frame) => {
                 self.snapshot_error.clone_from(&self.scan_error);
-                emit_frame(&output.0);
+                crate::emit_frame(&frame);
             }
             Err(_) => {
                 let reason = "运行窗口列表超过传输上限。";

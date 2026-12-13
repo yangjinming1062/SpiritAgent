@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react'
 import { useEffect, useRef, useState } from 'react'
 
+import { useDialogFocus } from '@/shared/hooks/use-dialog-focus'
 import { useEscapeKey } from '@/shared/hooks/use-escape-key'
 import { usePointerDrag } from '@/shared/hooks/use-pointer-drag'
 import { useInteractiveRegion } from '@/shared/lib/interactive-regions'
@@ -19,8 +20,6 @@ interface WizardModalProps {
   escClose?: boolean
   // 可选标题栏拖拽；默认关闭以保持现有向导的居中行为。
   draggable?: boolean
-  // 可选点击卡片外关闭；默认关闭，避免误触关闭已有向导。
-  // 提交或上传期间禁用标题栏关闭按钮。
   closeDisabled?: boolean
   widthClass?: string
 }
@@ -106,7 +105,8 @@ export function WizardModal({
 
   useInteractiveRegion(regionId, overlayRef, overlayRect)
 
-  useEscapeKey(onClose, { enabled: escClose })
+  useDialogFocus(cardRef)
+  useEscapeKey(onClose, { enabled: escClose, busy: closeDisabled })
 
   return (
     <div

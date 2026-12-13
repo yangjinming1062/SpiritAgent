@@ -4,11 +4,12 @@ import { useEffect, useRef, useState } from 'react'
 
 import { $appNavigationRevision, $appNavigationTarget } from '@/app/navigation/app-navigation'
 import { RENDERER_TIMINGS } from '@/shared/constants'
+import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
+import { useAsyncLoader } from '@/shared/hooks/use-async-loader'
 import { usePanelAction } from '@/shared/hooks/use-panel-action'
 import { useRememberedScroll } from '@/shared/hooks/use-remembered-scroll'
 import { captureAuthScope } from '@/shared/lib/authed-api'
 import { failureText } from '@/shared/lib/ipc-error'
-import { requestResource } from '@/shared/lib/resource-request'
 import { cn } from '@/shared/lib/utils'
 import { $auth } from '@/shared/store/auth'
 import { useStrings } from '@/shared/strings'
@@ -34,25 +35,23 @@ import {
 } from '@/ui'
 import { LibraryToolbar } from '@/ui/asset-library-header'
 import type { ActionComposerSnapshot } from '@ipc/contracts'
-import type { ActionDefinition, ActionLibraryGroup, ActionMediaEntry } from '@protocol'
+import type { ActionDefinition, ActionLibraryGroup, ActionMediaListResponse } from '@protocol'
 
 import { composeDescribedInput } from '../../../../../shared/described-input'
 import { $visualsPresentation, visualsApi } from '../visuals'
 import { $currentOutfit, hydrateWardrobe } from '../wardrobe'
 
-import { $actionsUi, beginActionInterpretation, updateActionsComposer, updateActionsLibrary } from './actions-state'
+import { $actionsUi, updateActionsComposer, updateActionsLibrary } from './actions-state'
 import {
   actionGroups,
   createAction,
   deleteAction,
   interpretAction,
-  loadMoreActions,
-  refreshActionGroups,
-  refreshActions,
+  onActionEvent,
+  readAction,
   retryActionReview,
   updateAction
 } from './actions-store'
-import { refreshActionActivity } from './activity-store'
 
 const EMPTY_COMPOSER: ActionComposerSnapshot = {
   actionId: null,
@@ -62,28 +61,23 @@ const EMPTY_COMPOSER: ActionComposerSnapshot = {
   preview: null
 }
 
-function ActionMediaPanel({
-  entries,
-  error,
-  loading,
-  t,
-  visualsLabels
-}: {
-  entries: ActionMediaEntry[]
-  error: boolean
-  loading: boolean
-  t: ReturnType<typeof useStrings>['actions']
-  visualsLabels: ReturnType<typeof useStrings>['visuals']
-}): React.JSX.Element {
-  if (loading) {
+function ActionMediaPanel({ actionId }: { actionId: string }): React.JSX.Element {
+  const { actions: t, visuals: visualsLabels, common } = useStrings()
+  const previous = useRef<ActionMediaListResponse | null>(null)
+
+  const { data, error, isLoading, reload } = useAsyncLoader(async () => {
+    const current = previous.current
+    const page = await visualsApi.listActionMedia(actionId, current?.next_cursor ?? undefined)
+    previous.current = current ? { ...page, media: [...current.media, ...page.media] } : page
+
+    return previous.current
+  })
+
+  if (!data && isLoading) {
     return <LoadingBlock label={t.mediaLoading} />
   }
 
-  if (error) {
-    return <p className="text-[11px] text-danger-fg">{t.mediaLoadFailed}</p>
-  }
-
-  if (entries.length === 0) {
+  if (!error && data?.media.length === 0) {
     return <p className="text-[11px] text-faint">{t.mediaEmpty}</p>
   }
 
@@ -91,8 +85,9 @@ function ActionMediaPanel({
     <div className="rounded-lg border border-line-hairline bg-fill-faint p-2">
       <p className="mb-1 text-[11px] font-medium text-muted">{t.mediaTitle}</p>
       <div className="flex flex-col gap-1">
-        {entries.map(entry => (
+        {data?.media.map(entry => (
           <div className="flex flex-wrap items-center gap-1 text-[11px] text-muted" key={entry.visual_id}>
+            {entry.title && <strong className="min-w-0 truncate">{entry.title}</strong>}
             <span>{visualsLabels.assetKindLabels[entry.asset_kind]}</span>
             <span>{entry.media_kind === 'video' ? visualsLabels.mediaKindVideo : visualsLabels.mediaKindImage}</span>
             {entry.stage_ready ? (
@@ -105,11 +100,15 @@ function ActionMediaPanel({
           </div>
         ))}
       </div>
+      {error != null ? (
+        <ErrorBanner message={t.mediaLoadFailed} onRetry={reload} retryLabel={common.retry} />
+      ) : (
+        <Pager busy={isLoading} hasMore={!!data?.next_cursor} mode="more" onLoadMore={reload} />
+      )}
     </div>
   )
 }
 
-/** 动作页：新建与修改都从一句描述开始，先看整理结果再保存并评审。 */
 export function ActionsPage(): React.JSX.Element {
   const auth = useStore($auth)
 
@@ -132,12 +131,14 @@ function ActionsPageContent(): React.JSX.Element {
   const focusConsumedRef = useRef(-1)
   // 焦点行滚动定位只做一次：列表重挂载或刷新后不再把用户拉回该行。
   const focusScrolledRef = useRef<string | null>(null)
-  const actions = useStore(actionGroups[group].rows)
-  const loading = useStore(actionGroups[group].loading)
-  const loaded = useStore(actionGroups[group].loaded)
-  const error = useStore(actionGroups[group].error)
-  const nextCursor = useStore(actionGroups[group].nextCursor)
-  const scrollRef = useRememberedScroll(`creation.actions.${group}`, loaded && !focusActionId)
+  const library = actionGroups[group]
+  const snapshot = useStore(library.state)
+  const changing = snapshot.query !== query
+  const loading = changing || snapshot.status === 'idle' || snapshot.status === 'loading'
+  const actions = changing ? [] : snapshot.rows
+  const error = !changing && snapshot.status === 'error'
+  const scrollRef = useRememberedScroll(`creation.actions.${group}`, actions.length > 0 && !focusActionId, query)
+  const begin = useAsyncGuard()
   const [interpreting, setInterpreting] = useState(false)
   const [composerError, setComposerError] = useState('')
 
@@ -162,7 +163,7 @@ function ActionsPageContent(): React.JSX.Element {
 
     updateActionsLibrary({ query: '' })
     const scope = captureAuthScope()
-    void requestResource('companion_actions.get_action', { path: { action_id: actionId } })
+    void readAction(actionId)
       .then(action => {
         if (scope?.() && focusConsumedRef.current === navigationRevision) {
           setFocusTarget(action)
@@ -179,14 +180,7 @@ function ActionsPageContent(): React.JSX.Element {
   const defaultOutfit = useStore($currentOutfit)
   const presentation = useStore($visualsPresentation)
 
-  const [mediaPanel, setMediaPanel] = useState<{
-    expandedId: string | null
-    loadingId: string | null
-    errorId: string | null
-    rows: Record<string, ActionMediaEntry[]>
-  }>({ expandedId: null, loadingId: null, errorId: null, rows: {} })
-
-  const mediaGeneration = useRef(0)
+  const [expanded, setExpanded] = useState<string | null>(null)
 
   const stageKey = JSON.stringify([
     presentation?.static_presentation?.identity_hash ?? presentation?.composition?.identity_hash,
@@ -194,11 +188,6 @@ function ActionsPageContent(): React.JSX.Element {
     presentation?.target_width,
     presentation?.target_height
   ])
-
-  useEffect(() => {
-    mediaGeneration.current += 1
-    setMediaPanel({ expandedId: null, loadingId: null, errorId: null, rows: {} })
-  }, [stageKey])
 
   useEffect(() => {
     if (auth.kind === 'authenticated') {
@@ -211,28 +200,26 @@ function ActionsPageContent(): React.JSX.Element {
       return
     }
 
-    const timer = setTimeout(() => void refreshActions(query, false, group), RENDERER_TIMINGS.actionSearchDebounceMs)
+    const timer = setTimeout(() => void library.read(query), RENDERER_TIMINGS.actionSearchDebounceMs)
 
     return () => clearTimeout(timer)
-  }, [auth, group, query])
+  }, [auth, library, query])
 
   const hasPendingReview = actions.some(action => action.status === 'pending' || action.status === 'reviewing')
 
   useEffect(() => {
-    if (!hasPendingReview) {
+    if (!hasPendingReview || loading) {
       return
     }
 
     const timer = setInterval(() => {
       if (document.visibilityState === 'visible') {
-        void refreshActionGroups()
-        // WS 离线时事件不可达，评审状态变化也要反映到全局创作提醒。
-        void refreshActionActivity()
+        onActionEvent()
       }
     }, RENDERER_TIMINGS.actionReviewPollMs)
 
     return () => clearInterval(timer)
-  }, [hasPendingReview])
+  }, [hasPendingReview, loading])
 
   const makeClip = (action: ActionDefinition): void => {
     if (!defaultOutfit) {
@@ -252,44 +239,6 @@ function ActionsPageContent(): React.JSX.Element {
     )
   }
 
-  const toggleMedia = (action: ActionDefinition): void => {
-    if (mediaPanel.expandedId === action.id) {
-      setMediaPanel(current => ({ ...current, expandedId: null }))
-
-      return
-    }
-
-    if (mediaPanel.rows[action.id]) {
-      setMediaPanel(current => ({ ...current, expandedId: action.id }))
-
-      return
-    }
-
-    setMediaPanel(current => ({ ...current, expandedId: action.id, loadingId: action.id, errorId: null }))
-    const generation = mediaGeneration.current
-    void run(() => visualsApi.listActionMedia(action.id), { failure: t.mediaLoadFailed }).then(result => {
-      if (generation !== mediaGeneration.current) {
-        return
-      }
-
-      if (result === undefined) {
-        setMediaPanel(current => ({
-          ...current,
-          errorId: action.id,
-          loadingId: current.loadingId === action.id ? null : current.loadingId
-        }))
-
-        return
-      }
-
-      setMediaPanel(current => ({
-        ...current,
-        rows: { ...current.rows, [action.id]: result.media },
-        loadingId: current.loadingId === action.id ? null : current.loadingId
-      }))
-    })
-  }
-
   const interpret = async (): Promise<void> => {
     if (!composer || interpreting) {
       return
@@ -301,8 +250,14 @@ function ActionsPageContent(): React.JSX.Element {
       return
     }
 
-    // 结果只在请求代次与草稿修订都未变时落地：改描述、换动作或关编辑器都会作废在途整理。
-    const accept = beginActionInterpretation()
+    if (Array.from(description).length > 1000) {
+      setComposerError(studio.descriptionLimit(1000))
+
+      return
+    }
+
+    const live = begin()
+    const accept = () => live() && $actionsUi.get().composer === composer
     setInterpreting(true)
     setComposerError('')
 
@@ -313,37 +268,32 @@ function ActionsPageContent(): React.JSX.Element {
         return
       }
 
-      updateActionsComposer(current =>
-        current
-          ? {
-              ...current,
-              description,
-              refinement: '',
-              preview: {
-                draft: result.draft,
-                summary: result.summary,
-                details: result.details
-              },
-              expectedUpdatedAt: result.expected_updated_at
-            }
-          : current
-      )
+      const { draft, summary, details, expected_updated_at } = result
+      updateActionsComposer({
+        ...composer,
+        description,
+        refinement: '',
+        preview: { draft, summary, details },
+        expectedUpdatedAt: expected_updated_at
+      })
     } catch (failure) {
-      // 过期失败不替换当前提示，也不清草稿。
       if (accept()) {
         setComposerError(failureText(failure, studio.interpretFailed))
       }
     } finally {
-      setInterpreting(false)
+      if (live()) {
+        setInterpreting(false)
+      }
     }
   }
 
   const save = (): void => {
-    if (!composer?.preview) {
+    if (!composer?.preview || composer.refinement.trim() || busyKey !== null) {
       return
     }
 
     const { actionId, expectedUpdatedAt, preview } = composer
+    const scope = captureAuthScope()
     void run(
       () => {
         if (!actionId) {
@@ -357,8 +307,8 @@ function ActionsPageContent(): React.JSX.Element {
         return updateAction(actionId, preview.draft, expectedUpdatedAt)
       },
       { failure: t.saveFailed, key: 'save' }
-    )?.then(action => {
-      if (action) {
+    ).then(action => {
+      if (action && scope?.() && $actionsUi.get().composer === composer) {
         updateActionsComposer(null)
         setGroup(action.status === 'approved' ? 'in_library' : 'not_in_library')
         setQuery('')
@@ -367,20 +317,28 @@ function ActionsPageContent(): React.JSX.Element {
   }
 
   const remove = (action: ActionDefinition): void => {
+    const live = begin()
     void confirmAction({
       title: t.deleteTitle,
       description: action.name,
       confirmLabel: t.deleteLabel,
       variant: 'destructive'
     }).then(confirmed => {
-      if (!confirmed) {
+      if (!confirmed || !live()) {
         return
       }
 
       void run(
         async () => {
           await deleteAction(action.id)
-          updateActionsComposer(current => (current?.actionId === action.id ? null : current))
+
+          if ($actionsUi.get().composer?.actionId === action.id) {
+            updateActionsComposer(null)
+          }
+
+          if (live() && focusTarget?.id === action.id) {
+            setFocusTarget(null)
+          }
         },
         { failure: t.deleteFailed, key: `delete:${action.id}` }
       )
@@ -392,6 +350,7 @@ function ActionsPageContent(): React.JSX.Element {
   }
 
   const openEditor = (action: ActionDefinition): void => {
+    setComposerError('')
     updateActionsComposer({ ...EMPTY_COMPOSER, actionId: action.id })
   }
 
@@ -418,16 +377,21 @@ function ActionsPageContent(): React.JSX.Element {
       </div>
       <div className="mb-3">
         <LibraryToolbar
-          createDisabled={busy}
+          createDisabled={busy || busyKey !== null}
           createLabel={t.create}
-          onCreate={() => updateActionsComposer({ ...EMPTY_COMPOSER })}
+          onCreate={() => {
+            setComposerError('')
+            updateActionsComposer({ ...EMPTY_COMPOSER })
+          }}
           onQueryChange={setQuery}
           query={query}
           searchLabel={t.searchAria}
         />
       </div>
-      {error && <ErrorBanner message={t.loadFailed} />}
-      {focusTarget && !composer && (
+      {error && (
+        <ErrorBanner message={t.loadFailed} onRetry={() => void library.read(query)} retryLabel={dict.common.retry} />
+      )}
+      {focusTarget && !composer && !actions.some(action => action.id === focusTarget.id) && (
         <SettingCard className="mb-3">
           <div className="flex flex-col gap-2 p-4">
             <span className="text-sm font-medium text-strong">{focusTarget.name}</span>
@@ -454,6 +418,7 @@ function ActionsPageContent(): React.JSX.Element {
                 <span className={FIELD_LABEL}>{studio.actionCreate}</span>
                 <textarea
                   className={`${INPUT_CLASS} min-h-20`}
+                  maxLength={1000}
                   onChange={event =>
                     updateActionsComposer(current =>
                       current ? { ...current, description: event.currentTarget.value } : current
@@ -478,6 +443,7 @@ function ActionsPageContent(): React.JSX.Element {
                   <span className={FIELD_LABEL}>{studio.refineLabel}</span>
                   <input
                     className={INPUT_CLASS}
+                    disabled={busyKey === 'save'}
                     onChange={event =>
                       updateActionsComposer(current =>
                         current ? { ...current, refinement: event.currentTarget.value } : current
@@ -494,7 +460,8 @@ function ActionsPageContent(): React.JSX.Element {
                 className={BTN_PRIMARY}
                 disabled={
                   interpreting ||
-                  busyKey === 'save' ||
+                  busyKey !== null ||
+                  Boolean(composer.preview && composer.refinement.trim()) ||
                   (!composer.preview && !composeDescribedInput(composer.description, composer.refinement))
                 }
                 onClick={() => (composer.preview ? save() : void interpret())}
@@ -503,7 +470,12 @@ function ActionsPageContent(): React.JSX.Element {
                 {interpreting ? studio.describing : composer.preview ? studio.actionSave : studio.describe}
               </button>
               {composer.preview && (
-                <button className={BTN_SUBTLE} disabled={interpreting} onClick={() => void interpret()} type="button">
+                <button
+                  className={BTN_SUBTLE}
+                  disabled={interpreting || busyKey !== null}
+                  onClick={() => void interpret()}
+                  type="button"
+                >
                   {studio.refine}
                 </button>
               )}
@@ -515,10 +487,18 @@ function ActionsPageContent(): React.JSX.Element {
                   className={BTN_DANGER}
                   disabled={busyKey !== null}
                   onClick={() => {
-                    const target = actions.find(action => action.id === composer.actionId)
+                    const id = composer.actionId
+                    const target = actions.find(action => action.id === id)
 
                     if (target) {
                       remove(target)
+                    } else if (id) {
+                      const live = begin()
+                      void run(() => readAction(id), { failure: t.loadFailed, key: 'read' }).then(action => {
+                        if (action && live() && $actionsUi.get().composer === composer) {
+                          remove(action)
+                        }
+                      })
                     }
                   }}
                   type="button"
@@ -530,7 +510,7 @@ function ActionsPageContent(): React.JSX.Element {
           </div>
         </SettingCard>
       )}
-      {!loaded || (loading && actions.length === 0) ? (
+      {error && actions.length === 0 ? null : loading && actions.length === 0 ? (
         <LoadingBlock label={t.loading} />
       ) : actions.length === 0 ? (
         <EmptyState
@@ -586,16 +566,13 @@ function ActionsPageContent(): React.JSX.Element {
                   </button>
                 )}
                 <button
+                  aria-expanded={expanded === action.id}
                   className={BTN_GHOST}
                   disabled={busyKey !== null}
-                  onClick={() => toggleMedia(action)}
+                  onClick={() => setExpanded(previous => (previous === action.id ? null : action.id))}
                   type="button"
                 >
-                  {mediaPanel.loadingId === action.id
-                    ? t.mediaLoading
-                    : mediaPanel.expandedId === action.id
-                      ? t.mediaHide
-                      : t.mediaShow}
+                  {expanded === action.id ? t.mediaHide : t.mediaShow}
                 </button>
                 {(action.source !== 'preset' || action.status === 'failed' || action.status === 'deferred') && (
                   <OverflowMenu className="ml-auto" label={dict.common.moreActions}>
@@ -624,15 +601,7 @@ function ActionsPageContent(): React.JSX.Element {
                   </OverflowMenu>
                 )}
               </div>
-              {mediaPanel.expandedId === action.id && (
-                <ActionMediaPanel
-                  entries={mediaPanel.rows[action.id] ?? []}
-                  error={mediaPanel.errorId === action.id}
-                  loading={mediaPanel.loadingId === action.id}
-                  t={t}
-                  visualsLabels={dict.visuals}
-                />
-              )}
+              {expanded === action.id && <ActionMediaPanel actionId={action.id} key={stageKey} />}
             </div>
           ))}
         </SettingCard>
@@ -640,9 +609,9 @@ function ActionsPageContent(): React.JSX.Element {
       <Pager
         busy={loading}
         className="mt-3"
-        hasMore={Boolean(nextCursor)}
+        hasMore={!changing && !!snapshot.nextCursor}
         mode="more"
-        onLoadMore={() => void loadMoreActions(group)}
+        onLoadMore={() => void library.read(query, true)}
       />
     </SettingsContent>
   )

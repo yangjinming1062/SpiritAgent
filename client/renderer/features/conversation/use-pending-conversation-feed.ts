@@ -2,170 +2,129 @@ import { useStore } from '@nanostores/react'
 import { useEffect } from 'react'
 
 import { captureAuthScope } from '@/shared/lib/authed-api'
-import { log } from '@/shared/lib/log'
+import { failureText } from '@/shared/lib/ipc-error'
 import { registerStorageClearHandler } from '@/shared/lib/storage'
 import { shellApi } from '@/shared/platform/desktop'
 import { $auth } from '@/shared/store/auth'
+import { notify } from '@/shared/store/notifications'
+import { getStrings } from '@/shared/strings'
+import { retryLocalIpc } from '@runtime'
 
+import { receiveFiles } from './chat-attach-picker'
 import { $chatSessionId } from './chat-store'
 import { beginConversationInputActivity } from './conversation-input-busy'
-import { pushExternalAttachment } from './conversation-state'
-import { $conversationViews, useConversationView } from './conversation-view'
+import { useConversationView } from './conversation-view'
 
-interface FeedRecipient {
-  viewId: string
-  sessionId: string
-  controller: ReturnType<typeof useConversationView>['controller']
-  authSessionId: string
-  authCurrent: () => boolean
-}
-
-let request: Promise<void> | null = null
-let requestRecipient: FeedRecipient | null = null
-let queuedRecipient: FeedRecipient | null = null
-
-function recipientIsEligible(recipient: FeedRecipient): boolean {
-  return (
-    recipient.authCurrent() &&
-    $chatSessionId.get() === recipient.sessionId &&
-    $conversationViews
-      .get()
-      .some(
-        view =>
-          view.viewId === recipient.viewId &&
-          view.eligible &&
-          view.receiveExternalAttachments &&
-          view.controller.$historyHydrated.get() &&
-          !view.controller.$chatSessionReadOnly.get() &&
-          view.runtime.$chatSessionId.get() === recipient.sessionId &&
-          view.controller.$externalPaths === recipient.controller.$externalPaths
-      )
-  )
-}
-
-function receivePendingFeed(recipient: FeedRecipient, fromSignal = false): void {
-  if (!recipientIsEligible(recipient)) {
-    return
-  }
-
-  if (request) {
-    const owner = requestRecipient
-
-    if (
-      fromSignal ||
-      !owner ||
-      owner.authSessionId !== recipient.authSessionId ||
-      owner.viewId !== recipient.viewId ||
-      owner.sessionId !== recipient.sessionId ||
-      owner.controller.$externalPaths !== recipient.controller.$externalPaths
-    ) {
-      queuedRecipient = recipient
-    }
-
-    return
-  }
-
-  const finishPreparation = beginConversationInputActivity('uploading')
-  requestRecipient = recipient
-  request = Promise.resolve().then(async () => {
-    try {
-      if (!recipient.authCurrent()) {
-        return
-      }
-
-      const paths = await shellApi().chat.takePendingFeed(recipient.authSessionId)
-
-      if (!recipient.authCurrent() || paths.length === 0) {
-        return
-      }
-
-      if (recipientIsEligible(recipient)) {
-        pushExternalAttachment(paths)
-      } else {
-        // take 已清空信箱；卸载或切换会话后仍将附件交给来源草稿。
-        const { $externalPaths } = recipient.controller
-        $externalPaths.set([...$externalPaths.get(), ...paths])
-      }
-    } catch (error) {
-      if (recipient.authCurrent()) {
-        log.warn('conversation-feed', 'Could not receive pending attachments', error)
-      }
-    } finally {
-      finishPreparation()
-      request = null
-      requestRecipient = null
-      const next = queuedRecipient
-      queuedRecipient = null
-
-      if (next) {
-        receivePendingFeed(next)
-      }
-    }
-  })
-}
+let received: string | null = null
+let reading = false
+let queued: (() => void) | undefined
 
 export function usePendingConversationFeed(): void {
-  const view = useConversationView()
-  const sessionId = useStore(view.controller.$chatSessionId)
-  const readOnly = useStore(view.controller.$chatSessionReadOnly)
-  const hydrated = useStore(view.controller.$historyHydrated)
+  const { eligible, receiveExternalAttachments, controller } = useConversationView()
+  const sessionId = useStore(controller.$chatSessionId)
+  const selected = useStore($chatSessionId)
+  const readOnly = useStore(controller.$chatSessionReadOnly)
+  const hydrated = useStore(controller.$historyHydrated)
   const auth = useStore($auth)
   const authSessionId = auth.kind === 'authenticated' ? auth.snapshot.sessionId : null
 
   useEffect(() => {
-    const authCurrent = captureAuthScope()
+    const current = captureAuthScope()
 
     if (
-      !view.eligible ||
-      !view.receiveExternalAttachments ||
+      !eligible ||
+      !receiveExternalAttachments ||
       !hydrated ||
       readOnly ||
       !sessionId ||
+      selected !== sessionId ||
       !authSessionId ||
-      !authCurrent
+      !current
     ) {
       return
     }
 
-    const recipient: FeedRecipient = {
-      viewId: view.viewId,
-      sessionId,
-      controller: view.controller,
-      authSessionId,
-      authCurrent
-    }
-
     let disposed = false
 
-    const scheduleReceive = (fromSignal = false): void => {
-      queueMicrotask(() => {
-        if (!disposed) {
-          receivePendingFeed(recipient, fromSignal)
+    const take = async (): Promise<void> => {
+      if (disposed || !current() || $chatSessionId.get() !== sessionId) {
+        return
+      }
+
+      if (reading) {
+        queued = () => void take()
+
+        return
+      }
+
+      reading = true
+      const finish = beginConversationInputActivity('uploading')
+
+      try {
+        const live = () => current() && !disposed && $chatSessionId.get() === sessionId
+
+        while (live()) {
+          const next = await retryLocalIpc(
+            () => shellApi().chat.takePendingFeed(authSessionId, sessionId, received),
+            live
+          )
+
+          if (!live() || next === null) {
+            return
+          }
+
+          if (
+            !next?.id ||
+            next.id === received ||
+            !Array.isArray(next.paths) ||
+            !next.paths.length ||
+            next.paths.some(path => typeof path !== 'string' || !path)
+          ) {
+            throw new Error(getStrings().chat.filesHandoffFailed)
+          }
+
+          receiveFiles(controller, next.paths)
+          received = next.id
         }
-      })
+      } catch (error) {
+        if (current()) {
+          const t = getStrings()
+          notify({
+            kind: 'error',
+            message: t.chat.filesHandoffFailed,
+            detail: failureText(error, t.common.operationFailed),
+            action: disposed ? undefined : { label: t.common.retry, onClick: () => void take() }
+          })
+        }
+      } finally {
+        finish()
+
+        if (current()) {
+          reading = false
+          const next = queued
+          queued = undefined
+          next?.()
+        }
+      }
     }
 
-    const stop = shellApi().chat.onPendingFeed(() => scheduleReceive(true))
+    const stop = shellApi().chat.onPendingFeed(target => {
+      if (target === sessionId) {
+        void take()
+      }
+    })
 
-    // Provider 的登记 effect 与 StrictMode 重挂载完成后才读取信箱。
-    scheduleReceive()
+    queueMicrotask(() => void take())
 
     return () => {
       disposed = true
       stop()
     }
-  }, [
-    view.eligible,
-    view.receiveExternalAttachments,
-    view.viewId,
-    view.controller,
-    sessionId,
-    hydrated,
-    readOnly,
-    authSessionId
-  ])
+  }, [eligible, receiveExternalAttachments, controller, sessionId, selected, hydrated, readOnly, authSessionId])
 }
 
 registerStorageClearHandler(() => {
-  queuedRecipient = null
+  received = null
+  reading = false
+  queued = undefined
 })

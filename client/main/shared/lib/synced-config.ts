@@ -45,6 +45,14 @@ export function readPendingFields(value: unknown): SyncedFields {
     : {}
 }
 
+export function cloudFields(config: unknown): SyncedFields {
+  if (!isRecord(config) || [...SYNCED_SECTIONS].some(name => name in config && !isRecord(config[name]))) {
+    throw new Error('Invalid preferences document')
+  }
+
+  return pickSyncedFields(config)
+}
+
 export function pickSyncedFields(config: Record<string, unknown>): SyncedFields {
   const fields: SyncedFields = {}
 

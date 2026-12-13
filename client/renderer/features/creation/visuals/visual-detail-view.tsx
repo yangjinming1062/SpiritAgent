@@ -1,14 +1,10 @@
 import type React from 'react'
 import { useEffect, useState } from 'react'
 
-import { MediaPreview } from '@/features/media'
-import { useResolvedMediaSrc } from '@/features/media'
-import { VideoSurface } from '@/features/media'
+import { openMediaViewer, useMediaViewId, useResolvedMediaSrc, VideoSurface } from '@/features/media'
 import { ArrowLeft, ZoomIn } from '@/shared/lib/icons'
-import { log } from '@/shared/lib/log'
 import { cn } from '@/shared/lib/utils'
 import { useStrings } from '@/shared/strings'
-import { PortraitLightbox } from '@/ui'
 import {
   Badge,
   BTN_PRIMARY,
@@ -17,6 +13,7 @@ import {
   ErrorBanner,
   ExpandableText,
   FIELD_LABEL,
+  ImageLightboxButton,
   INPUT_CLASS,
   LoadingBlock,
   SettingCard
@@ -85,7 +82,7 @@ export function VisualDetailView({
 
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
-        void loadVisualDetail(visualId).catch(error_ => log.warn('visuals', 'Detail poll failed', error_))
+        void loadVisualDetail(visualId)
       }
     }, 3000)
 
@@ -105,7 +102,7 @@ export function VisualDetailView({
           </button>
         ) : null}
       </div>
-      {/* 已读到的详情优先于错误提示：轮询或后台刷新失败不打断阅读。 */}
+      {detailError && <ErrorBanner message={t.detailLoadFailed} onRetry={onRetryLoad} retryLabel={dict.common.retry} />}
       {detail ? (
         <VisualDetailContent
           busy={busy}
@@ -120,9 +117,7 @@ export function VisualDetailView({
           onSetDefaultWallpaper={onSetDefaultWallpaper}
           onUpgrade={onUpgrade}
         />
-      ) : detailError ? (
-        <ErrorBanner message={t.detailLoadFailed} onRetry={onRetryLoad} retryLabel={dict.common.retry} />
-      ) : (
+      ) : detailError ? null : (
         <LoadingBlock label={t.loading} />
       )}
     </div>
@@ -157,7 +152,6 @@ function VisualDetailContent({
   const [feedback, setFeedback] = useState('')
   const [videoFeedback, setVideoFeedback] = useState('')
   const [upgradeDescription, setUpgradeDescription] = useState('')
-  const [zoom, setZoom] = useState(false)
 
   const source = detail.snapshot.source
   const title = visualDisplayTitle(detail, t)
@@ -185,12 +179,10 @@ function VisualDetailContent({
   const mediaUrl = detail.media_url
   const mediaKind = detail.media_kind
 
-  const preview = useResolvedMediaSrc({
-    type: 'image',
-    url: mediaKind === 'image' ? mediaUrl : ''
-  })
+  const viewId = useMediaViewId()
+  const preview = useResolvedMediaSrc({ type: mediaKind, url: mediaUrl })
 
-  const poster = useResolvedMediaSrc({ type: 'image', url: detail.poster_url ?? '' })
+  const poster = useResolvedMediaSrc({ type: 'image', url: mediaKind === 'video' ? (detail.poster_url ?? '') : '' })
   const size = `${detail.width} × ${detail.height}`
 
   const duration = formatDuration(detail.duration_ms, t.seconds)
@@ -237,57 +229,55 @@ function VisualDetailContent({
 
       <SettingCard divided={false}>
         <div className="relative bg-fill-trough">
-          <MediaPreview type={mediaKind} url={mediaUrl}>
-            {({ failed, onError, onRetry, src, status }) =>
-              failed ? (
-                <div className="px-4 py-6">
-                  {mediaKind === 'video' && poster.status === 'ready' ? (
-                    <img alt={title} className="mx-auto mb-3 max-h-[min(62vh,640px)] object-contain" src={poster.src} />
-                  ) : null}
-                  <ErrorBanner
-                    message={dict.creation.previewFailed}
-                    onRetry={onRetry}
-                    retryLabel={dict.creation.retryLoad}
-                  />
-                </div>
-              ) : status === 'loading' ? (
-                <div className="grid min-h-[220px] place-items-center">
-                  <LoadingBlock label={t.loading} />
-                </div>
-              ) : mediaKind === 'video' ? (
-                <VideoSurface
-                  className="mx-auto block max-h-[min(62vh,640px)] w-full"
-                  frameClassName="block w-full"
-                  onError={onError}
-                  poster={poster.status === 'ready' ? poster.src : undefined}
-                  src={src}
+          {preview.status === 'failed' ? (
+            <div className="px-4 py-6">
+              {mediaKind === 'video' && poster.status === 'ready' ? (
+                <img
+                  alt={title}
+                  className="mx-auto mb-3 max-h-[min(62vh,640px)] object-contain"
+                  onError={poster.onError}
+                  src={poster.src}
                 />
-              ) : (
-                <button
-                  aria-label={t.zoomImage}
-                  className="group block w-full cursor-zoom-in"
-                  onClick={() => {
-                    if (preview.status === 'ready') {
-                      setZoom(true)
-                    }
-                  }}
-                  type="button"
-                >
-                  <span className="relative mx-auto block w-fit max-w-full">
-                    <img
-                      alt={title}
-                      className="block max-h-[min(62vh,640px)] w-auto max-w-full object-contain"
-                      onError={onError}
-                      src={src}
-                    />
-                    <span className="absolute bottom-2 right-2 rounded-full bg-black/50 p-1.5 text-white opacity-80 transition group-hover:opacity-100">
-                      <ZoomIn aria-hidden="true" className="size-4" />
-                    </span>
-                  </span>
-                </button>
-              )
-            }
-          </MediaPreview>
+              ) : null}
+              <ErrorBanner
+                message={dict.creation.previewFailed}
+                onRetry={preview.onRetry}
+                retryLabel={dict.creation.retryLoad}
+              />
+            </div>
+          ) : preview.status === 'loading' ? (
+            <div className="grid min-h-[220px] place-items-center">
+              <LoadingBlock label={t.loading} />
+            </div>
+          ) : mediaKind === 'video' ? (
+            <VideoSurface
+              className="mx-auto block max-h-[min(62vh,640px)] w-full"
+              frameClassName="block w-full"
+              onError={preview.onError}
+              onFullscreen={position => openMediaViewer({ type: 'video', url: mediaUrl }, viewId, position)}
+              poster={poster.status === 'ready' ? poster.src : undefined}
+              src={preview.src}
+            />
+          ) : (
+            <ImageLightboxButton
+              ariaLabel={t.zoomImage}
+              className="group block w-full cursor-zoom-in"
+              name={title}
+              url={preview.src}
+            >
+              <span className="relative mx-auto block w-fit max-w-full">
+                <img
+                  alt={title}
+                  className="block max-h-[min(62vh,640px)] w-auto max-w-full object-contain"
+                  onError={preview.onError}
+                  src={preview.src}
+                />
+                <span className="absolute bottom-2 right-2 rounded-full bg-black/50 p-1.5 text-white opacity-80 transition group-hover:opacity-100">
+                  <ZoomIn aria-hidden="true" className="size-4" />
+                </span>
+              </span>
+            </ImageLightboxButton>
+          )}
         </div>
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line-hairline px-4 py-2.5">
           <p className="text-[11px] text-faint">{t.previewNote}</p>
@@ -458,10 +448,6 @@ function VisualDetailContent({
             ))}
           </SettingCard>
         </Disclosure>
-      ) : null}
-
-      {zoom && preview.status === 'ready' ? (
-        <PortraitLightbox name={title} onClose={() => setZoom(false)} url={preview.src} />
       ) : null}
     </>
   )

@@ -7,7 +7,7 @@ import { PanelActivityProvider } from '@/shared/context/panel-activity'
 import { useEscapeKey } from '@/shared/hooks/use-escape-key'
 import { createFocusCycleHandler } from '@/shared/lib/focus-cycle'
 import { ArrowLeft, List } from '@/shared/lib/icons'
-import { definePersistedBoolean, registerCompanionStorageKey } from '@/shared/lib/storage'
+import { definePersistedBoolean } from '@/shared/lib/storage'
 import { useStrings } from '@/shared/strings'
 import { ErrorBanner } from '@/ui'
 
@@ -24,8 +24,7 @@ import { $currentSessionTitle, $sessionNavigationError, $systemPresets } from '.
 import { useIsReadOnlySession } from './use-is-read-only-session'
 import { usePendingConversationFeed } from './use-pending-conversation-feed'
 
-const SIDEBAR_COLLAPSED_KEY = registerCompanionStorageKey('da.conversation.sidebarCollapsed')
-const sidebarCollapsed = definePersistedBoolean({ key: SIDEBAR_COLLAPSED_KEY, fallback: false })
+const sidebarCollapsed = definePersistedBoolean({ key: 'da.conversation.sidebarCollapsed', fallback: false })
 
 interface ConversationPageProps {
   active: boolean
@@ -181,7 +180,6 @@ export function ConversationPage({
           )}
           <ConversationViewProvider
             active={active && !(narrow && sidebarOpen) && !railOpen}
-            draftScope="main"
             foreground={foreground}
             receiveExternalAttachments={receiveExternalAttachments}
             sessionId={sessionId}
@@ -287,7 +285,8 @@ function MainChat({
       notice={
         navigationError && (
           <ErrorBanner
-            message={`${t.loadFailed} ${navigationError.error}`}
+            detail={navigationError.error}
+            message={t.loadFailed}
             onRetry={() =>
               void (navigationError.sessionId ? switchSession(navigationError.sessionId) : openMainSession())
             }

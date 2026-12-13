@@ -1,4 +1,6 @@
-import type { ApiOperation, ApiTransport } from '../../../shared/api'
+import type { DesktopAccount, DesktopAuthSnapshot } from '@ipc/contracts'
+
+import type { ApiOperation } from '../../../shared/api'
 
 export type BackendClientContext = ApiOperation<'user.activate'>['body']['client_context']
 
@@ -7,36 +9,28 @@ export interface BackendConnection {
   token: null | string
 }
 
-export interface BackendClientPort extends ApiTransport {
-  baseUrl: string
-}
-
-/** 会话快照：字段与实现产出的形状一致，实现侧不会产出 null。 */
-export interface SessionSnapshotPort {
+// 登录地址与凭据在主进程一次读取，不向 IPC 的会话快照附带令牌。
+export interface BackendAuth {
   accountId: string
   baseUrl: string
-  hasToken: boolean
   sessionId: string
-  tokenExpiresAt: number
-  user: { id: string; username: string }
+  token: string
 }
 
-/** 会话运行时需要的完整会话面（activate/restore/logout/refresh）。 */
+export type GetCurrentAuth = () => BackendAuth | null
+
 export interface BackendSessionPort {
-  getSession: () => null | SessionSnapshotPort
-  getToken: () => null | string
-  activate: (payload?: { clientContext?: BackendClientContext; code?: string }) => Promise<null | SessionSnapshotPort>
+  getSession: () => null | DesktopAuthSnapshot
+  getCurrentAuth: GetCurrentAuth
+  activate: (payload?: { clientContext?: BackendClientContext; code?: string }) => Promise<DesktopAuthSnapshot>
   /** Token 失效后仍返回本机选中的账户。 */
-  getSelectedAccountId: () => null | string
-  listAccounts: () => Array<{ active: boolean; baseUrl: string; id: string; username: string }>
+  getSelectedAccount: () => Pick<DesktopAccount, 'id' | 'baseUrl'> | null
+  listAccounts: () => DesktopAccount[]
   logout: (
     sessionId: string
   ) => Promise<{ backendUnreachable?: boolean; error?: string; ignored?: boolean; ok: boolean }>
-  refresh: (payload?: { clientContext?: BackendClientContext }) => Promise<null | SessionSnapshotPort>
+  refresh: (payload?: { clientContext?: BackendClientContext }) => Promise<DesktopAuthSnapshot>
   removeAccount: (accountId: string) => Promise<void>
-  restoreSession: () => Promise<null | SessionSnapshotPort>
-  switchAccount: (
-    accountId: string,
-    payload?: { clientContext?: BackendClientContext }
-  ) => Promise<null | SessionSnapshotPort>
+  restoreSession: () => Promise<null | DesktopAuthSnapshot>
+  switchAccount: (accountId: string, payload?: { clientContext?: BackendClientContext }) => Promise<DesktopAuthSnapshot>
 }

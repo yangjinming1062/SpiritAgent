@@ -1,38 +1,29 @@
 import { useStore } from '@nanostores/react'
 import type React from 'react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 
-import { Brain, type IconComponent, RefreshCw, Sparkles, Thermometer, X } from '@/shared/lib/icons'
-import { type ReasoningEffort, resolveReasoningEffort } from '@/shared/lib/reasoning-effort'
+import { useAutoSave } from '@/shared/hooks/use-auto-save'
+import { captureAuthScope } from '@/shared/lib/authed-api'
+import { Brain, RefreshCw, Sparkles, Thermometer, X } from '@/shared/lib/icons'
+import { REASONING_EFFORT_VALUES, resolveReasoningEffort } from '@/shared/lib/reasoning-effort'
 import { requestResource } from '@/shared/lib/resource-request'
 import { cn } from '@/shared/lib/utils'
 import { notify, notifyError } from '@/shared/store/notifications'
 import { useStrings } from '@/shared/strings'
-import { CapsuleTabs, Spinner } from '@/ui'
-import { clamp } from '@runtime'
+import { CapsuleTabs, Slider, Spinner } from '@/ui'
 
-import {
-  DEFAULT_THRESHOLD,
-  formatTokenNumber,
-  getReasoningOptions,
-  resolveTemperature,
-  temperatureStyleLabel,
-  useContextStatus
-} from './context-progress-bar'
+import type { ApiSchemas } from '../../../../shared/api.generated'
+import { validCompression, validSessionInfo } from '../../../../shared/message-content'
+
+import { DEFAULT_THRESHOLD, formatTokenNumber, useContextStatus } from './context-progress-bar'
 import { useConversationView } from './conversation-view'
-import { rememberFullHistory } from './session-history-cache'
+import { applyHistoryChange } from './session-history-cache'
 import { useIsReadOnlySession } from './use-is-read-only-session'
 
-const THRESHOLD_MIN = 0.3
-const THRESHOLD_STEP = 0.05
+type SessionSettingsPatch = ApiSchemas['SessionSettingsPatch']
+const RESET: SessionSettingsPatch = { temperature: null, context_compression_threshold: null, reasoning_effort: null }
 
 export type ChatParamsTab = 'context' | 'temperature' | 'reasoning'
-
-const PARAM_TAB_ICONS: Record<ChatParamsTab, IconComponent> = {
-  context: Sparkles,
-  temperature: Thermometer,
-  reasoning: Brain
-}
 
 const TEMPERATURE_PRESETS = [
   { key: 'precise', value: 0.2 },
@@ -40,168 +31,56 @@ const TEMPERATURE_PRESETS = [
   { key: 'divergent', value: 1 }
 ] as const
 
-interface DraggableThresholdBarProps {
-  barColor: string
-  disabled?: boolean
-  isInactive?: boolean
-  onChange: (threshold: number) => void
-  pct: number
-  thresholdPct: number
-}
-
-function snapThreshold(value: number): number {
-  return clamp(Math.round(value / THRESHOLD_STEP) * THRESHOLD_STEP, THRESHOLD_MIN, 1)
-}
-
-function DraggableThresholdBar({
-  barColor,
+function ThresholdBar({
+  status,
   disabled,
-  isInactive,
-  onChange,
-  pct,
-  thresholdPct
-}: DraggableThresholdBarProps): React.JSX.Element {
+  onChange
+}: {
+  status: ReturnType<typeof useContextStatus>
+  disabled: boolean
+  onChange: (threshold: number) => void
+}) {
   const params = useStrings().chat.params
-  const trackRef = useRef<HTMLDivElement>(null)
-  const draggingRef = useRef(false)
-  const [isDragging, setIsDragging] = useState(false)
-  const [isHoveringThumb, setIsHoveringThumb] = useState(false)
-
-  const emit = (clientX: number): void => {
-    const rect = trackRef.current?.getBoundingClientRect()
-
-    if (rect && rect.width > 0) {
-      onChange(snapThreshold((clientX - rect.left) / rect.width))
-    }
-  }
-
-  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
-    if (disabled) {
-      return
-    }
-
-    e.preventDefault()
-    e.stopPropagation()
-    e.currentTarget.setPointerCapture(e.pointerId)
-    draggingRef.current = true
-    setIsDragging(true)
-    emit(e.clientX)
-  }
-
-  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>): void => {
-    if (!draggingRef.current) {
-      return
-    }
-
-    e.preventDefault()
-    emit(e.clientX)
-  }
-
-  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>): void => {
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId)
-    }
-
-    if (!draggingRef.current) {
-      return
-    }
-
-    draggingRef.current = false
-    setIsDragging(false)
-  }
-
-  const handleKeyDown = (e: React.KeyboardEvent): void => {
-    if (disabled) {
-      return
-    }
-
-    const current = thresholdPct / 100
-
-    if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
-      e.preventDefault()
-      onChange(snapThreshold(current - THRESHOLD_STEP))
-    } else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
-      e.preventDefault()
-      onChange(snapThreshold(current + THRESHOLD_STEP))
-    }
-  }
+  const pct = Math.round(status.thresholdPct)
 
   return (
-    <div className="flex flex-col gap-2 rounded-xl border border-line-hairline bg-fill-faint p-2.5">
-      <div className="flex items-center justify-between text-xs">
-        <div className="flex items-center gap-1.5 font-medium text-body">
-          <span>{params.thresholdSliderHeading}</span>
-          <span className="text-[10px] text-faint">{params.thresholdSliderSubheading}</span>
-        </div>
-        <div className="flex items-center gap-1.5">
-          <span className="text-[10px] text-accent font-medium">{params.thresholdSliderTriggerLabel}</span>
-          <span className="font-mono text-xs font-semibold text-strong">{Math.round(thresholdPct)}%</span>
-        </div>
+    <div className="flex flex-col gap-1.5 rounded-xl border border-line-hairline bg-fill-faint p-2.5">
+      <div className="flex items-center justify-between gap-2 text-xs font-medium text-body">
+        <span>{params.thresholdSliderHeading}</span>
+        <span className="font-mono font-semibold text-strong">{pct}%</span>
       </div>
-
-      <div
-        className={cn(
-          'relative h-5 w-full cursor-pointer flex items-center select-none group touch-none py-1',
-          isDragging && 'cursor-grabbing'
-        )}
-        onPointerCancel={handlePointerUp}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        ref={trackRef}
-      >
-        <div className="relative h-2 w-full rounded-full bg-fill-hover overflow-hidden pointer-events-none">
+      <div className="relative flex h-6 items-center">
+        <div className="h-2 w-full overflow-hidden rounded-full bg-fill-hover">
           <div
-            className={cn('h-full rounded-full transition-all duration-300 ease-out', barColor)}
-            style={{ width: `${Math.max(pct, isInactive ? 0 : 1)}%` }}
+            className={cn('h-full rounded-full transition-[width]', status.barColor)}
+            style={{ width: `${status.pct}%` }}
           />
         </div>
-
-        <div
+        <input
           aria-label={params.thresholdSliderAria}
-          aria-valuemax={100}
-          aria-valuemin={THRESHOLD_MIN * 100}
-          aria-valuenow={Math.round(thresholdPct)}
-          className={cn(
-            'absolute top-1/2 -translate-y-1/2 -translate-x-1/2 z-20 flex flex-col items-center cursor-ew-resize',
-            isDragging && 'cursor-grabbing'
-          )}
-          onKeyDown={handleKeyDown}
-          onMouseEnter={() => setIsHoveringThumb(true)}
-          onMouseLeave={() => setIsHoveringThumb(false)}
-          role="slider"
-          style={{ left: `${thresholdPct}%` }}
-          tabIndex={0}
-        >
-          <div
-            className={cn(
-              'absolute -top-7 px-1.5 py-0.5 rounded text-[10px] font-mono font-medium shadow-md transition-all pointer-events-none whitespace-nowrap border border-accent/40',
-              isDragging || isHoveringThumb
-                ? 'opacity-100 scale-100 -translate-y-0.5 bg-neutral-900 text-accent ring-1 ring-accent/30'
-                : 'opacity-0 scale-90 translate-y-1'
-            )}
-          >
-            {Math.round(thresholdPct)}%
-          </div>
-
-          <div
-            className={cn(
-              'w-2 h-4 rounded-full border border-line-strong bg-accent shadow-sm flex items-center justify-center transition-all duration-150',
-              (isDragging || isHoveringThumb) && 'h-5 scale-110 ring-2 ring-accent/40 bg-accent-hover'
-            )}
-          >
-            <div className="h-2.5 w-[1px] bg-white/80 rounded-full" />
-          </div>
-        </div>
+          aria-valuemin={30}
+          aria-valuetext={`${pct}%`}
+          className="peer absolute -inset-x-1 h-6 cursor-ew-resize opacity-0 disabled:cursor-default"
+          disabled={disabled}
+          max={100}
+          min={0}
+          onChange={e => onChange(Math.max(30, e.currentTarget.valueAsNumber) / 100)}
+          step={5}
+          title={params.thresholdMarker(pct)}
+          type="range"
+          value={pct}
+        />
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute h-4 w-2 -translate-x-1/2 rounded-full border border-line-strong bg-accent shadow-sm peer-focus-visible:ring-2 peer-focus-visible:ring-accent/50 peer-hover:scale-110 peer-active:scale-125"
+          style={{ left: `${pct}%` }}
+        />
       </div>
-
-      <div className="flex justify-between items-center text-[9px] text-faint select-none">
+      <div className="flex justify-between text-[10px] text-muted">
         <span>{params.thresholdSliderMin}</span>
-        <span className="text-[10px] text-accent/85 font-medium">{params.thresholdSliderHint}</span>
         <span>{params.thresholdSliderMax}</span>
       </div>
-
-      <p className="text-[10px] text-muted leading-relaxed">{params.thresholdSliderDescription}</p>
+      <p className="text-[11px] text-muted leading-relaxed">{params.thresholdSliderDescription}</p>
     </div>
   )
 }
@@ -221,222 +100,120 @@ export function ChatParamsPanel({
 }: ChatParamsPanelProps): React.JSX.Element {
   const { controller, eligible } = useConversationView()
 
-  const {
-    $chatSessionId,
-    $sessionCacheUsage,
-    $sessionSettings,
-    hydrateChatMessages,
-    hydrateSessionInfo,
-    setSessionContextUsage,
-    updateSessionSetting
-  } = controller
-
   const dict = useStrings()
   const params = dict.chat.params
-  const cacheUsage = useStore($sessionCacheUsage)
-  const settings = useStore($sessionSettings)
-  // 自动化会话的历史由任务维护，手动压缩沿用只读权限。
-  const isReadOnlySession = useIsReadOnlySession()
-  const canEdit = sessionId !== null && eligible && !isReadOnlySession
-  const contextStatus = useContextStatus()
+  const cacheUsage = useStore(controller.$sessionCacheUsage)
+  const settings = useStore(controller.$sessionSettings)
+  const readOnly = useIsReadOnlySession()
+  const canEdit = !!sessionId && eligible && !readOnly
   const [compressing, setCompressing] = useState(false)
+  const [draft, setDraft] = useState<SessionSettingsPatch>({})
+  const change = (values: SessionSettingsPatch) => setDraft(previous => ({ ...previous, ...values }))
+  const temp = draft.temperature ?? settings.temperature ?? 0.7
+  const threshold = draft.context_compression_threshold ?? settings.context_compression_threshold ?? DEFAULT_THRESHOLD
+  const reasoning = resolveReasoningEffort(draft.reasoning_effort ?? settings.reasoning_effort)
+  const contextStatus = useContextStatus(threshold)
+  const thresholdPct = Math.round(threshold * 100)
+  const tempSemantics = params.temperaturePresets[temp <= 0.35 ? 'precise' : temp <= 0.75 ? 'balanced' : 'divergent']
 
-  const temp = resolveTemperature(settings.temperature)
-  const threshold = settings.context_compression_threshold ?? DEFAULT_THRESHOLD
-  const reasoning = resolveReasoningEffort(settings.reasoning_effort)
-
-  type SessionSettingsPatch = {
-    context_compression_threshold?: number | null
-    reasoning_effort?: ReasoningEffort | null
-    temperature?: number | null
-  }
-
-  const pendingPatchRef = useRef<SessionSettingsPatch>({})
-  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const revisionRef = useRef(0)
-
-  const flushPending = useCallback((): void => {
-    if (debounceTimerRef.current) {
-      clearTimeout(debounceTimerRef.current)
-      debounceTimerRef.current = null
-    }
-
-    const patch = pendingPatchRef.current
-    const targetId = sessionId
-    const revision = revisionRef.current
-    const visibleSettings = $sessionSettings.get()
-
-    if (!controller.isCurrent() || Object.keys(patch).length === 0 || !targetId) {
+  async function save(patch: SessionSettingsPatch) {
+    if (!sessionId || readOnly || controller.$chatSessionReadOnly.get()) {
       return
     }
 
-    pendingPatchRef.current = {}
-    void requestResource('sessions.patch_session', {
-      path: { session_id: targetId },
+    const res = await requestResource('sessions.patch_session', {
+      path: { session_id: sessionId },
       body: { settings: patch }
     })
-      .then(res => {
-        if (!controller.isCurrent()) {
-          return
-        }
 
-        if (
-          $chatSessionId.get() === targetId &&
-          revisionRef.current === revision &&
-          $sessionSettings.get() === visibleSettings
-        ) {
-          hydrateSessionInfo(res.info)
-        }
+    const applied = res?.info?.settings
 
-        if (Object.values(patch).every(value => value === null)) {
-          notify({ durationMs: 2500, kind: 'info', message: params.resetConfirm })
-        }
-      })
-      .catch(error => {
-        if (controller.isCurrent()) {
-          notifyError(error, params.saveFailed)
-        }
-      })
-  }, [
-    params.resetConfirm,
-    params.saveFailed,
-    sessionId,
-    $chatSessionId,
-    $sessionSettings,
-    hydrateSessionInfo,
-    controller
-  ])
+    if (
+      res?.session_id !== sessionId ||
+      !validSessionInfo(res.info) ||
+      typeof applied.temperature !== 'number' ||
+      !Number.isFinite(applied.temperature) ||
+      typeof applied.context_compression_threshold !== 'number' ||
+      !Number.isFinite(applied.context_compression_threshold) ||
+      typeof applied.reasoning_effort !== 'string' ||
+      Object.entries(patch).some(([key, value]) => value !== null && applied[key] !== value)
+    ) {
+      throw new Error(params.saveFailed)
+    }
 
-  const scheduleSync = useCallback(
-    (incremental: SessionSettingsPatch): void => {
-      revisionRef.current += 1
-      Object.assign(pendingPatchRef.current, incremental)
+    if (controller.isCurrent() && controller.$chatSessionId.get() === sessionId) {
+      controller.hydrateSessionInfo(res.info)
 
-      if (!sessionId) {
-        return
+      if (patch === RESET) {
+        notify({ message: params.resetConfirm })
       }
+    }
 
-      if (debounceTimerRef.current) {
-        clearTimeout(debounceTimerRef.current)
-      }
-
-      debounceTimerRef.current = setTimeout(() => {
-        flushPending()
-      }, 350)
-    },
-    [sessionId, flushPending]
-  )
-
-  useEffect(
-    () => () => {
-      flushPending()
-    },
-    [flushPending]
-  )
-
-  const handleTempChange = (val: number): void => {
-    const rounded = Math.round(val * 100) / 100
-    updateSessionSetting('temperature', rounded)
-    scheduleSync({ temperature: rounded })
+    setDraft(latest => (latest === patch ? {} : latest))
   }
 
-  const handleThresholdChange = (val: number): void => {
-    const rounded = snapThreshold(val)
-    updateSessionSetting('context_compression_threshold', rounded)
-    scheduleSync({ context_compression_threshold: rounded })
-  }
+  const { status, retry } = useAutoSave({
+    value: Object.keys(draft).length ? draft : null,
+    onSave: save,
+    onError: error => notifyError(error, params.saveFailed)
+  })
 
-  const handleReasoningChange = (val: ReasoningEffort): void => {
-    updateSessionSetting('reasoning_effort', val)
-    scheduleSync({ reasoning_effort: val })
-  }
+  async function handleManualCompress() {
+    const current = captureAuthScope()
 
-  const handleResetDefaults = (): void => {
-    scheduleSync({ temperature: null, context_compression_threshold: null, reasoning_effort: null })
-    flushPending()
-  }
-
-  const handleManualCompress = async (): Promise<void> => {
-    if (compressing || isReadOnlySession || !sessionId) {
+    if (!canEdit || !sessionId || compressing || !current) {
       return
     }
 
+    const before = controller.historyRevision()
     setCompressing(true)
 
     try {
-      const res = await requestResource('sessions.compress', {
-        path: { session_id: sessionId }
-      })
+      const result = await requestResource('sessions.compress', { path: { session_id: sessionId } })
 
-      if (!controller.isCurrent()) {
+      if (!current()) {
         return
       }
 
-      if (res.compressed) {
-        // 已切到其他会话时只更新本会话缓存，不改写当前视图。
-        const isCurrentSession = $chatSessionId.get() === sessionId
-
-        if (Array.isArray(res.messages)) {
-          rememberFullHistory(sessionId, res.messages)
-
-          if (isCurrentSession) {
-            hydrateChatMessages(res.messages)
-          }
-        }
-
-        if (isCurrentSession && res.usage?.total_tokens !== undefined) {
-          setSessionContextUsage({
-            contextLimit: res.usage.context_window,
-            totalTokens: res.usage.total_tokens
-          })
-        }
-
-        notify({
-          durationMs: 4000,
-          kind: 'success',
-          message: params.compressSuccessMore(res.replaced_count ?? 0)
-        })
-      } else {
-        notify({
-          durationMs: 3500,
-          kind: 'info',
-          message: res.reason || params.compressNotNeeded
-        })
+      if (!validCompression(result, sessionId)) {
+        throw new Error(params.manualCompressFailed)
       }
-    } catch (err) {
-      notifyError(err, params.manualCompressFailed)
+
+      if (result.compressed) {
+        if (controller.historyRevision() === before) {
+          applyHistoryChange(controller, result)
+        }
+
+        notify({ kind: 'success', message: params.compressSuccessMore(result.replaced_count ?? 0) })
+      } else {
+        notify({ message: result.reason || params.compressNotNeeded })
+      }
+    } catch (error) {
+      if (current()) {
+        notifyError(error, params.manualCompressFailed)
+      }
     } finally {
       setCompressing(false)
     }
   }
 
-  const tempPct = Math.round(temp * 100)
-  const thresholdPct = Math.round(threshold * 100)
-  const tempSemantics = temperatureStyleLabel(temp, params.temperatureStyles)
-
   return (
     <div className="w-full flex flex-col gap-3 rounded-2xl border border-line-standard bg-[var(--ui-app-bg)] p-3.5 text-left shadow-2xl backdrop-blur-xl animate-in fade-in zoom-in-95 duration-150 select-none">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-hairline pb-2.5">
-        <CapsuleTabs
-          ariaLabel={params.openPanel}
-          onChange={onTabChange}
-          options={(['context', 'temperature', 'reasoning'] as const).map(id => ({
-            icon: PARAM_TAB_ICONS[id],
-            label: params.tabs[id],
-            value: id
-          }))}
-          size="sm"
-          value={activeTab}
-          variant="segmented"
-        />
-
-        <div className="flex items-center gap-1.5">
-          <span
-            className="text-[10px] font-medium text-accent bg-accent/10 border border-accent/20 px-1.5 py-0.5 rounded-md select-none cursor-default"
-            title={params.sessionScopeBadgeTitle}
-          >
-            {params.sessionScopeBadge}
-          </span>
+      <div className="flex items-center justify-between gap-1 border-b border-line-hairline pb-2.5">
+        <div className="min-w-0 flex-1 overflow-x-auto">
+          <CapsuleTabs
+            ariaLabel={params.openPanel}
+            onChange={onTabChange}
+            options={(['context', 'temperature', 'reasoning'] as const).map(id => ({
+              label: params.tabs[id],
+              value: id
+            }))}
+            size="sm"
+            value={activeTab}
+            variant="segmented"
+          />
+        </div>
+        <div className="shrink-0">
           {onClose && (
             <button
               aria-label={params.closePanel}
@@ -452,13 +229,13 @@ export function ChatParamsPanel({
 
       {activeTab === 'context' && (
         <div className="flex flex-col gap-3 animate-in fade-in duration-150">
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-3 gap-1.5">
             <div className="flex flex-col gap-0.5 rounded-xl border border-line-hairline bg-fill-faint p-2">
               <span className="text-[10px] text-muted">{params.statsUsed}</span>
               <span className="font-mono text-xs font-semibold text-strong truncate">
                 {contextStatus.totalTokens.toLocaleString()}
               </span>
-              <span className="text-[9px] text-faint">{params.statsTokens}</span>
+              <span className="text-[10px] text-muted">{params.statsTokens}</span>
             </div>
 
             <div className="flex flex-col gap-0.5 rounded-xl border border-line-hairline bg-fill-faint p-2">
@@ -466,13 +243,13 @@ export function ChatParamsPanel({
               <span className="font-mono text-xs font-semibold text-strong truncate">
                 {formatTokenNumber(contextStatus.contextLimit)}
               </span>
-              <span className="text-[9px] text-faint">{params.statsTokens}</span>
+              <span className="text-[10px] text-muted">{params.statsTokens}</span>
             </div>
 
             <div className="flex flex-col gap-0.5 rounded-xl border border-line-hairline bg-fill-faint p-2">
               <span className="text-[10px] text-muted">{params.statsPercent}</span>
               <span className="font-mono text-xs font-semibold text-strong">{contextStatus.pct.toFixed(1)}%</span>
-              <span className="text-[9px] text-faint">{params.statsNodeAt(Math.round(thresholdPct))}</span>
+              <span className="text-[10px] text-muted">{params.statsNodeAt(Math.round(thresholdPct))}</span>
             </div>
           </div>
 
@@ -503,29 +280,26 @@ export function ChatParamsPanel({
               </>
             )}
             {cacheUsage && (
-              <span className="text-[10px] text-faint">
+              <span className="text-[10px] text-muted">
                 {params.cacheUsageRequests(cacheUsage.reported_request_count, cacheUsage.request_count)}
               </span>
             )}
           </div>
 
-          <DraggableThresholdBar
-            barColor={contextStatus.barColor}
+          <ThresholdBar
             disabled={!canEdit}
-            isInactive={contextStatus.isInactive}
-            onChange={handleThresholdChange}
-            pct={contextStatus.pct}
-            thresholdPct={thresholdPct}
+            onChange={value => change({ context_compression_threshold: value })}
+            status={contextStatus}
           />
 
           <div
             className={cn(
               'flex items-center gap-2 rounded-xl p-2.5 text-xs leading-relaxed border',
               contextStatus.isInactive || contextStatus.isHealthy
-                ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
+                ? 'bg-emerald-500/10 border-emerald-500/20 text-success'
                 : contextStatus.isWarning
-                  ? 'bg-amber-500/10 border-amber-500/20 text-amber-300'
-                  : 'bg-rose-500/10 border-rose-500/20 text-rose-300'
+                  ? 'bg-amber-500/10 border-amber-500/20 text-warning'
+                  : 'bg-danger-bg border-danger-line text-danger-fg'
             )}
           >
             <Sparkles className="size-4 shrink-0" />
@@ -545,7 +319,7 @@ export function ChatParamsPanel({
                 ? 'bg-fill-hover text-muted cursor-wait border-line-standard'
                 : 'bg-accent/15 hover:bg-accent/25 text-accent border-accent/30 hover:border-accent/50 shadow-xs'
             )}
-            disabled={!canEdit || isReadOnlySession || compressing || contextStatus.totalTokens <= 0}
+            disabled={!canEdit || status === 'saving' || compressing || contextStatus.totalTokens <= 0}
             onClick={() => {
               void handleManualCompress()
             }}
@@ -582,20 +356,16 @@ export function ChatParamsPanel({
               </div>
             </div>
 
-            <input
-              aria-label={params.temperatureSliderAria}
-              className="sa-slider h-1.5 w-full cursor-pointer accent-accent"
+            <Slider
+              ariaLabel={params.temperatureSliderAria}
               disabled={!canEdit}
               max={1}
               min={0}
-              onChange={e => handleTempChange(Number(e.target.value))}
-              step={0.05}
-              style={{ '--sa-slider-fill': `${tempPct}%` } as React.CSSProperties}
-              type="range"
+              onChange={temperature => change({ temperature })}
               value={temp}
             />
 
-            <div className="flex justify-between text-[9px] text-faint select-none">
+            <div className="flex justify-between text-[10px] text-muted select-none">
               <span>{params.temperatureScaleMin}</span>
               <span>{params.temperatureScaleMid}</span>
               <span>{params.temperatureScaleMax}</span>
@@ -603,10 +373,11 @@ export function ChatParamsPanel({
 
             <div className="grid grid-cols-3 gap-1.5 pt-1">
               {TEMPERATURE_PRESETS.map(preset => {
-                const active = Math.abs(temp - preset.value) < 0.05
+                const active = temp === preset.value
 
                 return (
                   <button
+                    aria-pressed={active}
                     className={cn(
                       'flex flex-col items-center py-1.5 px-1 rounded-lg border text-center transition cursor-pointer select-none',
                       active
@@ -615,18 +386,18 @@ export function ChatParamsPanel({
                     )}
                     disabled={!canEdit}
                     key={preset.value}
-                    onClick={() => handleTempChange(preset.value)}
+                    onClick={() => change({ temperature: preset.value })}
                     type="button"
                   >
                     <span className="font-mono text-[11px] font-semibold">{preset.value.toFixed(2)}</span>
-                    <span className="text-[9px]">{params.temperaturePresets[preset.key]}</span>
+                    <span className="text-[10px]">{params.temperaturePresets[preset.key]}</span>
                   </button>
                 )
               })}
             </div>
           </div>
 
-          <p className="text-[10px] text-faint px-0.5">{params.temperatureHint}</p>
+          <p className="text-[10px] text-muted px-0.5">{params.temperatureHint}</p>
         </div>
       )}
 
@@ -639,26 +410,27 @@ export function ChatParamsPanel({
                 <span>{params.reasoningLabel}</span>
               </div>
               <span className="font-semibold text-xs text-accent px-1.5 py-0.5 rounded bg-accent/10 border border-accent/20">
-                {params.reasoningOptions[reasoning] ?? params.reasoningFallbackLabel}
+                {params.reasoningOptions[reasoning]}
               </span>
             </div>
 
-            <div className="grid grid-cols-4 gap-1 rounded-lg border border-line-hairline bg-fill-hover/50 p-1 lg:grid-cols-8">
-              {getReasoningOptions(params.reasoningOptions).map(opt => {
-                const active = reasoning === opt.value
+            <div className="grid grid-cols-4 gap-1 rounded-lg border border-line-hairline bg-fill-hover/50 p-1">
+              {REASONING_EFFORT_VALUES.map(value => {
+                const active = reasoning === value
 
                 return (
                   <button
+                    aria-pressed={active}
                     className={cn(
                       'rounded-md py-1.5 text-xs font-medium transition cursor-pointer text-center select-none',
                       active ? 'bg-accent text-on-accent shadow-xs' : 'text-muted hover:bg-fill-hover hover:text-strong'
                     )}
                     disabled={!canEdit}
-                    key={opt.value}
-                    onClick={() => handleReasoningChange(opt.value)}
+                    key={value}
+                    onClick={() => change({ reasoning_effort: value })}
                     type="button"
                   >
-                    {opt.label}
+                    {params.reasoningOptions[value]}
                   </button>
                 )
               })}
@@ -669,15 +441,32 @@ export function ChatParamsPanel({
         </div>
       )}
 
-      <div className="flex items-center justify-between gap-2 border-t border-line-hairline pt-2 text-[10px]">
-        <span className="min-w-0 flex-1 text-faint flex items-center gap-1.5 select-none" title={params.scopeNoteTitle}>
+      {status === 'error' ? (
+        <div className="flex items-center justify-between gap-2 text-xs text-danger-fg" role="alert">
+          {params.saveFailed}
+          <button className="shrink-0 px-2 py-1 underline" onClick={retry} type="button">
+            {dict.common.retry}
+          </button>
+        </div>
+      ) : status === 'saving' ? (
+        <span className="text-[11px] text-muted" role="status">
+          {dict.common.saving}
+        </span>
+      ) : null}
+      <div className="flex items-center justify-between gap-2 border-t border-line-hairline pt-2 text-[11px]">
+        <span
+          className="min-w-0 flex-1 text-faint flex items-center gap-1.5 select-none"
+          title={params.sessionScopeBadgeTitle}
+        >
           <span className="size-1.5 shrink-0 rounded-full bg-accent" />
-          <span>{params.scopeNote}</span>
+          <span>
+            {params.sessionScopeBadge} · {params.scopeNote}
+          </span>
         </span>
         <button
           className="flex shrink-0 items-center gap-1 text-[11px] text-muted hover:text-strong transition cursor-pointer"
           disabled={!canEdit}
-          onClick={handleResetDefaults}
+          onClick={() => setDraft(RESET)}
           title={params.resetButtonTitle}
           type="button"
         >

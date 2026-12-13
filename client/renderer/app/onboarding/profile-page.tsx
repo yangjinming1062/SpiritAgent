@@ -21,6 +21,7 @@ import { submitOnEnter } from './keyboard'
 import { ONBOARDING_PRIMARY_BUTTON } from './onboarding-components'
 import styles from './onboarding.module.css'
 import { onboardingProfileDraft } from './profile-draft'
+import { validOnboardingState } from './stage'
 import { useOnboardingAction } from './use-onboarding-action'
 
 type Submission = Required<ApiSchemas['OnboardingProfileRequest']>
@@ -50,7 +51,7 @@ export function ProfilePage({
   const checkResult = async (body: Submission, isLive: () => boolean, failure: string): Promise<void> => {
     const state = await authedResource('onboarding.get_onboarding')
 
-    if (!isLive() || !state.ok || !state.value) {
+    if (!isLive() || !state.ok || !validOnboardingState(state.value)) {
       return
     }
 
@@ -111,7 +112,12 @@ export function ProfilePage({
         return
       }
 
-      if (result.ok && result.value?.complete) {
+      if (
+        result.ok &&
+        validOnboardingState(result.value) &&
+        result.value.complete &&
+        (decision === 'skip' || result.value.profile_outcome === 'saved')
+      ) {
         onCompleted()
 
         return
@@ -204,7 +210,7 @@ export function ProfilePage({
               delete next[field]
             }
 
-            onboardingProfileDraft.replace(next)
+            onboardingProfileDraft.set(next)
             setError('')
           }}
           rows={rows ?? []}

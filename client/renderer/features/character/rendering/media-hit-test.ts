@@ -1,66 +1,75 @@
-import { atom } from 'nanostores'
-import { useCallback, useEffect, useRef } from 'react'
-
 import { probeInteractiveRegions } from '@/shared/lib/interactive-regions'
+import { log } from '@/shared/lib/log'
 
-/** 命中探测（舞台像素坐标）：返回 true 命中身体 / false 透明 / null 无数据。 */
-export const $mediaHitTest = atom<((nx: number, ny: number) => boolean | null) | null>(null)
+export const ALPHA_FLOOR = 16
+type HitTest = (x: number, y: number) => boolean
+let hit: HitTest | null = null
 
-export function createVideoHitTest(video: HTMLVideoElement): (x: number, y: number) => boolean {
+export function hitSpriteMedia(x: number, y: number): boolean {
+  return hit?.(x, y) ?? false
+}
+
+export function bindSpriteMediaHitTest(test: HitTest): () => void {
+  hit = test
+  probeInteractiveRegions(0)
+
+  return () => {
+    if (hit === test) {
+      hit = null
+      probeInteractiveRegions(0)
+    }
+  }
+}
+
+export function createVideoHitTest(video: HTMLVideoElement): HitTest {
   const scale = Math.min(1, 256 / Math.max(video.videoWidth, video.videoHeight))
   const width = Math.max(1, Math.round(video.videoWidth * scale))
   const height = Math.max(1, Math.round(video.videoHeight * scale))
   const canvas = document.createElement('canvas')
-  canvas.width = 1
-  canvas.height = 1
+  canvas.width = canvas.height = 1
   const context = canvas.getContext('2d', { willReadFrequently: true })
 
   if (!context) {
     return () => false
   }
 
-  // 保留缩放后的采样位置，仅绘制指针像素。透明像素也必须覆盖上一帧。
   context.globalCompositeOperation = 'copy'
+
+  let lastTime = -1,
+    lastPixel = -1,
+    opaque = false,
+    reported = false
 
   return (x, y) => {
     const box = video.getBoundingClientRect()
-    const nx = (x - box.left) / box.width
-    const ny = (y - box.top) / box.height
+    const px = Math.floor(((x - box.left) * width) / box.width)
+    const py = Math.floor(((y - box.top) * height) / box.height)
 
-    if (!(nx >= 0 && nx < 1 && ny >= 0 && ny < 1)) {
+    if (!(px >= 0 && px < width && py >= 0 && py < height) || video.readyState < 2) {
       return false
     }
 
-    context.drawImage(video, -Math.floor(nx * width), -Math.floor(ny * height), width, height)
+    const pixel = py * width + px
+    const time = video.currentTime
 
-    return context.getImageData(0, 0, 1, 1).data[3] >= 16
-  }
-}
-
-/** 媒体 alpha 遮罩命中：缺席（桌面蛋 / 加载空挡）回退整矩形，避免空白区挡住下层点击。异步遮罩落地后主动 probe，保证指针静止时也按最新遮罩重判（client/renderer/README.md「直接交互与命中」）。 */
-export function useMediaPixelHitTest(windowId = 0): (x: number, y: number) => boolean {
-  const hitMediaRef = useRef<((x: number, y: number) => boolean | null) | null>(null)
-
-  useEffect(
-    () =>
-      $mediaHitTest.subscribe(fn => {
-        hitMediaRef.current = fn
-        probeInteractiveRegions(windowId)
-      }),
-    [windowId]
-  )
-
-  return useCallback((x: number, y: number): boolean => {
-    const probeMedia = hitMediaRef.current
-
-    if (probeMedia) {
-      const result = probeMedia(x, y)
-
-      if (result !== null) {
-        return result
-      }
+    if (time === lastTime && pixel === lastPixel && !video.seeking) {
+      return opaque
     }
 
-    return true
-  }, [])
+    try {
+      context.drawImage(video, -px, -py, width, height)
+      opaque = context.getImageData(0, 0, 1, 1).data[3] >= ALPHA_FLOOR
+      lastTime = video.seeking ? -1 : time
+      lastPixel = pixel
+
+      return opaque
+    } catch (error) {
+      if (!reported) {
+        log.warn('character-stage', 'Actor hit test failed', error)
+        reported = true
+      }
+
+      return false
+    }
+  }
 }

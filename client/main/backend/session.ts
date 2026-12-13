@@ -1,650 +1,557 @@
 import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
 
-import { errorMessage } from '@runtime'
+import type { DesktopAccount, DesktopAuthSnapshot } from '@ipc/contracts'
 
 import type { ApiResponse, HttpFetch } from '../../../shared/api'
 import { ApiError } from '../../../shared/errors'
+import { isRecord } from '../../../shared/is-record'
 import { isResourceId } from '../../../shared/resource-id'
 import type { SafeStorageApi } from '../security/hardening'
-import type {
-  BackendClientContext,
-  BackendClientPort,
-  BackendSessionPort,
-  SessionSnapshotPort
-} from '../shared/backend-port'
-import { atomicWriteFile, createSerialQueue, safeReadJson } from '../shared/utils'
+import type { BackendAuth, BackendClientContext, BackendSessionPort } from '../shared/backend-port'
+import { normalizeBaseUrl } from '../shared/config'
+import { atomicWriteFile, createSerialQueue, preserveDamagedFile, readLocalJson } from '../shared/utils'
 
-import { createBackendClient, isRetryableBackendError, normalizeBaseUrl } from './client'
+import { createBackendClient, isRetryableBackendError } from './client'
 
-const SESSION_FILENAME = 'agent-session.json'
 const REFRESH_LEAD_MS = 5 * 60 * 1000
-const REFRESH_RETRY_FALLBACK_MS = 5000
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1
 
-interface SessionErrorOptions {
-  cause?: unknown
-  code: string
-  message: string
-  status?: number
-}
-
 class SessionError extends Error {
-  code: string
-  status?: number
-
-  constructor({ cause, code, message, status }: SessionErrorOptions) {
-    super(message)
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly status?: number,
+    options?: ErrorOptions
+  ) {
+    super(message, options)
     this.name = 'SessionError'
-    this.code = code
-
-    if (cause) {
-      this.cause = cause
-    }
-
-    if (status !== undefined) {
-      this.status = status
-    }
   }
 }
 
-interface SessionUser {
-  id: string
-  username: string
-}
-
-interface EncryptedToken {
-  encoding: 'safeStorage'
-  value: string
-}
-
-interface SavedAccount {
-  activationCode: string
-  baseUrl: string
-  id: string
-  user: SessionUser
-}
-
-interface StoredAccount {
-  activationCode: EncryptedToken
-  baseUrl: string
-  user: SessionUser
-}
-
-interface StoredAccountsPayload {
-  // 含读取失败、原样保留的条目。
-  accounts: unknown[]
-  activeAccountId: null | string
-}
-
-type TokenAuthResponse = ApiResponse<'user.activate'>
+type SessionUser = { id: string; username: string }
 type RefreshPayload = NonNullable<Parameters<BackendSessionPort['refresh']>[0]>
-
-interface ActiveSession extends SavedAccount {
-  sessionId: string
-  token: string
-  tokenExpiresAt: number
-}
-
-export interface AccountSummary {
-  active: boolean
-  baseUrl: string
-  id: string
-  username: string
-}
+type EncryptedCode = { encoding: 'safeStorage'; value: string }
+type StoredAccount = { activationCode: EncryptedCode; baseUrl: string; user: SessionUser }
+type ActiveSession = BackendAuth & { tokenExpiresAt: number; user: SessionUser; codeHash: string }
 
 export interface BackendSessionOptions {
   fetchImpl: HttpFetch
   log?: (chunk: string) => void
   now?: () => number
-  onExpired?: (previous: SessionSnapshotPort) => void
+  onExpired?: (previous: DesktopAuthSnapshot) => void
   safeStorage?: null | SafeStorageApi
   userDataDir: string
 }
 
-function encryptToken(raw: string, safeStorage?: null | SafeStorageApi): EncryptedToken {
-  if (!safeStorage?.isEncryptionAvailable?.()) {
-    throw new SessionError({
-      code: 'safe-storage-unavailable',
-      message: '安全存储不可用，无法保存激活码。请启用系统钥匙串后重试。'
-    })
-  }
-
-  return { encoding: 'safeStorage', value: safeStorage.encryptString(raw).toString('base64') }
-}
-
-function decryptToken(blob: unknown, safeStorage?: null | SafeStorageApi): string {
-  const value = (blob && typeof blob === 'object' ? blob : {}) as { encoding?: unknown; value?: unknown }
-
-  if (value.encoding !== 'safeStorage' || typeof value.value !== 'string') {
-    throw new Error('activation code is not a safeStorage blob')
-  }
-
-  if (!safeStorage?.isEncryptionAvailable?.() || !safeStorage.decryptString) {
-    throw new Error('safe storage is unavailable')
-  }
-
-  const code = safeStorage.decryptString(Buffer.from(value.value, 'base64'))
-
-  if (!code) {
-    throw new Error('decrypted activation code is empty')
-  }
-
-  return code
-}
-
-function normalizeUser(raw: unknown): null | SessionUser {
-  if (!raw || typeof raw !== 'object') {
-    return null
-  }
-
-  const user = raw as { id?: unknown; username?: unknown }
-
-  if (!isResourceId(user.id) || typeof user.username !== 'string' || !user.username) {
-    return null
-  }
-
-  return { id: user.id, username: user.username }
+function digest(value: string): string {
+  return createHash('sha256').update(value).digest('hex')
 }
 
 function accountId(baseUrl: string, userId: string): string {
-  return createHash('sha256').update(`${baseUrl}\0${userId}`).digest('hex')
+  return digest(`${baseUrl}\0${userId}`)
 }
 
-function decodeActivationCode(code: string): string {
-  const raw = Buffer.from(code, 'base64url').toString('utf8')
-  let data: { b?: unknown; t?: unknown }
+function validUser(value: unknown): value is SessionUser {
+  return isRecord(value) && isResourceId(value.id) && typeof value.username === 'string' && !!value.username.trim()
+}
 
+function decodeBaseUrl(code: string): string {
+  // 解码异常可能包含原始凭据，不能作为日志或 cause 转发。
   try {
-    data = JSON.parse(raw) as { b?: unknown; t?: unknown }
+    if (code.length <= 2048 && /^[A-Za-z0-9_-]+={0,2}$/.test(code)) {
+      const data: unknown = JSON.parse(Buffer.from(code, 'base64url').toString('utf8'))
+
+      if (
+        isRecord(data) &&
+        typeof data.b === 'string' &&
+        typeof data.t === 'string' &&
+        /^[A-Za-z0-9_-]{43}$/.test(data.t)
+      ) {
+        return normalizeBaseUrl(data.b)
+      }
+    }
   } catch {
-    // JSON.parse 的错误文案会引用输入片段，激活码含令牌，原始错误不能进入日志或 cause。
-    throw new Error('activation code is not valid JSON')
+    throw new SessionError('invalid-code', '激活码格式无效。')
   }
 
-  if (typeof data.b !== 'string' || !data.b || typeof data.t !== 'string' || !data.t) {
-    throw new Error('activation code missing required fields')
-  }
-
-  return normalizeBaseUrl(data.b)
+  throw new SessionError('invalid-code', '激活码格式无效。')
 }
 
-function readStoredAccount(item: unknown, safeStorage?: null | SafeStorageApi): SavedAccount {
-  if (!item || typeof item !== 'object') {
-    throw new Error('malformed entry')
+function checkedAccount(item: unknown): StoredAccount {
+  if (isRecord(item) && validUser(item.user) && typeof item.baseUrl === 'string' && isRecord(item.activationCode)) {
+    const { encoding, value } = item.activationCode
+
+    if (encoding === 'safeStorage' && typeof value === 'string' && value) {
+      return {
+        baseUrl: normalizeBaseUrl(item.baseUrl),
+        user: { id: item.user.id, username: item.user.username },
+        activationCode: { encoding, value }
+      }
+    }
   }
 
-  const stored = item as { activationCode?: unknown; baseUrl?: unknown; user?: unknown }
+  throw new SessionError('invalid-account', '本机账户记录损坏。')
+}
 
-  if (typeof stored.baseUrl !== 'string') {
-    throw new Error('missing base URL')
+function sessionError(error: unknown): never {
+  if (!(error instanceof ApiError)) {
+    throw error
   }
 
-  const user = normalizeUser(stored.user)
-
-  if (!user) {
-    throw new Error('invalid user')
+  if (error.isLoginExpired) {
+    throw new SessionError('bad-credentials', '登录凭据已失效，请重新激活。', 401)
   }
 
-  const code = decryptToken(stored.activationCode, safeStorage)
-  const baseUrl = decodeActivationCode(code)
+  throw new SessionError(error.code, error.message, error.status ?? undefined, { cause: error })
+}
 
-  if (baseUrl !== normalizeBaseUrl(stored.baseUrl)) {
-    throw new Error('base URL does not match the activation code')
-  }
-
-  return { activationCode: code, baseUrl, id: accountId(baseUrl, user.id), user }
+function snapshotOf({ accountId, sessionId, tokenExpiresAt }: ActiveSession): DesktopAuthSnapshot {
+  return { accountId, sessionId, tokenExpiresAt }
 }
 
 export function createBackendSession(options: BackendSessionOptions): BackendSessionPort {
-  const { fetchImpl, now = () => Date.now(), safeStorage = null, userDataDir } = options
+  const { fetchImpl, now = Date.now, safeStorage, userDataDir, log = () => {} } = options
 
   if (!userDataDir || typeof fetchImpl !== 'function') {
-    throw new SessionError({ code: 'invalid-session-options', message: 'userDataDir and fetchImpl are required' })
+    throw new SessionError('invalid-session-options', 'userDataDir and fetchImpl are required')
   }
 
-  const sessionPath = path.join(userDataDir, SESSION_FILENAME)
-  const log = options.log ?? (() => {})
-  let loaded = false
-  let accounts: SavedAccount[] = []
-  // 读取失败的条目原样写回：安全存储暂不可用等情况下，下次保存不能把账户永久删掉。
-  const unreadableAccounts: unknown[] = []
-  let activeAccountId: null | string = null
-  let cached: null | ActiveSession = null
-  let refreshTimer: NodeJS.Timeout | null = null
-  let pendingRefresh: Promise<null | SessionSnapshotPort> | null = null
-  let sessionEpoch = 0
+  const sessionPath = path.join(userDataDir, 'agent-session.json')
   const enqueue = createSerialQueue()
-  const backendAt = (baseUrl: string): BackendClientPort => createBackendClient({ baseUrl, fetch: fetchImpl })
+  const backendAt = (baseUrl: string) => createBackendClient({ baseUrl, fetch: fetchImpl })
+  let accounts = new Map<string, StoredAccount>()
+  const unreadable: unknown[] = []
+  let loaded = false
+  let damaged = false
+  let selected: string | null = null
+  let cached: ActiveSession | null = null
+  let timer: NodeJS.Timeout | undefined
+  let pendingRefresh: { context: string; promise: Promise<DesktopAuthSnapshot> } | null = null
 
-  const logoutBackend = (account: ActiveSession): Promise<unknown> =>
-    backendAt(account.baseUrl).invoke('user.logout', {}, { headers: { Authorization: `Bearer ${account.token}` } })
-
+  // 只索引账户元数据。密文在切换到对应账户时才交给钥匙串。
   function loadAccounts(): void {
     if (loaded) {
       return
     }
 
-    loaded = true
-    const record = safeReadJson<Partial<StoredAccountsPayload>>(sessionPath)
+    let record: unknown
 
-    if (!Array.isArray(record?.accounts)) {
+    try {
+      record = readLocalJson(sessionPath)
+    } catch (error) {
+      throw new SessionError('session-read-failed', '无法读取本机账户，请检查文件访问权限。', undefined, {
+        cause: error
+      })
+    }
+
+    loaded = true
+
+    if (record === undefined) {
       return
     }
 
-    record.accounts.forEach((item, index) => {
-      let account: SavedAccount
+    if (!isRecord(record) || !Array.isArray(record.accounts)) {
+      damaged = true
+      log('[session] Invalid account file, preserving original before next save')
 
+      return
+    }
+
+    for (const entry of record.accounts) {
       try {
-        account = readStoredAccount(item, safeStorage)
-      } catch (error) {
-        log(`[session] stored account #${index} not loaded: ${errorMessage(error)}`)
-        unreadableAccounts.push(item)
+        const saved = checkedAccount(entry)
+        const id = accountId(saved.baseUrl, saved.user.id)
 
-        return
+        if (!accounts.has(id)) {
+          accounts.set(id, saved)
+        }
+      } catch {
+        unreadable.push(entry)
+        log('[session] Malformed saved account preserved')
       }
-
-      if (!accounts.some(existing => existing.id === account.id)) {
-        accounts.push(account)
-      }
-    })
-
-    activeAccountId = typeof record.activeAccountId === 'string' ? record.activeAccountId : null
-  }
-
-  async function persist(nextAccounts: SavedAccount[], nextActiveAccountId: null | string): Promise<void> {
-    const stored: StoredAccount[] = nextAccounts.map(account => ({
-      activationCode: encryptToken(account.activationCode, safeStorage),
-      baseUrl: account.baseUrl,
-      user: account.user
-    }))
-
-    const payload: StoredAccountsPayload = {
-      accounts: [...stored, ...unreadableAccounts],
-      activeAccountId: nextActiveAccountId
     }
 
-    await atomicWriteFile(sessionPath, JSON.stringify(payload, null, 2))
-  }
+    const active = record.activeAccountId
 
-  function clearRefreshTimer(): void {
-    if (refreshTimer) {
-      clearTimeout(refreshTimer)
+    if (typeof active === 'string' && accounts.has(active)) {
+      selected = active
+    } else if (active != null) {
+      damaged = true
+      log('[session] Selected account is missing')
     }
-
-    refreshTimer = null
   }
 
-  function clearActive(): void {
-    sessionEpoch++
-    clearRefreshTimer()
+  async function preserveOriginal() {
+    if (damaged) {
+      await preserveDamagedFile(sessionPath)
+      damaged = false
+    }
+  }
+
+  async function persist(next: Map<string, StoredAccount>, activeAccountId: string | null) {
+    await preserveOriginal()
+    await atomicWriteFile(sessionPath, JSON.stringify({ accounts: [...next.values(), ...unreadable], activeAccountId }))
+    accounts = next
+    selected = activeAccountId
+  }
+
+  function clearActive() {
+    clearTimeout(timer)
     pendingRefresh = null
     cached = null
   }
 
-  function snapshot(): null | SessionSnapshotPort {
-    if (!cached) {
-      return null
-    }
-
-    return {
-      accountId: cached.id,
-      baseUrl: cached.baseUrl,
-      hasToken: true,
-      sessionId: cached.sessionId,
-      tokenExpiresAt: cached.tokenExpiresAt,
-      user: cached.user
+  function expire(current: ActiveSession) {
+    if (current === cached) {
+      clearActive()
+      options.onExpired?.(snapshotOf(current))
     }
   }
 
-  function listAccounts(): AccountSummary[] {
-    loadAccounts()
+  function active() {
+    if (cached && now() >= cached.tokenExpiresAt) {
+      expire(cached)
+    }
 
-    return accounts.map(account => ({
-      active: Boolean(cached?.token && cached.id === account.id),
-      baseUrl: account.baseUrl,
-      id: account.id,
-      username: account.user.username
+    return cached
+  }
+
+  function getSession() {
+    const current = active()
+
+    return current ? snapshotOf(current) : null
+  }
+
+  function listAccounts(): DesktopAccount[] {
+    try {
+      loadAccounts()
+    } catch {
+      log('[session] Account index unavailable')
+
+      return []
+    }
+
+    const owner = active()?.accountId
+
+    return Array.from(accounts, ([id, { user, baseUrl }]) => ({
+      active: id === owner,
+      id,
+      baseUrl,
+      username: user.username
     }))
   }
 
-  function translateBackendError(error: unknown): never {
-    if (!(error instanceof ApiError)) {
-      throw error
+  function validate(response: ApiResponse<'user.activate'>, expectedId?: string) {
+    const token = response?.access_token
+    const user = response?.user
+    const seconds = response?.expires_in
+    const tokenExpiresAt = now() + seconds * 1000
+
+    if (
+      typeof token !== 'string' ||
+      !token ||
+      /\s/.test(token) ||
+      !validUser(user) ||
+      !Number.isSafeInteger(seconds) ||
+      seconds <= 0 ||
+      !Number.isSafeInteger(tokenExpiresAt)
+    ) {
+      throw new SessionError('invalid-session-response', '服务器返回的登录信息不完整。')
     }
 
-    if (error.isLoginExpired) {
-      throw new SessionError({ cause: error, code: 'bad-credentials', message: '激活码无效。', status: 401 })
+    if (expectedId && user.id !== expectedId) {
+      throw new SessionError('wrong-account', '返回的账户身份不一致，未切换账户。')
     }
 
-    throw new SessionError({
-      cause: error,
-      code: error.code || 'backend-error',
-      message: error.message,
-      status: error.status ?? undefined
-    })
+    return { token, tokenExpiresAt, user: { id: user.id, username: user.username } }
   }
 
-  function validateResponse(
-    response: TokenAuthResponse,
-    fallbackCode: string
-  ): { expiresAt: number; token: string; user: SessionUser } {
-    const user = normalizeUser(response?.user)
-
-    if (!response || typeof response.access_token !== 'string' || !response.access_token || !user) {
-      throw new SessionError({ code: fallbackCode, message: 'Backend did not return a valid session.' })
-    }
-
-    if (!Number.isFinite(response.expires_in) || response.expires_in <= 0) {
-      throw new SessionError({ code: fallbackCode, message: 'Backend did not return a valid token expiry.' })
-    }
-
-    return { expiresAt: now() + response.expires_in * 1000, token: response.access_token, user }
-  }
-
-  function scheduleRefresh(refreshAt?: number, payload: RefreshPayload = {}): void {
-    clearRefreshTimer()
-
-    const current = cached
+  function scheduleRefresh(current: ActiveSession, retryAt?: number, payload: RefreshPayload = {}) {
+    clearTimeout(timer)
     const time = now()
-
-    if (!current) {
-      return
-    }
-
     const ttl = current.tokenExpiresAt - time
 
     const due = Math.min(
       current.tokenExpiresAt,
-      refreshAt ?? current.tokenExpiresAt - (ttl > REFRESH_LEAD_MS ? REFRESH_LEAD_MS : ttl / 2)
+      retryAt ?? current.tokenExpiresAt - (ttl > REFRESH_LEAD_MS ? REFRESH_LEAD_MS : ttl / 2)
     )
 
-    refreshTimer = setTimeout(
+    timer = setTimeout(
       () => {
-        refreshTimer = null
-
-        if (cached !== current) {
+        if (active() !== current) {
           return
         }
 
-        if (now() >= current.tokenExpiresAt) {
-          void expireCurrent(current).catch(error =>
-            log(`[session] expiring the session failed: ${errorMessage(error)}`)
-          )
-        } else if (now() < due) {
-          scheduleRefresh(due, payload)
+        if (now() < due) {
+          scheduleRefresh(current, due, payload)
         } else {
-          void refresh(payload).catch(error => log(`[session] proactive refresh failed: ${errorMessage(error)}`))
+          void refresh(payload).catch(() => log('[session] Proactive refresh failed'))
         }
       },
       Math.min(Math.max(1, Math.ceil(due - time)), MAX_TIMER_DELAY_MS)
     )
-    refreshTimer.unref?.()
+    timer.unref()
   }
 
-  function expireCurrent(current: ActiveSession): Promise<void> {
-    return enqueue(() => {
-      if (cached !== current) {
-        return
-      }
-
-      const previous = snapshot()
-      clearActive()
-
-      if (previous) {
-        options.onExpired?.(previous)
-      }
-    })
+  function logoutBackend(session: ActiveSession) {
+    return backendAt(session.baseUrl).invoke(
+      'user.logout',
+      {},
+      { headers: { Authorization: `Bearer ${session.token}` } }
+    )
   }
 
-  function retirePrevious(previous: null | ActiveSession, next: ActiveSession): void {
-    if (!previous || previous.id === next.id) {
-      return
-    }
-
-    void logoutBackend(previous).catch(error => {
-      log(`[session] previous account logout failed: ${errorMessage(error)}`)
-    })
+  function retire(session: ActiveSession) {
+    void logoutBackend(session).catch(() => log('[session] Could not sign out retired session'))
   }
 
-  async function activateCode(code: string, clientContext?: BackendClientContext): Promise<null | SessionSnapshotPort> {
-    loadAccounts()
-
-    if (cached?.activationCode === code && cached.tokenExpiresAt > now()) {
-      return snapshot()
+  function encrypt(code: string): EncryptedCode {
+    if (!safeStorage?.isEncryptionAvailable()) {
+      throw new SessionError('safe-storage-unavailable', '安全存储不可用，请启用系统钥匙串后重试。')
     }
 
-    // 预检：安全存储不可用时先失败，避免网络激活成功后无法保存凭据。
-    encryptToken(code, safeStorage)
+    return { encoding: 'safeStorage', value: safeStorage.encryptString(code).toString('base64') }
+  }
 
-    let baseUrl: string
+  async function activateCode(
+    code: string,
+    clientContext?: BackendClientContext,
+    saved?: StoredAccount
+  ): Promise<DesktopAuthSnapshot> {
+    const baseUrl = decodeBaseUrl(code)
 
-    try {
-      baseUrl = decodeActivationCode(code)
-    } catch (error) {
-      throw new SessionError({ cause: error, code: 'invalid-code', message: '激活码格式无效。' })
+    if (saved && saved.baseUrl !== baseUrl) {
+      throw new SessionError('wrong-server', '已保存的账户与激活码服务器不一致。')
     }
 
-    let response: TokenAuthResponse
+    const codeHash = digest(code)
+    const previous = active()
 
-    try {
-      response = await backendAt(baseUrl).invoke('user.activate', {
-        body: { client_context: clientContext || undefined, code }
-      })
-    } catch (error) {
-      return translateBackendError(error)
+    if (previous?.codeHash === codeHash && (!saved || saved.user.id === previous.user.id)) {
+      return snapshotOf(previous)
     }
 
-    const verified = validateResponse(response, 'invalid-activate-response')
+    // 远端激活会替换旧会话，先确认本机可安全保存。
+    const activationCode = saved?.activationCode ?? encrypt(code)
+    await preserveOriginal()
+
+    const response = await backendAt(baseUrl)
+      .invoke('user.activate', { body: { client_context: clientContext ?? undefined, code } })
+      .catch(sessionError)
+
+    const verified = validate(response, saved?.user.id)
     const id = accountId(baseUrl, verified.user.id)
-    const account: SavedAccount = { activationCode: code, baseUrl, id, user: verified.user }
-    const nextAccounts = [...accounts.filter(item => item.id !== id), account]
-    await persist(nextAccounts, id)
+    const next = { ...verified, accountId: id, baseUrl, sessionId: randomUUID(), codeHash }
 
-    const previous = cached
-    clearActive()
-    accounts = nextAccounts
-    activeAccountId = id
-    cached = { ...account, sessionId: randomUUID(), token: verified.token, tokenExpiresAt: verified.expiresAt }
-    scheduleRefresh()
-    retirePrevious(previous, cached)
-    log(`[session] activate ok base=${baseUrl} user=${verified.user.username}`)
+    if (!saved || selected !== id || verified.user.username !== saved.user.username) {
+      try {
+        await persist(new Map(accounts).set(id, { baseUrl, user: verified.user, activationCode }), id)
+      } catch (error) {
+        retire(next)
 
-    return snapshot()
-  }
+        if (cached?.accountId === id) {
+          expire(cached)
+        }
 
-  function activate({
-    clientContext,
-    code
-  }: { clientContext?: BackendClientContext; code?: string } = {}): Promise<null | SessionSnapshotPort> {
-    if (!code) {
-      return Promise.reject(new SessionError({ code: 'missing-code', message: 'Activation code is required.' }))
+        throw new SessionError('session-write-failed', '无法保存账户，请检查本机可用空间和写入权限。', undefined, {
+          cause: error
+        })
+      }
     }
 
-    return enqueue(() => activateCode(code, clientContext))
+    if (cached && cached.accountId !== id) {
+      retire(cached)
+    }
+
+    clearActive()
+    cached = next
+    scheduleRefresh(next)
+    log('[session] Account activated')
+
+    return snapshotOf(next)
   }
 
-  function switchAccount(
-    id: string,
-    payload: { clientContext?: BackendClientContext } = {}
-  ): Promise<null | SessionSnapshotPort> {
+  function activate({ code, clientContext }: { code?: string; clientContext?: BackendClientContext } = {}) {
+    return enqueue(() => {
+      if (typeof code !== 'string' || !code.trim()) {
+        throw new SessionError('missing-code', '请输入激活码。')
+      }
+
+      loadAccounts()
+
+      return activateCode(code.trim(), clientContext)
+    })
+  }
+
+  function activateSaved(id: string, clientContext?: BackendClientContext) {
+    const saved = accounts.get(id)
+
+    if (!saved) {
+      throw new SessionError('account-not-found', '该账户未保存在本机。')
+    }
+
+    let code: string
+
+    try {
+      if (!safeStorage?.isEncryptionAvailable() || !safeStorage.decryptString) {
+        throw new Error()
+      }
+
+      code = safeStorage.decryptString(Buffer.from(saved.activationCode.value, 'base64'))
+    } catch {
+      throw new SessionError('safe-storage-unavailable', '无法解密账户，请检查钥匙串或重新激活。')
+    }
+
+    return activateCode(code, clientContext, saved)
+  }
+
+  function restoreSession() {
     return enqueue(async () => {
       loadAccounts()
-      const account = accounts.find(item => item.id === id)
 
-      if (!account) {
-        throw new SessionError({ code: 'account-not-found', message: '该账户未保存在本机。' })
+      if (damaged) {
+        throw new SessionError('invalid-session-file', '本机账户文件损坏，原文件将保留。')
       }
 
-      return activateCode(account.activationCode, payload.clientContext)
+      return selected ? activateSaved(selected) : null
     })
   }
 
-  function refresh(payload: RefreshPayload = {}): Promise<null | SessionSnapshotPort> {
-    const requested = cached
+  function switchAccount(id: string, { clientContext }: { clientContext?: BackendClientContext } = {}) {
+    return enqueue(() => {
+      loadAccounts()
 
-    if (!requested) {
-      return Promise.reject(
-        new SessionError({ code: 'not-logged-in', message: 'Cannot refresh without an active session.' })
-      )
+      return activateSaved(id, clientContext)
+    })
+  }
+
+  function refresh(payload: RefreshPayload = {}): Promise<DesktopAuthSnapshot> {
+    const current = active()
+
+    if (!current) {
+      return Promise.reject(new SessionError('not-logged-in', '请先登录。'))
     }
 
+    const context = JSON.stringify(payload.clientContext ?? null)
+
     if (pendingRefresh) {
-      if (!payload.clientContext) {
-        return pendingRefresh
+      if (!payload.clientContext || context === pendingRefresh.context) {
+        return pendingRefresh.promise
       }
 
-      // 带新上下文的手动续签需要前一次轮换后的 JWT。
-      return pendingRefresh.then(() => {
-        if (cached?.sessionId !== requested.sessionId) {
-          throw new SessionError({ code: 'session-superseded', message: 'Session changed during refresh.' })
+      return pendingRefresh.promise.then(() => {
+        if (cached?.sessionId !== current.sessionId) {
+          throw new SessionError('session-superseded', '账户会话已切换。')
         }
 
         return refresh(payload)
       })
     }
 
-    const result = refreshCurrent(requested, payload).finally(() => {
-      if (pendingRefresh === result) {
+    const promise = refreshCurrent(current, payload).finally(() => {
+      if (pendingRefresh?.promise === promise) {
         pendingRefresh = null
       }
     })
 
-    pendingRefresh = result
+    pendingRefresh = { context, promise }
 
-    return result
+    return promise
   }
 
-  async function refreshCurrent(current: ActiveSession, payload: RefreshPayload): Promise<null | SessionSnapshotPort> {
-    const epoch = sessionEpoch
-
+  async function refreshCurrent(current: ActiveSession, payload: RefreshPayload) {
     try {
       const response = await backendAt(current.baseUrl).invoke(
         'user.refresh_session',
-        {
-          body: { client_context: payload.clientContext || undefined }
-        },
+        { body: { client_context: payload.clientContext ?? undefined } },
         { headers: { Authorization: `Bearer ${current.token}` } }
       )
 
-      if (epoch !== sessionEpoch || cached?.id !== current.id) {
-        throw new SessionError({ code: 'session-superseded', message: 'Session changed during refresh.' })
+      if (cached !== current) {
+        throw new SessionError('session-superseded', '账户会话已切换。')
       }
 
-      const verified = validateResponse(response, 'invalid-refresh-response')
+      cached = { ...current, ...validate(response, current.user.id) }
+      scheduleRefresh(cached)
 
-      if (verified.user.id !== current.user.id) {
-        throw new SessionError({
-          code: 'invalid-refresh-response',
-          message: 'Backend returned another user during refresh.'
-        })
-      }
-
-      cached = { ...current, token: verified.token, tokenExpiresAt: verified.expiresAt }
-      sessionEpoch++
-      scheduleRefresh()
-
-      return snapshot()
+      return snapshotOf(cached)
     } catch (error) {
-      if (epoch === sessionEpoch) {
+      if (cached === current) {
         if (now() >= current.tokenExpiresAt || (error instanceof ApiError && error.isLoginExpired)) {
-          await expireCurrent(current)
+          expire(current)
         } else if (isRetryableBackendError(error) || (error instanceof ApiError && error.status === 429)) {
-          const retryAfter = error instanceof ApiError ? error.retryAfterMs : undefined
-          scheduleRefresh(now() + Math.max(1000, retryAfter ?? REFRESH_RETRY_FALLBACK_MS), payload)
+          const after = error instanceof ApiError ? error.retryAfterMs : undefined
+          scheduleRefresh(current, now() + Math.max(1000, after ?? 5000), payload)
         } else {
-          scheduleRefresh(current.tokenExpiresAt)
+          scheduleRefresh(current, current.tokenExpiresAt)
         }
       }
 
-      return translateBackendError(error)
+      return sessionError(error)
     }
   }
 
-  function logout(
-    sessionId: string
-  ): Promise<{ backendUnreachable?: boolean; error?: string; ignored?: boolean; ok: boolean }> {
+  function logout(sessionId: string) {
     return enqueue(async () => {
-      if (cached?.sessionId !== sessionId) {
+      const previous = cached
+
+      if (!previous || previous.sessionId !== sessionId) {
         return { ignored: true, ok: true }
       }
 
-      const previous = cached
       clearActive()
-
-      if (!previous) {
-        return { ok: true }
-      }
 
       try {
         await logoutBackend(previous)
 
         return { ok: true }
-      } catch (error) {
-        const message = errorMessage(error)
-        log(`[session] logout backend call failed: ${message}`)
+      } catch {
+        log('[session] Backend logout could not be confirmed')
 
-        return { backendUnreachable: true, error: message, ok: true }
+        return { backendUnreachable: true, error: '未能确认服务器已退出登录。', ok: true }
       }
     })
   }
 
-  function removeAccount(id: string): Promise<void> {
+  function removeAccount(id: string) {
     return enqueue(async () => {
       loadAccounts()
+      const next = new Map(accounts)
 
-      if (!accounts.some(item => item.id === id)) {
+      if (!next.delete(id)) {
         return
       }
 
-      const nextAccounts = accounts.filter(item => item.id !== id)
-      const nextActive = activeAccountId === id ? null : activeAccountId
-      await persist(nextAccounts, nextActive)
-      accounts = nextAccounts
-      activeAccountId = nextActive
+      await persist(next, selected === id ? null : selected)
 
-      if (cached?.id === id) {
-        const previous = cached
+      if (cached?.accountId === id) {
+        retire(cached)
         clearActive()
-        void logoutBackend(previous).catch(error => {
-          log(`[session] removed account logout failed: ${errorMessage(error)}`)
-        })
       }
     })
-  }
-
-  function restoreSession(): Promise<null | SessionSnapshotPort> {
-    return enqueue(async () => {
-      loadAccounts()
-      const selected = accounts.find(item => item.id === activeAccountId)
-
-      if (!selected) {
-        return null
-      }
-
-      try {
-        return await activateCode(selected.activationCode)
-      } catch (error) {
-        log(`[session] restore activation failed: ${errorMessage(error)}`)
-
-        return null
-      }
-    })
-  }
-
-  function getToken(): null | string {
-    return cached?.token ?? null
   }
 
   return {
     activate,
-    getSession: snapshot,
-    getSelectedAccountId: () => {
+    getSession,
+    getSelectedAccount: () => {
       loadAccounts()
+      const saved = selected && accounts.get(selected)
 
-      return activeAccountId
+      return selected && saved ? { id: selected, baseUrl: saved.baseUrl } : null
     },
-    getToken,
+    getCurrentAuth: () => {
+      const current = active()
+
+      if (!current) {
+        return null
+      }
+
+      const { accountId, baseUrl, sessionId, token } = current
+
+      return { accountId, baseUrl, sessionId, token }
+    },
     listAccounts,
     logout,
     refresh,

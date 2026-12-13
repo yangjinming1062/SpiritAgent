@@ -1,9 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
-import { playDataUrl, playVoiceSample, sampleLine, type VoiceDesignPreview } from '@/features/speech'
+import {
+  type AudioPlaybackResult,
+  playDataUrl,
+  playVoiceSample,
+  sampleLine,
+  type VoiceDesignPreview
+} from '@/features/speech'
 import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
 import { failureText } from '@/shared/lib/ipc-error'
-import { backendApi } from '@/shared/platform/desktop'
+import { loadAssetDataUrl } from '@/shared/lib/media-cache'
 import { useStrings } from '@/shared/strings'
 
 /** 试听播放：持唯一播放身份与中断控制器，失去活动资格即释放，迟到结果不再出声。 */
@@ -52,7 +58,7 @@ export function useVoicePreview({
 
   const play = async (
     key: string,
-    playAudio: (signal: AbortSignal, live: () => boolean) => Promise<void>
+    playAudio: (signal: AbortSignal, live: () => boolean) => Promise<AudioPlaybackResult>
   ): Promise<void> => {
     if (playing === key) {
       stop()
@@ -73,7 +79,11 @@ export function useVoicePreview({
     setPlaying(key)
 
     try {
-      await playAudio(signal, live)
+      const result = await playAudio(signal, live)
+
+      if ((result === 'media-error' || result === 'output-error') && live()) {
+        setPlaybackError(t.previewFailed)
+      }
     } catch (failure) {
       if (live()) {
         setPlaybackError(failureText(failure, t.previewFailed))
@@ -87,25 +97,16 @@ export function useVoicePreview({
 
   const previewAudio = (url: string): Promise<void> =>
     play(url, async (signal, live) => {
-      const dataUrl = url.startsWith('data:') ? url : await backendApi().apiAsset({ url, preferCache: true })
+      const dataUrl = url.startsWith('data:') ? url : await loadAssetDataUrl({ url, preferCache: true })
 
-      if (!dataUrl) {
-        throw new Error(t.previewFailed)
+      if (!dataUrl || !live()) {
+        return dataUrl ? 'interrupted' : 'media-error'
       }
 
-      if (live()) {
-        const result = await playDataUrl(dataUrl, { signal })
-
-        if (result === 'media-error' || result === 'output-error') {
-          throw new Error(t.previewFailed)
-        }
-      }
+      return playDataUrl(dataUrl, { signal })
     })
 
-  const previewFixed = (id: string): Promise<void> =>
-    play(id, async signal => {
-      await playVoiceSample(sampleLine(), id, 'voice.preview', signal)
-    })
+  const previewFixed = (id: string) => play(id, signal => playVoiceSample(sampleLine(), id, signal))
 
   // 先制作再试听：生成期间用户切页或重新播放都不能让旧预览出声。
   const previewCreation = (blocked: boolean, create: () => Promise<VoiceDesignPreview | null>): void => {

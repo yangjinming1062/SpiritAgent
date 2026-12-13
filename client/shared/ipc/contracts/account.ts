@@ -5,11 +5,8 @@ import type { DesktopApiResult } from './session'
 
 export interface DesktopAuthSnapshot {
   accountId: string
-  baseUrl: null | string
-  hasToken: boolean
   sessionId: string
-  tokenExpiresAt: null | number
-  user: null | { username: string }
+  tokenExpiresAt: number
 }
 
 export interface DesktopActivatePayload {
@@ -17,7 +14,6 @@ export interface DesktopActivatePayload {
 }
 
 export interface DesktopAuthBroadcast {
-  authenticated: boolean
   /** 仅明确移除账户时携带；各窗口删除该账户的持久缓存。 */
   removedAccountId?: string
   snapshot: DesktopAuthSnapshot | null
@@ -38,6 +34,7 @@ export type DesktopApiInvoke = <Operation extends DesktopApiOperationKey>(
 ) => Promise<DesktopApiResult<ApiResponse<Operation>>>
 
 export interface SpiritAgentSelectPathsOptions {
+  multiple?: boolean
   directories?: boolean
   filters?: Array<{ extensions: string[]; name: string }>
   title: string

@@ -29,9 +29,14 @@ export function createChatMessageBodies($list: WritableAtom<ChatMessageListItem[
     listeners.get(id)?.forEach(listener => listener())
   }
 
-  // 行和正文同时变更时，列表通知已覆盖结构投影。先发布完整状态，再通知单行正文订阅。
   function replaceRows(items: ChatMessageListItem[], next: Record<string, ChatMessageBody>): void {
     const previous = bodies
+    const list = $list.get()
+
+    if (items.length === list.length && items.every((row, i) => row === list[i] && next[row.id] === previous[row.id])) {
+      return
+    }
+
     bodies = next
     $list.set(items)
 
@@ -42,7 +47,11 @@ export function createChatMessageBodies($list: WritableAtom<ChatMessageListItem[
     }
   }
 
-  function patchRows(items: ChatMessageListItem[], added: Record<string, ChatMessageBody>, removed: Set<string>): void {
+  function patchRows(
+    items: ChatMessageListItem[],
+    added: Record<string, ChatMessageBody>,
+    removed: Set<string> = new Set()
+  ): void {
     for (const id of removed) {
       delete bodies[id]
     }

@@ -1,4 +1,9 @@
+import type { SessionMessage } from '@protocol'
+
+import { projectSessionMessages } from './chat-history-projection'
 import type { ConversationState } from './chat-runtime-state'
+import type { ChatMessageListItem, ReasoningSource } from './chat-runtime-types'
+import { nextChatMessageId } from './conversation-state'
 import { createAssistantProjection } from './projection/assistant'
 import { createRowWriter } from './projection/base'
 import { createCompanionBubbleProjection } from './projection/companion-bubble'
@@ -13,40 +18,37 @@ export function createChatMessageController(state: ConversationState) {
     state,
     mediaUpdates: new Map(),
     videoQueueUpdates: new Map(),
-    inflight: { value: null }
+    inflight: null
   }
 
   const rows = createRowWriter(shared)
   const users = createUserMessageProjection(shared, rows)
   const assistant = createAssistantProjection(shared, rows, users)
   const media = createMediaProjection(shared, rows)
-  const bubbles = createCompanionBubbleProjection(shared, rows, media)
+  const bubbles = createCompanionBubbleProjection(shared, rows)
   const terminal = createTerminalProjection(shared, rows, assistant)
+
+  const { lastAssistantMessage: _last, ...assistantActions } = assistant
 
   return {
     api: {
       pushMediaMessage: users.pushMediaMessage,
       pushUserMessage: users.pushUserMessage,
-      bindTrailingAssistantMessageId: assistant.bindTrailingAssistantMessageId,
-      pushStatusPill: assistant.pushStatusPill,
-      setTurnHadBubbleBreak: assistant.setTurnHadBubbleBreak,
-      beginAssistantMessage: assistant.beginAssistantMessage,
-      appendAssistantDelta: assistant.appendAssistantDelta,
-      appendAssistantReasoningDelta: assistant.appendAssistantReasoningDelta,
-      setAssistantTool: assistant.setAssistantTool,
-      finalizeAssistantMessage: assistant.finalizeAssistantMessage,
-      appendCompanionBubble: bubbles.appendCompanionBubble,
-      enqueueCompanionVoices: bubbles.enqueueCompanionVoices,
-      finalizeCompanionReply: bubbles.finalizeCompanionReply,
-      updateMediaBubble: media.updateMediaBubble,
-      updateVideoQueue: media.updateVideoQueue,
-      updateVoiceBubble: media.updateVoiceBubble,
-      forgetDeletedVoiceMessages: media.forgetDeletedVoiceMessages,
+      ...assistantActions,
+      ...bubbles,
+      ...media,
       markAssistantTerminal: terminal.markAssistantTerminal
     },
     internal: {
-      companionBubbleBody: rows.companionBubbleBody,
-      appendMessage: rows.appendMessage,
+      projectHistory: (messages: SessionMessage[], previous: ChatMessageListItem[] = [], prefix?: ReasoningSource[]) =>
+        projectSessionMessages(messages, {
+          splitUserBubbles: users.splitUserBubblesEnabled(),
+          previous,
+          prefix,
+          previousBodies: state.stores.$chatMessageBodies.get(),
+          nextMessageId: nextChatMessageId,
+          projectBubble: rows.companionBubbleBody
+        }),
       splitUserBubblesEnabled: users.splitUserBubblesEnabled,
       reconcilePersistedMessages: users.reconcilePersistedMessages,
       clearReplyState: terminal.clearReplyState,

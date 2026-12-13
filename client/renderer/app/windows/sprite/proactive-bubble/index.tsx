@@ -4,7 +4,6 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import { openSessionSurface } from '@/app/workflows/session-delivery'
 import {
   $effectiveTier,
-  $screenLocked,
   $spatialPos,
   $spatialScale,
   $spriteContentRect,
@@ -12,11 +11,11 @@ import {
   $viewport,
   computeOverlayAnchorBesideSprite
 } from '@/features/character'
-import { openWhisper } from '@/features/conversation'
 import { $proactiveBubble, pendingMessages, setProactiveBubble } from '@/features/conversation'
 import { useInteractiveRegion } from '@/shared/lib/interactive-regions'
 import { cn } from '@/shared/lib/utils'
-import { $chatVisible } from '@/shared/store/chat-visibility'
+import { $chatVisible, $whisperOpen } from '@/shared/store/chat-visibility'
+import { $surfaceScreenLocked } from '@/shared/store/surfaces'
 
 // 仅在桌面提示未读；可见期间订阅轮廓与空间状态，点击按所属会话进入对话。
 const BUBBLE_GAP = 8
@@ -27,7 +26,7 @@ export function ProactiveBubble(): React.JSX.Element | null {
   const transient = useStore($proactiveBubble)
   const pending = useStore(pendingMessages.$atom)
   const tier = useStore($effectiveTier)
-  const locked = useStore($screenLocked)
+  const locked = useStore($surfaceScreenLocked)
   const state = transient ?? pending.findLast(item => !item.silent)
   const chatVisible = useStore($chatVisible)
 
@@ -44,7 +43,7 @@ function ProactiveBubbleView({ text, sessionId }: { text: string; sessionId?: st
   const viewport = useStore($viewport)
   const contentRect = useStore($spriteContentRect)
   const headRect = useStore($spriteHeadRect)
-  const bubbleRef = useRef<HTMLDivElement>(null)
+  const bubbleRef = useRef<HTMLButtonElement>(null)
   const [size, setSize] = useState({ width: BUBBLE_MAX_W, height: 0 })
 
   useInteractiveRegion('proactive-bubble', bubbleRef)
@@ -80,34 +79,44 @@ function ProactiveBubbleView({ text, sessionId }: { text: string; sessionId?: st
     verticalRatio: BUBBLE_VERTICAL_RATIO
   })
 
-  // 工作会话不能送进轻语：带会话的提示按会话归属选入口。
-  const handleClick = (): void => {
-    if (sessionId) {
-      openSessionSurface(sessionId)
-    } else {
-      openWhisper()
-    }
+  async function handleClick({ currentTarget }: React.MouseEvent<HTMLButtonElement>) {
+    const bubble = $proactiveBubble.get()
+    currentTarget.disabled = true
 
-    setProactiveBubble(null)
+    try {
+      if (sessionId) {
+        if (!(await openSessionSurface(sessionId))) {
+          return
+        }
+      } else {
+        $whisperOpen.set(true)
+      }
+
+      if ($proactiveBubble.get() === bubble) {
+        setProactiveBubble(null)
+      }
+    } finally {
+      currentTarget.disabled = false
+    }
   }
 
   return (
-    <div
-      className="proactive-bubble fixed z-30 w-max cursor-pointer select-none"
+    <button
+      className="proactive-bubble fixed z-30 w-max cursor-pointer rounded-2xl text-left select-none disabled:cursor-progress"
       onClick={handleClick}
       ref={bubbleRef}
       style={{ left, top, maxWidth: Math.min(BUBBLE_MAX_W, viewport.width) }}
+      type="button"
     >
-      <style>{`@keyframes proactiveIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}.proactive-bubble>span{animation:proactiveIn .25s ease-out}`}</style>
       <span
         className={cn(
-          'block rounded-2xl',
+          'block max-h-[min(12rem,calc(100vh-1rem))] overflow-y-auto rounded-2xl [overflow-wrap:anywhere]',
           side === 'right' ? 'rounded-tl-sm' : 'rounded-tr-sm',
           'border border-line-standard bg-surface-card px-3.5 py-2 text-sm leading-relaxed break-words text-strong shadow-xl backdrop-blur-glass transition hover:bg-fill-hover'
         )}
       >
         {text}
       </span>
-    </div>
+    </button>
   )
 }

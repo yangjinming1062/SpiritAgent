@@ -1,9 +1,19 @@
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 
-import { voicePlaybackKey, type VoicePlaybackRecord, type VoicePlaybackSnapshot } from '@ipc/contracts'
+import {
+  parseVoicePlaybackSnapshot,
+  sameVoicePlayback,
+  type VoicePlaybackChanged,
+  voicePlaybackKey,
+  type VoicePlaybackSnapshot,
+  type VoicePlaybackUpdate
+} from '@ipc/contracts'
+import { trimOldest } from '@runtime'
 
-import { atomicWriteFile, isAccountId } from '../shared/utils'
+import { isResourceId } from '../../../shared/resource-id'
+import { isAccountId } from '../../shared/accounts'
+import { atomicWriteFile } from '../shared/utils'
 
 import { createAccountQueue } from './account-queue'
 
@@ -11,46 +21,7 @@ interface PlaybackAccess {
   accountId: string
   sessionId: string
   isCurrent: () => boolean
-}
-
-function parseSnapshot(value: unknown): VoicePlaybackSnapshot {
-  if (!value || typeof value !== 'object' || !('records' in value) || !('revision' in value)) {
-    throw new Error('Invalid voice playback snapshot')
-  }
-
-  const { records, revision } = value
-
-  if (
-    !records ||
-    typeof records !== 'object' ||
-    Array.isArray(records) ||
-    typeof revision !== 'number' ||
-    !Number.isSafeInteger(revision) ||
-    revision < 0
-  ) {
-    throw new Error('Invalid voice playback snapshot')
-  }
-
-  const entries: Record<string, VoicePlaybackRecord> = {}
-
-  for (const [key, record] of Object.entries(records)) {
-    if (
-      !/^[1-9]\d*:\d+$/.test(key) ||
-      !record ||
-      typeof record !== 'object' ||
-      typeof record.listened !== 'boolean' ||
-      typeof record.positionSeconds !== 'number' ||
-      !Number.isFinite(record.positionSeconds) ||
-      record.positionSeconds < 0 ||
-      typeof record.read !== 'boolean'
-    ) {
-      throw new Error('Invalid voice playback record')
-    }
-
-    entries[key] = { listened: record.listened, positionSeconds: record.positionSeconds, read: record.read }
-  }
-
-  return { records: entries, revision }
+  publish: (change: VoicePlaybackChanged['change']) => void
 }
 
 export function createVoicePlaybackStore({ spiritagentHome }: { spiritagentHome: string }) {
@@ -58,13 +29,17 @@ export function createVoicePlaybackStore({ spiritagentHome }: { spiritagentHome:
   const snapshots = new Map<string, VoicePlaybackSnapshot>()
   const queue = createAccountQueue()
 
-  async function transact(
+  function snapshotOf(state: VoicePlaybackSnapshot): VoicePlaybackSnapshot {
+    return { revision: state.revision, records: { ...state.records } }
+  }
+
+  function transact<T extends VoicePlaybackChanged['change']>(
     access: PlaybackAccess,
-    change?: (snapshot: VoicePlaybackSnapshot) => VoicePlaybackSnapshot
-  ): Promise<VoicePlaybackSnapshot | null> {
+    apply: (state: VoicePlaybackSnapshot) => T
+  ): Promise<T | null> {
     const { accountId, sessionId, isCurrent } = access
 
-    if (!isAccountId(accountId) || !/^\d+$/.test(sessionId)) {
+    if (!isAccountId(accountId) || !isResourceId(sessionId)) {
       throw new Error('Invalid voice playback scope')
     }
 
@@ -82,7 +57,7 @@ export function createVoicePlaybackStore({ spiritagentHome }: { spiritagentHome:
 
       if (!snapshot) {
         try {
-          snapshot = parseSnapshot(JSON.parse(await fsp.readFile(file, 'utf8')))
+          snapshot = parseVoicePlaybackSnapshot(JSON.parse(await fsp.readFile(file, 'utf8')))
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
             throw error
@@ -96,51 +71,76 @@ export function createVoicePlaybackStore({ spiritagentHome }: { spiritagentHome:
         return null
       }
 
-      if (change) {
-        snapshot = change(snapshot)
+      // 同会话串行独占。修改前移出缓存，落盘失败自动从原文件恢复。
+      snapshots.delete(key)
+      const revision = snapshot.revision
+      const result = apply(snapshot)
+      const changed = snapshot.revision !== revision
 
-        if (!(await atomicWriteFile(file, JSON.stringify(snapshot), current))) {
+      if (changed) {
+        if (!Number.isSafeInteger(snapshot.revision)) {
+          throw new Error('Invalid voice playback revision')
+        }
+
+        if (!(await atomicWriteFile(file, JSON.stringify(snapshot), current)) || !current()) {
           return null
         }
       }
 
-      if (!current()) {
-        return null
+      snapshots.set(key, snapshot)
+      trimOldest(snapshots, 32)
+
+      if (changed) {
+        access.publish(result)
       }
 
-      snapshots.set(key, snapshot)
-
-      return snapshot
+      return result
     })
   }
 
   return {
-    get: (access: PlaybackAccess) => transact(access),
-    update: (access: PlaybackAccess, messageId: string, bubbleIndex: number, record: VoicePlaybackRecord) =>
+    get: (access: PlaybackAccess) => transact(access, snapshotOf),
+    update: (access: PlaybackAccess, update: VoicePlaybackUpdate) =>
       transact(access, snapshot => {
-        const key = voicePlaybackKey(messageId, bubbleIndex)
+        const key = voicePlaybackKey(update.messageId, update.bubbleIndex)
+        const old = snapshot.records[key]
 
-        return {
-          records: {
-            ...snapshot.records,
-            [key]: {
-              ...record,
-              listened: record.listened || snapshot.records[key]?.listened === true,
-              read: record.read || snapshot.records[key]?.read === true
-            }
-          },
-          revision: snapshot.revision + 1
+        // 读文字不能把另一个窗口的最新断点退回旧位置。
+        const record =
+          update.kind === 'read'
+            ? { read: true, listened: old?.listened ?? false, positionSeconds: old?.positionSeconds ?? 0 }
+            : {
+                read: update.read || old?.read === true,
+                listened: update.listened || old?.listened === true,
+                positionSeconds: update.positionSeconds
+              }
+
+        if (!sameVoicePlayback(old, record)) {
+          snapshot.records[key] = record
+          snapshot.revision++
         }
+
+        return { key, record, revision: snapshot.revision }
       }),
     remove: (access: PlaybackAccess, messageIds?: string[]) => {
       const removed = messageIds && new Set(messageIds)
 
-      return transact(access, snapshot => ({
-        records: removed
-          ? Object.fromEntries(Object.entries(snapshot.records).filter(([key]) => !removed.has(key.split(':')[0])))
-          : {},
-        revision: snapshot.revision + 1
-      }))
+      return transact(access, snapshot => {
+        let changed = false
+
+        for (const key of Object.keys(snapshot.records)) {
+          if (!removed || removed.has(key.split(':')[0])) {
+            delete snapshot.records[key]
+            changed = true
+          }
+        }
+
+        if (changed) {
+          snapshot.revision++
+        }
+
+        return snapshotOf(snapshot)
+      })
     },
     flush: queue.flush,
     clear: (accountId: string): Promise<void> => {

@@ -1,7 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 
-import { MediaPreview, useResolvedMediaSrc, VideoSurface } from '@/features/media'
-import { usePanelActivity } from '@/shared/context/panel-activity'
+import { DeferredMedia, MediaPreview, useResolvedMediaSrc, VideoSurface } from '@/features/media'
 import { ImageLightboxButton } from '@/ui'
 
 import { LifeMediaError, LifeMediaPlay, type LifeMediaTile } from '../../../../../shared/life-media'
@@ -11,8 +10,8 @@ type TileProps = React.ComponentProps<LifeMediaTile>
 function LifePhoto({ item, t }: Pick<TileProps, 'item' | 't'>) {
   return (
     <MediaPreview type="image" url={item.url}>
-      {({ failed, src, onError, onRetry }) =>
-        failed ? (
+      {({ status, src, onError, onRetry }) =>
+        status === 'failed' ? (
           <LifeMediaError label={t.failed} onRetry={onRetry} retry={t.retry} />
         ) : src ? (
           <ImageLightboxButton
@@ -49,15 +48,15 @@ function LifeVideo({ item, t }: Pick<TileProps, 'item' | 't'>) {
   if (!requested) {
     return (
       <LifeMediaPlay label={item.alt ? `${t.playVideo} · ${item.alt}` : t.playVideo} onClick={() => setRequested(true)}>
-        {posterSrc && <img alt="" className="life-media-surface" src={posterSrc} />}
+        {posterSrc && <img alt="" className="life-media-surface" onError={poster.onError} src={posterSrc} />}
       </LifeMediaPlay>
     )
   }
 
   return (
     <MediaPreview type="video" url={item.url}>
-      {({ failed, src, onError, onRetry }) =>
-        failed ? (
+      {({ status, src, onError, onRetry }) =>
+        status === 'failed' ? (
           <LifeMediaError label={t.failed} onRetry={onRetry} retry={t.retry} />
         ) : src ? (
           <VideoSurface
@@ -89,52 +88,17 @@ function LifeThumbnail({ item }: Pick<TileProps, 'item'>) {
     return null
   }
 
-  return <img alt={item.alt} className="life-media-surface" src={preview.src} />
-}
-
-function DeferredLifeMedia({ active, children }: { active: boolean; children: React.ReactNode }) {
-  const panelActive = usePanelActivity()
-  const [nearViewport, setNearViewport] = useState(false)
-  const anchor = useRef<HTMLSpanElement>(null)
-  const visible = active && panelActive
-
-  useEffect(() => {
-    const target = anchor.current
-
-    if (!visible || nearViewport || !target) {
-      return
-    }
-
-    const observer = new IntersectionObserver(
-      ([entry]) => {
-        if (entry.isIntersecting) {
-          setNearViewport(true)
-          observer.disconnect()
-        }
-      },
-      { rootMargin: '240px' }
-    )
-
-    observer.observe(target)
-
-    return () => observer.disconnect()
-  }, [nearViewport, visible])
-
-  if (visible && nearViewport) {
-    return children
-  }
-
-  return <span aria-hidden="true" className="life-media-surface" ref={anchor} />
+  return <img alt={item.alt} className="life-media-surface" onError={preview.onError} src={preview.src} />
 }
 
 export const DesktopLifeMediaTile: LifeMediaTile = ({ active, item, t }) => (
-  <DeferredLifeMedia active={active}>
+  <DeferredMedia active={active} className="life-media-surface" retain>
     {item.kind === 'video' ? <LifeVideo item={item} t={t} /> : <LifePhoto item={item} t={t} />}
-  </DeferredLifeMedia>
+  </DeferredMedia>
 )
 
 export const DesktopLifeThumbnail: LifeMediaTile = ({ active, item }) => (
-  <DeferredLifeMedia active={active}>
+  <DeferredMedia active={active} className="life-media-surface">
     <LifeThumbnail item={item} />
-  </DeferredLifeMedia>
+  </DeferredMedia>
 )

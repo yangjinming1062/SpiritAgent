@@ -1,5 +1,6 @@
 import type React from 'react'
 
+import { selectByArrow } from '@/shared/lib/focus-cycle'
 import type { IconComponent } from '@/shared/lib/icons'
 import { cn } from '@/shared/lib/utils'
 
@@ -22,49 +23,6 @@ export function CapsuleTabs<T extends string>({
 }): React.JSX.Element {
   const segmented = variant === 'segmented'
 
-  const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>): void => {
-    if (disabled || options.length === 0) {
-      return
-    }
-
-    const currentIndex = options.findIndex(option => option.value === value)
-
-    if (currentIndex < 0) {
-      return
-    }
-
-    let nextIndex: number
-
-    switch (event.key) {
-      case 'ArrowRight':
-        nextIndex = (currentIndex + 1) % options.length
-
-        break
-
-      case 'ArrowLeft':
-        nextIndex = (currentIndex - 1 + options.length) % options.length
-
-        break
-
-      case 'Home':
-        nextIndex = 0
-
-        break
-
-      case 'End':
-        nextIndex = options.length - 1
-
-        break
-
-      default:
-        return
-    }
-
-    event.preventDefault()
-    onChange(options[nextIndex].value)
-    event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')[nextIndex]?.focus()
-  }
-
   return (
     <div
       aria-label={ariaLabel}
@@ -73,7 +31,6 @@ export function CapsuleTabs<T extends string>({
         segmented ? 'flex gap-0.5 p-0.5' : 'inline-flex max-w-full items-center gap-1 overflow-x-auto p-1',
         disabled && 'pointer-events-none opacity-40'
       )}
-      onKeyDown={handleKeyDown}
       role="tablist"
     >
       {options.map(option => {
@@ -97,6 +54,7 @@ export function CapsuleTabs<T extends string>({
             disabled={disabled}
             key={option.value}
             onClick={() => onChange(option.value)}
+            onKeyDown={selectByArrow}
             role="tab"
             tabIndex={active ? 0 : -1}
             type="button"

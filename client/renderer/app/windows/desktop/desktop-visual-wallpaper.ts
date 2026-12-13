@@ -34,7 +34,7 @@ import {
 } from '@/features/creation/visuals'
 import { captureAuthScope } from '@/shared/lib/authed-api'
 import { log } from '@/shared/lib/log'
-import { stageAssetRequest } from '@/shared/lib/stage-video-cache'
+import { stageAssetRequest } from '@/shared/lib/media-cache'
 import { shellApi } from '@/shared/platform/desktop'
 import { $auth } from '@/shared/store/auth'
 import { $presentation } from '@/shared/store/presentation'
@@ -66,7 +66,7 @@ export function useDesktopWallpaperStatus(): { error: boolean; status: string | 
     : busy.length > 0
       ? busy.some(job => job.state === 'paused')
         ? strings.visuals.paused
-        : strings.common.actionVariants.statuses.processing
+        : strings.visuals.jobState.running
       : !idle
         ? strings.visuals.emptyTitle
         : null

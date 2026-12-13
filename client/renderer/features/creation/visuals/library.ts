@@ -1,12 +1,14 @@
 import { onMount } from 'nanostores'
 
-import { captureAuthScope } from '@/shared/lib/authed-api'
+import { captureAuthScope, refreshOnSignal } from '@/shared/lib/authed-api'
 import { $dayPhase } from '@/shared/lib/day-phase'
+import { deepEqual } from '@/shared/lib/deep-equal'
 import { ipcErrorStatus, isUncertainMutationIpc } from '@/shared/lib/ipc-error'
 import { log } from '@/shared/lib/log'
 import { registerStorageClearHandler } from '@/shared/lib/storage'
 import { $presentation } from '@/shared/store/presentation'
-import type { VisualDetail, VisualJob, VisualJobCommand, VisualPresentationUpdate } from '@protocol'
+import { getStrings } from '@/shared/strings'
+import type { VisualJob, VisualJobCommand, VisualPresentationUpdate } from '@protocol'
 
 import type { ApiSchemas } from '../../../../../shared/api.generated'
 
@@ -25,170 +27,144 @@ import {
   $visualsLoading,
   $visualsPresentation,
   $visualsPresentationError,
-  playClients,
-  receiptKinds,
-  receiptQueues,
-  visualsState
+  playClients
 } from './state'
 import type { VisualPlayCommand, VisualsPresentation } from './types'
 
-export async function refreshVisuals(query?: VisualsListQuery): Promise<void> {
-  const scope = captureAuthScope()
+let libraryQuery: VisualsListQuery | null = null
+let selectedId: string | null = null
+let pendingDetail: Promise<boolean> | null = null
 
-  if (!scope) {
-    return
+const readLibrary = refreshOnSignal(async current => {
+  const query = libraryQuery
+
+  if (!query) {
+    return false
   }
 
-  if (query) {
-    if (query.section !== visualsState.refreshQuery?.section) {
-      $visualsError.set(null)
+  const section = query.section ?? 'complete'
+
+  try {
+    const [list, jobs] = await Promise.all([visualsApi.list({ ...query, section }), visualsApi.jobs({ section })])
+
+    if (!current()) {
+      return false
     }
 
-    visualsState.refreshQuery = query
-  }
+    $visualsLibraryPage.set({ ...list, section, cursor: query.cursor ?? null, jobs: jobs.jobs })
+    $visualsError.set(null)
 
-  if (!visualsState.refreshQuery) {
-    return
-  }
-
-  visualsState.refreshQueued = true
-
-  if (visualsState.refreshRequest) {
-    return visualsState.refreshRequest
-  }
-
-  const currentEpoch = visualsState.epoch
-  const current = (): boolean => scope() && visualsState.epoch === currentEpoch
-  $visualsLoading.set(true)
-
-  const request = (async (): Promise<void> => {
-    while (visualsState.refreshQueued && current() && visualsState.refreshQuery) {
-      const pending = visualsState.refreshQuery
-      visualsState.refreshQueued = false
-
-      try {
-        const section = pending.section ?? 'complete'
-
-        const [list, jobs] = await Promise.all([visualsApi.list({ ...pending, section }), visualsApi.jobs({ section })])
-
-        if (!current()) {
-          return
-        }
-
-        if (pending === visualsState.refreshQuery) {
-          $visualsLibraryPage.set({ ...list, section, jobs: jobs.jobs })
-          $visualsError.set(null)
-        }
-      } catch (error) {
-        if (current() && pending === visualsState.refreshQuery) {
-          $visualsError.set(String(error))
-        }
-      }
-    }
-  })().finally(() => {
-    if (visualsState.refreshRequest === request) {
-      visualsState.refreshRequest = null
+    return true
+  } catch (error) {
+    if (current()) {
+      $visualsError.set(String(error))
     }
 
+    return false
+  } finally {
     if (current()) {
       $visualsLoading.set(false)
     }
-  })
+  }
+})
 
-  visualsState.refreshRequest = request
-
-  return request
-}
-
-/** 普通读取合并在途请求；写入后 fresh 读取使旧快照失效，迟到回写仍受账户与代次守卫。 */
-export function loadVisualDetail(visualId: string, options: { fresh?: boolean } = {}): Promise<VisualDetail> {
-  const scope = captureAuthScope()
-
-  if (!options.fresh && visualsState.detailRequest?.id === visualId) {
-    return visualsState.detailRequest.request
+export async function refreshVisuals(query?: VisualsListQuery): Promise<void> {
+  if (!captureAuthScope()) {
+    return
   }
 
-  const currentEpoch = visualsState.epoch
-  $visualsDetailError.set(null)
+  if (query && !deepEqual(query, libraryQuery)) {
+    libraryQuery = query
+    $visualsLibraryPage.set(null)
+    $visualsError.set(null)
+  }
 
-  const request = visualsApi
-    .detail(visualId)
-    .then(detail => {
-      if (scope?.() && visualsState.epoch === currentEpoch && visualsState.detailRequest?.request === request) {
-        $visualsDetail.set({ id: visualId, detail })
-        $visualsDetailError.set(null)
+  if (!libraryQuery) {
+    return
+  }
+
+  $visualsLoading.set(true)
+  await readLibrary()
+}
+
+const readDetail = refreshOnSignal(async live => {
+  const id = selectedId
+
+  if (!id) {
+    return false
+  }
+
+  const current = () => live() && selectedId === id
+
+  try {
+    const detail = await visualsApi.detail(id)
+
+    if (!current()) {
+      return false
+    }
+
+    $visualsDetail.set({ id, detail })
+    $visualsDetailError.set(null)
+
+    return true
+  } catch (error) {
+    if (current()) {
+      if (ipcErrorStatus(error) === 404) {
+        $visualsDetail.set(null)
       }
 
-      return detail
-    })
-    .catch(error => {
-      if (scope?.() && visualsState.epoch === currentEpoch && visualsState.detailRequest?.request === request) {
-        if (ipcErrorStatus(error) === 404 && $visualsDetail.get()?.id === visualId) {
-          $visualsDetail.set(null)
-        }
+      $visualsDetailError.set(String(error))
+      log.warn('visuals', 'Detail read failed', error)
+    }
 
-        $visualsDetailError.set(String(error))
-      }
+    return false
+  }
+})
 
-      throw error
-    })
-    .finally(() => {
-      if (visualsState.detailRequest?.request === request) {
-        visualsState.detailRequest = null
-      }
-    })
+// 普通轮询共用当前读取，写入和推送需核对更新后的状态。
+export function loadVisualDetail(visualId: string, { fresh = false } = {}): Promise<boolean> {
+  if (!captureAuthScope() || (fresh && selectedId !== visualId)) {
+    return Promise.resolve(false)
+  }
 
-  visualsState.detailRequest = { id: visualId, request }
+  if (selectedId !== visualId) {
+    clearVisualDetail()
+    selectedId = visualId
+  } else if (!fresh && pendingDetail) {
+    return pendingDetail
+  }
+
+  const request = readDetail().finally(() => {
+    if (pendingDetail === request) {
+      pendingDetail = null
+    }
+  })
+
+  pendingDetail = request
 
   return request
 }
 
 export function clearVisualDetail(): void {
-  visualsState.detailRequest = null
+  selectedId = null
+  pendingDetail = null
   $visualsDetail.set(null)
   $visualsDetailError.set(null)
 }
 
-export function refreshVisualPresentation(): Promise<boolean> {
-  const scope = captureAuthScope()
+export const refreshVisualPresentation = refreshOnSignal(async current => {
+  try {
+    const response = await visualsApi.presentation()
 
-  if (!scope) {
-    return Promise.resolve(false)
+    return current() && publishPresentation(response)
+  } catch (error) {
+    if (current()) {
+      $visualsPresentationError.set(String(error))
+    }
+
+    return false
   }
-
-  const currentEpoch = visualsState.epoch
-
-  const request: Promise<boolean> = visualsApi
-    .presentation()
-    .then(
-      response => ({ response }),
-      (error: unknown) => ({ error })
-    )
-    .then(result => {
-      if (!scope() || visualsState.epoch !== currentEpoch) {
-        return false
-      }
-
-      // 并发读取只发布最后一次结果；等待写入确认的调用方也跟随这次读取。
-      if (request !== visualsState.presentationRequest) {
-        return visualsState.presentationRequest ?? false
-      }
-
-      if ('error' in result) {
-        $visualsPresentationError.set(String(result.error))
-
-        return false
-      }
-
-      publishPresentation(result.response)
-
-      return true
-    })
-
-  visualsState.presentationRequest = request
-
-  return request
-}
+})
 
 export async function setVisualPreferences(body: VisualPresentationUpdate): Promise<string | null> {
   const scope = captureAuthScope()
@@ -196,6 +172,10 @@ export async function setVisualPreferences(body: VisualPresentationUpdate): Prom
 
   try {
     response = await visualsApi.updatePresentation(body)
+
+    if (body.default_visual_id !== undefined && response.default_visual_id !== body.default_visual_id) {
+      throw new Error('Wallpaper preference was not confirmed')
+    }
   } catch (error) {
     if (
       scope?.() &&
@@ -220,7 +200,7 @@ export async function setVisualPreferences(body: VisualPresentationUpdate): Prom
   return response.wallpaper_outfit_changed_name ?? null
 }
 
-function publishPresentation(response: VisualsPresentation): void {
+function publishPresentation(response: VisualsPresentation): boolean {
   const previous = $visualsPresentation.get()
 
   if (
@@ -229,7 +209,7 @@ function publishPresentation(response: VisualsPresentation): void {
       (response.presentation_epoch === previous.presentation_epoch &&
         response.state_revision < previous.state_revision))
   ) {
-    return
+    return false
   }
 
   if (
@@ -241,7 +221,7 @@ function publishPresentation(response: VisualsPresentation): void {
   }
 
   if (previous?.rhythm && (response.rhythm?.revision ?? -1) < previous.rhythm.revision) {
-    return
+    return false
   }
 
   $visualsPresentation.set(response)
@@ -258,6 +238,8 @@ function publishPresentation(response: VisualsPresentation): void {
   ) {
     $visualPlayback.set(null)
   }
+
+  return true
 }
 
 // 呈现与待播指令任一变化都重新解析统一舞台计划；窗口与桌面消费同一份。
@@ -297,30 +279,38 @@ export async function regenerateVisual(
   return job
 }
 
-/** 只读任务摘要：登录、重连与活动投影补读用，不触碰列表筛选。 */
-export async function refreshVisualJobs(): Promise<void> {
-  const scope = captureAuthScope()
-
-  if (!scope) {
-    return
-  }
-
-  const currentEpoch = visualsState.epoch
-  const request = ++visualsState.jobSummaryRequest
-
-  const current = (): boolean =>
-    scope() && visualsState.epoch === currentEpoch && request === visualsState.jobSummaryRequest
-
+export const refreshVisualJobs = refreshOnSignal(async current => {
   try {
-    const jobs = await visualsApi.jobs()
+    const { jobs } = await visualsApi.jobs()
 
-    if (current()) {
-      $visualsJobs.set(jobs.jobs)
+    if (!current()) {
+      return false
     }
+
+    if (!deepEqual(jobs, $visualsJobs.get())) {
+      $visualsJobs.set(jobs)
+    }
+
+    return true
   } catch (error) {
     if (current()) {
       log.warn('visuals', 'Job summary refresh failed', error)
     }
+
+    return false
+  }
+})
+
+function confirmedCommand(job: VisualJob, command: VisualJobCommand): boolean {
+  switch (command) {
+    case 'cancel':
+      return job.state === 'cancelled'
+
+    case 'pause':
+      return job.commands.includes('resume')
+
+    case 'resume':
+      return job.commands.includes('pause') || job.state === 'succeeded'
   }
 }
 
@@ -335,25 +325,16 @@ export async function commandVisualJob(jobId: string, command: VisualJobCommand)
       throw error
     }
 
-    // A lost command reply does not justify replaying a mutation against a newer job state.
-    job = await visualsApi.job(jobId).catch(cause => {
-      log.warn('visuals', 'Could not confirm visual job command', cause)
-
-      throw error
-    })
-
-    if (
-      !scope() ||
-      (command === 'cancel' && job.state !== 'cancelled') ||
-      (command === 'pause' && !job.commands.includes('resume')) ||
-      (command === 'resume' && !job.commands.includes('pause') && job.state !== 'succeeded')
-    ) {
-      throw error
-    }
+    job = await visualsApi.job(jobId)
   }
 
   if (!scope?.()) {
     return
+  }
+
+  if (!confirmedCommand(job, command)) {
+    void refreshVisualJobs()
+    throw new Error(getStrings().visuals.jobCommandFailed)
   }
 
   $visualsJobs.set([job, ...$visualsJobs.get().filter(current => current.id !== job.id)])
@@ -416,12 +397,9 @@ export function handleVisualEvent(
       void refreshVisuals()
       void refreshVisualJobs()
       void refreshVisualPresentation()
-      const selected = visualsState.detailRequest?.id ?? $visualsDetail.get()?.id
 
-      if (selected) {
-        void loadVisualDetail(selected, { fresh: true }).catch(error =>
-          log.warn('visuals', 'Visual detail refresh failed', error)
-        )
+      if (selectedId) {
+        void loadVisualDetail(selectedId, { fresh: true })
       }
 
       return true
@@ -449,17 +427,12 @@ export function handleVisualEvent(
       const state = payload as ApiSchemas['RpcVisualPlaybackEvent'] | null
       const current = $visualPlayback.get()
 
-      // 播放账本终态清除对应指令，失效指令不再占据呈现。
-      if (
-        current &&
-        state !== null &&
-        state.play_id === current.play_id &&
-        (state.status === 'finished' || state.status === 'failed' || state.status === 'expired')
-      ) {
-        $visualPlayback.set(null)
-      }
-
       if (state && ['finished', 'failed', 'expired'].includes(state.status)) {
+        if (current?.play_id === state.play_id) {
+          $visualPlayback.set(null)
+        }
+
+        playClients.delete(state.play_id)
         performanceSettled(state.play_id)
         void refreshVisualPresentation()
       }
@@ -470,21 +443,13 @@ export function handleVisualEvent(
 }
 
 function resetVisualsForAccount(): void {
-  visualsState.epoch += 1
-  visualsState.refreshQuery = null
-  visualsState.refreshQueued = false
-  visualsState.refreshRequest = null
-  visualsState.detailRequest = null
-  visualsState.presentationRequest = null
+  libraryQuery = null
+  clearVisualDetail()
   playClients.clear()
-  receiptQueues.clear()
-  receiptKinds.clear()
   $visualsLibraryPage.set(null)
   $visualsJobs.set([])
   $visualsLoading.set(false)
   $visualsError.set(null)
-  $visualsDetail.set(null)
-  $visualsDetailError.set(null)
   $visualsPresentation.set(null)
   $visualsPresentationError.set(null)
   $visualPlayback.set(null)

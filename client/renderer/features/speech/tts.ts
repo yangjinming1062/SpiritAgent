@@ -1,102 +1,77 @@
 import { log } from '@/shared/lib/log'
+import { mediaBlob } from '@/shared/lib/media-object-url'
 import { mediaApi } from '@/shared/platform/desktop'
 import { presentationPorts } from '@/shared/presentation-ports'
-import { speechText } from '@client-shared/speech-text'
+import { currentAuthSessionId } from '@/shared/store/auth'
 
-import { isLatestGen, nextGen, playDataUrl, stopAudio } from './audio-track'
+import {
+  audioBlocked,
+  type AudioPlaybackResult,
+  beginAudioRequest,
+  playDataUrl,
+  stopAudio,
+  waitForAudio
+} from './audio-track'
+import { speechText } from './speech-text'
 
-// 伙伴 TTS 经 `spiritagent:media:tts` REST IPC 调用。
+export { stopAudio as stopSpeaking } from './audio-track'
 
-export function stopSpeaking(): void {
-  stopAudio()
-}
+async function synth(text: string, voice: string, persist: boolean, signal: AbortSignal): Promise<AudioPlaybackResult> {
+  const authSessionId = currentAuthSessionId()
 
-/** 取音频并播放，返回是否完整播完；取回时已被更新的播放接管则放弃。取音频或播放抛错交给 onError，latest 表示此时仍是最新一次播放。 */
-async function playPrepared(
-  fetchClip: () => Promise<{ dataUrl: string }>,
-  onError: (error: unknown, latest: boolean) => void,
-  signal?: AbortSignal
-): Promise<boolean> {
-  if (signal?.aborted) {
-    return false
+  if (!authSessionId || signal.aborted || audioBlocked()) {
+    return 'interrupted'
   }
 
-  const gen = nextGen()
-  let onAbort: (() => void) | undefined
-
-  const aborted = signal
-    ? new Promise<null>(resolve => {
-        onAbort = () => resolve(null)
-        signal.addEventListener('abort', onAbort, { once: true })
-      })
-    : null
-
-  try {
-    const clip = await (aborted ? Promise.race([fetchClip(), aborted]) : fetchClip())
-
-    if (!clip || signal?.aborted || !isLatestGen(gen)) {
-      return false
-    }
-
-    return (await playDataUrl(clip.dataUrl, { signal })) === 'completed'
-  } catch (error) {
-    if (!signal?.aborted) {
-      onError(error, isLatestGen(gen))
-    }
-
-    return false
-  } finally {
-    if (onAbort) {
-      signal?.removeEventListener('abort', onAbort)
-    }
-  }
-}
-
-async function synth(
-  text: string,
-  voice: string | undefined,
-  context: string | undefined,
-  persist: boolean,
-  signal?: AbortSignal
-): Promise<boolean> {
   const spokenText = speechText(text)
 
   if (!spokenText) {
-    return false
+    return 'interrupted'
   }
 
-  return await playPrepared(
-    () =>
-      mediaApi().media.tts({
-        text: spokenText,
-        voice: voice ?? presentationPorts().$companionVoiceId.get(),
-        context: context ?? null,
-        persist
-      }),
-    (error, latest) => {
-      // 已被更新的播放接管时不能停掉它。
-      if (latest) {
-        stopAudio()
-      }
+  const owner = beginAudioRequest(signal)
+  const requestId = crypto.randomUUID()
+  let url: string
 
-      // 环境路径按 DESIGN「语音保存与恢复」静默降级为纯文字，但留诊断日志定位供应商故障。
-      log.warn('tts', 'synthesis failed', error)
-    },
-    signal
-  )
+  try {
+    const { media } = mediaApi()
+    const request = media.tts({ authSessionId, requestId, text: spokenText, voice, persist })
+
+    const clip = await waitForAudio(request, owner, () => {
+      void media.cancelTts(requestId).catch(error => log.warn('tts', 'Cancellation failed', error))
+    })
+
+    if (owner.aborted || currentAuthSessionId() !== authSessionId) {
+      return 'interrupted'
+    }
+
+    if (!(clip?.bytes instanceof Uint8Array) || !clip.bytes.length || !clip.mime.startsWith('audio/')) {
+      throw new Error('Missing synthesized audio')
+    }
+
+    url = URL.createObjectURL(mediaBlob(clip))
+  } catch (error) {
+    if (owner.aborted || currentAuthSessionId() !== authSessionId) {
+      return 'interrupted'
+    }
+
+    stopAudio()
+    log.warn('tts', 'Synthesis failed', error)
+
+    return 'media-error'
+  }
+
+  try {
+    return await playDataUrl(url, { signal })
+  } finally {
+    URL.revokeObjectURL(url)
+  }
 }
 
-/** 直接互动与角色行为台词。只走内存缓存，不落盘。 */
-export async function speak(text: string, voice?: string, context?: string): Promise<boolean> {
-  return await synth(text, voice, context, false)
+export async function speak(text: string, signal: AbortSignal): Promise<boolean> {
+  return (await synth(text, presentationPorts().$companionVoiceId.get(), false, signal)) === 'completed'
 }
 
-/** 固定音色试听按音色和样本内容落盘缓存。 */
-export async function playVoiceSample(
-  text: string,
-  voice?: string,
-  context?: string,
-  signal?: AbortSignal
-): Promise<boolean> {
-  return await synth(text, voice, context, true, signal)
+export function playVoiceSample(text: string, voice: string, signal: AbortSignal) {
+  return synth(text, voice, true, signal)
 }

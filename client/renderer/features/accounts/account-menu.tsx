@@ -4,21 +4,16 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { ArrowLeft, ArrowRight, Check } from '@/shared/lib/icons'
 import { useInteractiveRegion } from '@/shared/lib/interactive-regions'
 import { shellApi } from '@/shared/platform/desktop'
-import { notifyError } from '@/shared/store/notifications'
 import { useStrings } from '@/shared/strings'
 
 import styles from './account-menu.module.css'
-import { accountDetail, type Accounts, useAccountAction, useAccounts } from './use-accounts'
+import { useAccountAction, useAccounts } from './use-accounts'
 
 const ACCOUNT_SUBMENU_WIDTH = 224
 const ACCOUNT_SUBMENU_GAP = 8
 const VIEWPORT_MARGIN = 12
 type AccountSubmenuSide = 'left' | 'overlay' | 'right'
 type AccountSubmenu = 'remove' | 'switch'
-
-function selectableAccountIndexes(accounts: Accounts | null, submenu: AccountSubmenu): number[] {
-  return (accounts ?? []).flatMap((account, index) => (submenu === 'switch' && account.active ? [] : [index]))
-}
 
 function accountSubmenuSide(left: number, right: number): AccountSubmenuSide {
   if (window.innerWidth - right - VIEWPORT_MARGIN >= ACCOUNT_SUBMENU_WIDTH + ACCOUNT_SUBMENU_GAP) {
@@ -32,9 +27,8 @@ export function AccountMenu({ onClose }: { onClose: () => void }): React.JSX.Ele
   const strings = useStrings()
   const t = strings.accounts
 
-  const { accounts, failed, reload } = useAccounts({
-    onLoadError: error => notifyError(error, strings.common.operationFailed)
-  })
+  const { accounts, failed, reload } = useAccounts()
+  const firstEnabled = accounts?.[0]?.active ? 1 : 0
 
   const { busy, run } = useAccountAction()
   const [submenu, setSubmenu] = useState<AccountSubmenu | null>(null)
@@ -140,18 +134,18 @@ export function AccountMenu({ onClose }: { onClose: () => void }): React.JSX.Ele
 
   const focusAccountOption = useCallback(
     (mode: AccountSubmenu, direction: 'first' | 'last' = 'first'): boolean => {
-      const selectable = selectableAccountIndexes(accounts, mode)
+      const backwards = direction === 'last'
+      let index = backwards ? (accounts?.length ?? 0) - 1 : 0
 
-      const index = direction === 'last' ? selectable.at(-1) : selectable[0]
+      if (mode === 'switch' && accounts?.[index]?.active) {
+        index += backwards ? -1 : 1
+      }
 
-      const target =
-        (index === undefined ? null : accountOptionRefs.current[index]) ??
-        submenuBackRef.current ??
-        submenuContentRef.current
+      const target = accountOptionRefs.current[index] ?? submenuBackRef.current ?? submenuContentRef.current
 
       target?.focus()
 
-      return Boolean(target && document.activeElement === target)
+      return Boolean(accounts && target && document.activeElement === target)
     },
     [accounts]
   )
@@ -232,29 +226,20 @@ export function AccountMenu({ onClose }: { onClose: () => void }): React.JSX.Ele
       return
     }
 
-    const selectable = selectableAccountIndexes(accounts, submenu)
-
-    const current = selectable.indexOf(index)
-
-    if (selectable.length === 0) {
-      return
-    }
-
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && accounts?.length) {
       event.preventDefault()
       const delta = event.key === 'ArrowDown' ? 1 : -1
-      const next = selectable[(current + delta + selectable.length) % selectable.length]
+      const step = (from: number) => (from + delta + accounts.length) % accounts.length
+      let next = step(index)
 
-      if (next !== undefined) {
-        accountOptionRefs.current[next]?.focus()
+      if (submenu === 'switch' && accounts[next].active) {
+        next = step(next)
       }
+
+      accountOptionRefs.current[next]?.focus()
     } else if (event.key === 'Home' || event.key === 'End') {
       event.preventDefault()
-      const next = event.key === 'Home' ? selectable[0] : selectable.at(-1)
-
-      if (next !== undefined) {
-        accountOptionRefs.current[next]?.focus()
-      }
+      focusAccountOption(submenu, event.key === 'Home' ? 'first' : 'last')
     } else if (event.key === 'Escape' || event.key === 'ArrowLeft') {
       event.preventDefault()
       event.stopPropagation()
@@ -328,7 +313,7 @@ export function AccountMenu({ onClose }: { onClose: () => void }): React.JSX.Ele
           {currentAccount && (
             <span className={styles.accountSummaryName}>
               <span>{currentAccount.username}</span>
-              {accountDetail(currentAccount, accounts) && <small>{accountDetail(currentAccount, accounts)}</small>}
+              {currentAccount.detail && <small>{currentAccount.detail}</small>}
             </span>
           )}
         </div>
@@ -389,6 +374,7 @@ export function AccountMenu({ onClose }: { onClose: () => void }): React.JSX.Ele
               <button
                 aria-checked={submenu === 'switch' ? account.active : undefined}
                 aria-current={submenu === 'remove' && account.active ? 'true' : undefined}
+                aria-label={account.label}
                 className={styles.accountOption}
                 data-destructive={submenu === 'remove'}
                 disabled={busy || (submenu === 'switch' && account.active)}
@@ -407,13 +393,13 @@ export function AccountMenu({ onClose }: { onClose: () => void }): React.JSX.Ele
                   accountOptionRefs.current[index] = element
                 }}
                 role={submenu === 'remove' ? 'menuitem' : 'menuitemradio'}
-                tabIndex={index === accounts.findIndex(item => submenu === 'remove' || !item.active) ? 0 : -1}
+                tabIndex={index === (submenu === 'remove' ? 0 : firstEnabled) ? 0 : -1}
                 title={account.baseUrl}
                 type="button"
               >
                 <span className={styles.accountOptionText}>
                   <span>{account.username}</span>
-                  {accountDetail(account, accounts) && <small>{accountDetail(account, accounts)}</small>}
+                  {account.detail && <small>{account.detail}</small>}
                 </span>
                 {account.active && <Check aria-hidden="true" size={14} />}
               </button>

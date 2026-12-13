@@ -1,8 +1,5 @@
-import { atom } from 'nanostores'
-
-// no-blur 降级管理：OS 减透明、集显探测、用户手动开关与帧预算自动降级汇成一个 html class，任一来源命中即降级。自动降级在来源消失后恢复，手动开关始终生效；前两个启动时一次性判定，帧预算由 glass-budget 监视器运行期驱动。
+import { reportPreference } from '@/shared/lib/preference'
 import { definePersistedBoolean } from '@/shared/lib/storage'
-import { preferencesApi } from '@/shared/platform/desktop'
 
 const BUDGET_FRAME_MS = 1000 / 45
 const DEGRADE_WINDOW_MS = 2000
@@ -14,53 +11,15 @@ const manualReduceTransparency = definePersistedBoolean({
 })
 
 export const $manualReduceTransparency = manualReduceTransparency.$atom
-const $noBlur = atom<boolean>(false)
-const $autoGlassDegraded = atom<boolean>(false)
-
-let wired = false
-let isIntegratedGpuResult = false
-
-function applyNoBlur(degraded: boolean): void {
-  document.documentElement.classList.toggle('no-blur', degraded)
-  $noBlur.set(degraded)
-}
-
-function refreshNoBlur(): void {
-  applyNoBlur(
-    prefersReducedTransparency() || isIntegratedGpuResult || $manualReduceTransparency.get() || $autoGlassDegraded.get()
-  )
-}
-
-/** 启动判定 + 订阅动态来源；每个窗口的 entry 模块作用域调用一次。 */
-function initNoBlur(): void {
-  if (wired) {
-    return
-  }
-
-  wired = true
-
-  refreshNoBlur()
-  $manualReduceTransparency.listen(refreshNoBlur)
-  $autoGlassDegraded.listen(refreshNoBlur)
-}
-
-export function applyNoBlurIfNeeded(): void {
-  isIntegratedGpuResult = isIntegratedGpu()
-  initNoBlur()
-}
 
 export function setManualReduceTransparency(value: boolean): void {
   hydrateManualReduceTransparency(value)
-  preferencesApi().prefs.set({ key: 'companion.reduce_transparency', value })
+  reportPreference('companion.reduce_transparency', value)
 }
 
 /** 水合与跨窗口回声只更新缓存，不重复上传或在登出清理时写入旧用户偏好。 */
 export function hydrateManualReduceTransparency(value: boolean): void {
   manualReduceTransparency.set(value)
-}
-
-function prefersReducedTransparency(): boolean {
-  return window.matchMedia('(prefers-reduced-transparency: reduce)').matches
 }
 
 function isIntegratedGpu(): boolean {
@@ -85,57 +44,57 @@ function isIntegratedGpu(): boolean {
   return /intel|uhd|iris|hd graphics|radeon graphics|mali|adreno|swiftshader|llvmpipe|microsoft basic/.test(renderer)
 }
 
-// 帧预算自动降级：大面积 backdrop-filter 合成持续超预算时撤销玻璃更可取；2s 连续超时才降级（抖动不触发），10s 连续达标才恢复（滞回避免临界负载来回切换）。
-/** 主窗口挂载后启动的 rAF 帧间隔监视，返回停止函数。 */
-export function initGlassBudgetGuard(): () => void {
+// 仅可见且允许模糊的主窗口和桌面采样。连续超时 2s 后降级，连续达标 10s 后恢复。
+export function initTransparency(monitor: boolean): () => void {
+  const system = window.matchMedia('(prefers-reduced-transparency: reduce)')
+  const lowPower = isIntegratedGpu()
+  const root = document.documentElement
+  let degraded = false
+  let frame = 0
   let last = 0
-  let overAccum = 0
-  let okAccum = 0
+  let since = 0
 
-  const resetSample = (): void => {
-    last = 0
-    overAccum = 0
-    okAccum = 0
-  }
+  const tick = (now: number) => {
+    const slow = now - last > BUDGET_FRAME_MS
 
-  const tick = (now: number): void => {
-    if (document.hidden) {
-      resetSample()
-    } else {
-      if (last > 0) {
-        const delta = now - last
-
-        if (delta > BUDGET_FRAME_MS) {
-          overAccum += delta
-          okAccum = 0
-        } else {
-          okAccum += delta
-          overAccum = 0
-        }
-
-        if (overAccum >= DEGRADE_WINDOW_MS) {
-          overAccum = 0
-          okAccum = 0
-          $autoGlassDegraded.set(true)
-        } else if (okAccum >= RECOVER_WINDOW_MS) {
-          overAccum = 0
-          okAccum = 0
-          $autoGlassDegraded.set(false)
-        }
-      }
-
-      last = now
+    if (!last || slow === degraded) {
+      since = 0
+    } else if (!since) {
+      since = now
+    } else if (now - since >= (slow ? DEGRADE_WINDOW_MS : RECOVER_WINDOW_MS)) {
+      degraded = slow
+      root.classList.toggle('no-blur', degraded)
+      since = 0
     }
 
-    rafId = requestAnimationFrame(tick)
+    last = now
+    frame = requestAnimationFrame(tick)
   }
 
-  let rafId = requestAnimationFrame(tick)
-  document.addEventListener('visibilitychange', resetSample)
+  const update = () => {
+    const forced = lowPower || system.matches || $manualReduceTransparency.get()
+
+    if (forced) {
+      degraded = false
+    }
+
+    root.classList.toggle('no-blur', forced || degraded)
+    cancelAnimationFrame(frame)
+    since = last = 0
+
+    if (monitor && !document.hidden && !forced) {
+      frame = requestAnimationFrame(tick)
+    }
+  }
+
+  const stop = $manualReduceTransparency.subscribe(update)
+  system.addEventListener('change', update)
+  document.addEventListener('visibilitychange', update)
 
   return () => {
-    cancelAnimationFrame(rafId)
-    document.removeEventListener('visibilitychange', resetSample)
-    $autoGlassDegraded.set(false)
+    stop()
+    cancelAnimationFrame(frame)
+    system.removeEventListener('change', update)
+    document.removeEventListener('visibilitychange', update)
   }
 }

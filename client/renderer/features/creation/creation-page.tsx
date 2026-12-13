@@ -7,12 +7,14 @@ import { MediaViewerOverlay, MediaViewHost } from '@/features/media'
 import { Activity, ArrowLeft, ArrowRight, ChevronDown, Home, LayoutGrid, Shirt, Video } from '@/shared/lib/icons'
 import { useStrings } from '@/shared/strings'
 import type { AppPageProps } from '@/shared/types/app-page'
-import { SettingsContent } from '@/ui'
+import { ErrorBanner, SettingsContent } from '@/ui'
 import type { CreationSection } from '@ipc/contracts'
 
+import { $actionActivityFailed, refreshActionActivity } from './actions'
 import { ActionsPage } from './actions/actions-page'
 import { $creationActivity, type CreationActivityItem } from './creation-activity'
 import styles from './creation-page.module.css'
+import { $sceneTaskLoadFailed, hydrateScene } from './environment'
 import { ScenePage } from './environment/scene-page'
 import { sceneTaskFeedback } from './environment/scene/task-feedback'
 import { VisualsPage } from './visuals/visuals-page'
@@ -101,16 +103,17 @@ function CreationHome({ onLeave }: { onLeave: (entry: HomeEntry) => void }): Rea
   const strings = useStrings()
   const copy = strings.creationHome
   const labels = strings.settings.persona.sections
-  const activity = useStore($creationActivity)
-  const attention = activity.filter(item => item.group === 'attention')
+  const attention = useStore($creationActivity)
+  const actionFailed = useStore($actionActivityFailed)
+  const sceneFailed = useStore($sceneTaskLoadFailed)
 
   const openTarget = (item: CreationActivityItem): void => {
     onLeave('attention')
 
-    void openCreation(item.section, {
-      ...(item.actionId ? { actionId: item.actionId } : {}),
-      ...(item.scene ? { sceneId: item.scene.id } : {})
-    })
+    void openCreation(
+      item.section,
+      item.section === 'actions' ? { actionId: item.action.id } : { sceneId: item.scene?.id }
+    )
   }
 
   return (
@@ -186,6 +189,20 @@ function CreationHome({ onLeave }: { onLeave: (entry: HomeEntry) => void }): Rea
           </div>
         </section>
 
+        {actionFailed && (
+          <ErrorBanner
+            message={strings.actions.loadFailed}
+            onRetry={() => void refreshActionActivity()}
+            retryLabel={strings.common.retry}
+          />
+        )}
+        {sceneFailed && (
+          <ErrorBanner
+            message={strings.living.toasts.sceneStatusRefreshFailed}
+            onRetry={() => void hydrateScene()}
+            retryLabel={strings.common.retry}
+          />
+        )}
         {attention.length > 0 && (
           <details className={styles.attention}>
             <summary data-creation-entry="attention">
@@ -196,7 +213,9 @@ function CreationHome({ onLeave }: { onLeave: (entry: HomeEntry) => void }): Rea
               {attention.map(item => (
                 <li key={item.id}>
                   <button onClick={() => openTarget(item)} type="button">
-                    <span>{item.scene?.title || labels[item.section]}</span>
+                    <span className="min-w-0 truncate">
+                      {item.section === 'actions' ? item.action.name : item.scene?.title || labels.environment}
+                    </span>
                     <span className={styles.attentionStatus}>{activityStateText(item, strings)}</span>
                     <ArrowRight aria-hidden="true" size={16} />
                   </button>
@@ -210,15 +229,12 @@ function CreationHome({ onLeave }: { onLeave: (entry: HomeEntry) => void }): Rea
   )
 }
 
-/** 活动条状态文案：内部状态码按所属分区映射为用户可读词，未识别码原样显示。 */
 function activityStateText(item: CreationActivityItem, strings: ReturnType<typeof useStrings>): string {
   if (item.section === 'actions') {
-    return strings.actions.statusLabels[item.state as keyof typeof strings.actions.statusLabels] ?? item.state
+    return strings.actions.statusLabels[item.action.status]
   }
 
-  if (item.state === 'creation_unknown') {
-    return strings.creation.unknown
-  }
-
-  return sceneTaskFeedback(item.scene ?? null, strings)?.title ?? strings.living.scene.pendingOverlay
+  return item.scene
+    ? (sceneTaskFeedback(item.scene, strings)?.title ?? strings.living.scene.pendingOverlay)
+    : strings.creation.unknown
 }

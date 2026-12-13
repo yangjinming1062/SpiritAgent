@@ -6,7 +6,7 @@ import { shellApi } from '@/shared/platform/desktop'
 import { useStrings } from '@/shared/strings'
 
 import styles from './account-settings.module.css'
-import { accountDetail, useAccountAction, useAccounts } from './use-accounts'
+import { useAccountAction, useAccounts } from './use-accounts'
 
 export function AccountSettings({ onClose }: { onClose: () => void }): React.JSX.Element {
   const strings = useStrings()
@@ -18,7 +18,6 @@ export function AccountSettings({ onClose }: { onClose: () => void }): React.JSX
   const removeRef = useRef<HTMLButtonElement>(null)
   const previousRemoving = useRef(false)
   const currentAccount = accounts?.find(account => account.active)
-  const currentDetail = currentAccount ? accountDetail(currentAccount, accounts) : null
 
   const act = (action: () => Promise<unknown>): void => {
     void run(action, onClose)
@@ -78,19 +77,19 @@ export function AccountSettings({ onClose }: { onClose: () => void }): React.JSX
         <span className={styles.current}>
           <span>{t.currentAccount}</span>
           <strong>{currentAccount.username}</strong>
-          {currentDetail && <small>{currentDetail}</small>}
+          {currentAccount.detail && <small>{currentAccount.detail}</small>}
         </span>
       )}
       {accounts !== null && accounts.length > 0 && (
         <div className={styles.list} role="group">
           {accounts.map(account => {
-            const detail = accountDetail(account, accounts)
-            let label = `${t.switchAccount} · ${account.username}`
+            const detail = account.detail
+            let label = `${t.switchAccount} · ${account.label}`
 
             if (removing) {
-              label = `${t.removeAccount} · ${account.username}`
+              label = `${t.removeAccount} · ${account.label}`
             } else if (account.active) {
-              label = `${account.username} · ${t.currentAccount}`
+              label = `${account.label} · ${t.currentAccount}`
             }
 
             return (

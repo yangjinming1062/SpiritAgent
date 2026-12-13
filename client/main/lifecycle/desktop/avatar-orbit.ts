@@ -1,6 +1,5 @@
-import { BrowserWindow, type IpcMain, type IpcMainInvokeEvent, screen, type WebContents } from 'electron'
+import { BrowserWindow, type IpcMainInvokeEvent, screen, type WebContents } from 'electron'
 
-import { IPC } from '@ipc/contracts'
 import { errorMessage } from '@runtime'
 
 import { isRecord } from '../../../../shared/is-record'
@@ -20,6 +19,7 @@ import {
 import { DESKTOP_LAYOUT } from '../../../shared/desktop-layout'
 import { SPIRITAGENT_UI_THEMES } from '../../../shared/ipc/contracts/desktop'
 import { isSenderWindow } from '../../security/ipc-trust'
+import { type MainIpc, scopedHandlers } from '../../shared/ipc'
 import { isFiniteNumber, sendToWindow } from '../../shared/utils'
 
 const LOAD_TIMEOUT = 5_000
@@ -151,7 +151,7 @@ export function createDesktopAvatarOrbit(options: OrbitOptions) {
   let ignoreMouse = true
 
   function notice(payload: AvatarOrbitNotice): void {
-    sendToWindow(owner, IPC.event.avatarOrbitNotice, payload)
+    sendToWindow(owner, 'spiritagent:avatar-orbit:notice', payload)
   }
 
   function setIgnore(win: BrowserWindow, ignore: boolean): void {
@@ -177,7 +177,7 @@ export function createDesktopAvatarOrbit(options: OrbitOptions) {
       setIgnore(popup.win, true)
 
       if (popup.ready) {
-        sendToWindow(popup.win, IPC.event.avatarOrbitFrame, null)
+        sendToWindow(popup.win, 'spiritagent:avatar-orbit:frame', null)
       }
     }
 
@@ -210,7 +210,7 @@ export function createDesktopAvatarOrbit(options: OrbitOptions) {
 
   function publish(): void {
     if (popup?.ready && open) {
-      sendToWindow(popup.win, IPC.event.avatarOrbitFrame, open.frame)
+      sendToWindow(popup.win, 'spiritagent:avatar-orbit:frame', open.frame)
     }
   }
 
@@ -426,14 +426,16 @@ export function createDesktopAvatarOrbit(options: OrbitOptions) {
     samplePointer(session)
   }
 
-  function register(ipcMain: IpcMain): () => void {
+  function register(ipcMain: MainIpc): () => void {
+    const { handle, dispose } = scopedHandlers(ipcMain)
+
     function assertSender(event: IpcMainInvokeEvent, win: BrowserWindow | null): void {
       if (!isSenderWindow(event.sender, win) || event.senderFrame !== event.sender.mainFrame) {
         throw new Error('无效头像菜单窗口。')
       }
     }
 
-    ipcMain.handle(IPC.invoke.avatarOrbitSet, (event, raw: unknown) => {
+    handle('spiritagent:avatar-orbit:set', (event, raw: unknown) => {
       assertSender(event, owner)
 
       if (!validRequest(raw)) {
@@ -443,7 +445,7 @@ export function createDesktopAvatarOrbit(options: OrbitOptions) {
       setOrbit(event.sender, raw)
     })
 
-    ipcMain.handle(IPC.invoke.avatarOrbitReady, event => {
+    handle('spiritagent:avatar-orbit:ready', event => {
       const pane = popup
       assertSender(event, pane?.win ?? null)
 
@@ -454,7 +456,7 @@ export function createDesktopAvatarOrbit(options: OrbitOptions) {
       }
     })
 
-    ipcMain.handle(IPC.invoke.avatarOrbitPainted, (event, id: unknown) => {
+    handle('spiritagent:avatar-orbit:painted', (event, id: unknown) => {
       const pane = popup
       const session = open
       assertSender(event, pane?.win ?? null)
@@ -493,7 +495,7 @@ export function createDesktopAvatarOrbit(options: OrbitOptions) {
       samplePointer(session)
     })
 
-    ipcMain.handle(IPC.invoke.avatarOrbitAction, (event, id: unknown, action: unknown) => {
+    handle('spiritagent:avatar-orbit:action', (event, id: unknown, action: unknown) => {
       assertSender(event, popup?.win ?? null)
       const session = open
       const target = owner
@@ -525,12 +527,7 @@ export function createDesktopAvatarOrbit(options: OrbitOptions) {
       options.activate(target, () => open === session && session.eligible())
     })
 
-    return () => {
-      ipcMain.removeHandler(IPC.invoke.avatarOrbitSet)
-      ipcMain.removeHandler(IPC.invoke.avatarOrbitReady)
-      ipcMain.removeHandler(IPC.invoke.avatarOrbitPainted)
-      ipcMain.removeHandler(IPC.invoke.avatarOrbitAction)
-    }
+    return dispose
   }
 
   return { destroy, interrupt, prewarm, register }

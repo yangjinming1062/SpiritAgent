@@ -1,8 +1,9 @@
-import { execFile } from 'node:child_process'
 import path from 'node:path'
-import { promisify } from 'node:util'
 
-const execFileAsync = promisify(execFile)
+import { isRecord } from '../../../shared/is-record'
+
+import { readWindowsJson } from './windows-powershell'
+
 const APP_TARGET_PREFIX = 'shell:AppsFolder\\'
 // 外壳命名空间的规范解析名；由 explorer 解析，不能当作文件路径处理。
 const NAMESPACE_TARGET = /^shell:::\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$/
@@ -25,20 +26,9 @@ export function isPackagedAppTarget(target: string): boolean {
   )
 }
 
-async function queryApplications(script: string): Promise<InstalledApplication[]> {
-  const powershell = path.join(
-    process.env.SystemRoot || 'C:\\Windows',
-    'System32',
-    'WindowsPowerShell',
-    'v1.0',
-    'powershell.exe'
-  )
-
-  const command =
+async function queryApplications(script: string) {
+  const raw = await readWindowsJson(
     String.raw`
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 function Get-Executable([string]$value) {
   $target = [Environment]::ExpandEnvironmentVariables($value).Trim().Trim('"')
   if ($target.IndexOfAny([IO.Path]::GetInvalidPathChars()) -ge 0) { return }
@@ -47,27 +37,15 @@ function Get-Executable([string]$value) {
   }
 }
 ` + script
-
-  const { stdout } = await execFileAsync(
-    powershell,
-    ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')],
-    { windowsHide: true, timeout: 15_000, maxBuffer: 2 * 1024 * 1024, encoding: 'utf8' }
   )
-
-  const raw: unknown = JSON.parse(stdout.replace(/^\uFEFF/, ''))
 
   if (!Array.isArray(raw)) {
     throw new Error('Windows 应用目录返回了无效数据。')
   }
 
-  return raw.filter((item: unknown): item is InstalledApplication => {
-    if (!item || typeof item !== 'object') {
-      return false
-    }
-
-    const value = item as Partial<InstalledApplication>
-
-    return (
+  const items = raw.filter(
+    (value: unknown): value is InstalledApplication =>
+      isRecord(value) &&
       typeof value.target === 'string' &&
       (isPackagedAppTarget(value.target) ||
         isShellNamespaceTarget(value.target) ||
@@ -76,11 +54,12 @@ function Get-Executable([string]$value) {
       Boolean(value.name.trim()) &&
       typeof value.detail === 'string' &&
       (value.iconPath === null || (typeof value.iconPath === 'string' && path.isAbsolute(value.iconPath)))
-    )
-  })
+  )
+
+  return { items, ok: items.length === raw.length }
 }
 
-export function readRegisteredApplications(): Promise<InstalledApplication[]> {
+export function readRegisteredApplications() {
   return queryApplications(String.raw`
 $roots = @(
   'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths',
@@ -103,7 +82,7 @@ ConvertTo-Json -InputObject $items -Depth 3 -Compress
 `)
 }
 
-export function readShellApplications(): Promise<InstalledApplication[]> {
+export function readShellApplications() {
   return queryApplications(String.raw`
 $folder = (New-Object -ComObject Shell.Application).Namespace('shell:AppsFolder')
 if ($null -eq $folder) { throw 'Windows AppsFolder is unavailable.' }

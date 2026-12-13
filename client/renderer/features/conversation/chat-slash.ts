@@ -1,16 +1,17 @@
+import { captureAuthScope } from '@/shared/lib/authed-api'
 import { requestResource } from '@/shared/lib/resource-request'
 import type { SlashCommandMeta } from '@/shared/lib/slash-commands'
+import { notify } from '@/shared/store/notifications'
 import { getStrings } from '@/shared/strings'
 import { confirmAction } from '@/ui'
 import { errorMessage } from '@runtime'
 
 import { ApiError } from '../../../../shared/errors'
+import { validCommand } from '../../../../shared/message-content'
 
-import type { ConversationRuntime } from './chat-runtime'
-import type { PendingAttachment } from './chat-runtime-types'
-import { rememberFullHistory } from './session-history-cache'
-import { ensureChatSession } from './sessions/selection'
-import { removeVoicePlayback } from './voice-playback'
+import { beginConversationInputActivity } from './conversation-input-busy'
+import type { ConversationViewController } from './conversation-view'
+import { applyHistoryChange } from './session-history-cache'
 
 function slashErrorToMessage(err: unknown): string {
   const dict = getStrings().chat.slash
@@ -38,93 +39,87 @@ function slashErrorToMessage(err: unknown): string {
   return errorMessage(err) || dict.genericFailed
 }
 
-/** 命令发送前的拦截：发送中或挂着附件时不执行，避免「边发图片边清空」歧义。 */
-function slashPreCheck(pending: PendingAttachment | null, sending: boolean): string | null {
-  const dict = getStrings().chat.slash
-
-  if (sending) {
-    return dict.inFlight
-  }
-
-  if (pending) {
-    return dict.pendingAttachment
-  }
-
-  return null
-}
-
-/** 单条 slash 命令的执行入口（由 send() 调用）：confirm → HTTP → hydrate/pill → 错误映射。需确认的命令每次调用都会弹确认弹窗（confirmAction），以取得 PROTOCOL「Slash 命令」要求的确认。 */
-async function executeSlashCommand(
+export async function executeSlashCommand(
   cmd: SlashCommandMeta,
   args: string[],
-  opts: {
-    runtime: ConversationRuntime
-    onFinish?: () => void
-    onStart?: () => void
-  }
-): Promise<void> {
-  const { onStart, onFinish, runtime } = opts
-  const { $chatSessionId, hydrateChatMessages, markAssistantTerminal, pushStatusPill } = runtime
+  controller: ConversationViewController,
+  eligible: () => boolean
+) {
+  const current = captureAuthScope()
+  const t = getStrings().chat.slash
+  const { $text, $sending } = controller
+  const input = $text.get()
 
-  if (cmd.requires_confirmation) {
-    const confirmStrings = getStrings().chat.slash
-
-    if (
-      !(await confirmAction({
-        confirmLabel: confirmStrings.confirmLabel,
-        description: confirmStrings.confirmDescription,
-        title: confirmStrings.confirmTitle(cmd.name)
-      }))
-    ) {
-      return
-    }
+  if (!current || $sending.get()) {
+    return
   }
 
-  let sid: string | null = null
-  // 结果只写回发起命令的会话；已切走时仅更新该会话的历史缓存。
-  const isCurrentSession = (): boolean => runtime.isCurrent() && (sid === null || $chatSessionId.get() === sid)
+  if (
+    cmd.requires_confirmation &&
+    !(await confirmAction({
+      confirmLabel: t.confirmLabel,
+      description: t.confirmDescription,
+      title: t.confirmTitle(cmd.name)
+    }))
+  ) {
+    return
+  }
+
+  if (
+    !current() ||
+    !eligible() ||
+    !controller.isCurrent() ||
+    $sending.get() ||
+    $text.get() !== input ||
+    controller.$pending.get().length
+  ) {
+    return
+  }
+
+  $sending.set(true)
+  const finish = beginConversationInputActivity('submitting')
 
   try {
-    onStart?.()
+    const id = controller.requireSessionId()
 
-    sid = await ensureChatSession(runtime)
+    const before = controller.historyRevision()
 
-    const result = await requestResource('sessions.command', {
-      path: { session_id: sid },
-      body: { args, command: cmd.name, confirmed: true }
+    const response = await requestResource('sessions.command', {
+      path: { session_id: id },
+      body: { args, command: cmd.name, confirmed: cmd.requires_confirmation }
     })
 
-    const r = result.result
-
-    if (r.status === 'ok') {
-      // 历史修改直接替换消息列表；清空时数组为空，不追加成功提示。
-      if (r.hydrate && r.payload && 'messages' in r.payload) {
-        const messages = r.payload.messages
-
-        if (messages) {
-          rememberFullHistory(sid, messages)
-
-          if (isCurrentSession()) {
-            hydrateChatMessages(messages)
-          }
-
-          if ('cleared_count' in r.payload) {
-            removeVoicePlayback(sid)
-          }
-        }
-      } else if (isCurrentSession()) {
-        pushStatusPill('status_command_result', r.message)
-      }
-    } else if (isCurrentSession()) {
-      markAssistantTerminal({ error: r.message })
+    if (!current()) {
+      return
     }
-  } catch (err) {
-    if (isCurrentSession()) {
-      markAssistantTerminal({ error: slashErrorToMessage(err) })
+
+    if (response?.command !== cmd.name || !validCommand(response, id)) {
+      throw new Error(t.genericFailed)
+    }
+
+    const { status, hydrate, payload, message } = response.result
+
+    if (status === 'error') {
+      throw new Error(message || t.genericFailed)
+    }
+
+    if (hydrate && payload && 'messages' in payload) {
+      if (controller.historyRevision() === before) {
+        applyHistoryChange(controller, payload)
+      }
+    } else if (controller.isCurrent()) {
+      controller.pushStatusPill('status_command_result', message)
+    }
+
+    if ($text.get() === input) {
+      $text.set('')
+    }
+  } catch (error) {
+    if (current()) {
+      notify({ kind: 'error', message: slashErrorToMessage(error) })
     }
   } finally {
-    onFinish?.()
+    finish()
+    $sending.set(false)
   }
 }
-
-export { executeSlashCommand, slashPreCheck }

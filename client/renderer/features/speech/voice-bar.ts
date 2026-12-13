@@ -1,22 +1,18 @@
 import { log } from '@/shared/lib/log'
+import { loadAssetDataUrl } from '@/shared/lib/media-cache'
 import { registerStorageClearHandler } from '@/shared/lib/storage'
-import { backendApi } from '@/shared/platform/desktop'
-import { presentationPorts } from '@/shared/presentation-ports'
 import { $auth } from '@/shared/store/auth'
-import { $whisperOpen } from '@/shared/store/chat-visibility'
-import { $presentation } from '@/shared/store/presentation'
-import {
-  $surfaceOpen,
-  $surfaceOpenVisible,
-  $surfaceRole,
-  $surfaceScreenLocked,
-  $surfaceSpriteVisible,
-  isSpriteStageShown
-} from '@/shared/store/surfaces'
+import { $surfaceScreenLocked } from '@/shared/store/surfaces'
 import { voicePlaybackKey, type VoicePlaybackRecord, type VoicePlaybackScope } from '@ipc/contracts'
 import type { ReplyAudio } from '@protocol'
 
-import { type AudioPlaybackFailure, type AudioPlaybackOptions, playDataUrl, stopAudio } from './audio-track'
+import {
+  audioBlocked,
+  type AudioPlaybackFailure,
+  type AudioPlaybackOptions,
+  playDataUrl,
+  stopAudio
+} from './audio-track'
 import { $callAudioBusy, bindCallAudioFocus } from './call-audio-focus'
 
 export interface VoiceBarTarget extends VoicePlaybackScope {
@@ -26,16 +22,15 @@ export interface VoiceBarTarget extends VoicePlaybackScope {
 
 export interface VoiceBarProjection {
   isActive(sessionId: string): boolean
-  getVisibleSessionIds(): string[] | undefined
-  getSelectedSessionId(): string | null
+  getVisibleSessionIds(): string[]
   getAudio(messageId: string): ReplyAudio | null | undefined
   needsMediaRetry(messageId: string): boolean
-  getRecord(messageId: string): VoicePlaybackRecord | undefined
+  getRecord(target: VoiceBarTarget): VoicePlaybackRecord | undefined
   getTarget(messageId: string): VoiceBarTarget | null
   resolveId(target: VoiceBarTarget): string | undefined
   getFollowingTargets(messageId: string): VoiceBarTarget[]
-  ready(messageId: string): Promise<void>
-  captureProgress(messageId: string): NonNullable<AudioPlaybackOptions['onProgress']>
+  ready(target: VoiceBarTarget): Promise<void>
+  captureProgress(target: VoiceBarTarget): NonNullable<AudioPlaybackOptions['onProgress']>
   isAutoplay(): boolean
   retry(messageId: string): Promise<void>
   setPlaying(messageId: string | null): void
@@ -48,9 +43,8 @@ let projection: VoiceBarProjection | null = null
 let playToken = 0
 let activeId: string | null = null
 let pausedId: string | null = null
-let mounted = false
 let recording = false
-let queue: VoiceBarTarget[] = []
+const queue = new Map<string, VoiceBarTarget>()
 const received = new Set<string>()
 let autoplayAuthSessionId: string | null = null
 let autoplayEligibleSince = new Map<string, number>()
@@ -72,36 +66,11 @@ function voiceProjection(): VoiceBarProjection {
 }
 
 function visibleVoiceSessions(): string[] {
-  if (
-    $callAudioBusy.get() ||
-    recording ||
-    $auth.get().kind !== 'authenticated' ||
-    $surfaceScreenLocked.get() ||
-    presentationPorts().$screenLocked.get()
-  ) {
+  if (audioBlocked() || recording || $auth.get().kind !== 'authenticated') {
     return []
   }
 
-  const scoped = projection?.getVisibleSessionIds()
-
-  if (scoped) {
-    return scoped
-  }
-
-  const selected = projection?.getSelectedSessionId()
-
-  if (!mounted || !selected) {
-    return []
-  }
-
-  const role = $surfaceRole.get()
-
-  const visible =
-    role === 'main'
-      ? $surfaceOpen.get() && $surfaceOpenVisible.get()
-      : role === 'sprite' && $whisperOpen.get() && isSpriteStageShown()
-
-  return visible ? [selected] : []
+  return projection?.getVisibleSessionIds() ?? []
 }
 
 function refreshAutoplayEligibility(visible = visibleVoiceSessions()): void {
@@ -124,7 +93,7 @@ export function refreshVoiceBarVisibility(): void {
   refreshAutoplayEligibility(visible)
 
   const id = activeId ?? pausedId
-  const sessionId = id ? projection?.getTarget(id)?.sessionId : queue[0]?.sessionId
+  const sessionId = id ? projection?.getTarget(id)?.sessionId : queue.values().next().value?.sessionId
 
   if ((id || sessionId) && (!sessionId || !visible.includes(sessionId))) {
     cancelVoiceBar()
@@ -142,18 +111,9 @@ function stopCurrent(): void {
 
 export function cancelVoiceBar(): void {
   stopCurrent()
-  queue = []
+  queue.clear()
   pausedId = null
   projection?.setPaused(null)
-}
-
-export function setVoiceSurfaceMounted(value: boolean): void {
-  mounted = value
-  refreshAutoplayEligibility()
-
-  if (!value) {
-    cancelVoiceBar()
-  }
 }
 
 export function setVoiceRecording(value: boolean): void {
@@ -169,7 +129,7 @@ export function refreshVoiceAutoplay(): void {
   refreshAutoplayEligibility()
 
   if (!voiceProjection().isAutoplay()) {
-    queue = []
+    queue.clear()
   }
 }
 
@@ -180,7 +140,8 @@ function playNext(): void {
     return
   }
 
-  for (let next = queue.shift(); next; next = queue.shift()) {
+  for (const [key, next] of queue) {
+    queue.delete(key)
     const id = proj.resolveId(next)
 
     if (id && visibleVoiceSessions().includes(next.sessionId)) {
@@ -206,13 +167,13 @@ async function playItem(messageId: string, target: VoiceBarTarget, manual: boole
   let failure: AudioPlaybackFailure = 'output-error'
 
   try {
-    await proj.ready(messageId)
+    await proj.ready(target)
 
-    if (!valid() || (!manual && proj.getRecord(messageId)?.listened)) {
+    if (!valid() || (!manual && proj.getRecord(target)?.listened)) {
       return
     }
 
-    const onProgress = proj.captureProgress(messageId)
+    const onProgress = proj.captureProgress(target)
 
     if (fromStart) {
       onProgress(0, false, true)
@@ -237,7 +198,7 @@ async function playItem(messageId: string, target: VoiceBarTarget, manual: boole
       return
     }
 
-    const dataUrl = await backendApi().apiAsset({ url: audio.url, preferCache: !retrying, reload: retrying })
+    const dataUrl = await loadAssetDataUrl({ url: audio.url, preferCache: !retrying, reload: retrying })
 
     if (!valid()) {
       return
@@ -250,7 +211,7 @@ async function playItem(messageId: string, target: VoiceBarTarget, manual: boole
     failure = 'output-error'
 
     const result = await playDataUrl(dataUrl, {
-      startAtSeconds: fromStart ? 0 : (proj.getRecord(messageId)?.positionSeconds ?? 0),
+      startAtSeconds: fromStart ? 0 : (proj.getRecord(target)?.positionSeconds ?? 0),
       onProgress,
       onStarted: () => {
         if (valid()) {
@@ -312,11 +273,10 @@ export function enqueueVoiceBars(messageIds: string[], receivedAt?: number | nul
       (receivedAt === undefined || (eligibleSince !== undefined && receivedAt > eligibleSince)) &&
       visible.includes(target.sessionId) &&
       proj.isAutoplay() &&
-      !proj.getRecord(id)?.listened &&
-      !queue.some(item => targetKey(item) === key) &&
+      !proj.getRecord(target)?.listened &&
       activeId !== id
     ) {
-      queue.push(target)
+      queue.set(key, target)
     }
   }
 
@@ -326,7 +286,13 @@ export function enqueueVoiceBars(messageIds: string[], receivedAt?: number | nul
 function queueFollowing(messageId: string): void {
   const proj = voiceProjection()
 
-  queue = proj.isAutoplay() ? proj.getFollowingTargets(messageId) : []
+  queue.clear()
+
+  if (proj.isAutoplay()) {
+    for (const target of proj.getFollowingTargets(messageId)) {
+      queue.set(targetKey(target), target)
+    }
+  }
 }
 
 export function toggleVoiceBar(messageId: string): void {
@@ -369,18 +335,28 @@ export function restartVoiceBar(messageId: string): void {
 }
 
 export function bindVoiceBarListeners(): () => void {
+  const onFocus = () => {
+    if (audioBlocked()) {
+      cancelVoiceBar()
+    }
+
+    refreshVoiceBarVisibility()
+  }
+
   const disposers = [
     bindCallAudioFocus(),
-    $callAudioBusy.listen(refreshVoiceBarVisibility),
-    presentationPorts().$screenLocked.listen(refreshVoiceBarVisibility),
-    $surfaceScreenLocked.listen(refreshVoiceBarVisibility),
-    $surfaceOpen.listen(refreshVoiceBarVisibility),
-    $surfaceOpenVisible.listen(refreshVoiceBarVisibility),
-    $surfaceRole.listen(refreshVoiceBarVisibility),
-    $surfaceSpriteVisible.listen(refreshVoiceBarVisibility),
-    $presentation.listen(refreshVoiceBarVisibility),
-    $whisperOpen.listen(refreshVoiceBarVisibility),
-    $auth.listen(refreshVoiceBarVisibility)
+    $callAudioBusy.listen(onFocus),
+    $surfaceScreenLocked.listen(onFocus),
+    $auth.listen((auth, previous) => {
+      if (
+        previous?.kind === 'authenticated' &&
+        (auth.kind !== 'authenticated' || auth.snapshot.sessionId !== previous.snapshot.sessionId)
+      ) {
+        cancelVoiceBar()
+      }
+
+      refreshVoiceBarVisibility()
+    })
   ]
 
   refreshAutoplayEligibility()

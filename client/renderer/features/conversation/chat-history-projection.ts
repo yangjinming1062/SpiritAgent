@@ -1,53 +1,107 @@
+import { deepEqual } from '@/shared/lib/deep-equal'
 import type { CompanionBubble, SessionMessage } from '@protocol'
 
 import { isResourceId } from '../../../../shared/resource-id'
 
 import { extractMessageContent, splitUserText } from './chat-message-rules'
-import type { ChatMessageBody, ChatMessageListItem, ConversationHistorySync } from './chat-runtime-types'
+import type {
+  ChatMessageBody,
+  ChatMessageListItem,
+  ConversationHistorySync,
+  ReasoningSource
+} from './chat-runtime-types'
 
 export const historyRowMessageId = (row: ChatMessageListItem): string | undefined =>
-  row.backendMessageId ?? row.reasoningMessageIds?.at(-1)
+  row.backendMessageId ?? row.reasoningSources?.at(-1)?.id
 
 // 投影只消费历史与规则；调用方选择会话拆泡策略、ID 分配和已收到的媒体终态。
 export function projectSessionMessages(
   messages: SessionMessage[],
   {
     splitUserBubbles,
+    previous,
+    prefix,
+    previousBodies,
     nextMessageId,
     projectBubble
   }: {
     splitUserBubbles: boolean
+    previous: ChatMessageListItem[]
+    prefix?: ReasoningSource[]
+    previousBodies: Readonly<Record<string, ChatMessageBody>>
     nextMessageId: () => string
-    projectBubble: (bubble: CompanionBubble, messageId?: string) => Partial<ChatMessageBody>
+    projectBubble: (bubble: CompanionBubble, messageId: string) => ChatMessageBody
   }
 ) {
   const items: ChatMessageListItem[] = []
   const bodies: Record<string, ChatMessageBody> = {}
 
+  // 段落和气泡数可以变化。按旧消息分组前进，只有消息错位时才需要索引。
+  let cursor = 0
+  let starts: Map<string, number> | undefined
+
+  function previousStart(id: string): number {
+    if (cursor === previous.length) {
+      return -1
+    }
+
+    if (previous[cursor].backendMessageId === id) {
+      const start = cursor++
+
+      while (previous[cursor]?.backendMessageId === id) {
+        cursor++
+      }
+
+      return start
+    }
+
+    if (!starts) {
+      starts = new Map()
+
+      for (let i = previous.length - 1; i >= cursor; i--) {
+        const key = previous[i].backendMessageId
+
+        if (key) {
+          starts.set(key, i)
+        }
+      }
+    }
+
+    return starts.get(id) ?? -1
+  }
+
   let totalChars = 0
-  const pendingReasoning: { id: string; text: string }[] = []
+  // 同一批次里重复提交的多模态输入可能含整张内嵌图片，只解析并保留一份。
+  const attachmentsByContent = new Map<string, ReturnType<typeof extractMessageContent>>()
+  let pendingReasoning = prefix ?? []
 
   const takeReasoning = (current?: string) => {
-    const parts = [...pendingReasoning.map(row => row.text), current].filter((part): part is string =>
-      Boolean(part?.trim())
-    )
+    const text = current?.trim() ? current : undefined
 
-    const ids = pendingReasoning.map(row => row.id).filter(isResourceId)
+    if (!pendingReasoning.length) {
+      return text ? { text, sources: undefined } : undefined
+    }
 
-    pendingReasoning.length = 0
+    const sources = pendingReasoning
+    pendingReasoning = []
+    const parts = sources.map(item => item.text)
 
-    return { text: parts.length ? parts.join('\n\n') : undefined, ids: ids.length ? ids : undefined }
+    if (text) {
+      parts.push(text)
+    }
+
+    return { text: parts.join('\n\n'), sources }
   }
 
   const flushPendingReasoning = (timestamp?: number): void => {
     const reasoning = takeReasoning()
 
-    if (!reasoning.text) {
+    if (!reasoning?.text) {
       return
     }
 
     const id = nextMessageId()
-    items.push({ id, role: 'assistant', timestamp, reasoningMessageIds: reasoning.ids })
+    items.push({ id, role: 'assistant', timestamp, reasoningSources: reasoning.sources })
     bodies[id] = { text: '', reasoning: reasoning.text, streaming: false, toolName: null }
   }
 
@@ -58,7 +112,14 @@ export function projectSessionMessages(
 
     const companionBubbles = m.role === 'assistant' && m.content_type === 'companion_reply' ? m.bubbles : undefined
 
-    const { text: textContent, attachments } = extractMessageContent(m)
+    const input = m.role === 'user' && m.content_type === 'multimodal_v1' ? m.content : null
+    const content = (input && attachmentsByContent.get(input)) || extractMessageContent(m)
+
+    if (input) {
+      attachmentsByContent.set(input, content)
+    }
+
+    const { text: textContent, attachments } = content
 
     const reasoningContent = typeof m.reasoning === 'string' ? m.reasoning : ''
 
@@ -81,50 +142,92 @@ export function projectSessionMessages(
     // 陪伴用户行按空行拆分（与实时呈现对齐），专业对话整段阅读不拆。
     const canSplit = !m.subtype && m.role === 'user' && splitUserBubbles
     // 后台视频送达的 system 行正文是给模型的任务记录，与实时送达一致只显示媒体卡。
-    const hideText = m.role === 'system' && m.subtype === 'status_media'
+    const fromSystem = m.role === 'system' || undefined
+    const hideText = fromSystem && m.subtype === 'status_media'
 
-    const segments = companionBubbles
-      ? companionBubbles.map(bubble => ('text' in bubble ? bubble.text : ''))
-      : canSplit
-        ? splitUserText(textContent)
-        : [hideText ? '' : textContent]
+    const segments = canSplit ? splitUserText(textContent) : null
+    const size = companionBubbles?.length ?? (segments?.length || 1)
+    const role = m.role === 'user' ? 'user' : 'assistant'
+    const backendMessageId = isResourceId(m.id) ? m.id : undefined
+    const start = backendMessageId ? previousStart(backendMessageId) : -1
+    const subtype = m.subtype || undefined
+    const inboxPosition = m.inbox_position ?? undefined
 
-    if (segments.length === 0) {
-      segments.push('')
-    }
-
-    for (const [index, segment] of segments.entries()) {
-      const id = nextMessageId()
+    for (let index = 0; index < size; index++) {
+      const bubble = companionBubbles?.[index]
+      const segment = segments ? (segments[index] ?? '') : hideText ? '' : textContent
       const reasoning = m.role === 'assistant' && index === 0 ? takeReasoning(reasoningContent) : undefined
+      const old = start < 0 ? undefined : previous[start + index]
+      const replyIndex = bubble ? index : undefined
 
-      items.push({
-        id,
-        role: m.role === 'user' ? 'user' : 'assistant',
-        // 普通消息的空 subtype 与实时消息统一，供编辑资格判断使用。
-        subtype: m.subtype || undefined,
-        backendMessageId: isResourceId(m.id) ? m.id : undefined,
-        reasoningMessageIds: reasoning?.ids,
-        inboxPosition: m.inbox_position ?? undefined,
-        timestamp: m.timestamp
-      })
+      const sameRow =
+        old &&
+        old.backendMessageId === backendMessageId &&
+        old.timestamp === m.timestamp &&
+        old.role === role &&
+        old.subtype === subtype &&
+        old.inboxPosition === inboxPosition &&
+        old.fromSystem === fromSystem &&
+        deepEqual(old.reasoningSources, reasoning?.sources) &&
+        previousBodies[old.id]?.replyIndex === replyIndex
 
-      // 拆分后附件只挂首个气泡（附件伴随连发首条发出，每段都挂会重复渲染媒体卡）。
-      bodies[id] = {
-        replyTo: m.reply_to ?? undefined,
-        paragraphIndex: canSplit && segment ? index : undefined,
-        callDurationMs: m.content_type === 'text' ? (m.call_duration_ms ?? undefined) : undefined,
-        canReplaceReply: m.can_replace_reply === true && index === segments.length - 1,
-        text: segment,
-        editableText: m.role === 'user' ? textContent : undefined,
-        replyIndex: companionBubbles ? index : undefined,
-        ...(companionBubbles?.[index] ? projectBubble(companionBubbles[index], m.id) : {}),
-        reasoning: reasoning?.text,
-        toolName: m.tool_name ?? null,
-        tools: m.tool_name ? [m.tool_name] : undefined,
-        streaming: false,
-        attachments: index === 0 ? attachments : undefined,
-        ...(!companionBubbles && index === segments.length - 1 && m.media?.length ? { media: m.media } : {})
+      const row: ChatMessageListItem = sameRow
+        ? old
+        : {
+            id: nextMessageId(),
+            role,
+            fromSystem,
+            subtype,
+            backendMessageId,
+            reasoningSources: reasoning?.sources,
+            inboxPosition,
+            timestamp: m.timestamp
+          }
+
+      items.push(row)
+
+      // 拆泡时附件只挂首段，回复操作只挂末段。
+      const body: ChatMessageBody = bubble ? projectBubble(bubble, m.id) : { text: segment }
+      body.streaming = false
+
+      if (bubble) {
+        body.replyIndex = index
+      } else if (index === size - 1 && m.media?.length) {
+        body.media = m.media
       }
+
+      if (role === 'user') {
+        body.editableText = textContent
+        body.paragraphIndex = canSplit && segment ? index : undefined
+
+        if (index === 0 && attachments) {
+          body.attachments = attachments
+        }
+      }
+
+      if (m.reply_to) {
+        body.replyTo = m.reply_to
+      }
+
+      if (m.content_type === 'text' && m.call_duration_ms != null) {
+        body.callDurationMs = m.call_duration_ms
+      }
+
+      if (m.can_replace_reply && index === size - 1) {
+        body.canReplaceReply = true
+      }
+
+      if (reasoning?.text) {
+        body.reasoning = reasoning.text
+      }
+
+      if (m.tool_name) {
+        body.toolName = m.tool_name
+        body.tools = [m.tool_name]
+      }
+
+      const original = sameRow && previousBodies[row.id]
+      bodies[row.id] = original && deepEqual(original, body) ? original : body
     }
   }
 
@@ -198,6 +301,15 @@ export function mergeLiveHistoryRows(
     }
   }
 
+  if (!liveGroups.size) {
+    for (const row of liveList) {
+      history.items.push(row)
+      history.bodies[row.id] = liveBodies[row.id]
+    }
+
+    return history
+  }
+
   const savedReplyGroups = new Map<string, Map<number, ChatMessageListItem>>()
 
   for (const item of history.items) {
@@ -212,29 +324,38 @@ export function mergeLiveHistoryRows(
   }
 
   const replaced = new Set<string>()
-  const mergedBodies: Record<string, ChatMessageBody> = {}
+  const items: ChatMessageListItem[] = []
+  const bodies: Record<string, ChatMessageBody> = {}
 
-  const merged = history.items.flatMap(item => {
+  for (const item of history.items) {
     const messageId = item.backendMessageId
-    const liveGroup = messageId === undefined ? undefined : liveGroups.get(messageId)
+    const group = messageId && liveGroups.get(messageId)
 
-    if (messageId === undefined || !liveGroup) {
-      return [item]
+    if (!messageId || !group) {
+      items.push(item)
+      bodies[item.id] = history.bodies[item.id]
+
+      continue
     }
 
     if (replaced.has(messageId)) {
-      return []
+      continue
     }
 
     replaced.add(messageId)
     const reply = savedReplyGroups.get(messageId)
 
     if (!reply) {
-      return liveGroup
+      for (const live of group) {
+        items.push(live)
+        bodies[live.id] = liveBodies[live.id]
+      }
+
+      continue
     }
 
     // 快照补齐持久回复的气泡，已交付的行沿用原 ID，避免打断正在播放的语音。
-    for (const live of liveGroup) {
+    for (const live of group) {
       const body = liveBodies[live.id]
       const index = body.replyIndex
 
@@ -244,31 +365,47 @@ export function mergeLiveHistoryRows(
 
       const saved = reply.get(index)
 
-      if (saved) {
-        const projected = history.bodies[saved.id]
-        mergedBodies[live.id] = {
-          ...projected,
-          reasoning: projected.reasoning ?? body.reasoning,
-          ...(projected.replyType === 'voice' && body.replyType === 'voice' && !projected.replyAudio
-            ? { replyAudio: body.replyAudio }
-            : {})
-        }
+      if (!saved) {
+        reply.set(index, live)
+
+        continue
       }
 
-      reply.set(index, saved ? { ...saved, id: live.id, timestamp: saved.timestamp ?? live.timestamp } : live)
+      if (saved !== live) {
+        reply.set(index, { ...saved, id: live.id, timestamp: saved.timestamp ?? live.timestamp })
+      }
+
+      const projected = history.bodies[saved.id]
+
+      if (projected !== body) {
+        const next = { ...projected }
+
+        if (next.reasoning == null && body.reasoning) {
+          next.reasoning = body.reasoning
+        }
+
+        if (next.replyType === 'voice' && body.replyType === 'voice' && !next.replyAudio && body.replyAudio) {
+          next.replyAudio = body.replyAudio
+        }
+
+        bodies[live.id] = deepEqual(next, body) ? body : next
+      }
     }
 
-    return [...reply.entries()].sort(([left], [right]) => left - right).map(([, row]) => row)
-  })
+    for (const [, row] of [...reply].sort(([left], [right]) => left - right)) {
+      items.push(row)
+      bodies[row.id] ??= liveBodies[row.id] ?? history.bodies[row.id]
+    }
+  }
 
-  const items = [
-    ...merged,
-    ...liveList.filter(item => item.backendMessageId === undefined || !replaced.has(item.backendMessageId))
-  ]
+  for (const row of liveList) {
+    if (row.backendMessageId && replaced.has(row.backendMessageId)) {
+      continue
+    }
 
-  const bodies = Object.fromEntries(
-    items.map(item => [item.id, mergedBodies[item.id] ?? liveBodies[item.id] ?? history.bodies[item.id]])
-  )
+    items.push(row)
+    bodies[row.id] = liveBodies[row.id]
+  }
 
   return { ...history, items, bodies }
 }

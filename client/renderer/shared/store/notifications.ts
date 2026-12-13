@@ -1,12 +1,9 @@
 import { atom } from 'nanostores'
 
 import { triggerHaptic } from '@/shared/lib/haptics'
-import { registerStorageClearHandler } from '@/shared/lib/storage'
+import { readableError } from '@/shared/lib/ipc-error'
+import { $storageIssue, registerStorageClearHandler } from '@/shared/lib/storage'
 import { getStrings } from '@/shared/strings'
-import { errorMessage } from '@runtime'
-
-import { classifyError } from '../../../../shared/error-classification'
-import { uiCopyErrors } from '../../../../shared/ui-copy'
 
 export type NotificationKind = 'error' | 'warning' | 'info' | 'success'
 
@@ -46,45 +43,11 @@ function defaultDuration(kind: NotificationKind): number {
   return 5_000
 }
 
-function cleanErrorText(value: string): string {
-  return value
-    .replace(/^Error invoking remote method 'spiritagent:presentation:set-mode':\s*/, '')
-    .replace(/^Error:\s*/, '')
-    .trim()
-}
-
-function summarizeErrorMessage(message: string, fallback: string): string {
-  // 客户端特有的两类失败优先判定，其余按跨端统一归类取中性措辞。
-  if (/method not allowed/i.test(message)) {
-    return getStrings().notifications.errors.methodNotAllowed(getStrings().brand.fullName)
+export function notify(input: NotificationInput, existingId?: string): string {
+  if (existingId && $notifications.get().some(item => item.id === existingId)) {
+    return existingId
   }
 
-  if (/microphone permission/i.test(message)) {
-    return getStrings().notifications.errors.microphonePermission
-  }
-
-  const kind = classifyError(message)
-
-  return kind === 'unknown' ? (message.length > 180 ? fallback : message || fallback) : uiCopyErrors[kind]
-}
-
-function readableError(error: unknown, fallback: string): { message: string; detail?: string } {
-  let detail: string
-
-  if (error instanceof Error) {
-    detail = cleanErrorText(errorMessage(error))
-  } else if (typeof error === 'string') {
-    detail = error
-  } else {
-    detail = fallback
-  }
-
-  const summary = summarizeErrorMessage(detail, fallback)
-
-  return { message: summary, detail: detail === summary ? undefined : detail }
-}
-
-export function notify(input: NotificationInput): void {
   const kind = input.kind ?? 'info'
 
   // 触感在通知创建时触发一次；info 静默，不随渲染或 dismiss 重复触发。
@@ -103,7 +66,17 @@ export function notify(input: NotificationInput): void {
     action: input.action
   }
 
-  $notifications.set([notification, ...$notifications.get()].slice(0, 4))
+  const next = [notification, ...$notifications.get()]
+
+  if (next.length > 4) {
+    const removed = next.pop()
+
+    if (removed) {
+      clearTimer(removed.id)
+    }
+  }
+
+  $notifications.set(next)
 
   const duration = input.durationMs ?? defaultDuration(kind)
 
@@ -113,12 +86,14 @@ export function notify(input: NotificationInput): void {
       window.setTimeout(() => dismissNotification(id), duration)
     )
   }
+
+  return id
 }
 
-export function notifyError(error: unknown, fallback: string): void {
+export function notifyError(error: unknown, fallback: string): string {
   const readable = readableError(error, fallback)
 
-  notify({
+  return notify({
     kind: 'error',
     title: fallback,
     message: readable.message,
@@ -126,10 +101,16 @@ export function notifyError(error: unknown, fallback: string): void {
   })
 }
 
-export function dismissNotification(id: string): void {
+function clearTimer(id: string): void {
   window.clearTimeout(timers.get(id))
   timers.delete(id)
-  $notifications.set($notifications.get().filter(item => item.id !== id))
+}
+
+export function dismissNotification(id: string | undefined): void {
+  if (id && $notifications.get().some(item => item.id === id)) {
+    clearTimer(id)
+    $notifications.set($notifications.get().filter(item => item.id !== id))
+  }
 }
 
 export function clearNotifications(): void {
@@ -142,3 +123,15 @@ export function clearNotifications(): void {
 }
 
 registerStorageClearHandler(clearNotifications)
+
+$storageIssue.subscribe(issue => {
+  if (!issue) {
+    return
+  }
+
+  const message = getStrings().notifications.errors.storage[issue.operation]
+
+  if (!$notifications.get().some(item => item.message === message)) {
+    notify({ kind: 'warning', message })
+  }
+})

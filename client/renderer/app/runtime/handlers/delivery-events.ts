@@ -1,6 +1,6 @@
 import { isSpriteOverlayVisible, speakProactive } from '@/app/workflows/proactive-delivery'
 import { openSessionSurface } from '@/app/workflows/session-delivery'
-import { $effectiveTier, $screenLocked } from '@/features/character'
+import { $effectiveTier } from '@/features/character'
 import {
   findConversationRuntime,
   invalidateSessionHistory,
@@ -14,6 +14,7 @@ import {
 import { type GatewayEvent } from '@/shared/lib/gateway-protocol'
 import { $chatVisible } from '@/shared/store/chat-visibility'
 import { notify } from '@/shared/store/notifications'
+import { $surfaceScreenLocked } from '@/shared/store/surfaces'
 import { getStrings } from '@/shared/strings'
 
 import { isResourceId } from '../../../../../shared/resource-id'
@@ -46,7 +47,7 @@ export function handleDeliveryEvent(event: GatewayEvent): void {
         payload.notify_desktop &&
         event.voiceReceivedAt !== null &&
         $effectiveTier.get() !== 'still' &&
-        !$screenLocked.get()
+        !$surfaceScreenLocked.get()
 
       const updated = rememberProactiveMessage(payload, pendingText, !live)
       const runtime = findConversationRuntime(payload.session_id)
@@ -60,7 +61,7 @@ export function handleDeliveryEvent(event: GatewayEvent): void {
 
       if (live && updated && displayText && isSpriteOverlayVisible()) {
         if (payload.gesture_at) {
-          if (Date.now() - Date.parse(payload.gesture_at) < 15_000 && !$screenLocked.get()) {
+          if (Date.now() - Date.parse(payload.gesture_at) < 15_000 && !$surfaceScreenLocked.get()) {
             if (payload.read_aloud) {
               void speakProactive(displayText)
             } else {
@@ -91,7 +92,7 @@ export function handleDeliveryEvent(event: GatewayEvent): void {
             ? {
                 label: sys.view,
                 onClick: () => {
-                  openSessionSurface(sessionId)
+                  void openSessionSurface(sessionId)
                 }
               }
             : undefined
@@ -131,7 +132,7 @@ export function handleDeliveryEvent(event: GatewayEvent): void {
 
       if (runtime) {
         runtime.pushMediaMessage(media)
-      } else if (!$screenLocked.get()) {
+      } else if (!$surfaceScreenLocked.get()) {
         // 正在看别的会话或轻语时用通知承载跳转；对话界面收起且精灵可见时用精灵气泡提示。
         if ($chatVisible.get() && sessionId) {
           notify({
@@ -140,7 +141,7 @@ export function handleDeliveryEvent(event: GatewayEvent): void {
             action: {
               label: sys.view,
               onClick: () => {
-                openSessionSurface(sessionId)
+                void openSessionSurface(sessionId)
               }
             }
           })

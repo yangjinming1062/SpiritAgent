@@ -1,12 +1,11 @@
 import {
   $effectiveTier,
-  $spriteState,
+  $spriteDisconnected,
   clearVfx,
   emitVfx,
-  pushEffectiveDisturbanceTier,
-  setSpriteState
+  pushEffectiveDisturbanceTier
 } from '@/features/character'
-import { cancelVoiceBar, stopSpeaking } from '@/features/speech'
+import { cancelVoiceBar } from '@/features/speech'
 import { RENDERER_TIMINGS } from '@/shared/constants'
 import { fetchSlashCommandMeta } from '@/shared/lib/slash-commands'
 import type { DesktopGatewayState } from '@ipc/contracts'
@@ -45,15 +44,12 @@ export function startPresentationGateway(authSessionId: string): () => void {
       void fetchSlashCommandMeta()
       clearVfx('sleep_zzz')
 
-      if ($spriteState.get() === 'disconnected') {
-        setSpriteState('idle', { force: true })
-      }
+      $spriteDisconnected.set(false)
     } else if (state === 'closed' || state === 'error') {
       cancelVoiceBar()
-      stopSpeaking()
       graceTimer = setTimeout(
         () => {
-          setSpriteState('disconnected')
+          $spriteDisconnected.set(true)
           emitVfx('sleep_zzz', { nx: 0.5, ny: 0.05 })
         },
         document.visibilityState === 'visible'
@@ -66,6 +62,8 @@ export function startPresentationGateway(authSessionId: string): () => void {
   return () => {
     clearTimeout(graceTimer)
     stopGateway?.()
+    $spriteDisconnected.set(false)
+    clearVfx('sleep_zzz')
     clearDesktopBootFailure()
   }
 }

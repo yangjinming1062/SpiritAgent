@@ -1,4 +1,5 @@
 import { useCallConnection } from '../shared/realtime-call-connection'
+import { MAX_BUFFERED_BYTES } from '../shared/realtime-pcm'
 
 import { errorText, type RemoteApi } from './api'
 
@@ -20,6 +21,7 @@ export function useRemoteRealtimeCall({
   eligible: boolean
 }) {
   return useCallConnection({
+    sessionId,
     scope: eligible ? sessionId : null,
     startupError,
     cleanupError,
@@ -53,10 +55,16 @@ export function useRemoteRealtimeCall({
           })
         },
         send: async data => {
-          if (!socket || socket.readyState !== WebSocket.OPEN || socket.bufferedAmount > 96000) {
+          if (
+            !socket ||
+            socket.readyState !== WebSocket.OPEN ||
+            socket.bufferedAmount +
+              (typeof data === 'string' ? new TextEncoder().encode(data).byteLength : data.byteLength) >
+              MAX_BUFFERED_BYTES
+          ) {
             throw new Error('通话连接尚未打开或音频传输积压')
           }
-          socket.send(typeof data === 'string' ? data : data.slice().buffer)
+          socket.send(data)
         },
         close: async () => {
           socket?.close(1000)

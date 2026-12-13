@@ -2,6 +2,8 @@ import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process'
 
 import {
   type ExternalFocusAuthorizationStatus,
+  type HostCommand,
+  isHostIdentity,
   parseExternalActivation,
   parseExternalFocusAuthorization,
   parseMessage
@@ -31,7 +33,7 @@ interface ExternalActivation {
 
 interface ActivationRuntime {
   helperPath: string
-  request: <T>(command: Record<string, unknown>, timeoutMs: number) => Promise<T>
+  request: (command: HostCommand, timeoutMs: number) => Promise<unknown>
   log: (message: string) => void
   onWarning?: (reason: string) => void
   isCurrentHost: (host: ChildProcessWithoutNullStreams, generation: number) => boolean
@@ -63,7 +65,7 @@ export function createExternalActivation(runtime: ActivationRuntime) {
     focus: ExternalFocusRequest,
     granted: boolean
   ): Promise<ExternalFocusAuthorizationStatus> => {
-    const result = await runtime.request<unknown>(
+    const result = await runtime.request(
       { command: 'authorize_external_focus', activation_id: focus.activationId, granted },
       3_000
     )
@@ -135,6 +137,8 @@ export function createExternalActivation(runtime: ActivationRuntime) {
           }
         }
       })
+      grant.stdout.on('error', error => finishFailure(`前台授权输出失败：${error.message}`))
+      grant.stderr.on('error', error => finishFailure(`前台授权诊断失败：${error.message}`))
       grant.stdin.on('error', error => finishFailure(`前台授权命令通道失败：${error.message}`))
       grant.once('error', error => finishFailure(`前台授权辅助进程无法启动：${error.message}`))
       grant.once('close', code => {
@@ -286,20 +290,22 @@ export function createExternalActivation(runtime: ActivationRuntime) {
     const operationId = raw.operation_id
     const revision = raw.authorization_revision
 
+    if (!activation || !current(activation)) {
+      return
+    }
+
     if (
-      !activation ||
-      !current(activation) ||
-      raw.window_id !== activation.windowId ||
-      typeof token !== 'string' ||
-      !token ||
-      token.length > 256 ||
-      typeof operationId !== 'string' ||
-      !operationId ||
-      operationId.length > 256 ||
+      !isHostIdentity(raw.window_id) ||
+      !isHostIdentity(token) ||
+      !isHostIdentity(operationId) ||
       typeof revision !== 'number' ||
       !Number.isSafeInteger(revision) ||
       revision < 1
     ) {
+      throw new Error('Desktop helper returned an invalid foreground request')
+    }
+
+    if (raw.window_id !== activation.windowId) {
       return
     }
 
@@ -351,7 +357,7 @@ export function createExternalActivation(runtime: ActivationRuntime) {
     externalActivation = activation
 
     try {
-      const result = await runtime.request<unknown>(
+      const result = await runtime.request(
         {
           command: 'activate_external',
           window_id: windowId,

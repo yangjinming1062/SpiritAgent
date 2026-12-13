@@ -9,7 +9,7 @@ export function useSurfaceSpriteLink(): void {
   const open = useStore($surfaceOpen)
 
   useEffect(() => {
-    returnToHomePosition(true)
+    returnToHomePosition()
 
     if (open) {
       $whisperOpen.set(false)

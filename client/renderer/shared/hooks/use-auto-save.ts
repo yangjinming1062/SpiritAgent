@@ -1,149 +1,111 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
+import { deepEqual } from '@/shared/lib/deep-equal'
 import { currentClearEpoch } from '@/shared/lib/storage'
+
+import { useLatestRef } from './use-latest-ref'
 
 export type AutoSaveStatus = 'idle' | 'saving' | 'saved' | 'error'
 
 interface UseAutoSaveOptions<T> {
-  dirty: boolean
+  dirty?: boolean
   onError?: (error: unknown) => void
   onSave: (value: T) => Promise<void>
-  value: T
+  value: T | null
 }
 
-interface AutoSaveState {
-  status: AutoSaveStatus
-  retry: () => void
-}
-
-const DEFAULT_DELAY_MS = 350
-
-/** 防抖、串行提交设置草稿；组件卸载时会把尚未开始的最后一版立即提交。 */
-export function useAutoSave<T>({ dirty, onError, onSave, value }: UseAutoSaveOptions<T>): AutoSaveState {
-  const mountedRef = useRef(true)
-  const latestValueRef = useRef(value)
-  const onErrorRef = useRef(onError)
-  const onSaveRef = useRef(onSave)
-  const ownerEpochRef = useRef(currentClearEpoch())
-  const pendingRef = useRef<{ revision: number; value: T } | null>(null)
-  const revisionRef = useRef(0)
-  const savingRef = useRef(false)
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const flushRef = useRef<() => void>(() => undefined)
+// 只保留正在写入和下一次写入。请求在途时，改回原值也需要再提交。
+export function useAutoSave<T>({ dirty = true, value, onSave, onError }: UseAutoSaveOptions<T>) {
   const [status, setStatus] = useState<AutoSaveStatus>('idle')
+  const callbacks = useLatestRef({ onSave, onError })
 
-  latestValueRef.current = value
-  onErrorRef.current = onError
-  onSaveRef.current = onSave
+  const state = useRef<{
+    epoch: number
+    mounted: boolean
+    timer?: ReturnType<typeof setTimeout>
+    active?: { value: T }
+    next?: { value: T }
+  }>({ epoch: currentClearEpoch(), mounted: true })
 
-  const clearTimer = useCallback((): void => {
-    if (timerRef.current !== null) {
-      clearTimeout(timerRef.current)
-      timerRef.current = null
-    }
-  }, [])
+  const flush = useCallback(async () => {
+    const queue = state.current
 
-  const flush = useCallback((): void => {
-    if (ownerEpochRef.current !== currentClearEpoch()) {
-      pendingRef.current = null
-
+    if (queue.active) {
       return
     }
 
-    if (savingRef.current || pendingRef.current === null) {
-      return
-    }
+    while (queue.next && queue.epoch === currentClearEpoch()) {
+      const job = queue.next
+      queue.next = undefined
+      queue.active = job
+      clearTimeout(queue.timer)
+      queue.timer = undefined
 
-    const pending = pendingRef.current
-    pendingRef.current = null
+      if (queue.mounted) {
+        setStatus('saving')
+      }
 
-    savingRef.current = true
-    let succeeded = false
+      try {
+        await callbacks.current.onSave(job.value)
 
-    if (mountedRef.current) {
-      setStatus('saving')
-    }
-
-    void onSaveRef
-      .current(pending.value)
-      .then(() => {
-        succeeded = true
-
-        if (
-          mountedRef.current &&
-          ownerEpochRef.current === currentClearEpoch() &&
-          revisionRef.current === pending.revision
-        ) {
+        if (queue.mounted && queue.epoch === currentClearEpoch() && !queue.next) {
           setStatus('saved')
         }
-      })
-      .catch(error => {
-        if (ownerEpochRef.current !== currentClearEpoch()) {
-          return
-        }
+      } catch (error) {
+        if (queue.epoch === currentClearEpoch() && !queue.next) {
+          queue.next = job
 
-        if (revisionRef.current === pending.revision && pendingRef.current === null) {
-          pendingRef.current = pending
-        }
+          if (queue.mounted) {
+            setStatus('error')
+          }
 
-        if (mountedRef.current && revisionRef.current === pending.revision) {
-          setStatus('error')
-          onErrorRef.current?.(error)
-        }
-      })
-      .finally(() => {
-        savingRef.current = false
-
-        if (ownerEpochRef.current !== currentClearEpoch()) {
-          pendingRef.current = null
+          callbacks.current.onError?.(error)
 
           return
         }
-
-        if (pendingRef.current !== null && (succeeded || pendingRef.current.revision !== pending.revision)) {
-          queueMicrotask(() => flushRef.current())
-        }
-      })
-  }, [])
-
-  flushRef.current = flush
+      } finally {
+        queue.active = undefined
+      }
+    }
+  }, [callbacks])
 
   useEffect(() => {
-    if (!dirty || ownerEpochRef.current !== currentClearEpoch()) {
-      clearTimer()
-      pendingRef.current = null
+    const queue = state.current
+    clearTimeout(queue.timer)
+    queue.timer = undefined
+
+    if (queue.epoch !== currentClearEpoch()) {
+      return
+    }
+
+    if (value === null || (queue.active ? deepEqual(value, queue.active.value) : !dirty)) {
+      if (queue.next && !queue.active) {
+        setStatus('idle')
+      }
+
+      queue.next = undefined
 
       return
     }
 
-    revisionRef.current += 1
-    pendingRef.current = { revision: revisionRef.current, value: latestValueRef.current }
-
-    if (mountedRef.current) {
-      setStatus('saving')
-    }
-
-    clearTimer()
-    timerRef.current = setTimeout(() => {
-      timerRef.current = null
-      flushRef.current()
-    }, DEFAULT_DELAY_MS)
-  }, [clearTimer, dirty, value])
+    setStatus('saving')
+    queue.next = { value }
+    queue.timer = setTimeout(() => void flush(), 350)
+  }, [dirty, value, flush])
 
   useEffect(() => {
-    mountedRef.current = true
+    const queue = state.current
+    queue.mounted = true
 
     return () => {
-      mountedRef.current = false
-      clearTimer()
-      flushRef.current()
+      queue.mounted = false
+
+      // 离开时只提交还在防抖期内的编辑，失败的写入须显式重试。
+      if (queue.timer !== undefined) {
+        void flush()
+      }
     }
-  }, [clearTimer])
+  }, [flush])
 
-  const retry = useCallback((): void => {
-    clearTimer()
-    flushRef.current()
-  }, [clearTimer])
-
-  return { status, retry }
+  return { status, retry: () => void flush() }
 }

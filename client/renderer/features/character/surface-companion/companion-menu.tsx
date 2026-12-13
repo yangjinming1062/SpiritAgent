@@ -2,9 +2,8 @@ import { useStore } from '@nanostores/react'
 import type React from 'react'
 import { useLayoutEffect, useRef, useState } from 'react'
 
-import { useDismissOnOutside } from '@/shared/hooks/use-dismiss-on-outside'
-import { useInteractiveRegion } from '@/shared/lib/interactive-regions'
-import { probeInteractiveRegions } from '@/shared/lib/interactive-regions'
+import { useActionMenu } from '@/shared/hooks/use-anchored-menu'
+import { probeInteractiveRegions, useInteractiveRegion } from '@/shared/lib/interactive-regions'
 import { log } from '@/shared/lib/log'
 import { $surfaceCompanion, setSurfaceCompanion } from '@/shared/store/surfaces'
 import { useStrings } from '@/shared/strings'
@@ -15,20 +14,22 @@ import styles from './companion-menu.module.css'
 export function CompanionMenu({ onShow }: { onShow?: () => void } = {}): React.JSX.Element {
   const state = useStore($surfaceCompanion)
   const strings = useStrings().common.companionControl
-  const [open, setOpen] = useState(false)
+  const { open, close, rootRef, trigger, menu } = useActionMenu()
   const [error, setError] = useState(false)
   const [saving, setSaving] = useState(false)
   const savingRef = useRef(false)
-  const rootRef = useRef<HTMLDivElement>(null)
-  const menuRef = useRef<HTMLDivElement>(null)
   useInteractiveRegion('surface-companion-menu', rootRef, undefined, undefined, 1)
-  useInteractiveRegion('surface-companion-menu-popup', menuRef, undefined, undefined, 1)
+  useInteractiveRegion('surface-companion-menu-popup', menu.ref, undefined, undefined, 1)
 
   useLayoutEffect(() => {
     probeInteractiveRegions(1)
   }, [open])
 
-  useDismissOnOutside(rootRef, open, () => setOpen(false))
+  useLayoutEffect(() => {
+    if (error && open && !saving) {
+      menu.ref.current?.querySelector<HTMLButtonElement>('button')?.focus()
+    }
+  }, [error, open, saving, menu.ref])
 
   const change = async (preference: SurfaceCompanionPreference): Promise<void> => {
     if (savingRef.current) {
@@ -46,7 +47,10 @@ export function CompanionMenu({ onShow }: { onShow?: () => void } = {}): React.J
       }
 
       setError(false)
-      setOpen(false)
+
+      if (menu.ref.current) {
+        close()
+      }
     } catch (cause) {
       log.warn('companion-menu', 'Could not save companion preference', cause)
       setError(true)
@@ -58,24 +62,18 @@ export function CompanionMenu({ onShow }: { onShow?: () => void } = {}): React.J
 
   return (
     <div className={styles.root} onDoubleClick={event => event.stopPropagation()} ref={rootRef}>
-      <button
-        aria-expanded={open}
-        aria-haspopup="menu"
-        className={styles.trigger}
-        onClick={() => setOpen(value => !value)}
-        title={strings.title}
-        type="button"
-      >
+      <button {...trigger} className={styles.trigger} title={strings.title} type="button">
         {strings.title}
       </button>
       {open && (
-        <div className={styles.menu} ref={menuRef} role="menu">
+        <div {...menu} aria-label={strings.title} className={styles.menu}>
           <button
             aria-checked={state.preference.enabled}
             className={styles.item}
             disabled={saving}
             onClick={() => void change({ ...state.preference, enabled: !state.preference.enabled })}
             role="menuitemcheckbox"
+            tabIndex={-1}
             type="button"
           >
             <span className={styles.mark}>{state.preference.enabled ? '✓' : ''}</span>
@@ -90,6 +88,7 @@ export function CompanionMenu({ onShow }: { onShow?: () => void } = {}): React.J
               key={side}
               onClick={() => void change({ ...state.preference, side })}
               role="menuitemradio"
+              tabIndex={-1}
               type="button"
             >
               <span className={styles.mark}>{state.preference.side === side ? '✓' : ''}</span>

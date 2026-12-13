@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type React from 'react'
+import { useState } from 'react'
 
+import { useAsyncLoader } from '@/shared/hooks/use-async-loader'
 import { useAutoSave } from '@/shared/hooks/use-auto-save'
 import { captureAuthScope } from '@/shared/lib/authed-api'
 import { cn } from '@/shared/lib/utils'
@@ -11,237 +11,159 @@ import {
   CapsuleTabs,
   INPUT_CLASS,
   SaveStatus,
-  SECTION_TITLE,
-  SettingCard,
+  SettingGroup,
   SettingRow,
   SettingsSectionIntro,
   Toggle
 } from '@/ui'
+import { type RunnerSettings, validRunnerSetting } from '@ipc/contracts'
 
-import { getIn, setIn, useRunnerConfig } from './use-runner-config'
+import { readRunnerSettings, saveRunnerSettings } from './runner-settings'
 
-type SelectRow = {
-  kind: 'select'
-  path: readonly string[]
-  title: string
-  options: readonly { value: string; label: string }[]
-  default: string
-}
+const FIELDS = [
+  ['terminal.ssh.host', 'sshHost', 'text'],
+  ['terminal.ssh.port', 'sshPort', 'number'],
+  ['terminal.ssh.user', 'sshUser', 'text'],
+  ['terminal.ssh.password', 'sshPassword', 'password'],
+  ['terminal.ssh.key', 'sshKey', 'text']
+] as const
 
-type SwitchRow = {
-  kind: 'switch'
-  path: readonly string[]
-  title: string
-}
+type Edits = Partial<RunnerSettings>
+const validPort = (port: number) => validRunnerSetting('terminal.ssh.port', port)
 
-type InputRow = {
-  kind: 'input'
-  type?: 'text' | 'number' | 'password'
-  path: readonly string[]
-  title: string
-  default: string | number
-}
+export function RunnerPage() {
+  const t = useStrings()
+  const r = t.settings.runner
+  const loader = useAsyncLoader(readRunnerSettings)
+  const [edits, setEdits] = useState<Edits>({})
+  const [invalidPort, setInvalidPort] = useState<string | null>(null)
 
-type Row = SelectRow | SwitchRow | InputRow
+  async function save(changes: Edits) {
+    const current = captureAuthScope()
 
-function readInputValue(row: InputRow, raw: string): string | number {
-  if (row.type !== 'number') {
-    return raw
-  }
+    await saveRunnerSettings(changes)
 
-  // Number('') 是 0 而不是 NaN ——把空输入视为无效，回退到默认值，而不是悄悄写入 0。
-  if (raw === '') {
-    return row.default
-  }
-
-  const parsed = Number(raw)
-
-  return Number.isNaN(parsed) ? row.default : parsed
-}
-
-export function RunnerPage(): React.JSX.Element {
-  const dict = useStrings()
-  const r = dict.settings.runner
-
-  const { config, setConfig, isLoading, error, reload, patch } = useRunnerConfig(r.failedLoad)
-  // 按路径记录本页改过的字段，只提交对应点键，避免覆盖其他来源的配置更新。
-  const [dirtyPaths, setDirtyPaths] = useState<ReadonlyMap<string, readonly string[]>>(new Map())
-  const dirtyPathsRef = useRef(dirtyPaths)
-  const revisionRef = useRef(0)
-  const mountedRef = useRef(true)
-  dirtyPathsRef.current = dirtyPaths
-
-  useEffect(() => {
-    mountedRef.current = true
-
-    return () => {
-      mountedRef.current = false
-    }
-  }, [])
-
-  const persist = async (snapshot: Record<string, unknown>): Promise<void> => {
-    const revision = revisionRef.current
-    const isCurrent = captureAuthScope()
-
-    if (!isCurrent) {
+    if (!current?.()) {
       return
     }
 
-    for (const path of dirtyPathsRef.current.values()) {
-      if (!isCurrent()) {
-        return
-      }
-
-      await patch(path, getIn(snapshot, path))
-    }
-
-    if (isCurrent() && mountedRef.current && revisionRef.current === revision) {
-      setDirtyPaths(new Map())
-    }
+    loader.setData(previous => (previous ? { ...previous, ...changes } : null))
+    setEdits(latest =>
+      latest === changes
+        ? {}
+        : Object.fromEntries(Object.entries(latest).filter(([key, value]) => Reflect.get(changes, key) !== value))
+    )
   }
 
-  const { status: saveStatus, retry: retrySave } = useAutoSave({
-    dirty: dirtyPaths.size > 0,
-    onError: error => notifyError(error, r.saveFailed),
-    onSave: persist,
-    value: config ?? {}
+  const { status, retry } = useAutoSave({
+    value: Object.keys(edits).length ? edits : null,
+    onSave: save,
+    onError: error => notifyError(error, r.saveFailed)
   })
 
-  const updateField = useCallback(
-    (path: readonly string[], value: unknown) => {
-      setConfig(prev => (prev ? setIn(prev, path, value) : prev))
-      revisionRef.current += 1
-      setDirtyPaths(prev => new Map(prev).set(path.join('.'), path))
-    },
-    [setConfig]
-  )
+  const update = (fields: Edits) => setEdits(prev => ({ ...prev, ...fields }))
+  const values = loader.data && { ...loader.data, ...edits }
 
-  const envType = ((getIn(config, ['terminal', 'env_type']) as string) || 'local').toLowerCase()
-
-  const rowGroups = useMemo<readonly { heading: string; rows: readonly Row[] }[]>(() => {
-    const groups: { heading: string; rows: readonly Row[] }[] = [
-      {
-        heading: r.terminal,
-        rows: [
-          {
-            kind: 'select',
-            path: ['terminal', 'env_type'],
-            title: r.terminalEnvType,
-            options: [
-              { value: 'local', label: r.envLocal },
-              { value: 'ssh', label: 'SSH' }
-            ],
-            default: 'local'
-          }
-        ]
-      }
-    ]
-
-    if (envType === 'ssh') {
-      groups.push({
-        heading: r.ssh,
-        rows: [
-          { kind: 'input', path: ['terminal', 'ssh', 'host'], title: r.sshHost, default: '' },
-          { kind: 'input', type: 'number', path: ['terminal', 'ssh', 'port'], title: r.sshPort, default: 22 },
-          { kind: 'input', path: ['terminal', 'ssh', 'user'], title: r.sshUser, default: '' },
-          { kind: 'input', type: 'password', path: ['terminal', 'ssh', 'password'], title: r.sshPassword, default: '' },
-          { kind: 'input', path: ['terminal', 'ssh', 'key'], title: r.sshKey, default: '' }
-        ]
-      })
+  function changePort(raw: string) {
+    if (validPort(Number(raw))) {
+      setInvalidPort(null)
+      update({ 'terminal.ssh.port': Number(raw) })
+    } else {
+      setInvalidPort(raw)
+      setEdits(({ 'terminal.ssh.port': _port, ...rest }) => rest)
     }
-
-    groups.push(
-      {
-        heading: r.browser,
-        rows: [{ kind: 'switch', path: ['browser', 'allow_private_urls'], title: r.browserAllowPrivateUrls }]
-      },
-      {
-        heading: r.security,
-        rows: [{ kind: 'switch', path: ['security', 'redact_secrets'], title: r.securityRedactSecrets }]
-      }
-    )
-
-    return groups
-  }, [envType, r])
+  }
 
   return (
     <AsyncSection
-      error={error}
+      error={loader.error}
       errorTitle={r.failedLoad}
-      isLoading={isLoading}
+      isLoading={loader.isLoading}
       loadingLabel={r.loading}
-      onRetry={reload}
-      retryLabel={dict.common.retry}
+      onRetry={loader.reload}
+      retryLabel={t.common.retry}
     >
-      {config ? (
+      {values && (
         <div className="space-y-6">
           <SettingsSectionIntro hint={r.intro} title={r.title} />
+          <SettingGroup heading={r.terminal}>
+            <SettingRow label={r.terminalEnvType}>
+              <CapsuleTabs
+                ariaLabel={r.terminalEnvType}
+                onChange={value => update({ 'terminal.env_type': value })}
+                options={[
+                  { value: 'local', label: r.envLocal },
+                  { value: 'ssh', label: 'SSH' }
+                ]}
+                size="sm"
+                value={values['terminal.env_type']}
+              />
+            </SettingRow>
+          </SettingGroup>
+          {values['terminal.env_type'] === 'ssh' && (
+            <SettingGroup heading={r.ssh}>
+              {FIELDS.map(([key, label, type]) => {
+                const port = type === 'number'
+                const invalid = port && (invalidPort !== null || !validPort(values[key]))
 
-          <div className="space-y-6">
-            {rowGroups.map(group => (
-              <section key={group.heading}>
-                <p className={cn(SECTION_TITLE, 'mb-2')}>{group.heading}</p>
-                <SettingCard>
-                  {group.rows.map(row => (
-                    <SettingRow key={row.title} label={row.title}>
-                      {renderRowAction(row, config, updateField)}
-                    </SettingRow>
-                  ))}
-                </SettingCard>
-              </section>
-            ))}
-          </div>
-
+                return (
+                  <SettingRow
+                    description={
+                      invalid && (
+                        <span className="text-danger-fg" role="alert">
+                          {r.portRange}
+                        </span>
+                      )
+                    }
+                    key={key}
+                    label={r[label]}
+                  >
+                    <input
+                      aria-invalid={invalid || undefined}
+                      aria-label={r[label]}
+                      className={cn(INPUT_CLASS, port ? 'w-36' : 'w-full sm:w-60', invalid && 'border-danger-fg')}
+                      max={port ? 65535 : undefined}
+                      min={port ? 1 : undefined}
+                      onChange={event =>
+                        port ? changePort(event.target.value) : update({ [key]: event.target.value })
+                      }
+                      required={port}
+                      type={type}
+                      value={port ? (invalidPort ?? values[key]) : values[key]}
+                    />
+                  </SettingRow>
+                )
+              })}
+            </SettingGroup>
+          )}
+          <SettingGroup heading={r.browser}>
+            <SettingRow label={r.browserAllowPrivateUrls}>
+              <Toggle
+                ariaLabel={r.browserAllowPrivateUrls}
+                checked={values['browser.allow_private_urls']}
+                onChange={v => update({ 'browser.allow_private_urls': v })}
+              />
+            </SettingRow>
+          </SettingGroup>
+          <SettingGroup heading={r.security}>
+            <SettingRow label={r.securityRedactSecrets}>
+              <Toggle
+                ariaLabel={r.securityRedactSecrets}
+                checked={values['security.redact_secrets']}
+                onChange={v => update({ 'security.redact_secrets': v })}
+              />
+            </SettingRow>
+          </SettingGroup>
           <SaveStatus
             errorLabel={r.saveFailed}
-            onRetry={retrySave}
-            retryLabel={dict.common.retry}
+            onRetry={retry}
+            retryLabel={t.common.retry}
             savedLabel={r.saveSuccess}
-            savingLabel={dict.common.saving}
-            status={saveStatus}
+            savingLabel={t.common.saving}
+            status={status}
           />
         </div>
-      ) : null}
+      )}
     </AsyncSection>
-  )
-}
-
-function renderRowAction(
-  row: Row,
-  config: Record<string, unknown>,
-  updateField: (path: readonly string[], value: unknown) => void
-): React.ReactNode {
-  if (row.kind === 'select') {
-    const rawValue = (getIn(config, row.path) as string) || row.default
-
-    const matchedOption = row.options.find(
-      opt => opt.value === rawValue || opt.value.toLowerCase() === rawValue.toLowerCase()
-    )
-
-    const currentValue = matchedOption ? matchedOption.value : row.default
-
-    return (
-      <CapsuleTabs
-        ariaLabel={row.title}
-        onChange={v => updateField(row.path, v)}
-        options={row.options}
-        size="sm"
-        value={currentValue}
-      />
-    )
-  }
-
-  if (row.kind === 'switch') {
-    return <Toggle ariaLabel={row.title} checked={!!getIn(config, row.path)} onChange={v => updateField(row.path, v)} />
-  }
-
-  return (
-    <input
-      aria-label={row.title}
-      className={cn(INPUT_CLASS, 'w-36')}
-      onChange={e => updateField(row.path, readInputValue(row, e.target.value))}
-      type={row.type || 'text'}
-      value={(getIn(config, row.path) as string | number) ?? row.default}
-    />
   )
 }

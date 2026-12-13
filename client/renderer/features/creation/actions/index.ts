@@ -1,17 +1,2 @@
-export { $actionsUi, beginActionInterpretation, updateActionsComposer } from './actions-state'
-export {
-  actionGroups,
-  createAction,
-  deleteAction,
-  interpretAction,
-  loadMoreActions,
-  onActionEvent,
-  refreshActionGroups,
-  refreshActions,
-  retryActionReview,
-  updateAction
-} from './actions-store'
-
-export { $actionActivity, refreshActionActivity } from './activity-store'
-
+export { $actionActivity, $actionActivityFailed, onActionEvent, refreshActionActivity } from './actions-store'
 export { actionsUiHandoff } from './ui-handoff'

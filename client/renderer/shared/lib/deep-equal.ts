@@ -17,5 +17,8 @@ export function deepEqual(a: unknown, b: unknown): boolean {
 
   const keys = Object.keys(left)
 
-  return keys.length === Object.keys(right).length && keys.every(key => deepEqual(left[key], right[key]))
+  return (
+    keys.length === Object.keys(right).length &&
+    keys.every(key => Object.hasOwn(right, key) && deepEqual(left[key], right[key]))
+  )
 }

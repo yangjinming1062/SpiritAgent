@@ -6,11 +6,11 @@ import { useLatestRef } from '@/shared/hooks/use-latest-ref'
 import { Copy, Download, FileImage } from '@/shared/lib/icons'
 import { failureText, isUncertainMutationIpc } from '@/shared/lib/ipc-error'
 import { registerStorageClearHandler } from '@/shared/lib/storage'
-import { trimOldest } from '@/shared/lib/trim-oldest'
 import { fileApi } from '@/shared/platform/desktop'
 import { getStrings, useStrings } from '@/shared/strings'
 import { BTN_PRIMARY, BTN_SUBTLE, HINT_TEXT } from '@/ui'
 import { ImageLightboxButton } from '@/ui/image-lightbox-button'
+import { trimOldest } from '@runtime'
 
 import type { ApiSchemas } from '../../../../shared/api.generated'
 

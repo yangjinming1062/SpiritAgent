@@ -3,12 +3,13 @@ import type React from 'react'
 import { useState } from 'react'
 
 import { ExternalImageGuidance, useFinishedImage } from '@/features/character'
+import { useResolvedMediaSrc } from '@/features/media'
 import { MediaReviewButton } from '@/features/media-review'
 import { RENDERER_LIMITS } from '@/shared/constants'
 import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
 import { captureAuthScope } from '@/shared/lib/authed-api'
 import { ArrowLeft, Pencil, RefreshCw, Sparkles, ZoomIn } from '@/shared/lib/icons'
-import { failureText, ipcErrorCode, isClientErrorIpc } from '@/shared/lib/ipc-error'
+import { failureText, ipcErrorCode, isUncertainMutationIpc } from '@/shared/lib/ipc-error'
 import { cn } from '@/shared/lib/utils'
 import { useStrings } from '@/shared/strings'
 import {
@@ -19,11 +20,13 @@ import {
   type CreationFeedbackState,
   CreationWorkspace,
   Disclosure,
+  ImageLightboxButton,
   INPUT_CLASS,
   PanelSelect,
   SettingCard,
   Spinner
 } from '@/ui'
+import { assetKey } from '@client-shared/asset-url'
 import type { SceneMotionDraft } from '@ipc/contracts'
 
 import {
@@ -67,10 +70,8 @@ interface SceneDetailViewProps {
   onLoad: () => Promise<SceneAsset | null>
   onRegenerate: (sceneId: string) => Promise<void>
   onRetryAnalysis: (sceneId: string) => Promise<void>
-  onRetryImage: () => Promise<SceneAsset | null>
   onSave: (sceneId: string) => Promise<void>
   onSaveAndRegenerate: (sceneId: string) => Promise<void>
-  onZoom: (url: string, name: string) => void
 }
 
 export function SceneDetailView({
@@ -91,10 +92,8 @@ export function SceneDetailView({
   onLoad,
   onRegenerate,
   onRetryAnalysis,
-  onRetryImage,
   onSave,
-  onSaveAndRegenerate,
-  onZoom
+  onSaveAndRegenerate
 }: SceneDetailViewProps): React.JSX.Element {
   const strings = useStrings()
   const t = strings.living.scene
@@ -114,8 +113,7 @@ export function SceneDetailView({
     }
   }
 
-  const [failedImage, setFailedImage] = useState<string | null>(null)
-  const [previewAttempt, setPreviewAttempt] = useState(0)
+  const preview = useResolvedMediaSrc({ type: 'image', url: detail?.url ?? '' })
   const [motionBusy, setMotionBusy] = useState(false)
   const [motionError, setMotionError] = useState<string | null>(null)
   const [motionNotice, setMotionNotice] = useState<string | null>(null)
@@ -126,7 +124,7 @@ export function SceneDetailView({
   const motionPlan = motion.plan
   const begin = useAsyncGuard()
   const actionBusy = actionKind !== null || motionBusy
-  const canMakeMotion = Boolean(detail?.status === 'ready' && detail.assetUrl && detail.id)
+  const canMakeMotion = Boolean(detail?.status === 'ready' && detail.url && detail.id)
 
   const motionInputs = (sceneId: string): MotionPlanInputs => ({
     description: motionDescription.trim() || SCENERY_DEFAULT_DESCRIPTION,
@@ -250,7 +248,7 @@ export function SceneDetailView({
   const refreshing = actionKind === 'refresh'
   const taskFeedback = sceneTaskFeedback(detail, strings)
   const unfinished = Boolean(taskFeedback)
-  const hasImage = Boolean(detail?.assetUrl)
+  const hasImage = Boolean(detail?.url)
   const canChangeInfo = hasImage && !unfinished && !busy && !uncertain
 
   const hasDraft = Boolean(
@@ -320,7 +318,7 @@ export function SceneDetailView({
         kind === 'refresh' ? tToasts.sceneStatusRefreshFailed : tToasts.sceneRegenerateFailed
       )
 
-      if (mutation && !isClientErrorIpc(error)) {
+      if (mutation && isUncertainMutationIpc(error)) {
         settle({ ...mutation, message, pending: false })
       } else {
         settle(null)
@@ -355,7 +353,7 @@ export function SceneDetailView({
           loaded.stage !== baseline.stage ||
           loaded.regeneration?.task_id !== baseline.regeneration?.task_id ||
           loaded.regeneration?.status !== baseline.regeneration?.status ||
-          loaded.assetUrl.split(/[?#]/)[0] !== baseline.assetUrl.split(/[?#]/)[0] ||
+          assetKey(loaded.url) !== assetKey(baseline.url) ||
           loaded.title !== baseline.title ||
           loaded.description !== baseline.description
 
@@ -449,10 +447,7 @@ export function SceneDetailView({
             ? {
                 state: 'working',
                 title: {
-                  refresh:
-                    uncertain || detail.imageLoadFailed || (detail.url && failedImage === detail.url)
-                      ? undefined
-                      : strings.common.loading,
+                  refresh: uncertain || preview.status === 'failed' ? undefined : strings.common.loading,
                   save: strings.common.saving,
                   cancel: t.cancelTask,
                   generate: t.imageRegenerate,
@@ -544,7 +539,7 @@ export function SceneDetailView({
       {feedback}
       {!uncertain && finished.error}
       <CreationActionBar>
-        {detail?.review_job_id ? <MediaReviewButton jobId={detail.review_job_id} /> : null}
+        {detail?.review_job_id ? <MediaReviewButton jobId={detail.review_job_id} onChanged={refreshDetail} /> : null}
         {canRetryGeneration ? (
           <button
             className={BTN_PRIMARY}
@@ -705,29 +700,23 @@ export function SceneDetailView({
       ) : (
         <SettingCard className="min-w-0" divided={false}>
           <div className="border-b border-line-hairline">
-            {detail.url ? (
-              <button
-                aria-label={t.viewOriginal}
+            {preview.src ? (
+              <ImageLightboxButton
+                ariaLabel={t.viewOriginal}
                 className="group relative block w-full cursor-zoom-in bg-fill-trough"
-                onClick={() => onZoom(detail.url, detail.title || t.historyAltFallback)}
-                type="button"
+                name={detail.title || t.historyAltFallback}
+                url={preview.src}
               >
                 <img
                   alt={detail.title || t.historyAltFallback}
                   className="block h-auto max-h-[65vh] w-full object-contain"
-                  key={`${detail.url}:${previewAttempt}`}
-                  onError={() => {
-                    setFailedImage(detail.url)
-                  }}
-                  onLoad={() => {
-                    setFailedImage(null)
-                  }}
-                  src={detail.url}
+                  onError={preview.onError}
+                  src={preview.src}
                 />
                 <span className="absolute bottom-2 right-2 rounded-full bg-black/50 p-1.5 text-white opacity-80 transition group-hover:opacity-100">
                   <ZoomIn className="size-4" />
                 </span>
-              </button>
+              </ImageLightboxButton>
             ) : (
               <div
                 className="grid max-h-[65vh] place-items-center bg-fill-trough text-xs text-faint"
@@ -739,31 +728,17 @@ export function SceneDetailView({
               >
                 <div className="flex items-center gap-2">
                   {taskFeedback?.state === 'working' ? <Spinner /> : <Sparkles className="size-4" />}
-                  {taskFeedback?.title ?? (hasImage && !detail.imageLoadFailed ? strings.common.loading : t.noScene)}
+                  {taskFeedback?.title ??
+                    (hasImage && preview.status === 'loading' ? strings.common.loading : t.noScene)}
                 </div>
               </div>
             )}
-            {detail.imageLoadFailed || (detail.url && failedImage === detail.url) ? (
+            {preview.status === 'failed' ? (
               <CreationFeedback
                 actions={
-                  <button
-                    aria-atomic="true"
-                    aria-live="polite"
-                    className={BTN_SUBTLE}
-                    disabled={actionBusy || uncertain?.pending}
-                    onClick={() =>
-                      void runAction(async isLive => {
-                        await onRetryImage()
-
-                        if (isLive()) {
-                          setFailedImage(null)
-                          setPreviewAttempt(attempt => attempt + 1)
-                        }
-                      }, 'refresh')
-                    }
-                    type="button"
-                  >
-                    {refreshing ? strings.common.loading : t.retryImage}
+                  <button className={BTN_SUBTLE} onClick={preview.onRetry} type="button">
+                    <RefreshCw className="size-3.5" />
+                    {t.retryImage}
                   </button>
                 }
                 state="error"

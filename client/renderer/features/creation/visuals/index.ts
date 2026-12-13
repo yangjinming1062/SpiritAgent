@@ -6,7 +6,6 @@ export {
   $wakePerformance,
   bindPresentationDirector,
   enqueueInteraction,
-  enqueueInteractionForward,
   recordDisplayedCompleteVideo,
   recordLocalStagePlayback,
   recordStageMediaFailure,

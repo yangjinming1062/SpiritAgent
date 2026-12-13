@@ -11,16 +11,40 @@
     />
     <link rel="icon" type="image/png" href="/icon.png" />
     <style>
-      html,
-      body,
-      #root {
-        background: transparent !important;
+      body {
+        position: fixed;
+        inset: 0;
+        margin: 0;
+        overflow: hidden;
+        background: var(--ui-app-bg);
+      }
+      body > div {
+        position: absolute;
+        inset: -32px;
+        background: center / cover;
+        filter: blur(24px) brightness(0.6);
+      }
+      img, video, canvas {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        opacity: 0;
+        object-fit: contain;
+        pointer-events: none;
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        div, img, video { transition: filter 1s ease; }
       }
     </style>
     <title>唤生桌面</title>
   </head>
-  <body>
-    <div id="root" class="scrollbar-dt"></div>
-    <script type="module" src="/renderer/app/windows/desktop/desktop-background-entry.tsx"></script>
+  <body aria-hidden="true">
+    <div></div>
+    <img alt="" />
+    <video muted playsinline preload="auto"></video>
+    <video muted playsinline preload="auto"></video>
+    <canvas></canvas>
+    <script type="module" src="/renderer/app/windows/desktop/desktop-background-entry.ts"></script>
   </body>
 </html>

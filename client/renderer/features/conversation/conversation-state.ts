@@ -1,4 +1,4 @@
-import { atom } from 'nanostores'
+import { atom, map } from 'nanostores'
 
 import {
   persistString,
@@ -8,7 +8,9 @@ import {
   storedString
 } from '@/shared/lib/storage'
 
-import type { ChatUndoDraft, PendingExternalAttachment, ProactiveBubbleState } from './chat-runtime-types'
+import type { ApiSchemas } from '../../../../shared/api.generated'
+
+import type { ChatUndoDraft, ProactiveBubbleState } from './chat-runtime-types'
 
 export const CHAT_SESSION_ID_KEY = registerCompanionStorageKey('da.companion.chatSessionId')
 const COMPANION_SESSION_ID_KEY = registerCompanionStorageKey('da.companion.companionSessionId')
@@ -18,7 +20,6 @@ let idCounter = 0
 export const nextChatMessageId = (): string => `m${++idCounter}`
 
 let bubbleTimer: ReturnType<typeof setTimeout> | null = null
-let bubbleGeneration = 0
 // 主会话加载、列表与主动投递共同校准陪伴归属。
 export const $companionSessionId = atom<string | null>(storedString(COMPANION_SESSION_ID_KEY))
 
@@ -27,21 +28,28 @@ export function setCompanionSessionId(id: string): void {
   persistString(COMPANION_SESSION_ID_KEY, id)
 }
 
-// 草稿回填总线：撤销、删除跟随和通话占用把内容送回输入框；多窗口订阅需按 session_id 过滤，避免落到其他会话。
-export const $chatDraftFromUndo = atom<ChatUndoDraft | null>(null)
+// 撤回和被拒的输入归来源会话，等该会话的可编辑视图重新挂载再领取。
+export const $returnedDrafts = map<Record<string, ChatUndoDraft[]>>()
 
-export const $proactiveBubble = atom<ProactiveBubbleState | null>(null)
-
-let externalNonce = 0
-
-export const $pendingExternalAttachment = atom<PendingExternalAttachment | null>(null)
-
-export function pushExternalAttachment(paths: string[]): void {
-  $pendingExternalAttachment.set({ paths, nonce: ++externalNonce })
+export function returnChatDraft(draft: ChatUndoDraft) {
+  const existing = $returnedDrafts.get()[draft.session_id] ?? []
+  $returnedDrafts.setKey(draft.session_id, [draft, ...existing])
 }
 
-export function clearExternalAttachment(): void {
-  $pendingExternalAttachment.set(null)
+export function returnUndoAnchor(sessionId: string, anchor: ApiSchemas['UndoAnchor']) {
+  returnChatDraft({
+    session_id: sessionId,
+    text: anchor.text,
+    replyTo: anchor.reply_to,
+    pending: anchor.attachments.map(image => ({ type: 'image', value: image.url }))
+  })
+}
+
+export const $proactiveBubble = atom<ProactiveBubbleState | null>(null)
+export const $pendingExternalAttachment = atom<string[]>([])
+
+export function pushExternalAttachment(paths: string[]): void {
+  $pendingExternalAttachment.set([...$pendingExternalAttachment.get(), ...paths])
 }
 
 export function setProactiveBubble(state: ProactiveBubbleState | null, lingerMs?: number): void {
@@ -53,14 +61,9 @@ export function setProactiveBubble(state: ProactiveBubbleState | null, lingerMs?
   $proactiveBubble.set(state)
 
   if (state && lingerMs != null && lingerMs > 0) {
-    const gen = ++bubbleGeneration
-
     bubbleTimer = setTimeout(() => {
-      // 连续主动消息/媒体提示时，只清理自己这一代的气泡。
-      if (gen === bubbleGeneration) {
-        $proactiveBubble.set(null)
-        bubbleTimer = null
-      }
+      bubbleTimer = null
+      $proactiveBubble.set(null)
     }, lingerMs)
   }
 }
@@ -72,8 +75,8 @@ export function showMediaHint(text: string, sessionId?: string): void {
 registerStorageClearHandler(() => {
   setProactiveBubble(null)
   $companionSessionId.set(null)
-  $pendingExternalAttachment.set(null)
-  $chatDraftFromUndo.set(null)
+  $pendingExternalAttachment.set([])
+  $returnedDrafts.set({})
 })
 registerStorageRestoreHandler(() => {
   $companionSessionId.set(storedString(COMPANION_SESSION_ID_KEY))

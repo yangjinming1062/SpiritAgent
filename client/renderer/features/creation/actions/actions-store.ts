@@ -1,217 +1,253 @@
 import { atom } from 'nanostores'
 
-import { captureAuthScope } from '@/shared/lib/authed-api'
+import { captureAuthScope, refreshOnSignal } from '@/shared/lib/authed-api'
+import { log } from '@/shared/lib/log'
 import { requestResource } from '@/shared/lib/resource-request'
 import { registerStorageClearHandler } from '@/shared/lib/storage'
+import { getStrings } from '@/shared/strings'
+import { isActionComposerPreview } from '@ipc/contracts'
 import type { ActionDefinition, ActionLibraryGroup } from '@protocol'
 
-import type { ApiSchemas } from '../../../../../shared/api.generated'
-import { mergePagedRows, pageCursorTracker } from '../../../../../shared/paged-rows'
+import { validLibraryPage } from '../../../../../shared/paged-rows'
+import { isResourceId } from '../../../../../shared/resource-id'
 import { creationSubmitter } from '../creation-request'
 
-import { refreshActionActivity } from './activity-store'
+const submitCreation = creationSubmitter<ActionDefinition>('da.actions.createRequests')
+const PAGE_SIZE = 50
+const validDate = (value: string) => typeof value === 'string' && Number.isFinite(Date.parse(value))
 
-const submitCreation = creationSubmitter('da.actions.createRequests')
+function validAction(row: ActionDefinition): boolean {
+  return (
+    isResourceId(row?.id) &&
+    [row.motion_description, row.review_reason].every(text => typeof text === 'string') &&
+    typeof row.name === 'string' &&
+    !!row.name.trim() &&
+    validDate(row.updated_at) &&
+    validDate(row.created_at) &&
+    ['once', 'loop'].includes(row.clip_kind) &&
+    Number.isSafeInteger(row.duration_seconds) &&
+    row.duration_seconds > 0 &&
+    ['subtle', 'normal', 'expressive'].includes(row.motion_intensity) &&
+    Array.isArray(row.semantic_tags) &&
+    ['user_requested', 'autonomous', 'preset'].includes(row.source) &&
+    ['approved', 'rejected', 'deferred', 'reviewing', 'pending', 'failed'].includes(row.status)
+  )
+}
 
-function createGroupState() {
-  return {
-    rows: atom<ActionDefinition[]>([]),
-    loading: atom(false),
-    loaded: atom(false),
-    error: atom<string | null>(null),
-    nextCursor: atom<string | null>(null),
-    pages: 0,
-    query: '',
-    revision: 0
+function checkedAction(row: ActionDefinition, id?: string) {
+  if (!validAction(row) || (id !== undefined && id !== row.id)) {
+    throw new Error(getStrings().actions.loadFailed)
   }
+
+  return row
+}
+
+async function readPage(group: ActionLibraryGroup, search: string, cursor: string | null, limit: number) {
+  const query = { group, query: search || undefined, cursor: cursor ?? undefined, limit }
+  const page = await requestResource('companion_actions.list_actions', { query })
+
+  if (
+    !validLibraryPage(
+      page,
+      query,
+      page.actions,
+      row => validAction(row) && (row.status === 'approved') === (group === 'in_library')
+    )
+  ) {
+    throw new Error('Invalid action list')
+  }
+
+  return page
+}
+
+type GroupState = {
+  rows: ActionDefinition[]
+  query: string
+  nextCursor: string | null
+  status: 'idle' | 'loading' | 'loaded' | 'error'
+}
+
+function actionGroup(group: ActionLibraryGroup) {
+  const empty: GroupState = { rows: [], query: '', nextCursor: null, status: 'idle' }
+  const state = atom(empty)
+  let append = false
+
+  const refresh = refreshOnSignal(async current => {
+    const previous = state.get()
+    let cursor = append ? previous.nextCursor : null
+    const rows = append ? previous.rows.slice() : []
+    const count = append ? 1 : Math.max(1, Math.ceil(previous.rows.length / PAGE_SIZE))
+
+    try {
+      for (let index = 0; index < count; index++) {
+        const page = await readPage(group, previous.query, cursor, PAGE_SIZE)
+
+        if (!current()) {
+          return false
+        }
+
+        rows.push(...page.actions)
+        cursor = page.next_cursor
+
+        if (!cursor) {
+          break
+        }
+      }
+
+      state.set({ query: previous.query, rows, nextCursor: cursor, status: 'loaded' })
+
+      return true
+    } catch (error) {
+      if (current()) {
+        log.warn('actions', 'Could not load actions', error)
+        state.set({ ...previous, status: 'error' })
+      }
+
+      return false
+    }
+  })
+
+  registerStorageClearHandler(() => state.set(empty))
+
+  function read(search = state.get().query, more = false) {
+    const previous = state.get()
+
+    if (
+      !captureAuthScope() ||
+      (more && (previous.status === 'loading' || !previous.nextCursor || search !== previous.query))
+    ) {
+      return Promise.resolve(false)
+    }
+
+    append = more
+
+    if (search !== previous.query) {
+      state.set({ ...empty, query: search, status: 'loading' })
+    } else if (previous.status !== 'loading') {
+      state.set({ ...previous, status: 'loading' })
+    }
+
+    return refresh()
+  }
+
+  return { state, read }
 }
 
 export const actionGroups = {
-  in_library: createGroupState(),
-  not_in_library: createGroupState()
+  in_library: actionGroup('in_library'),
+  not_in_library: actionGroup('not_in_library')
 }
 
-let epoch = 0
+type Attention = Pick<ActionDefinition, 'id' | 'status' | 'name'>
+export const $actionActivity = atom<Attention[]>([])
+export const $actionActivityFailed = atom(false)
 
-export async function refreshActions(
-  query?: string,
-  append = false,
-  group: ActionLibraryGroup = 'in_library'
-): Promise<void> {
-  const scope = captureAuthScope()
-
-  if (!scope) {
-    return
-  }
-
-  const state = actionGroups[group]
-  const search = query ?? state.query
-  const sameQuery = search === state.query
-  const previousCursor = state.nextCursor.get()
-
-  if (append && (state.loading.get() || search !== state.query)) {
-    return
-  }
-
-  const cursor = append ? state.nextCursor.get() : null
-
-  if (append && !cursor) {
-    return
-  }
-
-  if (!append) {
-    // 刷新建立新快照，动作在分组间移动后不能继续使用旧分页游标。
-    state.nextCursor.set(null)
-  }
-
-  if (!sameQuery) {
-    state.rows.set([])
-    state.nextCursor.set(null)
-    state.loaded.set(false)
-    state.pages = 0
-  }
-
-  state.query = search
-  const revision = ++state.revision
-  const currentEpoch = epoch
-  const current = (): boolean => scope() && currentEpoch === epoch && revision === state.revision
-  const requestedPages = append ? 1 : Math.max(1, state.pages)
-  state.loading.set(true)
+export const refreshActionActivity = refreshOnSignal(async current => {
+  let cursor: string | null = null
+  const items: Attention[] = []
 
   try {
-    let nextCursor = cursor
-    let rows = append ? state.rows.get() : []
-    let pages = 0
-    const checkCursor = pageCursorTracker(cursor)
-
     do {
-      const list = await requestResource('companion_actions.list_actions', {
-        query: { group, query: search || undefined, cursor: nextCursor ?? undefined, limit: 50 }
-      })
+      const page = await readPage('not_in_library', '', cursor, 100)
 
       if (!current()) {
-        return
+        return false
       }
 
-      checkCursor(list.next_cursor, list.actions.length)
-      rows = mergePagedRows(rows, list.actions)
-      nextCursor = list.next_cursor
-      pages += 1
-    } while (nextCursor && pages < requestedPages)
+      for (const { id, name, status } of page.actions) {
+        if (status !== 'pending' && status !== 'reviewing') {
+          items.push({ id, name, status })
+        }
+      }
 
-    state.rows.set(rows)
-    state.nextCursor.set(nextCursor)
-    state.pages = append ? state.pages + pages : pages
-    state.error.set(null)
+      cursor = page.next_cursor
+    } while (cursor)
+
+    $actionActivity.set(items)
+    $actionActivityFailed.set(false)
+
+    return true
   } catch (error) {
     if (current()) {
-      if (!append && sameQuery) {
-        state.nextCursor.set(previousCursor)
-      }
-
-      state.error.set(String(error))
+      log.warn('actions', 'Could not load review activity', error)
+      $actionActivityFailed.set(true)
     }
-  } finally {
-    if (current()) {
-      state.loading.set(false)
-      state.loaded.set(true)
+
+    return false
+  }
+})
+
+registerStorageClearHandler(() => {
+  $actionActivity.set([])
+  $actionActivityFailed.set(false)
+})
+
+export function onActionEvent(): void {
+  for (const group of Object.values(actionGroups)) {
+    if (group.state.get().status !== 'idle') {
+      void group.read()
     }
   }
-}
 
-/** 动作目录变化事件只作刷新触发。 */
-export function onActionEvent(): void {
-  void refreshActionGroups()
   void refreshActionActivity()
 }
 
-export async function refreshActionGroups(): Promise<void> {
-  await Promise.all([
-    refreshActions(undefined, false, 'in_library'),
-    refreshActions(undefined, false, 'not_in_library')
-  ])
+export async function readAction(id: string) {
+  const row = await requestResource('companion_actions.get_action', { path: { action_id: id } })
+
+  return checkedAction(row, id)
 }
 
-export async function loadMoreActions(group: ActionLibraryGroup): Promise<void> {
-  await refreshActions(undefined, true, group)
-}
-
-/** 整理一句描述：只产出草稿，不登记、不评审；客户端不解析 draft 结构。 */
-export async function interpretAction(
-  description: string,
-  actionId?: string
-): Promise<ApiSchemas['ActionInterpretation']> {
-  return requestResource('companion_actions.interpret_action', { body: { description, action_id: actionId ?? null } })
-}
-
-/** 用户确认后才登记；同一份设计复用请求身份，重试不会产生第二个动作。 */
-export async function createAction(design: Record<string, unknown>): Promise<ActionDefinition> {
-  const scope = captureAuthScope()
-
-  const action = await submitCreation(design, request_id =>
-    requestResource('companion_actions.create_action', { body: { request_id, design } })
-  )
-
-  if (scope?.()) {
-    await refreshActionGroups()
-  }
-
-  return action
-}
-
-export async function updateAction(
-  actionId: string,
-  design: Record<string, unknown>,
-  expectedUpdatedAt: string
-): Promise<ActionDefinition> {
-  const scope = captureAuthScope()
-
-  const action = await requestResource('companion_actions.update_action', {
-    path: { action_id: actionId },
-    body: { design, expected_updated_at: expectedUpdatedAt }
+export async function interpretAction(description: string, actionId?: string) {
+  const result = await requestResource('companion_actions.interpret_action', {
+    body: { description, action_id: actionId ?? null }
   })
 
-  if (scope?.()) {
-    await refreshActionGroups()
+  if (
+    !isActionComposerPreview(result) ||
+    (actionId
+      ? !result.expected_updated_at || !validDate(result.expected_updated_at)
+      : result.expected_updated_at !== null)
+  ) {
+    throw new Error(getStrings().studio.interpretFailed)
   }
 
-  return action
+  return result
 }
 
-export async function retryActionReview(action: ActionDefinition): Promise<void> {
-  const scope = captureAuthScope()
-  await requestResource('companion_actions.retry_review', {
+export async function createAction(design: Record<string, unknown>) {
+  const row = await submitCreation(design, async request_id =>
+    checkedAction(await requestResource('companion_actions.create_action', { body: { request_id, design } }))
+  )
+
+  onActionEvent()
+
+  return row
+}
+
+export async function updateAction(id: string, design: Record<string, unknown>, expected_updated_at: string) {
+  const row = await requestResource('companion_actions.update_action', {
+    path: { action_id: id },
+    body: { design, expected_updated_at }
+  })
+
+  checkedAction(row, id)
+  onActionEvent()
+
+  return row
+}
+
+export async function retryActionReview(action: ActionDefinition) {
+  const row = await requestResource('companion_actions.retry_review', {
     path: { action_id: action.id },
     body: { expected_updated_at: action.updated_at }
   })
 
-  if (scope?.()) {
-    await refreshActionGroups()
-  }
+  checkedAction(row, action.id)
+  onActionEvent()
 }
 
-export async function deleteAction(actionId: string): Promise<void> {
-  const scope = captureAuthScope()
-  await requestResource('companion_actions.delete_action', { path: { action_id: actionId } })
-
-  if (scope?.()) {
-    await refreshActionGroups()
-  }
+export async function deleteAction(id: string) {
+  await requestResource('companion_actions.delete_action', { path: { action_id: id } })
+  onActionEvent()
 }
-
-function resetActionsForAccount(): void {
-  epoch += 1
-
-  for (const state of Object.values(actionGroups)) {
-    state.revision += 1
-    state.query = ''
-    state.pages = 0
-    state.nextCursor.set(null)
-    state.rows.set([])
-    state.loading.set(false)
-    state.loaded.set(false)
-    state.error.set(null)
-  }
-}
-
-registerStorageClearHandler(resetActionsForAccount)

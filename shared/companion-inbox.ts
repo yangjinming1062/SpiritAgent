@@ -1,6 +1,8 @@
 import type { ApiSchemas } from './api.generated'
+import { validHistoryMessages } from './message-content'
 import type { SessionMessage } from './protocol'
 import { compareResourceIds, isResourceId, isResourceIdAtLeast } from './resource-id'
+import { isTimestampMs } from './validation'
 
 export type InboxEntry = ApiSchemas['CompanionInboxEntry']
 type InboxPage = ApiSchemas['CompanionInboxPage']
@@ -19,36 +21,74 @@ export function focusMediaDelivery(root: HTMLElement | null, messageId: string, 
   return true
 }
 
-/** 回报事件只携带定位。历史改写与读取交错时重新取一次，删除或离开当前作用域即结束。 */
+/** 读取期间撤回或编辑会改变归属。只有同一版本的明确空响应才能清除未读。 */
 export async function readMediaDelivery(
   position: string,
   read: () => Promise<SessionMessage | null>,
   historyRevision: () => number | undefined
 ): Promise<SessionMessage | null> {
   let revision = historyRevision()
-  while (revision !== undefined) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (revision === undefined) {
+      return null
+    }
     const message = await read()
     const current = historyRevision()
-    if (!message || current === undefined || !isResourceIdAtLeast(message.inbox_position, position)) {
+    if (current === undefined) {
       return null
     }
     if (current === revision) {
-      return message
+      if (message === null) {
+        return null
+      }
+      if (!validHistoryMessages([message])) {
+        throw new Error('媒体消息内容无效')
+      }
+      if (isResourceIdAtLeast(message.inbox_position, position)) {
+        return message
+      }
     }
     revision = current
   }
-  return null
+  throw new Error('媒体消息正在更新，请重试')
 }
 
 export async function loadCompanionInbox(
-  readPage: (cursor: string | null) => Promise<InboxPage>
+  readPage: (cursor: string | null) => Promise<InboxPage>,
+  current = () => true
 ): Promise<InboxEntry[]> {
   const entries: InboxEntry[] = []
   let cursor: string | null = null
   do {
+    if (!current()) {
+      return []
+    }
     const page = await readPage(cursor)
-    entries.push(...page.entries)
+    let previous: string | null = cursor
+    if (!Array.isArray(page?.entries)) {
+      throw new Error('未读消息列表无效')
+    }
+    for (const entry of page.entries) {
+      if (
+        !isResourceId(entry?.session_id) ||
+        (previous !== null && compareResourceIds(entry.session_id, previous) <= 0) ||
+        !isResourceId(entry.message_id) ||
+        !isResourceId(entry.inbox_position) ||
+        compareResourceIds(entry.inbox_position, entry.message_id) < 0 ||
+        typeof entry.is_main !== 'boolean' ||
+        typeof entry.archived !== 'boolean' ||
+        !isTimestampMs(entry.timestamp) ||
+        (entry.title !== null && typeof entry.title !== 'string')
+      ) {
+        throw new Error('未读消息位置无效')
+      }
+      entries.push(entry)
+      previous = entry.session_id
+    }
     cursor = page.next_cursor
+    if (cursor !== null && (!page.entries.length || cursor !== previous)) {
+      throw new Error('未读消息分页无效')
+    }
   } while (cursor !== null)
   return entries
 }
@@ -58,7 +98,10 @@ export function isNewMessage(id: string, readId: string | undefined): boolean {
 }
 
 /** 每段会话单独落盘，桌面多窗和手机多标签页可以分别确认各自读到的位置。 */
-export function createInboxReadPositions(prefix: () => string | null) {
+export function createInboxReadPositions(
+  prefix: () => string | null,
+  onStorageError?: (operation: 'read' | 'write', error: unknown) => void
+) {
   const memory = new Map<string, string>()
   function get(sessionId: string): string | undefined {
     const scope = prefix()
@@ -71,22 +114,22 @@ export function createInboxReadPositions(prefix: () => string | null) {
       if (isResourceId(stored) && isNewMessage(stored, memory.get(key))) {
         memory.set(key, stored)
       }
-    } catch {
-      /* 禁用浏览器存储时仍可在当前页面确认已读。 */
+    } catch (error) {
+      onStorageError?.('read', error)
     }
     return memory.get(key)
   }
   function advance(sessionId: string, id: string): boolean {
     const scope = prefix()
-    if (!scope || !isNewMessage(id, get(sessionId))) {
+    if (!scope || !isResourceId(id) || !isNewMessage(id, get(sessionId))) {
       return false
     }
     const key = `${scope}:${sessionId}`
     memory.set(key, id)
     try {
       localStorage.setItem(key, id)
-    } catch {
-      /* 内存水位仍然有效。 */
+    } catch (error) {
+      onStorageError?.('write', error)
     }
     return true
   }

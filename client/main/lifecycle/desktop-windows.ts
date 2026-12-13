@@ -1,7 +1,5 @@
 import { app, BrowserWindow, screen, type WebContents } from 'electron'
 
-import { IPC } from '@ipc/contracts'
-
 import { isSenderWindow } from '../security/ipc-trust'
 import { sendToWindow } from '../shared/utils'
 
@@ -12,7 +10,7 @@ interface DesktopWindowsOptions {
   backgroundPreloadPath: string
   rendererUrlFor: (role: DesktopWindowRole, theme?: string) => string
   seedTheme: () => string | undefined
-  installWindowHandlers: (win: BrowserWindow, options?: { reloadOnCrash?: boolean }) => void
+  installWindowHandlers: (win: BrowserWindow, role: 'desktop') => void
   lockZoom: (win: BrowserWindow) => void
   onInteraction: () => void
   onFailure: (reason: string) => void
@@ -61,7 +59,7 @@ export function createDesktopWindows(options: DesktopWindowsOptions) {
 
         previous = point
         sentAt = now
-        sendToWindow(win, IPC.event.presentationPointerPosition, point)
+        sendToWindow(win, 'spiritagent:presentation:pointer-position', point)
       } catch (error) {
         clearInterval(timer)
         fail(`桌面指针读取失败：${error instanceof Error ? error.message : String(error)}`)
@@ -153,30 +151,7 @@ export function createDesktopWindows(options: DesktopWindowsOptions) {
         surface.blurGeneration += 1
       })
 
-      // 桌面崩溃保持崩溃态直至 leave 销毁，不走共享 reload 恢复。
-      options.installWindowHandlers(win, { reloadOnCrash: false })
-      const expected = new URL(options.rendererUrlFor(role))
-
-      const guardNavigation = (event: Electron.Event, url: string): void => {
-        try {
-          const target = new URL(url)
-
-          if (
-            target.protocol === expected.protocol &&
-            target.host === expected.host &&
-            target.pathname === expected.pathname
-          ) {
-            return
-          }
-        } catch {
-          /* 不可信导航不能继承桌面能力。 */
-        }
-
-        event.preventDefault()
-      }
-
-      win.webContents.on('will-navigate', guardNavigation)
-      win.webContents.on('will-redirect', guardNavigation)
+      options.installWindowHandlers(win, 'desktop')
     } else {
       win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
       win.webContents.on('will-navigate', event => event.preventDefault())

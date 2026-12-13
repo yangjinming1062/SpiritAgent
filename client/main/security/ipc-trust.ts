@@ -9,14 +9,3 @@ export function isSenderWindow(
     sender && win && !win.isDestroyed() && !win.webContents.isDestroyed() && win.webContents.id === sender.id
   )
 }
-
-/** 活动探测等 UI 直调仅交给精灵宿主；模型调用由主进程网关派发。 */
-export function assertSpriteHost(
-  sender: Pick<WebContents, 'id'> | null | undefined,
-  hostWindow: BrowserWindow | null | undefined,
-  channel: string
-): void {
-  if (!isSenderWindow(sender, hostWindow)) {
-    throw new Error(`${channel} is restricted to the sprite host window`)
-  }
-}

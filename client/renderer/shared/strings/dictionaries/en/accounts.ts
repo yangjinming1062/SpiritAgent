@@ -12,6 +12,11 @@ export const accounts: Pick<Dictionary, 'accounts' | 'activation'> = {
     accountLoading: 'Reading accounts…'
   },
   activation: {
+    restoreFailed:
+      'Could not restore your last account. Check the connection and system keychain or enter the activation code again.',
+    code: 'Activation code',
+    showCode: 'Show activation code',
+    hideCode: 'Hide activation code',
     addTitle: 'Add Account',
     addSubtitle: 'Paste the new account’s activation code. Your current account stays active if verification fails.',
     title: (brandName: string) => `Activate ${brandName}`,

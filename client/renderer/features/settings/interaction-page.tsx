@@ -1,28 +1,26 @@
 import { useStore } from '@nanostores/react'
 import type React from 'react'
-import { useEffect, useMemo, useState } from 'react'
+import { useState } from 'react'
 
 import {
   $responsePreference,
   $userPreferredTier,
-  type DisturbanceTier,
+  DISTURBANCE_TIERS,
   type ResponsePreference,
   selectDisturbanceTier,
   setResponsePreference
 } from '@/features/character'
+import { captureAuthScope } from '@/shared/lib/authed-api'
+import { selectByArrow } from '@/shared/lib/focus-cycle'
 import { triggerHaptic } from '@/shared/lib/haptics'
 import { Check } from '@/shared/lib/icons'
-import { log } from '@/shared/lib/log'
 import { cn } from '@/shared/lib/utils'
-import { getSpiritAgentConfig, saveSpiritAgentConfig } from '@/shared/spiritagent'
+import { saveSpiritAgentConfig, useRecordingLimit } from '@/shared/spiritagent'
 import { notifyError } from '@/shared/store/notifications'
 import { useStrings } from '@/shared/strings'
 import { CapsuleTabs, HINT_TEXT, PanelSelect, SECTION_TITLE, SettingCard, SettingRow, SettingsSectionIntro } from '@/ui'
 
-const DISTURBANCE_TIERS: readonly DisturbanceTier[] = ['still', 'normal', 'autonomous']
-
 const RECORDING_OPTIONS = [15, 30, 60, 120, 300] as const
-const DEFAULT_RECORDING_SECONDS = 60
 
 export function InteractionPage({ part = 'companionship' }: { part?: 'companionship' | 'voice' }): React.ReactElement {
   const dict = useStrings()
@@ -31,60 +29,35 @@ export function InteractionPage({ part = 'companionship' }: { part?: 'companions
   const tier = useStore($userPreferredTier)
   const responsePreference = useStore($responsePreference)
 
-  const [maxRecordingSeconds, setMaxRecordingSeconds] = useState<number>(DEFAULT_RECORDING_SECONDS)
-  const [isSavingRecordTime, setIsSavingRecordTime] = useState(false)
-  // 读取失败时选择框显示的是默认值而非实际设置，禁用以免误改。
-  const [recordingLoadFailed, setRecordingLoadFailed] = useState(false)
+  const limit = useRecordingLimit(part === 'voice')
+  const [saving, setSaving] = useState(false)
 
-  useEffect(() => {
-    if (part !== 'voice') {
+  const recordingOptions = Array.from(new Set([...RECORDING_OPTIONS, limit.seconds]))
+    .sort((a, b) => a - b)
+    .map(sec => ({ value: String(sec), label: `${sec} ${t.recordingSecondsSuffix}` }))
+
+  async function saveLimit(value: string) {
+    const current = captureAuthScope()
+
+    if (!current || saving) {
       return
     }
 
-    let mounted = true
-    void getSpiritAgentConfig()
-      .then(cfg => {
-        if (mounted && typeof cfg.voice?.max_recording_seconds === 'number') {
-          setMaxRecordingSeconds(cfg.voice.max_recording_seconds)
-        }
-      })
-      .catch((err: unknown) => {
-        log.warn('interaction', 'load recording limit failed', err)
-
-        if (mounted) {
-          setRecordingLoadFailed(true)
-        }
-      })
-
-    return () => {
-      mounted = false
-    }
-  }, [part])
-
-  const recordingOptions = useMemo(
-    () =>
-      Array.from(new Set([...RECORDING_OPTIONS, maxRecordingSeconds]))
-        .sort((a, b) => a - b)
-        .map(sec => ({ value: String(sec), label: `${sec} ${t.recordingSecondsSuffix}` })),
-    [maxRecordingSeconds, t.recordingSecondsSuffix]
-  )
-
-  const handleRecordingSecondsChange = async (val: string): Promise<void> => {
-    const nextSec = Number(val)
-    const prevSec = maxRecordingSeconds
-    setMaxRecordingSeconds(nextSec)
-    setIsSavingRecordTime(true)
+    setSaving(true)
 
     try {
-      await saveSpiritAgentConfig({
-        voice: { max_recording_seconds: nextSec }
-      })
-      triggerHaptic('success')
-    } catch (err) {
-      setMaxRecordingSeconds(prevSec)
-      notifyError(err, t.recordingSaveFailed)
+      await saveSpiritAgentConfig({ voice: { max_recording_seconds: Number(value) } })
+
+      if (current()) {
+        triggerHaptic('success')
+      }
+    } catch (error) {
+      if (current()) {
+        notifyError(error, t.recordingSaveFailed)
+        limit.retry()
+      }
     } finally {
-      setIsSavingRecordTime(false)
+      setSaving(false)
     }
   }
 
@@ -113,15 +86,25 @@ export function InteractionPage({ part = 'companionship' }: { part?: 'companions
             </SettingRow>
             <SettingRow
               description={
-                recordingLoadFailed ? <span className="text-danger-fg">{t.recordingLoadFailed}</span> : t.recordingDesc
+                limit.failed ? (
+                  <span className="text-danger-fg" role="alert">
+                    {t.recordingLoadFailed}{' '}
+                    <button className="underline text-accent" onClick={limit.retry} type="button">
+                      {dict.common.retry}
+                    </button>
+                  </span>
+                ) : (
+                  t.recordingDesc
+                )
               }
               label={t.recording}
             >
               <PanelSelect
-                disabled={isSavingRecordTime || recordingLoadFailed}
-                onChange={v => void handleRecordingSecondsChange(v)}
+                ariaLabel={t.recording}
+                disabled={saving || limit.loading || limit.failed}
+                onChange={v => void saveLimit(v)}
                 options={recordingOptions}
-                value={String(maxRecordingSeconds)}
+                value={String(limit.seconds)}
                 widthClass="w-28"
               />
             </SettingRow>
@@ -144,7 +127,9 @@ export function InteractionPage({ part = 'companionship' }: { part?: 'companions
                   )}
                   key={id}
                   onClick={() => selectDisturbanceTier(id)}
+                  onKeyDown={selectByArrow}
                   role="radio"
+                  tabIndex={isSelected ? 0 : -1}
                   type="button"
                 >
                   <div className="min-w-0 flex-1">

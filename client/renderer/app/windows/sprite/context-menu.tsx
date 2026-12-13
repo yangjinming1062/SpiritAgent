@@ -1,6 +1,6 @@
 import { useStore } from '@nanostores/react'
 import { IconRotateClockwise, IconVolume, IconVolumeOff } from '@tabler/icons-react'
-import { useCallback, useEffect, useRef } from 'react'
+import { useEffect, useRef } from 'react'
 
 import { usePresentationModeSwitch } from '@/features/character'
 import {
@@ -12,19 +12,20 @@ import {
   openContextMenu,
   QUIET_MINUTES,
   resetToHomePosition,
-  returnToHomePosition,
   setDefaultScale,
   startQuiet
 } from '@/features/character'
 import { SPRITE_REGION_ID } from '@/features/character'
+import { usePointMenu } from '@/shared/hooks/use-anchored-menu'
 import { useEscapeKey } from '@/shared/hooks/use-escape-key'
+import { moveMenuFocus } from '@/shared/lib/focus-cycle'
 import { EyeOff, Home, type IconComponent, KeyRound, Monitor } from '@/shared/lib/icons'
 import { isRegionHit, useInteractiveRegion } from '@/shared/lib/interactive-regions'
 import { cn } from '@/shared/lib/utils'
 import { shellApi } from '@/shared/platform/desktop'
 import { $auth } from '@/shared/store/auth'
 import { notifyError } from '@/shared/store/notifications'
-import { requestCloseSurface, requestOpenSurface } from '@/shared/store/surfaces'
+import { controlWindow, requestOpenSurface } from '@/shared/store/surfaces'
 import { useStrings } from '@/shared/strings'
 import { SURFACE_OVERLAY } from '@/ui/palette'
 
@@ -57,6 +58,8 @@ function MenuItem({
         onClick()
         closeContextMenu()
       }}
+      role="menuitem"
+      title={label}
       type="button"
     >
       <Icon className={cn('size-4 shrink-0', accent ? 'text-accent' : 'text-muted')} />
@@ -74,7 +77,7 @@ function quietMinutesLeft(until: number): number {
   return Math.max(1, Math.ceil((until - Date.now()) / 60_000))
 }
 
-export function SpriteContextMenu({ onOpenActivation, onOpenSurface }: ContextMenuProps): React.JSX.Element {
+export function SpriteContextMenu({ onOpenActivation, onOpenSurface }: ContextMenuProps): React.JSX.Element | null {
   const { state: presentation, busy, switchMode } = usePresentationModeSwitch()
   const auth = useStore($auth)
   const pos = useStore($contextMenuPos)
@@ -86,25 +89,21 @@ export function SpriteContextMenu({ onOpenActivation, onOpenSurface }: ContextMe
   const authed = auth.kind === 'authenticated'
 
   const backdropRef = useRef<HTMLDivElement>(null)
-  const menuRef = useRef<HTMLDivElement>(null)
+  const menuRef = usePointMenu(pos)
 
   const handleRest = () => {
-    void requestCloseSurface()
-    resetToHomePosition()
+    controlWindow('close')
     setDefaultScale(1)
-    returnToHomePosition()
+    resetToHomePosition()
   }
 
   const handleHideSprite = () => {
-    void shellApi().sprite.hide()
+    void shellApi()
+      .sprite.hide()
+      .catch(error => notifyError(error, dict.companion.menu.hide))
   }
 
-  const getInteractiveRect = useCallback(
-    () => (visible && pos ? new DOMRect(0, 0, window.innerWidth, window.innerHeight) : null),
-    [visible, pos]
-  )
-
-  useInteractiveRegion('sprite-context-menu', backdropRef, getInteractiveRect)
+  useInteractiveRegion('sprite-context-menu', backdropRef)
 
   useEscapeKey(closeContextMenu, { capture: false, enabled: visible, preventDefault: false, stopPropagation: false })
 
@@ -122,8 +121,9 @@ export function SpriteContextMenu({ onOpenActivation, onOpenSurface }: ContextMe
     return () => window.removeEventListener('blur', handleBlur)
   }, [visible])
 
-  const left = visible ? Math.min(pos.x, window.innerWidth - 200) : 0
-  const top = visible ? Math.min(pos.y, window.innerHeight - 280) : 0
+  if (!visible) {
+    return null
+  }
 
   return (
     <div
@@ -148,24 +148,21 @@ export function SpriteContextMenu({ onOpenActivation, onOpenSurface }: ContextMe
         }
       }}
       ref={backdropRef}
-      style={{
-        pointerEvents: visible ? 'auto' : 'none',
-        visibility: visible ? 'visible' : 'hidden'
-      }}
     >
       <div
-        className={`fixed z-50 min-w-44 origin-top-left overflow-hidden rounded-2xl p-1.5 text-xs text-strong select-none transition-all duration-150 ease-out ${SURFACE_OVERLAY}`}
+        className={`fixed z-50 min-w-[min(11rem,calc(100vw-1rem))] max-w-[calc(100vw-1rem)] max-h-[calc(100vh-1rem)] overflow-y-auto rounded-2xl p-1.5 text-xs text-strong select-none ${SURFACE_OVERLAY}`}
+        onKeyDown={event => {
+          if (event.key === 'Tab') {
+            closeContextMenu()
+          } else {
+            moveMenuFocus(event)
+          }
+        }}
         onPointerDown={e => {
           e.stopPropagation()
         }}
         ref={menuRef}
-        style={{
-          left,
-          opacity: visible ? 1 : 0,
-          pointerEvents: visible ? 'auto' : 'none',
-          top,
-          transform: visible ? 'scale(1)' : 'scale(0.96)'
-        }}
+        role="menu"
       >
         {authed ? (
           <>
@@ -174,9 +171,7 @@ export function SpriteContextMenu({ onOpenActivation, onOpenSurface }: ContextMe
               icon={Home}
               label={dict.life.title}
               onClick={() => {
-                void requestOpenSurface({ location: { page: 'life', section: 'now' }, focus: { page: 'life' } }).catch(
-                  error => notifyError(error, dict.life.title)
-                )
+                void requestOpenSurface({ location: { page: 'life', section: 'now' }, focus: { page: 'life' } })
               }}
             />
             {presentation.supported && presentation.effectiveMode !== 'desktop' && (

@@ -1,4 +1,4 @@
-import { app, clipboard, dialog, ipcMain, nativeImage, screen } from 'electron'
+import { app, clipboard, dialog, ipcMain, nativeImage, screen, type WebContents } from 'electron'
 
 import { registerAuthIpc, registerDesktopAccountIpc } from '../ipc/auth'
 import { registerClipboardIpc } from '../ipc/clipboard'
@@ -14,11 +14,10 @@ import { registerSessionHistoryIpc } from '../ipc/session-history'
 import { registerShortcutsIpc } from '../ipc/shortcuts'
 import { registerSpriteIpc } from '../ipc/sprite'
 import { registerSystemIpc } from '../ipc/system'
-import { registerToolsetsIpc } from '../ipc/toolsets'
-import { registerUiThemeIpc } from '../ipc/ui-theme'
 import { registerVoicePlaybackIpc } from '../ipc/voice-playback'
-import { showActivation, toggleMainWindow } from '../lifecycle/tray'
+import { openSurfaceFromTray, showActivation, toggleMainWindow } from '../lifecycle/tray'
 import { isSenderWindow } from '../security/ipc-trust'
+import { clearUserSelectedPaths } from '../security/user-selected-paths'
 
 import type { EntryServices } from './services'
 
@@ -29,7 +28,6 @@ export function registerEntryIpc(services: EntryServices): ReturnType<typeof reg
     authBroadcaster,
     backendHttp,
     configSync,
-    ensureBackend,
     ensureBackendSession,
     gatewayRuntime,
     getMainWindow,
@@ -38,7 +36,6 @@ export function registerEntryIpc(services: EntryServices): ReturnType<typeof reg
     publishUiTheme,
     readBackendAsset,
     rememberLog,
-    resetBackendCache,
     runnerHost,
     sessionHistoryDiskCache,
     sessionRuntime,
@@ -47,9 +44,15 @@ export function registerEntryIpc(services: EntryServices): ReturnType<typeof reg
     voicePlaybackStore
   } = services
 
+  const currentSessionId = () => ensureBackendSession().getSession()?.sessionId ?? null
+
+  const isSettingsSender = (sender: WebContents) =>
+    surfaces.isSurfaceSender(sender) || presentation.isDesktopSender(sender)
+
   registerSystemIpc({ electron: { app }, ipcMain })
-  registerUiThemeIpc({ ipcMain, log: rememberLog, publishTheme: publishUiTheme })
   registerPrefsIpc({
+    currentSessionId,
+    publishTheme: publishUiTheme,
     applyServerVoice: payload =>
       configSync.applyServerVoice(payload.accountId, payload.voiceId, () => {
         const session = ensureBackendSession().getSession()
@@ -63,74 +66,67 @@ export function registerEntryIpc(services: EntryServices): ReturnType<typeof reg
   registerDesktopDock({
     ipcMain,
     userData: spiritagentHome,
-    isDesktopSender: sender => presentation?.isDesktopSender(sender) ?? false,
-    getDesktopWindow: () => presentation?.getWindow() ?? null,
-    getRunningApplications: () =>
-      presentation?.getRunningApplications() ?? { status: 'inactive', error: null, windows: [] },
-    onRunningApplicationsChanged: listener => presentation?.onRunningApplicationsChanged(listener) ?? (() => {}),
-    captureEligibility: (sender, interaction) =>
-      presentation?.captureApplicationEligibility(sender, interaction) ?? {
-        current: () => false,
-        continuation: () => false
-      },
-    refreshApplications: sender => presentation?.refreshApplications(sender) ?? Promise.resolve(),
-    setDockPreview: (sender, request, windowIds) =>
-      presentation?.setDockPreview(sender, request, windowIds) ?? Promise.resolve(),
-    activateExternal: (sender, windowId, allowRemote, eligible, previewRequestId) =>
-      presentation?.activateExternal(sender, windowId, allowRemote, eligible, previewRequestId) ?? Promise.resolve(),
-    launchExternal: (sender, target, appId, eligible, sourceWindowIds) =>
-      presentation?.launchExternal(sender, target, appId, eligible, sourceWindowIds) ?? Promise.resolve(),
-    closeExternal: (sender, windowIds, eligible) =>
-      presentation?.closeExternal(sender, windowIds, eligible) ?? Promise.resolve(),
-    getJumpListTasks: (sender, target) => presentation?.getJumpListTasks(sender, target) ?? Promise.resolve([]),
-    activateJumpListTask: (sender, target, task, eligible) =>
-      presentation?.activateJumpListTask(sender, target, task, eligible) ?? Promise.resolve()
+    isDesktopSender: presentation.isDesktopSender,
+    getDesktopWindow: presentation.getWindow,
+    getRunningApplications: presentation.getRunningApplications,
+    onRunningApplicationsChanged: presentation.onRunningApplicationsChanged,
+    captureEligibility: presentation.captureApplicationEligibility,
+    refreshApplications: presentation.refreshApplications,
+    setDockPreview: presentation.setDockPreview,
+    activateExternal: presentation.activateExternal,
+    launchExternal: presentation.launchExternal,
+    closeExternal: presentation.closeExternal,
+    getJumpListTasks: presentation.getJumpListTasks,
+    activateJumpListTask: presentation.activateJumpListTask
   })
 
-  registerShortcutsIpc({ ipcMain, rememberLog, surfaces: surfaces ?? undefined, toggleMainWindow })
+  registerShortcutsIpc({
+    ipcMain,
+    currentSessionId,
+    isSettingsSender,
+    rememberLog,
+    toggleSurface: () => void openSurfaceFromTray(true),
+    toggleMainWindow
+  })
   registerClipboardIpc({
+    authIdentity: currentSessionId,
     electron: { clipboard, dialog, getMainWindow, nativeImage },
     ipcMain
   })
   registerLogIpc({ ipcMain, log: rememberLog })
   registerFilesIpc({
     electron: { dialog, getMainWindow },
-    authIdentity: () => sessionRuntime.ensureBackendSession().getSession()?.sessionId ?? null,
+    authIdentity: currentSessionId,
     isFeedSender: sender => isSenderWindow(sender, getMainWindow()),
-    isFeedReceiver: sender => Boolean(surfaces?.isSurfaceSender(sender) || presentation?.isDesktopSender(sender)),
+    isFeedReceiver: isSettingsSender,
     ipcMain
   })
   registerConnectionIpc({
     assetDiskCache,
-    ensureBackend,
     invokeApi: backendHttp.invoke,
-    getGateway: () => gatewayRuntime ?? null,
-    getCurrentAuth: () => sessionRuntime.getCurrentAuth(),
-    getSelectedAccountId: () => sessionRuntime.ensureBackendSession().getSelectedAccountId(),
+    gateway: gatewayRuntime,
+    sessionHistoryDiskCache,
+    getCurrentAuth: sessionRuntime.getCurrentAuth,
+    getSelectedAccountId: () => ensureBackendSession().getSelectedAccount()?.id ?? null,
     ipcMain,
     readAsset: readBackendAsset
   })
 
   registerGatewayIpc({
     ipcMain,
-    gateway: gatewayRuntime!,
+    gateway: gatewayRuntime,
     isPresenceSender: sender => isSenderWindow(sender, getMainWindow())
   })
 
   registerVoiceCallIpc({
     ipcMain,
-    gateway: gatewayRuntime!,
-    isSender: sender =>
-      Boolean(
-        isSenderWindow(sender, getMainWindow()) ||
-        surfaces?.isSurfaceSender(sender) ||
-        presentation?.isDesktopSender(sender)
-      )
+    gateway: gatewayRuntime,
+    isSender: sender => isSenderWindow(sender, getMainWindow()) || isSettingsSender(sender)
   })
 
   const authActions = registerAuthIpc({
     clearAccountCaches: async accountId => {
-      presentation?.clearUiState(accountId)
+      presentation.clearUiState(accountId)
       await Promise.all([
         configSync.forgetAccount(accountId),
         assetDiskCache.clear(accountId),
@@ -140,26 +136,23 @@ export function registerEntryIpc(services: EntryServices): ReturnType<typeof reg
       ])
     },
     deps: {
-      autoStartBridge: () => runnerHost.autoStart(),
-      autoStopBridge: () => runnerHost.autoStop(),
-      restartBridge: () => runnerHost.restartForCurrentSession(),
-      beforeAccountSwitch: () => presentation?.captureUiState() ?? Promise.resolve(),
+      beforeAccountSwitch: presentation.captureUiState,
       broadcastAuthChanged: authBroadcaster.broadcastAuthChanged,
-      buildClientContext: () => sessionRuntime.buildClientContext(),
+      buildClientContext: sessionRuntime.buildClientContext,
       ensureBackendSession,
-      getSessionAfterRestore: () => sessionRuntime.getSessionAfterRestore(),
+      getSessionAfterRestore: sessionRuntime.getSessionAfterRestore,
       log: rememberLog,
       onAccountIdentityChanged: async () => {
         clearPendingFeed()
+        clearUserSelectedPaths()
 
         try {
-          await presentation?.accountChanged()
-          await surfaces?.closeSurface()
+          await presentation.accountChanged()
+          await surfaces.closeSurface()
         } finally {
           services.showMainWindow()
         }
       },
-      resetBackendCache,
       spiritagentHome
     },
     ipcMain
@@ -178,18 +171,15 @@ export function registerEntryIpc(services: EntryServices): ReturnType<typeof reg
   runnerHost.registerIpc(ipcMain)
   registerRunnerConfigIpc({
     ipcMain,
-    isAuthorizedSender: event =>
-      Boolean(surfaces?.isSurfaceSender(event.sender) || presentation?.isDesktopSender(event.sender))
+    currentSessionId,
+    isSettingsSender,
+    getTools: runnerHost.getTools
   })
-  registerToolsetsIpc({
-    getTools: () => runnerHost.getBridge()?.getTools() ?? [],
-    ipcMain
-  })
-
   registerSpriteIpc({
     deps: {
       getSpriteWindow: getMainWindow,
-      stageAvailable: () => presentation?.getState().effectiveMode !== 'desktop',
+      isSettingsSender,
+      stageAvailable: () => presentation.getState().effectiveMode !== 'desktop',
       getUserDataDir: () => app.getPath('userData'),
       log: rememberLog,
       screen
@@ -201,17 +191,8 @@ export function registerEntryIpc(services: EntryServices): ReturnType<typeof reg
     deps: {
       dialog,
       ensureBackendSession,
-      isDesktopSender: sender => Boolean(presentation?.isDesktopSender(sender) || surfaces?.isSurfaceSender(sender)),
-      onLeavingDesktop: async () => {
-        if (presentation?.getState().effectiveMode === 'desktop') {
-          await presentation.setMode('window')
-        } else {
-          await presentation?.captureUiState()
-        }
-
-        await surfaces?.closeSurface()
-      },
-      openMainWindow: showActivation,
+      isDesktopSender: isSettingsSender,
+      addAccount: showActivation,
       quitApp: () => app.quit(),
       removeAccount: authActions.removeAccount,
       switchAccount: authActions.switchAccount

@@ -1,4 +1,3 @@
-import { PERSONALITY_PRESETS, RELATIONSHIP_PRESETS, SPEAKING_STYLE_PRESETS } from '@/features/character'
 import type { Dictionary } from '@/shared/strings'
 import type { PersonaEditableField } from '@protocol'
 
@@ -24,12 +23,6 @@ export const PERSONA_FIELD_KEYS: readonly PersonaEditableField[] = [
 
 /** 提交前必须非空的字段；其余字段允许留空。 */
 export const REQUIRED_FIELDS: readonly PersonaEditableField[] = ['name', 'speaking_style']
-
-export const FIELD_PRESETS: Partial<Record<PersonaEditableField, readonly string[]>> = {
-  relationship: RELATIONSHIP_PRESETS,
-  personality: PERSONALITY_PRESETS,
-  speaking_style: SPEAKING_STYLE_PRESETS
-}
 
 export type PersonaDict = Dictionary['settings']['persona']
 

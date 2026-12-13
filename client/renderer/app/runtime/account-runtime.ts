@@ -9,6 +9,7 @@ import { notify } from '@/shared/store/notifications'
 import { getStrings } from '@/shared/strings'
 
 import { onboardingProfileDraft } from '../onboarding/profile-draft'
+import { validOnboardingState } from '../onboarding/stage'
 
 const RETRY_DELAYS = [250, 1_000, 3_000]
 
@@ -41,24 +42,24 @@ export function createAccountLifecycleRuntime() {
     }
 
     try {
-      const { complete } = await requestResource('onboarding.get_onboarding')
+      const state = await requestResource('onboarding.get_onboarding')
 
       if (!isCurrent()) {
         return
       }
 
-      if (typeof complete !== 'boolean') {
+      if (!validOnboardingState(state)) {
         throw new Error('Onboarding state is missing')
       }
 
       unresolved = false
       recoveryReported = false
 
-      if (complete) {
+      if (state.complete) {
         onboardingProfileDraft.reset()
       }
 
-      setCompanionLifecycle(complete ? 'ready' : 'onboarding')
+      setCompanionLifecycle(state.complete ? 'ready' : 'onboarding')
     } catch (error) {
       if (!isCurrent()) {
         return

@@ -1,5 +1,6 @@
 import type React from 'react'
 
+import { moveMenuFocus } from '@/shared/lib/focus-cycle'
 import { X } from '@/shared/lib/icons'
 import { desktopPlatform } from '@/shared/platform/desktop'
 import { useStrings } from '@/shared/strings'
@@ -26,6 +27,7 @@ export function DesktopDockMenu({
   return (
     <div
       className={styles.dockMenu}
+      onKeyDown={moveMenuFocus}
       onPointerDown={event => event.stopPropagation()}
       ref={menuRef}
       role="menu"

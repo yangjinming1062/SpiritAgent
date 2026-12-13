@@ -7,16 +7,18 @@ import {
   $sceneLibrary,
   createScene,
   discardSceneCreationIssue,
+  hasScene,
   inspectSceneCreationIssue,
   type SceneCreateInput,
   SceneCreationCheckActions
 } from '@/features/creation/environment'
 import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
-import { requestResource } from '@/shared/lib/resource-request'
+import { log } from '@/shared/lib/log'
 import { useStrings } from '@/shared/strings'
 import { BTN_SUBTLE, CreationActionBar, CreationFeedback, CreationWorkspace, INPUT_CLASS } from '@/ui'
 
 import { ONBOARDING_PRIMARY_BUTTON } from './onboarding-components'
+import { saveOnboardingField } from './onboarding-draft'
 import styles from './onboarding.module.css'
 import { useOnboardingAction } from './use-onboarding-action'
 
@@ -26,12 +28,6 @@ interface EnvironmentPageProps {
 }
 
 type ExistingState = 'checking' | 'exists' | 'absent' | 'failed'
-
-async function hasScene(): Promise<boolean> {
-  const page = await requestResource('companion_scenes.scene_list_route', { query: { limit: 1 } })
-
-  return page.scenes.length > 0
-}
 
 // 环境步骤复用环境库的创建与上传链路；受理即推进引导，制作在后台完成，维护入口在环境库。
 export function EnvironmentPage({ onBack, onContinue }: EnvironmentPageProps): React.JSX.Element {
@@ -60,8 +56,9 @@ export function EnvironmentPage({ onBack, onContinue }: EnvironmentPageProps): R
           setExisting(found ? 'exists' : 'absent')
         }
       },
-      () => {
+      error => {
         if (!cancelled && isLive()) {
+          log.warn('onboarding', 'Scene check failed', error)
           setExisting('failed')
         }
       }
@@ -82,18 +79,10 @@ export function EnvironmentPage({ onBack, onContinue }: EnvironmentPageProps): R
       setExisting('exists')
     }
 
-    const state = await requestResource('onboarding.patch_onboarding', {
-      body: { field: useDefault ? 'environment_skipped' : 'environment_complete', value: 'true' }
-    })
+    const state = await saveOnboardingField(useDefault ? 'environment_skipped' : 'environment_complete', 'true', isLive)
 
-    if (!isLive()) {
-      return
-    }
-
-    if (state.complete || state.next_field === 'user_profile') {
+    if (isLive()) {
       onContinue(state.complete)
-    } else {
-      setError(t.saveFailed)
     }
   }
 

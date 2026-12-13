@@ -87,7 +87,7 @@ function setCaptureProbe(fn: (() => void) | null, windowId: number = 0): void {
   }
 }
 
-/** Re-run the window's capture probe outside the mousemove path — e.g. an async hit refinement just landed for a stationary cursor. */
+// 指针静止时，异步命中结果也需要触发复查。
 export function probeInteractiveRegions(windowId?: number): void {
   if (windowId !== undefined) {
     state.probesByWindow.get(windowId)?.()
@@ -122,7 +122,6 @@ export function isRegionHit(id: string, x: number, y: number, windowId: number =
 
 const defaultGetRect = (el: HTMLElement): DOMRect | null => el.getBoundingClientRect()
 
-// 通过 ref 获取可见矩形注册交互区域；返回 null 表示该帧退出交互。未传 windowId 时登记到 CaptureWindowIdContext 给出的当前窗口捕获 ID。
 export function useInteractiveRegion(
   id: string,
   ref: RefObject<HTMLElement | null>,
@@ -181,26 +180,38 @@ export function useWindowMouseCapture(windowId: number = 0, options?: WindowMous
     let active = true
     let probeErrorLogged = false
     let requestedIgnore: boolean | undefined
-    let latestRequest: Promise<void> | undefined
+    let generation = 0
+    let retry: ReturnType<typeof setTimeout> | undefined
 
-    const setIgnoreMouseEvents = (ignore: boolean) => {
+    const setIgnoreMouseEvents = (ignore: boolean, attempt = 0) => {
       if (requestedIgnore === ignore) {
         return
       }
 
-      const payload = { forward: ignore, ignore }
-      const customFn = setIgnoreFnRef.current
-      const request = customFn ? customFn(payload) : shellApi().sprite.setIgnoreMouseEvents(payload)
-
+      clearTimeout(retry)
       requestedIgnore = ignore
-      latestRequest = request
-      void request.catch(error => {
-        // 失败后允许下次探测重试；旧请求失败不能作废较新的设置。
-        if (latestRequest === request) {
-          requestedIgnore = undefined
+      const current = ++generation
+      const payload = { forward: ignore, ignore }
+      const custom = setIgnoreFnRef.current
+
+      void (custom ? custom(payload) : shellApi().sprite.setIgnoreMouseEvents(payload)).catch(error => {
+        if (generation !== current) {
+          return
         }
 
-        log.warn('interactive-regions', 'setIgnoreMouseEvents failed', error)
+        // 静止光标没有下一次 mousemove。新指令和卸载会取消旧重试。
+        if (active && attempt < 2) {
+          retry = setTimeout(
+            () => {
+              requestedIgnore = undefined
+              setIgnoreMouseEvents(ignore, attempt + 1)
+            },
+            80 * (attempt + 1)
+          )
+        } else {
+          requestedIgnore = undefined
+          log.warn('interactive-regions', 'setIgnoreMouseEvents failed', error)
+        }
       })
     }
 
@@ -219,9 +230,7 @@ export function useWindowMouseCapture(windowId: number = 0, options?: WindowMous
     }
 
     const releaseCapture = () => {
-      cancelPendingRelease()
-
-      if (requestedIgnore === true) {
+      if (requestedIgnore === true || state.releaseTimers.has(windowId)) {
         return
       }
 
@@ -341,6 +350,8 @@ export function useWindowMouseCapture(windowId: number = 0, options?: WindowMous
 
     return () => {
       active = false
+      clearTimeout(retry)
+      state.captureHoldsByWindow.delete(windowId)
       unsubscribeInputSync?.()
       unsubscribePointerPosition?.()
       window.removeEventListener('mousemove', onMouseMove)

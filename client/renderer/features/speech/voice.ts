@@ -1,134 +1,157 @@
 import { atom } from 'nanostores'
 
+import { sharedAccountRead } from '@/shared/lib/authed-api'
 import { log } from '@/shared/lib/log'
 import { requestResource } from '@/shared/lib/resource-request'
-import { $locale } from '@/shared/store/locale'
 import { getStrings } from '@/shared/strings'
-import type { VoiceOption } from '@/shared/voice-catalog'
 
 import type { ApiSchemas } from '../../../../shared/api.generated'
 
-// 音色目录、匹配与设计由后端声音 REST 资源支撑。目录项携带供应商，持久化与合成使用 voiceSelectionId 生成的唯一引用，避免供应商私有 id 冲突。
-
-export type { VoiceOption } from '@/shared/voice-catalog'
-export { voiceSelectionId } from '@/shared/voice-catalog'
-
-// 请求失败与「没有匹配」分开报告，调用方不能把失败当作无匹配而改选默认音色。
-type VoiceMatch = { ok: true; voice: VoiceOption | null; alternatives: VoiceOption[] } | { ok: false; error: unknown }
-
-export interface VoiceCatalog {
-  providers: string[]
-  voices: VoiceOption[]
-  supportsVoiceDesign: boolean
-  voiceDesignGuide: string
-  supportsVoicePromptGeneration: boolean
-  supportsVoiceClone: boolean
-  customVoices: CustomVoiceSummary[]
-}
-
-type CustomVoiceSummary = ApiSchemas['CustomVoiceSummary']
-
-export interface VoiceDesignPreview {
-  candidateId: string
-  voiceId: string
+export type VoiceCatalog = ApiSchemas['VoicesListResponse']
+type VoiceOption = ApiSchemas['VoiceEntry']
+export type VoiceDesignPreview = Pick<
+  ApiSchemas['VoicePreviewResponse'],
+  'candidate_id' | 'voice_id' | 'expected_version' | 'kind' | 'prompt'
+> & {
   trialAudioDataUrl: string
-  expectedVersion: number
-  kind: 'design' | 'clone'
-  prompt: string
-  provider: string
 }
 
-type DesignResponse = ApiSchemas['VoicePreviewResponse']
+export function voiceSelectionId(voice: VoiceOption) {
+  return `${voice.provider}:${voice.id}`
+}
 
-type FetchResult = { ok: true; catalog: VoiceCatalog } | { ok: false; reason: 'fetch_failed' }
+const nonblank = (value: unknown) => typeof value === 'string' && Boolean(value.trim())
+
+function validVoice(voice: VoiceOption) {
+  return (
+    nonblank(voice?.id) &&
+    nonblank(voice.provider) &&
+    nonblank(voice.label) &&
+    typeof voice.gender === 'string' &&
+    typeof voice.language === 'string' &&
+    Array.isArray(voice.tags) &&
+    voice.tags.every(tag => typeof tag === 'string')
+  )
+}
+
+function validCandidate(voice: ApiSchemas['VoicePreviewResponse'] | ApiSchemas['CustomVoiceSummary']) {
+  return (
+    (voice?.kind === 'design' || voice?.kind === 'clone') &&
+    nonblank(voice.provider) &&
+    typeof voice.candidate_id === 'string' &&
+    /^[a-f0-9]{32}$/.test(voice.candidate_id) &&
+    voice.voice_id === `${voice.provider}:custom:profile:${voice.candidate_id}` &&
+    typeof voice.prompt === 'string'
+  )
+}
+
+function validCatalog(data: VoiceCatalog) {
+  return (
+    Array.isArray(data?.providers) &&
+    data.providers.every(nonblank) &&
+    Array.isArray(data.voices) &&
+    data.voices.every(voice => validVoice(voice) && data.providers.includes(voice.provider)) &&
+    new Set(data.voices.map(voiceSelectionId)).size === data.voices.length &&
+    typeof data.supports_voice_clone === 'boolean' &&
+    typeof data.supports_voice_design === 'boolean' &&
+    typeof data.supports_voice_prompt_generation === 'boolean' &&
+    typeof data.voice_design_guide === 'string' &&
+    Array.isArray(data.custom_voices) &&
+    data.custom_voices.every(
+      voice =>
+        validCandidate(voice) &&
+        typeof voice.available === 'boolean' &&
+        typeof voice.preview_audio_url === 'string' &&
+        (voice.reference_audio_url === null || typeof voice.reference_audio_url === 'string') &&
+        Number.isSafeInteger(voice.version) &&
+        voice.version > 0
+    ) &&
+    new Set(data.custom_voices.map(voice => voice.kind)).size === data.custom_voices.length
+  )
+}
 
 export const $voiceCatalogRevision = atom(0)
 
+// 语言只筛选列表。当前音色可能选自其他语言，不能用局部目录判断失效。
+const catalogRead = sharedAccountRead(async current => {
+  try {
+    const catalog = await requestResource('voices.list_voices')
+
+    if (!validCatalog(catalog)) {
+      throw new Error('Invalid voice catalogue')
+    }
+
+    return current() ? catalog : null
+  } catch (error) {
+    if (current()) {
+      log.warn('voice', 'Voice catalogue load failed', error)
+    }
+
+    return null
+  }
+})
+
+export const fetchVoiceCatalog = catalogRead.read
+
 export function invalidateVoiceCatalog(): void {
+  catalogRead.invalidate()
   $voiceCatalogRevision.set($voiceCatalogRevision.get() + 1)
 }
 
-export async function fetchVoiceCatalogRaw(language: string | null = $locale.get()): Promise<FetchResult> {
-  try {
-    const res = await requestResource('voices.list_voices', { query: { language } })
+export async function checkVoiceValidity(id: string) {
+  const catalog = await fetchVoiceCatalog()
 
-    return {
-      ok: true,
-      catalog: {
-        providers: res.providers,
-        voices: res.voices,
-        supportsVoiceDesign: res.supports_voice_design,
-        voiceDesignGuide: res.voice_design_guide,
-        supportsVoicePromptGeneration: res.supports_voice_prompt_generation,
-        supportsVoiceClone: res.supports_voice_clone,
-        customVoices: res.custom_voices
-      }
-    }
-  } catch {
-    return { ok: false, reason: 'fetch_failed' }
-  }
+  return (
+    catalog &&
+    (catalog.voices.some(voice => voiceSelectionId(voice) === id) ||
+      catalog.custom_voices.some(voice => voice.voice_id === id && voice.available))
+  )
 }
 
-export async function matchVoicePreference(
-  preference: string,
-  language: string | null = $locale.get()
-): Promise<VoiceMatch> {
+export async function matchVoicePreference(preference: string, language: string) {
   try {
-    const res = await requestResource('voices.post_voice_match', { body: { language, preference } })
+    const { voice, alternatives } = await requestResource('voices.post_voice_match', { body: { language, preference } })
 
-    return { ok: true, voice: res.voice, alternatives: res.alternatives }
+    if ((voice !== null && !validVoice(voice)) || !Array.isArray(alternatives) || !alternatives.every(validVoice)) {
+      throw new Error('Invalid voice recommendations')
+    }
+
+    return voice ? [voice, ...alternatives].map(voiceSelectionId) : []
   } catch (error) {
     log.warn('voice', 'Voice match failed', error)
 
-    return { ok: false, error }
+    return null
   }
 }
 
-export async function designVoice(
-  prompt: string,
-  previewText: string,
-  operationId: string,
-  provider?: string
+export async function createVoicePreview(
+  body: ApiSchemas['VoiceDesignRequest'] | ApiSchemas['VoiceCloneRequest']
 ): Promise<VoiceDesignPreview> {
-  const res = await requestResource('voices.post_voice_candidate', {
-    body: {
-      kind: 'design',
-      operation_id: operationId,
-      prompt,
-      preview_text: previewText,
-      provider
-    }
-  })
+  const result = await requestResource('voices.post_voice_candidate', { body })
+  const { candidate_id, voice_id, expected_version, kind, prompt, trial_audio_mime, trial_audio_base64 } = result
 
-  return voicePreview(res)
-}
+  if (
+    !validCandidate(result) ||
+    kind !== body.kind ||
+    (body.kind === 'design' && prompt !== body.prompt.trim()) ||
+    !Number.isSafeInteger(expected_version) ||
+    expected_version < 0 ||
+    typeof trial_audio_mime !== 'string' ||
+    !/^audio\/[\w.+-]+$/i.test(trial_audio_mime) ||
+    typeof trial_audio_base64 !== 'string' ||
+    trial_audio_base64.length % 4 !== 0 ||
+    !/^[a-zA-Z0-9+/]+={0,2}$/.test(trial_audio_base64)
+  ) {
+    throw new Error(getStrings().voice.designFailed)
+  }
 
-export async function cloneVoice(
-  sampleId: string,
-  previewText: string,
-  operationId: string
-): Promise<VoiceDesignPreview> {
-  const res = await requestResource('voices.post_voice_candidate', {
-    body: {
-      kind: 'clone',
-      operation_id: operationId,
-      sample_id: sampleId,
-      preview_text: previewText
-    }
-  })
-
-  return voicePreview(res)
-}
-
-function voicePreview(res: DesignResponse): VoiceDesignPreview {
   return {
-    candidateId: res.candidate_id,
-    voiceId: res.voice_id,
-    trialAudioDataUrl: `data:${res.trial_audio_mime};base64,${res.trial_audio_base64}`,
-    expectedVersion: res.expected_version,
-    kind: res.kind,
-    prompt: res.prompt,
-    provider: res.provider
+    candidate_id,
+    voice_id,
+    expected_version,
+    kind,
+    prompt,
+    trialAudioDataUrl: `data:${trial_audio_mime};base64,${trial_audio_base64}`
   }
 }
 

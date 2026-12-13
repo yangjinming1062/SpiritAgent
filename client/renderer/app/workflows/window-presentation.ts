@@ -7,7 +7,6 @@ import {
   $stageOutfitPresented,
   $windowActorMedia,
   $windowActorPlayback,
-  isCharacterMediaVisible,
   observeCharacterStageVisibility,
   setStageOutfitSource
 } from '@/features/character'
@@ -38,7 +37,7 @@ import { registerStorageClearHandler } from '@/shared/lib/storage'
 import { $auth } from '@/shared/store/auth'
 import { $gateway } from '@/shared/store/gateway'
 import { $presentation } from '@/shared/store/presentation'
-import { visualSurface } from '@/shared/store/surfaces'
+import { isCompanionStageVisible, visualSurface } from '@/shared/store/surfaces'
 
 const clientId = crypto.randomUUID()
 const settledPlays = new Set<string>()
@@ -187,7 +186,7 @@ async function settlePendingPlay(): Promise<void> {
     pending.media_kind !== 'video' ||
     visualSurface() !== 'sprite' ||
     $presentation.get().effectiveMode !== 'window' ||
-    !isCharacterMediaVisible() ||
+    !isCompanionStageVisible() ||
     settledPlays.has(pending.play_id) ||
     projectingPlay ||
     Date.parse(pending.expires_at) <= Date.now()
@@ -207,7 +206,7 @@ async function settlePendingPlay(): Promise<void> {
       $performance.get().command?.play_id === pending.play_id &&
       $presentation.get().effectiveMode === 'window' &&
       !$presentation.get().fullscreen &&
-      isCharacterMediaVisible() &&
+      isCompanionStageVisible() &&
       (started || Date.parse(pending.expires_at) > Date.now())
     )
   }
@@ -317,7 +316,7 @@ function ensureVisualProjection(): void {
         $presentation.get().effectiveMode === 'window' &&
         $presentation.get().stageEpoch === stageEpoch &&
         !$presentation.get().fullscreen &&
-        isCharacterMediaVisible(),
+        isCompanionStageVisible(),
       isMechanical: () => $spatialLocomotion.get() !== 'still' || $spritePointerHeld.get(),
       onChanged: notify => {
         const stops = [
@@ -385,7 +384,7 @@ async function settleStaticProjection(response: VisualsPresentation): Promise<vo
     !scope ||
     projectingPlay ||
     settledPlays.has(key) ||
-    !isCharacterMediaVisible() ||
+    !isCompanionStageVisible() ||
     visualSurface() !== 'sprite'
   ) {
     return
@@ -398,7 +397,7 @@ async function settleStaticProjection(response: VisualsPresentation): Promise<vo
 
     return (
       scope() &&
-      isCharacterMediaVisible() &&
+      isCompanionStageVisible() &&
       visualSurface() === 'sprite' &&
       !$performance.get().command &&
       Boolean(latest && staticPresentationKey(latest) === key)
@@ -516,19 +515,10 @@ function assembleWindowMedia(): void {
     localPlayId: plan.localPlay?.id ?? null,
     owner: auth.snapshot.sessionId,
     url: actor.url,
-    width: actor.width,
-    height: actor.height,
     loop: actor.loop,
     baseKey,
     layout: plan.layout,
     body: actor.body
-      ? {
-          footAnchor: actor.body.foot_anchor ?? null,
-          headAnchor: actor.body.head_anchor ?? null,
-          bodyBounds: actor.body.body_bounds ?? null,
-          hitBounds: actor.body.hit_bounds ?? null
-        }
-      : null
   })
 }
 

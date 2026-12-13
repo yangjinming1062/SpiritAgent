@@ -1,8 +1,9 @@
 import { useStore } from '@nanostores/react'
-import { useCallback, useEffect, useId, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type React from 'react'
 
 import { $persona } from '@/features/character'
+import { useReconnectReload } from '@/shared/hooks/use-reconnect-reload'
 import { ArrowLeft, ArrowRight, BookOpen } from '@/shared/lib/icons'
 import { cn } from '@/shared/lib/utils'
 import { $auth } from '@/shared/store/auth'
@@ -12,51 +13,38 @@ import { BTN_ICON, ErrorBanner } from '@/ui'
 import { ReadingPage } from '@/ui/reading-page'
 
 import { useForegroundRestored, useReadingForeground } from '../use-reading-foreground'
-import { useReadingReceipt } from '../use-reading-receipt'
-import { useReadingReload } from '../use-reading-reload'
 
 import { DiaryArchiveSearch } from './diary-search'
 import { $diaryUi, updateDiaryUi } from './diary-state'
 import styles from './diary.module.css'
 import { diarySearch } from './search'
-import { $diaryByDate, $diaryLoading, $diaryUnreadIds, hydrateDiary, markDiaryRead } from './store'
+import { $diaryByDate, $diaryLoading, $diaryUnreadIds, hydrateDiary } from './store'
+import { useDiaryRead } from './use-diary-read'
 
 function localDateKey(d: Date): string {
-  const year = d.getFullYear()
+  const year = String(d.getFullYear()).padStart(4, '0')
   const month = String(d.getMonth() + 1).padStart(2, '0')
   const day = String(d.getDate()).padStart(2, '0')
 
   return `${year}-${month}-${day}`
 }
 
-function todayKey(): string {
-  return localDateKey(new Date())
-}
+function daysInMonth(first: Date) {
+  const date = new Date(first)
+  const days = []
 
-function daysInMonth(date: Date): Date[] {
-  const year = date.getFullYear()
-  const month = date.getMonth()
-  const count = new Date(year, month + 1, 0).getDate()
-
-  return Array.from({ length: count }, (_, i) => new Date(year, month, i + 1))
-}
-
-function cursorMonthStart(d: Date): Date {
-  return new Date(d.getFullYear(), d.getMonth(), 1)
-}
-
-function formatSelectedDate(dateStr: string, t: Dictionary['living']['diary']): string {
-  const parts = dateStr.split('-').map(Number)
-
-  if (parts.length !== 3 || parts.some(isNaN)) {
-    return dateStr
+  while (date.getMonth() === first.getMonth()) {
+    days.push(localDateKey(date))
+    date.setDate(date.getDate() + 1)
   }
 
-  const [y, m, d] = parts
-  const date = new Date(y, m - 1, d)
-  const weekDay = t.weekDayNames[date.getDay()]
+  return days
+}
 
-  return weekDay ? t.dateFormat(dateStr, weekDay) : dateStr
+function formatSelectedDate(key: string, t: Dictionary['living']['diary']) {
+  const day = new Date(`${key}T12:00:00`).getDay()
+
+  return t.dateFormat(key, t.weekDayNames[day])
 }
 
 export function DiaryPage({ foreground: suppliedForeground }: { foreground: boolean }): React.JSX.Element {
@@ -79,21 +67,20 @@ export function DiaryPage({ foreground: suppliedForeground }: { foreground: bool
   const selectedDate = ui.selectedDate
   const cursor = useMemo(() => new Date(`${ui.month}T12:00:00`), [ui.month])
 
-  const setSelectedDate = useCallback((value: React.SetStateAction<string>): void => {
-    const selected = typeof value === 'function' ? value($diaryUi.get().selectedDate) : value
+  const days = useMemo(() => daysInMonth(cursor), [cursor])
+  const firstDayOffset = (cursor.getDay() + 6) % 7
+  const article = useRef<HTMLElement>(null)
+  const today = localDateKey(new Date())
 
-    if (selected !== $diaryUi.get().selectedDate) {
-      updateDiaryUi({ selectedDate: selected, scrollTop: 0 })
-    }
-  }, [])
-
-  const setCursor = useCallback(
-    (value: Date): void => updateDiaryUi({ month: localDateKey(cursorMonthStart(value)), scrollTop: 0 }),
-    []
-  )
+  function moveMonth(delta: number) {
+    const date = new Date(cursor)
+    date.setMonth(date.getMonth() + delta)
+    const month = localDateKey(date)
+    updateDiaryUi({ month, selectedDate: month, scrollTop: 0 })
+  }
 
   const [loadFailed, setLoadFailed] = useState(false)
-  const { reloadKey, reload } = useReadingReload()
+  const { reloadKey, reload } = useReconnectReload()
 
   const foreground = useReadingForeground(suppliedForeground)
 
@@ -104,16 +91,9 @@ export function DiaryPage({ foreground: suppliedForeground }: { foreground: bool
   })
 
   const displayName = persona?.name || tRail.companionFallback
-  const isToday = selectedDate === todayKey()
+  const isToday = selectedDate === today
 
   useEffect(() => {
-    const cursorStart = cursorMonthStart(cursor)
-    const cursorEnd = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0)
-    const startKey = localDateKey(cursorStart)
-    const endKey = localDateKey(cursorEnd)
-
-    setSelectedDate(prev => (prev < startKey || prev > endKey ? startKey : prev))
-
     if (authKind !== 'authenticated') {
       return
     }
@@ -121,7 +101,7 @@ export function DiaryPage({ foreground: suppliedForeground }: { foreground: bool
     let cancelled = false
     setLoadFailed(false)
 
-    void hydrateDiary({ from: startKey, to: endKey }).then(loaded => {
+    void hydrateDiary({ from: days[0], to: days[days.length - 1] }).then(loaded => {
       if (!cancelled) {
         setLoadFailed(!loaded)
       }
@@ -130,20 +110,11 @@ export function DiaryPage({ foreground: suppliedForeground }: { foreground: bool
     return () => {
       cancelled = true
     }
-  }, [cursor, authKind, sessionId, reloadKey, setSelectedDate])
+  }, [days, authKind, sessionId, reloadKey])
 
-  const days = useMemo(() => daysInMonth(cursor), [cursor])
-  const firstDayOffset = days[0] ? (days[0].getDay() + 6) % 7 : 0
   const entry = diaryByDate[selectedDate]
-
-  const confirmRead = useReadingReceipt({
-    scope: sessionId ?? authKind,
-    refreshKey: reloadKey,
-    foreground,
-    displayedId: ui.search.applied ? undefined : entry?.id,
-    ready: authKind === 'authenticated' && !loading,
-    markRead: markDiaryRead
-  })
+  const unread = entry && unreadIds.has(entry.id)
+  const receipt = useDiaryRead(sessionId, !ui.search.applied && !loading && unread ? entry.id : undefined, foreground)
 
   return (
     <ReadingPage
@@ -171,7 +142,8 @@ export function DiaryPage({ foreground: suppliedForeground }: { foreground: bool
               <button
                 aria-label={t.previousMonth}
                 className={BTN_ICON}
-                onClick={() => setCursor(new Date(cursor.getFullYear(), cursor.getMonth() - 1, 1))}
+                disabled={ui.month === '0001-01-01'}
+                onClick={() => moveMonth(-1)}
                 type="button"
               >
                 <ArrowLeft aria-hidden="true" size={16} />
@@ -182,7 +154,8 @@ export function DiaryPage({ foreground: suppliedForeground }: { foreground: bool
               <button
                 aria-label={t.nextMonth}
                 className={BTN_ICON}
-                onClick={() => setCursor(new Date(cursor.getFullYear(), cursor.getMonth() + 1, 1))}
+                disabled={ui.month === '9999-12-01'}
+                onClick={() => moveMonth(1)}
                 type="button"
               >
                 <ArrowRight aria-hidden="true" size={16} />
@@ -198,8 +171,7 @@ export function DiaryPage({ foreground: suppliedForeground }: { foreground: bool
             </div>
 
             <div className={styles.grid}>
-              {days.map((d, index) => {
-                const key = localDateKey(d)
+              {days.map((key, index) => {
                 const dayEntry = diaryByDate[key]
                 const unread = dayEntry !== undefined && unreadIds.has(dayEntry.id)
                 const dateLabel = formatSelectedDate(key, t)
@@ -207,7 +179,7 @@ export function DiaryPage({ foreground: suppliedForeground }: { foreground: bool
 
                 return (
                   <button
-                    aria-current={key === todayKey() ? 'date' : undefined}
+                    aria-current={key === today ? 'date' : undefined}
                     aria-label={unread ? `${dateLabel} · ${t.unread}` : dateLabel}
                     aria-pressed={selected}
                     className={cn(
@@ -216,11 +188,21 @@ export function DiaryPage({ foreground: suppliedForeground }: { foreground: bool
                       dayEntry && styles.dayCellHasEntry
                     )}
                     key={key}
-                    onClick={() => (selected ? confirmRead() : setSelectedDate(key))}
+                    onClick={() => {
+                      if (!selected) {
+                        updateDiaryUi({ selectedDate: key, scrollTop: 0 })
+                      } else if (receipt.failed) {
+                        receipt.retry()
+                      }
+
+                      if (dayEntry) {
+                        requestAnimationFrame(() => article.current?.scrollIntoView({ block: 'nearest' }))
+                      }
+                    }}
                     style={index === 0 && firstDayOffset > 0 ? { gridColumnStart: firstDayOffset + 1 } : undefined}
                     type="button"
                   >
-                    {d.getDate()}
+                    {index + 1}
                     {unread && <span aria-hidden="true" className={styles.dotUnread} />}
                   </button>
                 )
@@ -228,23 +210,29 @@ export function DiaryPage({ foreground: suppliedForeground }: { foreground: bool
             </div>
           </aside>
 
-          <article className={cn('liquid-glass-card', styles.entry)}>
+          <article className={cn('liquid-glass-card', styles.entry)} ref={article}>
             <header className={styles.entryHeader}>
               <h3 className={styles.entryDate}>{formatSelectedDate(selectedDate, t)}</h3>
               {isToday && <span className={styles.todayBadge}>{t.todayBadge}</span>}
             </header>
 
+            {loadFailed && !loading && (
+              <ErrorBanner message={t.loadFailed} onRetry={reload} retryLabel={dict.common.retry} tone="danger" />
+            )}
+            {receipt.failed && (
+              <ErrorBanner message={t.readFailed} onRetry={receipt.retry} retryLabel={dict.common.retry} />
+            )}
             {loading ? (
               <p className={styles.loading}>{t.loading}</p>
             ) : entry ? (
               <div className={styles.contentArea}>
                 {entry.title ? <h4 className={styles.entryTitle}>{entry.title}</h4> : null}
-                <p className={styles.bodyText}>{entry.body}</p>
+                <p className={styles.bodyText} ref={receipt.body}>
+                  {entry.body}
+                </p>
                 <div className={styles.signature}>{t.signature(displayName)}</div>
               </div>
-            ) : loadFailed ? (
-              <ErrorBanner message={t.loadFailed} onRetry={reload} retryLabel={dict.common.retry} tone="danger" />
-            ) : (
+            ) : loadFailed ? null : (
               <div className={styles.emptyContainer}>
                 <BookOpen className={styles.emptyIcon} size={36} />
                 <p className={styles.emptyTitle}>{t.emptyTitle}</p>

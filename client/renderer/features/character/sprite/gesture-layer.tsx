@@ -24,11 +24,12 @@ export function useSpriteBodyGesture(ref: RefObject<HTMLElement | null>): void {
     let running: Animation | null = null
 
     const unlisten = $spriteGesture.listen(gesture => {
-      if (!gesture) {
+      running?.cancel()
+
+      if (!gesture || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
         return
       }
 
-      running?.cancel()
       running =
         ref.current?.animate(BODY_KEYFRAMES[gesture.kind], {
           duration: SPRITE_GESTURE_MS[gesture.kind],

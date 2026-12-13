@@ -1,245 +1,174 @@
 import { atom, computed } from 'nanostores'
 
-import { captureAuthScope } from '@/shared/lib/authed-api'
-import { isClientErrorIpc, isUncertainMutationIpc } from '@/shared/lib/ipc-error'
+import { captureAuthScope, refreshOnSignal } from '@/shared/lib/authed-api'
+import { deepEqual } from '@/shared/lib/deep-equal'
+import { isUncertainMutationIpc } from '@/shared/lib/ipc-error'
 import { log } from '@/shared/lib/log'
-import { authedResource, requestResource } from '@/shared/lib/resource-request'
-import { currentClearEpoch, definePersistedAtom, registerStorageClearHandler } from '@/shared/lib/storage'
-import { backendApi } from '@/shared/platform/desktop'
-import { $auth } from '@/shared/store/auth'
+import { requestResource } from '@/shared/lib/resource-request'
+import { definePersistedAtom, registerStorageClearHandler } from '@/shared/lib/storage'
+import { getStrings } from '@/shared/strings'
 
 import type { ApiSchemas } from '../../../../../shared/api.generated'
-import { isRecord } from '../../../../../shared/is-record'
-import { isResourceId } from '../../../../../shared/resource-id'
+import { validOutfit, validWardrobe } from '../../../../../shared/visual-materials'
 
-type OutfitStatus = ApiSchemas['OutfitResponse']['status']
+type Outfit = ApiSchemas['OutfitResponse']
+type Wardrobe = ApiSchemas['OutfitListResponse']
 
-interface WardrobeOutfit {
-  id: string
-  name: string
-  description: string | null
-  descriptionStatus: 'pending' | 'processing' | 'ready' | 'failed'
-  descriptionError: string | null
-  fullbodyPath: string | null
-  fullbodyUrl: string | null
-  status: OutfitStatus
-}
-
-type OutfitResponse = ApiSchemas['OutfitResponse']
-
-type WardrobeSnapshot = ApiSchemas['OutfitListResponse']
-
-const snapshot = definePersistedAtom<WardrobeSnapshot>({
+const snapshot = definePersistedAtom<Wardrobe>({
   key: 'da.companion.wardrobe',
   fallback: { outfits: [], current_outfit_id: null },
-  normalize: value => ({
-    current_outfit_id: isRecord(value) && isResourceId(value.current_outfit_id) ? value.current_outfit_id : null,
-    outfits:
-      isRecord(value) && Array.isArray(value.outfits) && value.outfits.every(isOutfitResponse) ? value.outfits : []
-  })
+  isPersistable: validWardrobe
 })
 
-function isOutfitResponse(value: unknown): value is OutfitResponse {
-  return (
-    isRecord(value) &&
-    isResourceId(value.id) &&
-    typeof value.name === 'string' &&
-    (value.description === null || typeof value.description === 'string') &&
-    typeof value.description_status === 'string' &&
-    ['pending', 'processing', 'ready', 'failed'].includes(value.description_status) &&
-    (value.description_error === null || typeof value.description_error === 'string') &&
-    typeof value.fullbody_url === 'string' &&
-    typeof value.status === 'string' &&
-    ['draft', 'ready'].includes(value.status)
-  )
-}
-
-export const $outfits = atom<WardrobeOutfit[]>([])
-export const $currentOutfitId = atom<string | null>(null)
+export const $outfits = computed(snapshot.$atom, state => state.outfits)
+export const $currentOutfitId = computed(snapshot.$atom, state => state.current_outfit_id)
 export const $currentOutfit = computed(
-  [$outfits, $currentOutfitId],
-  (outfits, current) => outfits.find(outfit => outfit.status === 'ready' && outfit.id === current) ?? null
+  snapshot.$atom,
+  state => state.outfits.find(item => item.id === state.current_outfit_id) ?? null
 )
 export const $wardrobeStatus = atom<'idle' | 'loading' | 'loaded' | 'error'>('idle')
 let revision = 0
+let selection: Promise<void> = Promise.resolve()
 
 registerStorageClearHandler(() => {
-  revision += 1
-  $currentOutfitId.set(null)
-  $outfits.set([])
+  revision++
+  selection = Promise.resolve()
   $wardrobeStatus.set('idle')
 })
 
-async function showOutfits(
-  state: WardrobeSnapshot,
-  version: number,
-  cacheOnly: boolean,
-  revalidateAssets = false
-): Promise<void> {
-  const epoch = currentClearEpoch()
+function applyWardrobe(next: Wardrobe) {
+  revision++
 
-  const current = (): boolean =>
-    version === revision && epoch === currentClearEpoch() && $auth.get().kind === 'authenticated'
-
-  if (!current()) {
-    return
+  if (!deepEqual(snapshot.get(), next)) {
+    snapshot.set(next)
   }
 
-  $currentOutfitId.set(state.current_outfit_id)
-  const previous = new Map($outfits.get().map(outfit => [outfit.id, outfit]))
-  $outfits.set(
-    state.outfits.map((o): WardrobeOutfit => {
-      const old = previous.get(o.id)
-      const fullbodyPath = o.fullbody_url.split('?', 1)[0] || null
-
-      return {
-        id: o.id,
-        name: o.name,
-        description: o.description,
-        descriptionStatus: o.description_status,
-        descriptionError: o.description_error,
-        fullbodyPath,
-        fullbodyUrl: old?.fullbodyPath === fullbodyPath ? old.fullbodyUrl : null,
-        status: o.status
-      }
-    })
-  )
-
-  await Promise.all(
-    state.outfits.map(async (o): Promise<void> => {
-      if (!o.fullbody_url) {
-        return
-      }
-
-      try {
-        const url = await backendApi().apiAsset({ url: o.fullbody_url, preferCache: !revalidateAssets, cacheOnly })
-
-        if (url && current()) {
-          $outfits.set($outfits.get().map(item => (item.id === o.id ? { ...item, fullbodyUrl: url } : item)))
-        }
-      } catch (err) {
-        if (!cacheOnly && current() && !isClientErrorIpc(err)) {
-          log.warn('wardrobe', 'outfit image unavailable', err)
-        }
-      }
-    })
-  )
+  $wardrobeStatus.set('loaded')
 }
 
-async function applyWardrobe(state: WardrobeSnapshot, version: number, revalidateAssets = false): Promise<void> {
-  const scope = captureAuthScope()
-  snapshot.replace(state)
-  await showOutfits(state, version, false, revalidateAssets)
+export const hydrateWardrobe = refreshOnSignal(async current => {
+  const version = ++revision
+  $wardrobeStatus.set('loading')
 
-  if (scope?.() && version === revision) {
-    $wardrobeStatus.set('loaded')
-  }
-}
+  try {
+    const next = await requestResource('companion.get_outfits')
 
-let wardrobeRequest: Promise<void> | null = null
-
-interface WardrobeHydrateOptions {
-  force?: boolean
-  revalidateAssets?: boolean
-}
-
-/** 普通读取合并请求；写入和事件刷新作废较早快照，避免旧穿着覆盖新状态。 */
-export async function hydrateWardrobe(options: WardrobeHydrateOptions = {}): Promise<void> {
-  const { force = false, revalidateAssets = false } = options
-
-  if (wardrobeRequest && !force && !revalidateAssets) {
-    return wardrobeRequest
-  }
-
-  const request = (async (): Promise<void> => {
-    const scope = captureAuthScope()
-
-    if (!scope) {
-      return
+    if (!current() || version !== revision) {
+      return false
     }
 
-    const version = ++revision
-    const current = (): boolean => version === revision && scope()
-
-    $wardrobeStatus.set('loading')
-
-    if ($outfits.get().length === 0) {
-      await showOutfits(snapshot.get(), version, true)
+    if (!validWardrobe(next)) {
+      throw new Error('Invalid wardrobe')
     }
 
-    const result = await authedResource('companion.get_outfits')
+    applyWardrobe(next)
+
+    return true
+  } catch (error) {
+    if (current() && version === revision) {
+      log.warn('wardrobe', 'Could not refresh wardrobe', error)
+      $wardrobeStatus.set('error')
+    }
+
+    return false
+  }
+})
+
+export function onOutfitEvent(): void {
+  void hydrateWardrobe()
+}
+
+// 交错推送或丢失回执时，以一次列表读取核实结果，绝不重放操作。
+async function changeWardrobe(
+  write: () => Promise<Wardrobe | void>,
+  confirmed: (state: Wardrobe) => boolean,
+  failure: string
+) {
+  const current = captureAuthScope()
+
+  if (!current) {
+    throw new Error(failure)
+  }
+
+  const start = revision
+  let cause
+
+  try {
+    const next = await write()
 
     if (!current()) {
       return
     }
 
-    if (!result.ok || !result.value) {
-      if (!result.ok && result.reason === 'err' && !isClientErrorIpc(result.error)) {
-        log.warn('wardrobe', 'hydrateWardrobe failed', result.error)
-      }
-
-      $wardrobeStatus.set('error')
+    if (next && start === revision && validWardrobe(next) && confirmed(next)) {
+      applyWardrobe(next)
 
       return
     }
-
-    await applyWardrobe(result.value, version, revalidateAssets)
-  })()
-
-  wardrobeRequest = request
-
-  try {
-    await request
-  } finally {
-    if (wardrobeRequest === request) {
-      wardrobeRequest = null
-    }
-  }
-}
-
-export async function deleteOutfit(outfitId: string): Promise<void> {
-  await requestResource('companion.delete_outfit_route', { path: { outfit_id: outfitId } })
-  await hydrateWardrobe({ force: true })
-}
-
-export async function wearOutfit(outfitId: string): Promise<void> {
-  const scope = captureAuthScope()
-  const started = revision
-  let state: WardrobeSnapshot
-
-  try {
-    state = await requestResource('companion.put_current_outfit', { body: { outfit_id: outfitId } })
   } catch (error) {
-    if (scope?.() && isUncertainMutationIpc(error)) {
-      await hydrateWardrobe({ force: true })
-
-      if (scope() && $wardrobeStatus.get() === 'loaded' && $currentOutfitId.get() === outfitId) {
-        return
-      }
+    if (!current() || !isUncertainMutationIpc(error)) {
+      throw error
     }
 
-    throw error
+    cause = error
   }
 
-  if (!scope?.()) {
-    return
+  const read = await hydrateWardrobe()
+
+  if (current() && (!read || !confirmed(snapshot.get()))) {
+    throw cause ?? new Error(failure)
   }
-
-  if (started !== revision) {
-    await hydrateWardrobe({ force: true })
-
-    return
-  }
-
-  await applyWardrobe(state, ++revision)
 }
 
-export async function retryOutfitDescription(outfitId: string): Promise<void> {
-  await requestResource('companion.post_retry_outfit_description', { path: { outfit_id: outfitId } })
-  await hydrateWardrobe({ force: true })
+export function wearOutfit(outfitId: string): Promise<void> {
+  const current = captureAuthScope()
+
+  const next = selection.then(() => {
+    if (current?.()) {
+      return changeWardrobe(
+        () => requestResource('companion.put_current_outfit', { body: { outfit_id: outfitId } }),
+        state => state.current_outfit_id === outfitId,
+        getStrings().living.outfit.wearFailed
+      )
+    }
+  })
+
+  selection = next.catch(() => undefined)
+
+  return next
 }
 
-/** 衣柜变化事件只作刷新触发；列表端点仍是真相源。 */
-export function onOutfitEvent(): void {
-  void hydrateWardrobe({ force: true })
+export function deleteOutfit(outfitId: string): Promise<void> {
+  const failure = getStrings().living.outfit.deleteFailed
+
+  return changeWardrobe(
+    async () => {
+      const result = await requestResource('companion.delete_outfit_route', { path: { outfit_id: outfitId } })
+
+      if (result?.ok !== true) {
+        throw new Error(failure)
+      }
+    },
+    state => !state.outfits.some(item => item.id === outfitId),
+    failure
+  )
+}
+
+export function retryOutfitDescription(outfitId: string): Promise<void> {
+  const failure = getStrings().living.outfit.descriptionRetryFailed
+
+  const complete = (item: Outfit) =>
+    item.id === outfitId && item.status === 'ready' && item.description_status !== 'failed'
+
+  return changeWardrobe(
+    async () => {
+      const result = await requestResource('companion.post_retry_outfit_description', { path: { outfit_id: outfitId } })
+
+      if (!validOutfit(result) || !complete(result)) {
+        throw new Error(failure)
+      }
+    },
+    state => state.outfits.some(complete),
+    failure
+  )
 }

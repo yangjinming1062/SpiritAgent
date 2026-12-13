@@ -1,17 +1,23 @@
 import { useStore } from '@nanostores/react'
 import { useEffect, useState } from 'react'
 
-import { $avatarSeeds, hydrateAvatarSeeds } from '@/features/character'
+import {
+  $avatarAppearance,
+  $portraitUrl,
+  applyPortrait,
+  hydratePortrait,
+  reloadPortraitImage
+} from '@/features/character'
+import { useResolvedMediaSrc } from '@/features/media'
 import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
 import { captureAuthScope } from '@/shared/lib/authed-api'
 import { ImageIcon, Pencil, ZoomIn } from '@/shared/lib/icons'
-import { failureText, ipcErrorStatus } from '@/shared/lib/ipc-error'
+import { failureText } from '@/shared/lib/ipc-error'
 import { requestResource } from '@/shared/lib/resource-request'
 import { cn } from '@/shared/lib/utils'
 import { useStrings } from '@/shared/strings'
-import { BTN_SUBTLE, CreationFeedback } from '@/ui'
+import { BTN_SUBTLE, CreationFeedback, ErrorBanner } from '@/ui'
 import { ImageLightboxButton } from '@/ui/image-lightbox-button'
-import type { AvatarAppearance } from '@protocol'
 
 import styles from './persona-page.module.css'
 
@@ -19,31 +25,30 @@ function IdentityImage({
   fit,
   label,
   loading,
-  unavailable,
+  onError,
   viewLabel,
   url
 }: {
   fit: 'cover' | 'contain'
   label: string
   loading: boolean
-  unavailable: string
+  onError: () => void
   viewLabel: string
-  url: string | null
+  url?: string | null
 }): React.JSX.Element {
-  const { common } = useStrings()
-  const [failedUrl, setFailedUrl] = useState<string | null>(null)
+  const { common, settings } = useStrings()
 
   return (
     <figure className={styles.imageTile}>
-      {url && url !== failedUrl ? (
+      {url ? (
         <ImageLightboxButton ariaLabel={viewLabel} className={styles.preview} name={label} url={url}>
-          <img alt="" data-fit={fit} onError={() => setFailedUrl(url)} src={url} />
+          <img alt="" data-fit={fit} onError={onError} src={url} />
           <ZoomIn aria-hidden="true" className={styles.zoom} size={15} />
         </ImageLightboxButton>
       ) : (
         <div className={cn(styles.preview, styles.imagePlaceholder)}>
           <ImageIcon aria-hidden="true" size={21} />
-          <span>{loading && !url ? common.loading : unavailable}</span>
+          <span>{loading ? common.loading : settings.persona.profileImageUnavailable}</span>
         </div>
       )}
       <figcaption>{label}</figcaption>
@@ -64,104 +69,114 @@ export function PortraitCard({
 }): React.JSX.Element | null {
   const strings = useStrings()
   const t = strings.settings.persona
-  const images = useStore($avatarSeeds)
-  const [avatar, setAvatar] = useState<AvatarAppearance | null>(null)
-  const [loadingSeeds, setLoadingSeeds] = useState(true)
-  const [checkedAvatar, setCheckedAvatar] = useState(false)
+  const avatar = useStore($avatarAppearance)
+  const portrait = useStore($portraitUrl)
+  const [failedImage, setFailedImage] = useState<string | null>(null)
+  const [loadFailed, setLoadFailed] = useState(false)
+  const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const begin = useAsyncGuard()
   const working = avatar?.preparation_status === 'queued' || avatar?.preparation_status === 'running'
-
-  const retryable = Boolean(
-    avatar?.preparation_status && ['failed', 'paused', 'unknown'].includes(avatar.preparation_status)
-  )
-
-  const fullbodyUrl = avatar?.is_fullbody_confirmed && avatar.id === images.avatarId ? images.fullbodySeedUrl : null
+  const retryable = avatar?.preparation_status && ['failed', 'paused', 'unknown'].includes(avatar.preparation_status)
+  const bodyUrl = visible && avatar?.is_fullbody_confirmed ? avatar.seed_fullbody_url : ''
+  const body = useResolvedMediaSrc({ type: 'image', url: bodyUrl })
+  const failedPortrait = !!avatar && (!portrait || portrait === failedImage)
 
   useEffect(() => {
+    if (!visible) {
+      return
+    }
+
+    let stopped = false
     const live = begin()
-    void hydrateAvatarSeeds().finally(() => {
-      if (live()) {
-        setLoadingSeeds(false)
+    void hydratePortrait().then(ok => {
+      if (!stopped && live()) {
+        setLoadFailed(!ok)
+        setLoading(false)
       }
     })
-  }, [begin])
+
+    return () => {
+      stopped = true
+    }
+  }, [begin, visible])
 
   useEffect(() => {
-    let active = true
-    const scope = captureAuthScope()
+    if (!working || !visible) {
+      return
+    }
+
+    const live = begin()
+    let stopped = false
 
     const refresh = async (): Promise<void> => {
-      try {
-        const next = await requestResource('companion.get_avatar')
+      const ok = await hydratePortrait()
 
-        if (active && scope?.()) {
-          setAvatar(next)
-          setError(null)
-        }
-      } catch (failure) {
-        if (active && scope?.()) {
-          if (ipcErrorStatus(failure) === 404) {
-            setAvatar(null)
-            setError(null)
-          } else {
-            setError(failureText(failure, strings.common.operationFailed))
-          }
-        }
-      } finally {
-        if (active && scope?.()) {
-          setCheckedAvatar(true)
-        }
+      if (!stopped && live()) {
+        setLoadFailed(!ok)
+        timer = window.setTimeout(refresh, 5000)
       }
     }
 
-    void refresh()
-
-    const timer = working
-      ? window.setInterval(() => {
-          void refresh()
-        }, 5000)
-      : undefined
+    let timer = window.setTimeout(refresh, 5000)
 
     return () => {
-      active = false
-      window.clearInterval(timer)
+      stopped = true
+      window.clearTimeout(timer)
     }
-  }, [images, working, strings.common.operationFailed])
+  }, [begin, visible, working])
 
-  const retryPreparation = (): void => {
-    if (!avatar) {
+  const retryLoad = async (): Promise<void> => {
+    const live = begin()
+    setLoading(true)
+
+    if (body.status === 'failed') {
+      body.onRetry()
+    }
+
+    const ok = failedPortrait && !loadFailed ? !!(await reloadPortraitImage()) : await hydratePortrait()
+
+    if (live()) {
+      setFailedImage(null)
+      setLoading(false)
+      setLoadFailed(!ok)
+    }
+  }
+
+  const retryPreparation = async (): Promise<void> => {
+    if (!avatar || busy) {
       return
     }
 
     const scope = captureAuthScope()
     const live = begin()
+    const current = () => live() && !!scope?.() && $avatarAppearance.get() === avatar
     setBusy(true)
+    setError(null)
 
-    void requestResource('companion.retry_appearance_preparation', {
-      path: { avatar_id: avatar.id },
-      body: { expected_revision: avatar.identity_revision }
-    })
-      .then(next => {
-        if (live() && scope?.()) {
-          setAvatar(next)
-          setError(null)
-        }
+    try {
+      const next = await requestResource('companion.retry_appearance_preparation', {
+        path: { avatar_id: avatar.id },
+        body: { expected_revision: avatar.identity_revision }
       })
-      .catch(failure => {
-        if (live() && scope?.()) {
-          setError(failureText(failure, strings.common.operationFailed))
-        }
-      })
-      .finally(() => {
-        if (live() && scope?.()) {
-          setBusy(false)
-        }
-      })
+
+      if (next?.id !== avatar.id || next.identity_revision !== avatar.identity_revision) {
+        throw new Error(strings.common.changedElsewhere)
+      }
+
+      await applyPortrait(next, current)
+    } catch (failure) {
+      if (current()) {
+        setError(failureText(failure, strings.common.operationFailed))
+      }
+    } finally {
+      if (live()) {
+        setBusy(false)
+      }
+    }
   }
 
-  // 已确认的形象状态随档案存活，编辑表单只隐藏预览。
   if (!visible) {
     return null
   }
@@ -172,17 +187,17 @@ export function PortraitCard({
         <IdentityImage
           fit="cover"
           label={t.profilePortrait}
-          loading={loadingSeeds}
-          unavailable={t.profileImageUnavailable}
-          url={images.avatarUrl}
+          loading={loading}
+          onError={() => setFailedImage(portrait)}
+          url={portrait === failedImage ? null : portrait}
           viewLabel={t.viewPortrait}
         />
         <IdentityImage
           fit="contain"
           label={t.profileFullbody}
-          loading={loadingSeeds || !checkedAvatar}
-          unavailable={t.profileImageUnavailable}
-          url={fullbodyUrl}
+          loading={loading || (!!bodyUrl && body.status === 'loading')}
+          onError={body.onError}
+          url={body.src}
           viewLabel={t.viewFullbody}
         />
       </div>
@@ -204,6 +219,14 @@ export function PortraitCard({
         </button>
       </div>
 
+      {!loading && (loadFailed || failedPortrait || body.status === 'failed') ? (
+        <ErrorBanner
+          className={styles.appearanceStatus}
+          message={t.profileLoadFailed}
+          onRetry={() => void retryLoad()}
+          retryLabel={strings.common.retry}
+        />
+      ) : null}
       {working || error || avatar?.preparation_error || retryable ? (
         <div className={styles.appearanceStatus}>
           {working ? <CreationFeedback state="working" title={t.preparationWorking} /> : null}
@@ -211,7 +234,7 @@ export function PortraitCard({
             <CreationFeedback state="error" title={error || avatar?.preparation_error || ''} />
           ) : null}
           {retryable ? (
-            <button className={BTN_SUBTLE} disabled={busy} onClick={retryPreparation} type="button">
+            <button className={BTN_SUBTLE} disabled={busy} onClick={() => void retryPreparation()} type="button">
               {t.preparationRetry}
             </button>
           ) : null}

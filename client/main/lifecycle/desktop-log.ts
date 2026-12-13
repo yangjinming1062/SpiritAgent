@@ -1,202 +1,139 @@
 import { execSync } from 'node:child_process'
-import fs from 'node:fs'
+import fs from 'node:fs/promises'
 import path from 'node:path'
 
-const DESKTOP_LOG_FLUSH_MS = 120
-const DESKTOP_LOG_BUFFER_MAX_CHARS = 64 * 1024
-const DESKTOP_LOG_MAX_BYTES = 10 * 1024 * 1024
-const DESKTOP_LOG_BACKUP_COUNT = 3
-const DESKTOP_LOG_DISCARD_BYTES = DESKTOP_LOG_MAX_BYTES * 4
+const MAX_FILE_BYTES = 10 * 1024 * 1024
+const FLUSH_THRESHOLD = 64 * 1024
 
-/** Windows 控制台默认 GBK 会把本进程写出的 UTF-8 日志显示成乱码；在写终端前把代码页切到 UTF-8。 */
-function ensureUtf8Console(): void {
-  if (process.platform !== 'win32') {
+function diagnosticText(chunk: unknown) {
+  const text = String(chunk ?? '').trim()
+
+  if (!/[:=]|Bearer/i.test(text)) {
+    return text
+  }
+
+  return text
+    .replace(/\bdata:[^,\s]{1,120};base64,[\w+/=]+/gi, '[media]')
+    .replace(/\bBearer[ \t]+[^\s"',]+/gi, 'Bearer [redacted]')
+    .replace(
+      /([?&]t=|\b(?:sig|token|ticket|access_token|refresh_token|activation_code|api[_-]?key|password)["']?[ \t]*[:=][ \t]*["']?)[^&,\s"'}]+/gi,
+      '$1[redacted]'
+    )
+}
+
+function missing(error: NodeJS.ErrnoException): undefined {
+  if (error.code !== 'ENOENT') {
+    throw error
+  }
+}
+
+async function rotate(file: string, bytes: number) {
+  const size = (await fs.stat(file).catch(missing))?.size ?? 0
+
+  if (!size || size + bytes <= MAX_FILE_BYTES) {
     return
   }
 
-  try {
-    // 禁用 windowsHide/CREATE_NO_WINDOW，否则 chcp 改不到当前控制台。
-    execSync('chcp 65001 >nul', { shell: 'cmd.exe', stdio: ['ignore', 'ignore', 'ignore'], windowsHide: false })
-  } catch {
-    // 尽力而为：仅影响终端显示，不影响文件日志。
-  }
+  await fs.rename(`${file}.2`, `${file}.3`).catch(missing)
+  await fs.rename(`${file}.1`, `${file}.2`).catch(missing)
+  await fs.rename(file, `${file}.1`).catch(missing)
 }
 
-interface DesktopLoggerOptions {
-  spiritagentHome: string
-  isPackaged?: boolean
-}
-
-interface DesktopLogger {
-  flushSync: () => void
-  rememberLog: (chunk: unknown) => void
-}
-
-type RotationStep = { from: string; op: 'mv'; to: string } | { op: 'rm'; path: string }
-
-export function createDesktopLogger({ spiritagentHome, isPackaged = true }: DesktopLoggerOptions): DesktopLogger {
-  if (!isPackaged) {
-    ensureUtf8Console()
-  }
-
-  const logPath = path.join(spiritagentHome, 'logs', 'desktop.log')
-  const logBackupPath = (n: number) => `${logPath}.${n}`
-
-  let buffer = ''
-  let flushTimer: NodeJS.Timeout | null = null
-  let flushPromise = Promise.resolve()
-
-  function planRotation(size: number): RotationStep[] {
-    if (size < DESKTOP_LOG_MAX_BYTES) {
-      return []
-    }
-
-    const backups = (n: number) => Array.from({ length: n }, (_, i) => logBackupPath(i + 1))
-
-    if (size > DESKTOP_LOG_DISCARD_BYTES) {
-      return [logPath, ...backups(DESKTOP_LOG_BACKUP_COUNT)].map(p => ({ op: 'rm', path: p }))
-    }
-
-    const ops: RotationStep[] = [{ op: 'rm', path: logBackupPath(DESKTOP_LOG_BACKUP_COUNT) }]
-
-    for (let i = DESKTOP_LOG_BACKUP_COUNT - 1; i >= 1; i--) {
-      ops.push({ from: logBackupPath(i), op: 'mv', to: logBackupPath(i + 1) })
-    }
-
-    ops.push({ from: logPath, op: 'mv', to: logBackupPath(1) })
-
-    return ops
-  }
-
-  function rotateSync(): void {
-    let size: number
-
+export function createDesktopLogger({ spiritagentHome, isPackaged }: { spiritagentHome: string; isPackaged: boolean }) {
+  if (!isPackaged && process.platform === 'win32') {
     try {
-      size = fs.statSync(logPath).size
+      execSync('chcp 65001 >nul', { shell: 'cmd.exe', stdio: 'ignore', windowsHide: false, timeout: 1000 })
     } catch {
-      return
+      process.emitWarning('Unable to set the Windows console encoding to UTF-8')
     }
+  }
 
-    for (const step of planRotation(size)) {
-      try {
-        if (step.op === 'rm') {
-          fs.rmSync(step.path, { force: true })
-        } else {
-          fs.renameSync(step.from, step.to)
+  const file = path.join(spiritagentHome, 'logs', 'desktop.log')
+  const pending: { text: string; bytes: number }[] = []
+  let timer: NodeJS.Timeout | undefined
+  let writing: Promise<void> | undefined
+  let dropped = 0
+
+  async function drain() {
+    try {
+      while (pending.length) {
+        const block = pending.shift()
+
+        if (!block) {
+          break
         }
-      } catch {
-        // 尽力而为
-      }
-    }
-  }
 
-  async function rotateAsync(): Promise<void> {
-    let size: number
+        const skipped = dropped ? `[spiritagent] Omitted ${dropped} bytes beyond the rotation budget\n` : ''
+        dropped = 0
 
-    try {
-      size = (await fs.promises.stat(logPath)).size
-    } catch {
-      return
-    }
-
-    for (const step of planRotation(size)) {
-      try {
-        if (step.op === 'rm') {
-          await fs.promises.rm(step.path, { force: true })
-        } else {
-          await fs.promises.rename(step.from, step.to)
+        try {
+          await fs.mkdir(path.dirname(file), { recursive: true })
+          await rotate(file, block.bytes + skipped.length)
+          await fs.appendFile(file, skipped + block.text, { mode: 0o600 })
+        } catch (error) {
+          process.emitWarning(`Desktop log write failed: ${error instanceof Error ? error.message : String(error)}`)
         }
-      } catch {
-        // 尽力而为
       }
+    } finally {
+      writing = undefined
     }
   }
 
-  function flushSync(): void {
-    if (!buffer) {
-      return
+  function flush(): Promise<void> {
+    clearTimeout(timer)
+    timer = undefined
+
+    if (pending.length) {
+      writing ??= drain()
     }
 
-    const chunk = buffer
-    buffer = ''
-
-    try {
-      fs.mkdirSync(path.dirname(logPath), { recursive: true })
-      rotateSync()
-      fs.appendFileSync(logPath, chunk)
-    } catch {
-      // 尽力而为
-    }
-  }
-
-  function flushAsync(): Promise<void> {
-    if (!buffer) {
-      return flushPromise
-    }
-
-    const chunk = buffer
-    buffer = ''
-
-    flushPromise = flushPromise
-      .then(async () => {
-        await fs.promises.mkdir(path.dirname(logPath), { recursive: true })
-        await rotateAsync()
-        await fs.promises.appendFile(logPath, chunk)
-      })
-      .catch(() => {
-        // 尽力而为
-      })
-
-    return flushPromise
-  }
-
-  function scheduleFlush(): void {
-    if (flushTimer) {
-      return
-    }
-
-    flushTimer = setTimeout(() => {
-      flushTimer = null
-      void flushAsync()
-    }, DESKTOP_LOG_FLUSH_MS)
+    return writing ?? Promise.resolve()
   }
 
   function rememberLog(chunk: unknown): void {
-    const text = String(chunk || '').trim()
+    const text = diagnosticText(chunk)
 
     if (!text) {
       return
     }
 
     if (!isPackaged) {
-      const colored = process.stdout.isTTY
+      process.stdout.write(`${process.stdout.isTTY ? '\x1b[2m[spiritagent]\x1b[0m' : '[spiritagent]'} ${text}\n`)
+    }
 
-      if (colored) {
-        process.stdout.write(`\x1b[2m[spiritagent]\x1b[0m ${text}\n`)
-      } else {
-        process.stdout.write(`[spiritagent] ${text}\n`)
+    let line = `[spiritagent] ${text.replace(/\r?\n/g, '\n[spiritagent] ')}\n`
+    let bytes = Buffer.byteLength(line)
+
+    if (bytes > MAX_FILE_BYTES) {
+      line = `[spiritagent] Oversized log entry (${bytes} bytes)\n`
+      bytes = line.length
+    }
+
+    let block = pending.at(-1)
+
+    if (!block || block.bytes + bytes > MAX_FILE_BYTES) {
+      block = { text: '', bytes: 0 }
+      pending.push(block)
+
+      // 写盘拥塞时仅保留轮换文件可容纳的最近四批，并报告省略量。
+      if (pending.length > 4) {
+        dropped += pending.shift()?.bytes ?? 0
       }
     }
 
-    const lines = text.split(/\r?\n/).map(line => `[spiritagent] ${line}`)
-    buffer += `${lines.join('\n')}\n`
+    block.text += line
+    block.bytes += bytes
 
-    if (buffer.length >= DESKTOP_LOG_BUFFER_MAX_CHARS) {
-      if (flushTimer) {
-        clearTimeout(flushTimer)
-        flushTimer = null
-      }
-
-      void flushAsync()
-
+    if (writing) {
       return
     }
 
-    scheduleFlush()
+    if (block.bytes >= FLUSH_THRESHOLD) {
+      void flush()
+    } else {
+      timer ??= setTimeout(() => void flush(), 120)
+    }
   }
 
-  return {
-    flushSync,
-    rememberLog
-  }
+  return { flush, rememberLog }
 }

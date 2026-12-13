@@ -1,7 +1,6 @@
 import { useStore } from '@nanostores/react'
 import type React from 'react'
 
-import { REASONING_EFFORT_VALUES, type ReasoningEffort } from '@/shared/lib/reasoning-effort'
 import { cn } from '@/shared/lib/utils'
 import { useStrings } from '@/shared/strings'
 import { clamp } from '@runtime'
@@ -9,7 +8,6 @@ import { clamp } from '@runtime'
 import { useConversationView } from './conversation-view'
 
 export const DEFAULT_THRESHOLD = 0.7
-const DEFAULT_TEMPERATURE = 0.7
 
 export function formatTokenNumber(num: number): string {
   if (num >= 1_000_000) {
@@ -23,40 +21,13 @@ export function formatTokenNumber(num: number): string {
   return num.toLocaleString()
 }
 
-export function resolveTemperature(value: unknown): number {
-  return typeof value === 'number' ? value : DEFAULT_TEMPERATURE
-}
-
-export function temperatureStyleLabel(
-  temp: number,
-  styles: { balanced: string; divergent: string; precise: string }
-): string {
-  return temp <= 0.35 ? styles.precise : temp <= 0.75 ? styles.balanced : styles.divergent
-}
-
-// 渲染时由调用方传入当前 locale 的 reasoningOptions；保持函数无副作用以利于热切换订阅。
-export function getReasoningOptions(
-  options: Record<ReasoningEffort, string>
-): readonly { label: string; value: ReasoningEffort }[] {
-  return REASONING_EFFORT_VALUES.map(value => ({ label: options[value], value }))
-}
-
-export function useContextStatus(): {
-  barColor: string
-  contextLimit: number
-  isHealthy: boolean
-  isInactive: boolean
-  isWarning: boolean
-  pct: number
-  thresholdPct: number
-  totalTokens: number
-} {
+export function useContextStatus(override?: number) {
   const { $sessionContextUsage, $sessionSettings } = useConversationView().controller
 
   const usage = useStore($sessionContextUsage)
   const settings = useStore($sessionSettings)
 
-  const threshold = settings.context_compression_threshold ?? DEFAULT_THRESHOLD
+  const threshold = override ?? settings.context_compression_threshold ?? DEFAULT_THRESHOLD
   const totalTokens = usage.totalTokens
   const contextLimit = usage.contextLimit
   const rawPct = contextLimit > 0 ? (totalTokens / contextLimit) * 100 : 0
@@ -64,8 +35,8 @@ export function useContextStatus(): {
   const thresholdPct = clamp(threshold * 100, 1, 100)
 
   const isInactive = contextLimit <= 0 || totalTokens <= 0 || pct < 2
-  const isHealthy = !isInactive && pct < thresholdPct * 0.5
-  const isWarning = !isInactive && !isHealthy && pct < thresholdPct * 0.88
+  const isHealthy = !isInactive && pct < thresholdPct * 0.8
+  const isWarning = !isInactive && !isHealthy && pct < thresholdPct
 
   const barColor = isInactive
     ? 'bg-fill-faint'
@@ -87,7 +58,6 @@ export function useContextStatus(): {
   }
 }
 
-/** 顶栏极简环境感知细线：1.5px 极细微进度条，带阈值标记刻度 */
 export function ChatContextAmbientLine(): React.JSX.Element {
   const { pct, thresholdPct, isInactive, isHealthy, isWarning } = useContextStatus()
   const params = useStrings().chat.params

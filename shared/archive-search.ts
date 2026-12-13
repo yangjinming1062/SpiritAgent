@@ -1,3 +1,28 @@
+import type { ApiSchemas } from './api.generated'
+import { isRecord } from './is-record'
+import { isResourceId } from './resource-id'
+import { isDateTime } from './validation'
+
+export function isArchiveDate(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000')) {
+    return false
+  }
+  const date = new Date(value)
+  return Number.isFinite(date.getTime()) && date.toISOString().startsWith(value)
+}
+
+export function isDiaryEntry(value: unknown): value is ApiSchemas['DiaryEntryResponse'] {
+  return (
+    isRecord(value) &&
+    isResourceId(value.id) &&
+    isArchiveDate(value.entry_date) &&
+    typeof value.title === 'string' &&
+    typeof value.body === 'string' &&
+    (value.created_at === null || isDateTime(value.created_at)) &&
+    (value.updated_at === null || isDateTime(value.updated_at))
+  )
+}
+
 export interface ArchiveSearchFilters {
   query: string
   dateFrom: string
@@ -14,28 +39,14 @@ export function emptyArchiveSearch(): ArchiveSearchState {
 }
 
 export function isArchiveSearchState(value: unknown): value is ArchiveSearchState {
-  if (!value || typeof value !== 'object') {
-    return false
-  }
+  const filters = (fields: unknown) =>
+    isRecord(fields) &&
+    typeof fields.query === 'string' &&
+    fields.query.length <= 1000 &&
+    (fields.dateFrom === '' || isArchiveDate(fields.dateFrom)) &&
+    (fields.dateTo === '' || isArchiveDate(fields.dateTo))
 
-  const state = value as Record<string, unknown>
-  const filters = (item: unknown): item is ArchiveSearchFilters => {
-    if (!item || typeof item !== 'object') {
-      return false
-    }
-
-    const fields = item as Record<string, unknown>
-
-    return (
-      typeof fields.query === 'string' &&
-      fields.query.length <= 1000 &&
-      ['dateFrom', 'dateTo'].every(
-        key => typeof fields[key] === 'string' && (fields[key] === '' || /^\d{4}-\d{2}-\d{2}$/.test(fields[key]))
-      )
-    )
-  }
-
-  return filters(state.draft) && (state.applied === null || filters(state.applied))
+  return isRecord(value) && filters(value.draft) && (value.applied === null || filters(value.applied))
 }
 
 export function archiveSearchQuery(filters: ArchiveSearchFilters) {

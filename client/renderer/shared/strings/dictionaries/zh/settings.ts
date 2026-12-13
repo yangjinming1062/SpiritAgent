@@ -1,13 +1,7 @@
 export const settings = {
   settings: {
     nav: {
-      about: '关于',
-      theme: '主题',
-      interaction: '交互',
-      persona: '角色',
-      shortcuts: '快捷键',
-      voice: '音色',
-      companion: '伙伴'
+      about: '关于'
     },
     companion: {
       heading: '大小与位置',
@@ -16,6 +10,8 @@ export const settings = {
       companionSizeHint: '伙伴形象的默认显示比例。',
       scaleAria: '伙伴大小',
       resetPosition: '伙伴位置归位',
+      positionFailed: '未能保存伙伴位置，请重试。',
+      scaleFailed: '伙伴大小未能同步到其他窗口。',
       resetPositionDesc: '将伙伴移回当前屏幕的默认位置。'
     },
     shortcuts: {
@@ -31,6 +27,8 @@ export const settings = {
       editAria: '点击修改快捷键',
       cancelHint: 'Esc 取消',
       registeredOk: '已成功注册全局热键',
+      invalid: '快捷键无效，请重新录制',
+      occupied: '快捷键已被系统或其他应用占用',
       registerFailed: '热键注册失败',
       clearAria: '清空快捷键',
       clearTitle: '禁用 / 清空快捷键',
@@ -48,11 +46,10 @@ export const settings = {
       refreshCode: '重新生成二维码',
       cancelCode: '取消二维码',
       copyLink: '复制链接',
-      copied: '已复制',
-      copyFailed: '链接复制失败',
       connectFailed: '无法生成二维码',
       cancelFailed: '取消二维码失败',
       qrPrompt: '用手机相机扫码，在浏览器打开',
+      confirming: '正在确认手机连接状态…',
       expiry: (seconds: number) =>
         `二维码将在 ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')} 后失效`,
       expired: '二维码已过期，请重新生成',
@@ -70,7 +67,8 @@ export const settings = {
       revokeAll: '撤销全部授权',
       revokeTitle: '撤销设备授权？',
       revokeAllTitle: '撤销全部设备授权？',
-      revokeDescription: '手机将退出登录，其发起的在途对话和本机调用将停止。已执行的操作不会撤回。',
+      revokeDescription: '设备将退出登录。已受理的对话或本机任务可能继续执行。',
+      revokeUnconfirmed: '列表中已无该授权，连接关闭状态尚未确认。',
       revokeFailed: '撤销授权失败'
     },
     about: {
@@ -81,7 +79,7 @@ export const settings = {
     },
     runner: {
       title: '执行器配置',
-      intro: '配置底层执行器的相关设置。修改后会自动保存，重启执行器后生效。',
+      intro: '修改会自动保存。执行器确认后，新任务使用更新后的设置。',
       loading: '加载执行器配置中…',
       failedLoad: '执行器配置加载失败',
       save: '保存配置',
@@ -92,6 +90,7 @@ export const settings = {
       envLocal: '本机',
       ssh: 'SSH 连接',
       sshHost: '主机地址',
+      portRange: '请输入 1 到 65535 之间的整数。',
       sshPort: '端口',
       sshUser: '用户名',
       sshPassword: '密码',
@@ -111,10 +110,10 @@ export const settings = {
       emptyDescription: '尝试更宽泛的搜索词。',
       enabledCount: (enabled: number, total: number) => `已启用 ${enabled}/${total} 个工具集`,
       loadFailed: '工具集加载失败',
-      loadFailedDescription: '请重试。',
       saveFailed: '无法保存工具集开关'
     },
     inference: {
+      refreshFailed: '设置已保存，当前对话的参数未能刷新',
       heading: '推理与对话',
       intro: '配置所有未单独设置的对话所用的默认参数、思考深度与上下文压缩策略，修改后自动保存。',
       loading: '加载中…',
@@ -202,6 +201,7 @@ export const settings = {
       qrAlt: (platform: string) => `${platform}登录二维码`,
       qrHint: (platform: string) => `使用${platform} App 扫码并确认登录。关闭此页面后，已经发起的登录仍可完成。`,
       qrResumed: '有一项登录正在进行。可继续检查状态，或获取新二维码。',
+      confirming: '正在确认登录结果…',
       expiresIn: (seconds: number) => `二维码与验证会话将在 ${seconds} 秒后到期`,
       check: '检查登录状态',
       cancel: '取消本次登录',
@@ -229,6 +229,7 @@ export const settings = {
       speechHabits: '说话习惯',
       profilePortrait: '头像',
       profileFullbody: '全身形象',
+      profileLoadFailed: '形象加载不完整，请重试。',
       profileImageUnavailable: '图片暂不可用',
       viewPortrait: '查看头像',
       viewFullbody: '查看全身形象',
@@ -286,10 +287,8 @@ export const settings = {
         descriptionHint: '面容与物种以已确认头像为准；描述只用于本次生成。',
         feedbackLabel: '想怎么调整？（可留空）',
         feedbackPlaceholder: '希望怎样展现体态或姿势？可留空直接生成。',
-        generate: '生成全身形象',
         regenerate: '重新生成全身形象',
         editDisabledByReference: '附参考图时不可微调，请先移除参考图',
-        reload: '重新加载',
         enlarge: '放大查看全身形象',
         historyTitle: '历史形象',
         historyVersion: '版本',
@@ -316,8 +315,6 @@ export const settings = {
       backgroundTitle: '补充人物背景',
       backgroundHint: '这些设定帮助伙伴理解自己和安排生活，不会自动改变已确认的外观。可以留空或稍后补充。',
       skipBackground: '暂不填写',
-      portraitLabel: '确认的头像',
-      fullbodyLabel: '确认的全身形象',
       preparationWorking: '正在准备透明形象和默认造型，可以继续其他操作。',
       preparationRetry: '重试素材准备',
       nameLabel: '名字',
@@ -340,25 +337,16 @@ export const settings = {
     },
     theme: {
       heading: '界面主题',
-      hint: '主题应用到主窗口、轻语和桌面模式的界面，伙伴形象不受影响。',
-      themesHeading: '主题方案',
-      themesAriaLabel: '主题方案',
-      activeBadge: '生效中',
+      hint: '主窗口、轻语和桌面模式共用主题，伙伴形象保持原样。',
+      activeBadge: '当前',
       themes: {
-        night: { label: '夜色', description: '深邃沉静，适合夜间使用' },
-        day: { label: '日色', description: '温暖明亮，充满活力' },
-        'night-clear': { label: '夜色透明', description: '暗底清透，场景从窗壳透出' },
-        'day-clear': { label: '日色透明', description: '亮底清透，场景从窗壳透出' }
+        night: { label: '夜色', description: '深灰实底，适合夜间阅读' },
+        day: { label: '日色', description: '暖白实底，文字更清晰' },
+        'night-clear': { label: '夜色透明', description: '深色磨砂，透出背景' },
+        'day-clear': { label: '日色透明', description: '浅色磨砂，透出背景' }
       },
-      materialHeading: '材质效果说明',
-      materialTransparent: '清透模式（透明）',
-      materialTransparentDesc: '启用液态玻璃与磨砂透视，场景背景透出流动光影，窗口模式中的伙伴形象保持通透。',
-      materialTransparentDayNight: '日色透明 / 夜色透明',
-      materialSolid: '实底模式（经典）',
-      materialSolidDesc: '实体不透明表面，石墨与暖纸底板，具有极高对比度，适合复杂桌面背景环境。',
-      materialSolidDayNight: '日色 / 夜色',
       reduceTransparency: '减少透明效果',
-      reduceTransparencyDesc: '关闭玻璃模糊并加实底板，降低合成开销；窗口外侧真实透明不受影响。'
+      reduceTransparencyDesc: '关闭面板模糊，加深底色，保留窗口外的透明区域。系统偏好或设备性能也会影响模糊效果。'
     },
     memory: {
       filters: '筛选',
@@ -394,15 +382,12 @@ export const settings = {
       loading: '加载中…',
       loadFailedHint: '加载失败',
       loadFailedToast: '加载长期记忆失败',
-      saveFailedHint: '保存失败，请重试',
+      saveFailedHint: '修改尚未保存',
       saveFailedToast: '保存记忆失败',
-      deleteFailedHint: '未能遗忘，请重试',
+      deleteFailedHint: '未能遗忘这条记忆',
       deleteFailedToast: '删除记忆失败',
-      charCount: (count: number) => `${count} 字`,
       empty: '暂无记忆。没有值得长期保留的信息时，伙伴不会写入。',
-      saved: '已保存',
-      saving: '保存中…',
-      delete: '删除'
+      saved: '已保存'
     },
 
     application: {

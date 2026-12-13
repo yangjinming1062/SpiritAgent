@@ -5,10 +5,10 @@ import type { ChatMediaItem, CompanionBubble } from '@protocol'
 import { isResourceId } from '../../../../shared/resource-id'
 
 import type { ConversationRuntime } from './chat-runtime'
-import { $chatDraftFromUndo, $companionSessionId, showMediaHint } from './conversation-state'
+import { $companionSessionId, returnUndoAnchor, showMediaHint } from './conversation-state'
 import { rememberPendingMessage } from './pending-messages'
 import { pendingReplyText } from './pending-reply'
-import { invalidateSessionHistory, rememberFullHistory } from './session-history-cache'
+import { applyHistoryChange, invalidateSessionHistory, rememberFullHistory } from './session-history-cache'
 import { conversationVoiceSink } from './voice-link'
 import { removeVoicePlayback } from './voice-playback'
 
@@ -42,7 +42,7 @@ export function handleConversationEvent(
     $turnHadBubbleBreak,
     appendAssistantDelta,
     appendAssistantReasoningDelta,
-    appendCompanionBubble,
+    appendCompanionBubbles,
     enqueueCompanionVoices,
     beginAssistantMessage,
     bindTrailingAssistantMessageId,
@@ -134,18 +134,10 @@ export function handleConversationEvent(
         break
       }
 
-      const exists = runtime.$chatMessageList
-        .get()
-        .some(
-          item =>
-            item.backendMessageId === payload.message_id &&
-            runtime.$chatMessageBodies.get()[item.id]?.replyIndex === payload.bubble_index
-        )
-
-      appendCompanionBubble(payload.message_id, payload.bubble_index, payload.bubble)
+      const inserted = appendCompanionBubbles(payload.message_id, payload.bubble_index, [payload.bubble])
       enqueueCompanionVoices(payload.message_id, [payload.bubble], delivery)
 
-      if (!exists) {
+      if (inserted) {
         rememberReply(undefined, [payload.bubble])
       }
 
@@ -361,24 +353,10 @@ export function handleConversationEvent(
     }
 
     case 'command.result': {
-      const result = event.payload.result
+      const { hydrate, payload } = event.payload.result
 
-      // 历史修改同步到各窗口，空数组也替换本地历史。
-      if (result.status === 'ok' && result.hydrate && result.payload && 'messages' in result.payload) {
-        const messages = result.payload.messages
-
-        if (messages) {
-          const sid = $chatSessionId.get()
-          hydrateChatMessages(messages)
-
-          if (sid) {
-            rememberFullHistory(sid, messages)
-
-            if ('cleared_count' in result.payload) {
-              removeVoicePlayback(sid)
-            }
-          }
-        }
+      if (hydrate && payload && 'messages' in payload) {
+        applyHistoryChange(runtime, payload)
       }
 
       break
@@ -433,15 +411,7 @@ export function handleConversationEvent(
         rememberFullHistory(sid, payload.messages)
       }
 
-      // 跟随窗口从事件 payload 取 anchor 推到草稿总线——对话组件用 session_id 过滤应用。
-      if (payload.session_id) {
-        $chatDraftFromUndo.set({
-          session_id: payload.session_id,
-          text: payload.anchor.text,
-          replyTo: payload.anchor.reply_to,
-          attachments: payload.anchor.attachments
-        })
-      }
+      returnUndoAnchor(payload.session_id, payload.anchor)
 
       break
     }

@@ -1,7 +1,7 @@
-import type { dialog } from 'electron'
 import {
   type App,
   type BrowserWindow,
+  type dialog,
   type Menu,
   type MenuItemConstructorOptions,
   type nativeImage,
@@ -9,13 +9,12 @@ import {
   type Tray
 } from 'electron'
 
-import { IPC, type IpcEventChannel, type IpcEventContract, type PresentationMode } from '@ipc/contracts'
 import { errorMessage } from '@runtime'
 
+import { labelAccounts } from '../../shared/accounts'
 import type { BackendSessionPort } from '../shared/backend-port'
 import { showAccountRemovalError } from '../shared/lib/account-removal'
-import { setClientLanguage } from '../shared/lib/client-language'
-import * as runnerConfigStore from '../shared/lib/runner-config-store'
+import { getCurrentLanguage, setClientLanguage } from '../shared/lib/client-language'
 import { hideAndSkipTaskbar, isWindowShown, sendToWindow } from '../shared/utils'
 
 import type { DesktopPresentation } from './desktop-presentation'
@@ -26,16 +25,16 @@ interface TrayDeps {
   Tray: typeof Tray
   app: App
   dialog: typeof dialog
-  ensureBackendSession?: () => BackendSessionPort | null | undefined
-  getIsQuitting?: () => boolean
+  ensureBackendSession: () => BackendSessionPort
+  getIsQuitting: () => boolean
   getMainWindow: () => BrowserWindow | null | undefined
   createWindow: () => void
   getAppIconPath: () => null | string
   nativeImage: typeof nativeImage
   rememberLog: (chunk: string) => void
   removeAccount: (accountId: string, isLive?: () => boolean) => Promise<void>
-  surfaces?: SurfacesManager
-  presentation?: Pick<DesktopPresentation, 'getState' | 'setMode'>
+  surfaces: SurfacesManager
+  presentation: Pick<DesktopPresentation, 'getState' | 'setMode' | 'captureUiState'>
   switchAccount: (accountId: string) => Promise<unknown>
 }
 
@@ -82,29 +81,62 @@ const MAC_TRAY_ICON_SIZE = 16
 
 let trayInstance: null | Tray = null
 let trayDeps: null | TrayDeps = null
-let accountOperationBusy = false
-let presentationOperationBusy = false
+let busy = false
+let lastMenu = ''
 
 function isAuthenticated(): boolean {
-  return Boolean(trayDeps?.ensureBackendSession?.()?.getSession()?.hasToken)
+  return Boolean(trayDeps?.ensureBackendSession().getSession())
 }
 
 function isSpriteVisible(): boolean {
-  return isWindowShown(trayDeps?.getMainWindow?.())
+  return isWindowShown(trayDeps?.getMainWindow())
 }
 
-function sendToMainWindow<C extends IpcEventChannel>(channel: C, ...payload: IpcEventContract[C]): void {
-  sendToWindow(trayDeps?.getMainWindow?.(), channel, ...payload)
-}
+export async function showActivation(): Promise<void> {
+  const deps = trayDeps
 
-export function showActivation(): void {
-  showMainWindow()
-  const win = trayDeps?.getMainWindow?.()
+  if (!deps || deps.getIsQuitting()) {
+    throw new Error('当前窗口不可用。')
+  }
 
-  if (win?.webContents.isLoading()) {
-    win.webContents.once('did-finish-load', () => sendToWindow(win, IPC.event.trayActivate))
+  const current = () => deps.ensureBackendSession().getSession()?.sessionId
+  const identity = current()
+  const isLive = () => identity === current() && !deps.getIsQuitting()
+
+  const assertLive = () => {
+    if (!isLive()) {
+      throw new Error('账户已变化，请重新打开。')
+    }
+  }
+
+  if (identity) {
+    if (deps.presentation.getState().effectiveMode === 'desktop') {
+      await deps.presentation.setMode('window')
+    } else {
+      await deps.presentation.captureUiState()
+    }
+  }
+
+  assertLive()
+  await deps.surfaces.closeSurface()
+  assertLive()
+  showSpriteWindow()
+  const win = deps.getMainWindow()
+
+  if (!win || win.isDestroyed()) {
+    throw new Error('当前窗口不可用。')
+  }
+
+  const activate = () => {
+    if (isLive() && win === deps.getMainWindow()) {
+      sendToWindow(win, 'spiritagent:tray:activate')
+    }
+  }
+
+  if (win.webContents.isLoading()) {
+    win.webContents.once('did-finish-load', activate)
   } else {
-    sendToMainWindow(IPC.event.trayActivate)
+    activate()
   }
 }
 
@@ -129,127 +161,85 @@ function resizeMacTrayIcon(
   return trayImage
 }
 
-async function switchFromTray(accountId: string): Promise<void> {
-  if (!trayDeps || accountOperationBusy) {
+async function runTrayAction(
+  failure: 'switchFailed' | 'addAccount' | 'removeAccount' | 'presentationFailed' | 'language',
+  run: (deps: TrayDeps) => Promise<unknown>
+): Promise<void> {
+  const deps = trayDeps
+
+  if (!deps || busy || deps.getIsQuitting()) {
     return
   }
 
-  accountOperationBusy = true
+  busy = true
   rebuildTrayMenu()
 
   try {
-    await trayDeps.switchAccount(accountId)
+    await run(deps)
   } catch (error) {
-    trayDeps.dialog.showErrorBox(TRAY_STRINGS[getCurrentLanguage()].switchFailed, errorMessage(error))
-  } finally {
-    accountOperationBusy = false
-    rebuildTrayMenu()
-  }
-}
-
-async function changePresentationFromTray(mode: PresentationMode): Promise<void> {
-  const presentation = trayDeps?.presentation
-
-  if (!trayDeps || !presentation || presentationOperationBusy) {
-    return
-  }
-
-  presentationOperationBusy = true
-  rebuildTrayMenu()
-
-  try {
-    await presentation.setMode(mode)
-  } catch (error) {
-    trayDeps.dialog.showErrorBox(TRAY_STRINGS[getCurrentLanguage()].presentationFailed, errorMessage(error))
-  } finally {
-    presentationOperationBusy = false
-    rebuildTrayMenu()
-  }
-}
-
-async function removeFromTray(accountId: string): Promise<void> {
-  if (!trayDeps || accountOperationBusy) {
-    return
-  }
-
-  const session = trayDeps.ensureBackendSession?.()
-  const account = session?.listAccounts().find(item => item.id === accountId)
-
-  if (!session || !account) {
-    return
-  }
-
-  const sessionId = session.getSession()?.sessionId
-  const selectedAccountId = session.getSelectedAccountId()
-
-  const isLive = (): boolean =>
-    session.getSession()?.sessionId === sessionId &&
-    session.getSelectedAccountId() === selectedAccountId &&
-    session.listAccounts().some(item => item.id === accountId)
-
-  accountOperationBusy = true
-  rebuildTrayMenu()
-
-  try {
-    if (isLive()) {
-      await trayDeps.removeAccount(accountId, isLive)
+    if (failure === 'removeAccount') {
+      showAccountRemovalError(deps.dialog, error)
+    } else {
+      deps.dialog.showErrorBox(TRAY_STRINGS[getCurrentLanguage()][failure], errorMessage(error))
     }
-  } catch (error) {
-    showAccountRemovalError(trayDeps.dialog, error)
   } finally {
-    accountOperationBusy = false
+    busy = false
     rebuildTrayMenu()
   }
 }
 
-function getCurrentLanguage(): 'en' | 'zh' {
-  const lang = runnerConfigStore.read().language
+function setSystemLanguage(lang: 'en' | 'zh'): void {
+  if (lang !== getCurrentLanguage()) {
+    void runTrayAction('language', async () => {
+      const result = await setClientLanguage(lang)
 
-  return lang === 'en' ? 'en' : 'zh'
+      if (!result.ok) {
+        throw new Error(result.error ?? '语言设置未保存。')
+      }
+    })
+  }
 }
 
-async function setSystemLanguage(lang: 'en' | 'zh'): Promise<void> {
-  const current = getCurrentLanguage()
-
-  if (current === lang) {
+export function rebuildTrayMenu(): void {
+  if (!trayDeps || !trayInstance || trayInstance.isDestroyed()) {
     return
-  }
-
-  try {
-    const result = await setClientLanguage(lang)
-
-    if (result.error) {
-      trayDeps?.rememberLog(`[tray] setSystemLanguage(${lang}) failed: ${result.error}`)
-
-      return
-    }
-  } catch (err) {
-    const message = errorMessage(err)
-    trayDeps?.rememberLog(`[tray] setSystemLanguage(${lang}) failed: ${message}`)
-  } finally {
-    rebuildTrayMenu()
-  }
-}
-
-function buildTrayMenu(): Menu | null {
-  if (!trayDeps) {
-    return null
   }
 
   const authed = isAuthenticated()
   const visible = isSpriteVisible()
   const currentLang = getCurrentLanguage()
   const t = TRAY_STRINGS[currentLang]
+  const presentation = trayDeps.presentation.getState()
+  const saved = trayDeps.ensureBackendSession().listAccounts()
+
+  const signature = JSON.stringify([
+    currentLang,
+    authed,
+    visible,
+    busy,
+    saved,
+    presentation.supported,
+    presentation.effectiveMode,
+    presentation.status,
+    presentation.switchBlockedReason
+  ])
+
+  if (lastMenu === signature) {
+    return
+  }
+
+  const add = () => void runTrayAction('addAccount', showActivation)
 
   const mainAction = visible
     ? { click: hideMainWindow, label: t.hide }
     : authed
       ? { click: showMainWindow, label: t.show }
-      : { click: showActivation, label: t.activate }
+      : { click: add, enabled: !busy, label: t.activate }
 
   const template: MenuItemConstructorOptions[] = [
     mainAction,
     {
+      enabled: !busy && presentation.effectiveMode !== 'desktop',
       click: resetMainWindowPosition,
       label: t.resetPosition
     }
@@ -259,19 +249,15 @@ function buildTrayMenu(): Menu | null {
     template.push(
       { type: 'separator' },
       {
-        click: () => {
-          void openSurfaceFromTray()
-        },
+        click: () => void openSurfaceFromTray(),
         label: t.openMain
       }
     )
   }
 
-  const presentation = trayDeps.presentation?.getState()
-
-  if (authed && presentation?.supported) {
+  if (authed && presentation.supported) {
     const enabled =
-      !presentationOperationBusy &&
+      !busy &&
       !presentation.switchBlockedReason &&
       presentation.status !== 'starting' &&
       presentation.status !== 'recovering'
@@ -282,20 +268,13 @@ function buildTrayMenu(): Menu | null {
         ...(presentation.switchBlockedReason
           ? [{ label: presentation.switchBlockedReason, enabled: false }, { type: 'separator' as const }]
           : []),
-        {
-          type: 'radio',
-          label: t.windowMode,
-          checked: presentation.effectiveMode === 'window',
+        ...(['window', 'desktop'] as const).map(mode => ({
+          type: 'radio' as const,
+          label: mode === 'window' ? t.windowMode : t.desktopMode,
+          checked: presentation.effectiveMode === mode,
           enabled,
-          click: () => void changePresentationFromTray('window')
-        },
-        {
-          type: 'radio',
-          label: t.desktopMode,
-          checked: presentation.effectiveMode === 'desktop',
-          enabled,
-          click: () => void changePresentationFromTray('desktop')
-        }
+          click: () => void runTrayAction('presentationFailed', deps => deps.presentation.setMode(mode))
+        }))
       ]
     })
   }
@@ -304,45 +283,23 @@ function buildTrayMenu(): Menu | null {
     { type: 'separator' },
     {
       label: t.language,
-      submenu: [
-        {
-          checked: currentLang === 'zh',
-          click: () => {
-            void setSystemLanguage('zh')
-          },
-          label: '简体中文',
-          type: 'radio'
-        },
-        {
-          checked: currentLang === 'en',
-          click: () => {
-            void setSystemLanguage('en')
-          },
-          label: 'English',
-          type: 'radio'
-        }
-      ]
+      enabled: !busy,
+      submenu: (['zh', 'en'] as const).map(lang => ({
+        checked: currentLang === lang,
+        click: () => setSystemLanguage(lang),
+        label: lang === 'zh' ? '简体中文' : 'English',
+        type: 'radio' as const
+      }))
     }
   )
 
-  const accounts = trayDeps.ensureBackendSession?.()?.listAccounts() ?? []
-  const counts = new Map<string, number>()
-
-  for (const account of accounts) {
-    counts.set(account.username, (counts.get(account.username) ?? 0) + 1)
-  }
-
-  // 同名账户追加后端地址以区分。
-  const labelOf = (account: (typeof accounts)[number]): string =>
-    (counts.get(account.username) ?? 0) > 1 ? `${account.username} (${account.baseUrl})` : account.username
+  const accounts = labelAccounts(saved)
 
   const accountItems: MenuItemConstructorOptions[] = accounts.map(account => ({
     checked: account.active,
-    click: () => {
-      void switchFromTray(account.id)
-    },
-    enabled: !accountOperationBusy,
-    label: labelOf(account),
+    click: () => void runTrayAction('switchFailed', deps => deps.switchAccount(account.id)),
+    enabled: !busy,
+    label: account.label,
     type: 'radio'
   }))
 
@@ -350,17 +307,15 @@ function buildTrayMenu(): Menu | null {
     accountItems.push({ type: 'separator' })
   }
 
-  accountItems.push({ click: showActivation, enabled: !accountOperationBusy, label: t.addAccount })
+  accountItems.push({ click: add, enabled: !busy, label: t.addAccount })
 
   if (accounts.length) {
     accountItems.push({
-      enabled: !accountOperationBusy,
+      enabled: !busy,
       label: t.removeAccount,
       submenu: accounts.map(account => ({
-        click: () => {
-          void removeFromTray(account.id)
-        },
-        label: labelOf(account)
+        click: () => void runTrayAction('removeAccount', deps => deps.removeAccount(account.id)),
+        label: account.label
       }))
     })
   }
@@ -372,23 +327,15 @@ function buildTrayMenu(): Menu | null {
     { click: quitAppFully, label: t.quit(t.brandName) }
   )
 
-  return trayDeps.Menu.buildFromTemplate(template)
-}
-
-export function rebuildTrayMenu(): void {
-  if (trayInstance && !trayInstance.isDestroyed()) {
-    trayInstance.setToolTip(TRAY_STRINGS[getCurrentLanguage()].brandName)
-    const menu = buildTrayMenu()
-
-    if (menu) {
-      trayInstance.setContextMenu(menu)
-    }
-  }
+  const menu = trayDeps.Menu.buildFromTemplate(template)
+  trayInstance.setToolTip(t.brandName)
+  trayInstance.setContextMenu(menu)
+  lastMenu = signature
 }
 
 export function installCloseInterceptor(win: BrowserWindow): void {
   win.on('close', event => {
-    if (trayDeps?.getIsQuitting?.()) {
+    if (trayDeps?.getIsQuitting()) {
       return
     }
 
@@ -401,7 +348,7 @@ export function installCloseInterceptor(win: BrowserWindow): void {
   // 每次创建精灵窗都经此挂载；首个窗口创建时托盘依赖尚未注入，因此在事件发生时再取 surfaces。
   const onVisibilityChanged = (): void => {
     rebuildTrayMenu()
-    trayDeps?.surfaces?.publishSpriteVisibility()
+    trayDeps?.surfaces.publishSpriteVisibility()
   }
 
   win.on('show', onVisibilityChanged)
@@ -411,7 +358,7 @@ export function installCloseInterceptor(win: BrowserWindow): void {
 }
 
 function hideMainWindow(): void {
-  const win = trayDeps?.getMainWindow?.()
+  const win = trayDeps?.getMainWindow()
 
   if (win && !win.isDestroyed()) {
     hideAndSkipTaskbar(win)
@@ -421,13 +368,17 @@ function hideMainWindow(): void {
 }
 
 export function showMainWindow(): void {
-  if (trayDeps?.surfaces?.isOpen() || trayDeps?.presentation?.getState().effectiveMode === 'desktop') {
+  if (trayDeps?.surfaces.isOpen() || trayDeps?.presentation.getState().effectiveMode === 'desktop') {
     void openSurfaceFromTray()
 
     return
   }
 
-  const win = trayDeps?.getMainWindow?.()
+  showSpriteWindow()
+}
+
+function showSpriteWindow(): void {
+  const win = trayDeps?.getMainWindow()
 
   if (!win || win.isDestroyed()) {
     trayDeps?.createWindow()
@@ -441,7 +392,7 @@ export function showMainWindow(): void {
   }
 
   if (!win.isVisible()) {
-    // 精灵是无边框置顶浮层，任何路径都不该进任务栏—— show 前把 skipTaskbar 钉回 true，否则 Windows 任务栏会多出按钮（dev 下还顶着 electron.exe 图标）。
+    // Windows 再次显示浮层前须恢复任务栏隐藏。
     if (process.platform === 'win32') {
       win.setSkipTaskbar(true)
     }
@@ -454,7 +405,11 @@ export function showMainWindow(): void {
 }
 
 function resetMainWindowPosition(): void {
-  const win = trayDeps?.getMainWindow?.()
+  if (!trayDeps || busy || trayDeps.presentation.getState().effectiveMode === 'desktop') {
+    return
+  }
+
+  const win = trayDeps.getMainWindow()
 
   if (!win || win.isDestroyed()) {
     trayDeps?.createWindow()
@@ -468,32 +423,20 @@ function resetMainWindowPosition(): void {
   }
 
   try {
-    const primaryDisplay = screen.getPrimaryDisplay()
-    win.setBounds(primaryDisplay.workArea)
-  } catch (err) {
-    const message = errorMessage(err)
-    trayDeps?.rememberLog(`[tray] reset bounds failed: ${message}`)
+    win.setBounds(screen.getPrimaryDisplay().workArea)
+    win.setAlwaysOnTop(true, 'floating')
+    showSpriteWindow()
+    win.moveTop()
+    sendToWindow(win, 'spiritagent:tray:reset-position')
+  } catch (error) {
+    trayDeps.dialog.showErrorBox(TRAY_STRINGS[getCurrentLanguage()].resetPosition, errorMessage(error))
   }
 
-  if (process.platform === 'win32') {
-    win.setSkipTaskbar(true)
-  }
-
-  win.setAlwaysOnTop(true, 'floating')
-
-  if (!win.isVisible()) {
-    win.show()
-  }
-
-  win.focus()
-  win.moveTop()
-
-  sendToMainWindow(IPC.event.trayResetPosition)
   rebuildTrayMenu()
 }
 
 export function toggleMainWindow(): void {
-  if (trayDeps?.surfaces?.isOpen() || trayDeps?.presentation?.getState().effectiveMode === 'desktop') {
+  if (trayDeps?.surfaces.isOpen() || trayDeps?.presentation.getState().effectiveMode === 'desktop') {
     void openSurfaceFromTray()
 
     return
@@ -506,16 +449,23 @@ export function toggleMainWindow(): void {
   }
 }
 
-async function openSurfaceFromTray(): Promise<void> {
-  if (!trayDeps?.surfaces) {
+export async function openSurfaceFromTray(toggle = false): Promise<void> {
+  if (!trayDeps || trayDeps.getIsQuitting()) {
+    return
+  }
+
+  if (!isAuthenticated()) {
+    await runTrayAction('addAccount', showActivation)
+
     return
   }
 
   try {
-    await trayDeps.surfaces.openSurface()
-  } catch (err) {
-    const message = errorMessage(err)
-    trayDeps.rememberLog(`[tray] openSurface failed: ${message}`)
+    await (toggle ? trayDeps.surfaces.toggleSurface() : trayDeps.surfaces.openSurface())
+  } catch (error) {
+    if (!trayDeps.getIsQuitting()) {
+      trayDeps.dialog.showErrorBox(TRAY_STRINGS[getCurrentLanguage()].openMain, errorMessage(error))
+    }
   }
 }
 
@@ -525,6 +475,7 @@ function quitAppFully(): void {
 
 export function installTray(deps: TrayDeps): null | Tray {
   trayDeps = deps
+  lastMenu = ''
 
   let image: null | ReturnType<typeof deps.nativeImage.createFromPath> = null
 
@@ -559,9 +510,7 @@ export function installTray(deps: TrayDeps): null | Tray {
 
   rebuildTrayMenu()
 
-  trayInstance.on('click', () => {
-    toggleMainWindow()
-  })
+  trayInstance.on('click', toggleMainWindow)
 
   trayInstance.on('double-click', () => {
     void openSurfaceFromTray()

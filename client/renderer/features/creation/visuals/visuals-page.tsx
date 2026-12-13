@@ -4,11 +4,11 @@ import type React from 'react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { $appNavigationTarget, getAppNavigation, openCreation } from '@/app/navigation/app-navigation'
-import { useDetailFlow } from '@/app/navigation/use-detail-flow'
-import { useResolvedMediaSrc } from '@/features/media'
+import { useNavigationDetail } from '@/app/navigation/navigation-detail'
+import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
+import { useLatestRef } from '@/shared/hooks/use-latest-ref'
 import { usePanelAction } from '@/shared/hooks/use-panel-action'
 import { ArrowLeft, ChevronDown, ImagePlus, Plus, SlidersHorizontal } from '@/shared/lib/icons'
-import { log } from '@/shared/lib/log'
 import { currentClearEpoch } from '@/shared/lib/storage'
 import { cn } from '@/shared/lib/utils'
 import { $auth } from '@/shared/store/auth'
@@ -34,6 +34,7 @@ import type { PageFocus } from '@ipc/contracts'
 import type { VisualItem, VisualJob, VisualJobCommand } from '@protocol'
 
 import { isPendingVisualState, showVisualJobRecord, VISUAL_LIBRARY_SECTIONS } from '../../../../../shared/visuals'
+import { LibraryImage } from '../library-image'
 
 import { visualsApi } from './api'
 import {
@@ -74,10 +75,6 @@ const PAGE_SIZE = 12
 type DetailTarget = { kind: 'visual' | 'job'; id: string } | null
 type CreationFocus = Extract<PageFocus, { page: 'creation' }>
 
-/**
- * 影像页：库视图是页面主体（命令栏 → 状态条 → 网格 → 分页），制作与上传是专注视图，
- * 详情单独成视图。库内预览不产生播放回执。
- */
 export function VisualsPage(): React.JSX.Element {
   const dict = useStrings()
   const t = dict.visuals
@@ -86,7 +83,7 @@ export function VisualsPage(): React.JSX.Element {
   const { section, sections } = useStore($visualsUi)
   const ui = sections[section]
   const loadedPage = useStore($visualsLibraryPage)
-  const page = loadedPage?.section === section ? loadedPage : null
+  const page = loadedPage?.section === section && loadedPage.cursor === ui.cursors[ui.page] ? loadedPage : null
   const items = page?.visuals ?? []
   const recentJobs = useStore($visualsJobs)
   const total = page?.total ?? null
@@ -104,27 +101,19 @@ export function VisualsPage(): React.JSX.Element {
   const focusReturn = useRef<string | null>(null)
   const { run, busy } = usePanelAction()
 
-  // 详情随组件生命周期；提醒定位到工作项，成品链接定位到预览。
-  const {
-    detail: target,
-    openDetail,
-    closeDetail: closeFlow,
-    scrollRef
-  } = useDetailFlow<DetailTarget>({
-    select: ({ location, focus }) => {
-      if (location.page !== 'creation' || location.section !== 'visuals' || focus.page !== 'creation') {
-        return undefined
-      }
+  const scrollRef = useRef<HTMLDivElement>(null)
 
-      if (focus.visualJobId) {
-        return { kind: 'job', id: focus.visualJobId }
-      }
+  const [target, setTarget] = useNavigationDetail<DetailTarget>(({ location, focus }) => {
+    if (location.page !== 'creation' || location.section !== 'visuals' || focus.page !== 'creation') {
+      return undefined
+    }
 
-      return focus.visualId ? { kind: 'visual', id: focus.visualId } : null
-    },
-    fallback: null,
-    isDetailOpen: value => value !== null
-  })
+    if (focus.visualJobId) {
+      return { kind: 'job', id: focus.visualJobId }
+    }
+
+    return focus.visualId ? { kind: 'visual', id: focus.visualId } : null
+  }, null)
 
   const authenticated = auth.kind === 'authenticated'
   const selectedId = target?.kind === 'visual' ? target.id : null
@@ -132,6 +121,13 @@ export function VisualsPage(): React.JSX.Element {
   const returnTo = focus.page === 'creation' ? (focus.visualReturnTo ?? 'visuals') : 'visuals'
   const libraryVisible = !editor && target === null
   const listReady = page !== null
+  const begin = useAsyncGuard()
+  const latest = useLatestRef(target)
+  useEffect(() => {
+    if (libraryVisible && page && !loading && !error && page.visuals.length === 0 && ui.page > 0) {
+      updateVisualsFilters({ page: ui.page - 1 })
+    }
+  }, [error, libraryVisible, loading, page, ui.page])
 
   useEffect(() => {
     if (!authenticated || !libraryVisible) {
@@ -164,21 +160,17 @@ export function VisualsPage(): React.JSX.Element {
   }, [authenticated, editor])
 
   useEffect(() => {
-    if (selectedId !== null) {
-      void loadVisualDetail(selectedId).catch(error_ => log.warn('visuals', 'Detail load failed', error_))
+    if (authenticated && selectedId !== null) {
+      void loadVisualDetail(selectedId)
+
+      return clearVisualDetail
     }
-  }, [selectedId])
+  }, [authenticated, selectedId])
 
   useLayoutEffect(() => {
-    if (!libraryVisible) {
-      scrollRef.current?.scrollTo({ top: 0 })
-
-      return
-    }
-
     const scroller = scrollRef.current
 
-    if (!scroller || !listReady) {
+    if (!scroller || !libraryVisible || !listReady) {
       return
     }
 
@@ -194,30 +186,34 @@ export function VisualsPage(): React.JSX.Element {
     scroller.addEventListener('scroll', saveScroll, { passive: true })
 
     return () => scroller.removeEventListener('scroll', saveScroll)
-  }, [libraryVisible, listReady, scrollRef, section, ui.mediaKind, ui.page, ui.query, ui.source])
+  }, [libraryVisible, listReady, section, ui.mediaKind, ui.page, ui.query, ui.source])
 
   useLayoutEffect(() => {
     const scroller = scrollRef.current
 
-    if (!scroller || editor) {
+    if (!scroller) {
       return
     }
 
-    if (libraryVisible) {
-      const destination = focusReturn.current
+    if (!libraryVisible) {
+      scroller.scrollTop = 0
 
-      const trigger =
-        destination && scroller.querySelector<HTMLElement>(`[data-visual-return="${CSS.escape(destination)}"]`)
-
-      const destinationControl = trigger || scroller.querySelector('h1')
-      destinationControl?.focus({ preventScroll: true })
-      focusReturn.current = null
+      if (!editor) {
+        scroller.querySelector('button')?.focus({ preventScroll: true })
+      }
 
       return
     }
 
-    scroller.querySelector('button')?.focus({ preventScroll: true })
-  }, [editor, libraryVisible, scrollRef, target])
+    const destination = focusReturn.current
+
+    const trigger =
+      destination && scroller.querySelector<HTMLElement>(`[data-visual-return="${CSS.escape(destination)}"]`)
+
+    const destinationControl = trigger || scroller.querySelector('h1')
+    destinationControl?.focus({ preventScroll: true })
+    focusReturn.current = null
+  }, [editor, libraryVisible, target])
 
   const detail = detailState?.id === selectedId ? detailState.detail : null
   const currentVisualId = projection?.current_visual?.id ?? null
@@ -242,7 +238,7 @@ export function VisualsPage(): React.JSX.Element {
 
   const closeDetail = (): void => {
     clearVisualDetail()
-    closeFlow()
+    setTarget(null)
 
     const currentFocus = getAppNavigation().focus
 
@@ -253,17 +249,22 @@ export function VisualsPage(): React.JSX.Element {
 
   const reloadDetail = async (): Promise<void> => {
     if (selectedId !== null) {
-      await loadVisualDetail(selectedId).catch(error_ => log.warn('visuals', 'Detail reload failed', error_))
+      await loadVisualDetail(selectedId, { fresh: true })
     }
   }
 
   const jobCommand = (job: VisualJob, command: VisualJobCommand, onChanged?: () => void): void => {
+    const live = begin()
+
     const apply = (): Promise<void> =>
       run(
         async () => {
           await commandVisualJob(job.id, command)
-          onChanged?.()
-          await reloadDetail()
+
+          if (live() && latest.current === target) {
+            onChanged?.()
+            await reloadDetail()
+          }
         },
         { failure: t.jobCommandFailed }
       )
@@ -275,7 +276,7 @@ export function VisualsPage(): React.JSX.Element {
         confirmLabel: t.jobCancelConfirm,
         variant: 'destructive'
       }).then(confirmed => {
-        if (confirmed) {
+        if (confirmed && live() && latest.current === target) {
           void apply()
         }
       })
@@ -298,7 +299,7 @@ export function VisualsPage(): React.JSX.Element {
           feedback: feedback.trim() || undefined,
           video_feedback: videoFeedback.trim() || undefined
         })
-        await Promise.all([reloadDetail(), refreshVisuals()])
+        await reloadDetail()
       },
       { failure: t.redoFailed }
     )
@@ -321,23 +322,27 @@ export function VisualsPage(): React.JSX.Element {
       return
     }
 
+    const live = begin()
     void confirmAction({
       title: t.deleteTitle,
       description: detail.title,
       confirmLabel: t.delete,
       variant: 'destructive'
     }).then(confirmed => {
-      if (!confirmed) {
+      if (!confirmed || !live() || latest.current !== target) {
         return
       }
 
       void run(
         async () => {
           await visualsApi.delete(detail.id)
-          clearVisualDetail()
-          // 列表随后由筛选与页码变化重新拉取，不在这里再发一次不同筛选的读取。
-          closeDetail()
-          updateVisualsFilters({ page: 0 })
+
+          if (live() && latest.current === target) {
+            closeDetail()
+            updateVisualsFilters({ page: 0 })
+          } else {
+            void refreshVisuals()
+          }
         },
         { failure: t.deleteFailed }
       )
@@ -381,7 +386,7 @@ export function VisualsPage(): React.JSX.Element {
           key={target.id}
           onBack={closeDetail}
           onCommand={jobCommand}
-          onOpenVisual={id => openDetail({ kind: 'visual', id })}
+          onOpenVisual={id => setTarget({ kind: 'visual', id })}
         />
       </SettingsContent>
     )
@@ -490,7 +495,7 @@ export function VisualsPage(): React.JSX.Element {
           >
             <SearchField
               ariaLabel={t.searchAria}
-              className="w-full"
+              className="min-w-0 max-w-none flex-1"
               onChange={value => {
                 setDraftQuery(value)
 
@@ -502,7 +507,7 @@ export function VisualsPage(): React.JSX.Element {
               type="search"
               value={draftQuery}
             />
-            <button className={BTN_SUBTLE} type="submit">
+            <button className={cn(BTN_SUBTLE, 'shrink-0 whitespace-nowrap')} type="submit">
               {t.search}
             </button>
           </form>
@@ -607,7 +612,7 @@ export function VisualsPage(): React.JSX.Element {
                       onCommand={command => jobCommand(job, command)}
                       onOpen={() => {
                         focusReturn.current = 'records'
-                        openDetail(
+                        setTarget(
                           job.state === 'succeeded' && job.result_visual_id
                             ? { kind: 'visual', id: job.result_visual_id }
                             : { kind: 'job', id: job.id }
@@ -622,7 +627,7 @@ export function VisualsPage(): React.JSX.Element {
           </section>
         )}
 
-        {items.length === 0 && (loading || (!page && !error)) ? (
+        {items.length === 0 && error ? null : items.length === 0 && (loading || !page) ? (
           <LoadingBlock label={t.loading} />
         ) : items.length === 0 ? (
           <EmptyState
@@ -640,7 +645,7 @@ export function VisualsPage(): React.JSX.Element {
                   key={item.id}
                   onSelect={() => {
                     focusReturn.current = item.id
-                    openDetail({ kind: 'visual', id: item.id })
+                    setTarget({ kind: 'visual', id: item.id })
                   }}
                   t={t}
                 />
@@ -649,16 +654,19 @@ export function VisualsPage(): React.JSX.Element {
             <Pager
               busy={busy || loading}
               hasMore={Boolean(nextCursor)}
-              onPageChange={next =>
-                next > ui.page &&
-                nextCursor &&
-                updateVisualsFilters({
-                  page: next,
-                  cursors: [...ui.cursors.slice(0, ui.page + 1), nextCursor]
-                })
-              }
+              onPageChange={next => {
+                if (next < ui.page) {
+                  updateVisualsFilters({ page: next })
+                } else if (nextCursor) {
+                  updateVisualsFilters({
+                    page: next,
+                    cursors: [...ui.cursors.slice(0, ui.page + 1), nextCursor]
+                  })
+                }
+              }}
               page={ui.page}
               total={total}
+              totalPages={total === null ? null : Math.ceil(total / PAGE_SIZE)}
             />
           </>
         )}
@@ -683,11 +691,6 @@ function VisualCard({
   onSelect: () => void
   t: VisualsCopy
 }): React.JSX.Element {
-  const cover = useResolvedMediaSrc({
-    type: 'image',
-    url: item.poster_url || (item.media_kind === 'image' ? item.media_url : '')
-  })
-
   const analysisPending = isPendingVisualState(item.analysis_state)
   const title = visualDisplayTitle(item, t)
   const video = item.media_kind === 'video'
@@ -730,13 +733,10 @@ function VisualCard({
           item.height > item.width ? 'aspect-[4/5]' : 'aspect-video'
         )}
       >
-        {cover.status === 'ready' ? (
-          <img
-            alt={t.coverAlt(title)}
-            className="h-full w-full object-contain transition duration-200 group-hover:scale-[1.02]"
-            src={cover.src}
-          />
-        ) : null}
+        <LibraryImage
+          alt={t.coverAlt(title)}
+          url={item.poster_url || (item.media_kind === 'image' ? item.media_url : '')}
+        />
         {video ? (
           <span
             aria-hidden="true"

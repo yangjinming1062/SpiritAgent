@@ -31,7 +31,7 @@ def client_reply_bubbles(reply: CompanionReply) -> list[dict]:
     result: list[dict] = []
     for bubble in reply.bubbles:
         if isinstance(bubble, LinkBubble):
-            result.append(bubble.model_dump())
+            result.append(bubble.model_dump(mode="json"))
             continue
         if isinstance(bubble, MediaBubble):
             result.append(

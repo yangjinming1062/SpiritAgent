@@ -3,6 +3,7 @@ import { type App, BrowserWindow, type Display, screen } from 'electron'
 import { errorMessage } from '@runtime'
 
 import { readRestPosition } from '../shared/sprite-position'
+import { sameBounds } from '../shared/utils'
 
 import { resetSpriteInput, sampleSpritePointer } from './sprite-input'
 import type { ZoomPersistence } from './zoom-persistence'
@@ -42,7 +43,11 @@ export function createSpriteWindowFactory(deps: SpriteWindowDeps): {
       ? { height: 1, width: 1, x: preferredOrigin.x, y: preferredOrigin.y }
       : mainWindow.getBounds()
 
-    mainWindow.setBounds(screen.getDisplayMatching(base).workArea)
+    const { workArea } = screen.getDisplayMatching(base)
+
+    if (!sameBounds(mainWindow.getBounds(), workArea)) {
+      mainWindow.setBounds(workArea)
+    }
   }
 
   // 由 surfaces 在完整入口换屏时调用：精灵窗不在目标显示器时铺到其工作区。
@@ -53,7 +58,7 @@ export function createSpriteWindowFactory(deps: SpriteWindowDeps): {
       return
     }
 
-    if (screen.getDisplayMatching(mainWindow.getBounds()).id !== display.id) {
+    if (!sameBounds(mainWindow.getBounds(), display.workArea)) {
       mainWindow.setBounds(display.workArea)
     }
   }
@@ -111,7 +116,10 @@ export function createSpriteWindowFactory(deps: SpriteWindowDeps): {
 
     if (!boundsListenerInstalled) {
       boundsListenerInstalled = true
-      screen.on('display-metrics-changed', () => applySpriteBounds())
+      const update = () => applySpriteBounds()
+      screen.on('display-metrics-changed', update)
+      screen.on('display-removed', update)
+      screen.on('display-added', update)
     }
 
     deps.windowHandlers.installStandardWindowHandlers(mainWindow)

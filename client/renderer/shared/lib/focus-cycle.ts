@@ -2,7 +2,7 @@ import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
 
 /** 模态与侧栏里可参与 Tab 循环的元素。 */
 export const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, video[controls], [tabindex="0"]'
+  'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, audio[controls], video[controls], [tabindex="0"]'
 
 export function cycleTabFocus(
   event: Pick<KeyboardEvent, 'key' | 'shiftKey' | 'preventDefault'>,
@@ -32,15 +32,60 @@ export function cycleTabFocus(
   }
 }
 
-/**
- * React 事件版的焦点循环：容器就是事件所在的元素。
- * 与 `useDialogFocus` 的原生监听版对应，按需选用其一。
- */
 export function createFocusCycleHandler(
   selector: string = FOCUSABLE_SELECTOR,
   wrapOutside = false
 ): (event: ReactKeyboardEvent<HTMLElement>) => void {
   return (event: ReactKeyboardEvent<HTMLElement>): void => {
     cycleTabFocus(event, event.currentTarget, selector, wrapOutside)
+  }
+}
+
+function nextButton(event: ReactKeyboardEvent, group: Element, selector: string) {
+  const buttons = Array.from(group.querySelectorAll<HTMLButtonElement>(selector))
+  const current = buttons.findIndex(button => button === document.activeElement)
+  const step = event.key === 'ArrowDown' || event.key === 'ArrowRight' ? 1 : -1
+
+  const index =
+    event.key === 'Home'
+      ? 0
+      : event.key === 'End'
+        ? buttons.length - 1
+        : (current + step + buttons.length) % buttons.length
+
+  event.preventDefault()
+  event.stopPropagation()
+
+  return buttons[index]
+}
+
+export function moveMenuFocus(event: ReactKeyboardEvent<HTMLElement>): void {
+  if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+    nextButton(event, event.currentTarget, 'button:not(:disabled)')?.focus()
+  }
+}
+
+export function selectByArrow(event: ReactKeyboardEvent<HTMLButtonElement>): void {
+  const button = event.currentTarget
+  const tab = button.role === 'tab'
+
+  if (
+    !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key) &&
+    (tab || !['ArrowDown', 'ArrowUp'].includes(event.key))
+  ) {
+    return
+  }
+
+  const group = button.closest(tab ? '[role=tablist]' : '[role=radiogroup]')
+
+  if (!group) {
+    return
+  }
+
+  const next = nextButton(event, group, tab ? 'button[role=tab]:enabled' : 'button[role=radio]:enabled')
+
+  if (next && next !== button) {
+    next.focus()
+    next.click()
   }
 }

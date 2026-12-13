@@ -1,6 +1,8 @@
+import { trimOldest } from '@runtime'
+
 import { RENDERER_TIMINGS } from '../constants'
 
-import type { StageVideoLease } from './stage-video-cache'
+import type { MediaLease } from './media-cache'
 
 export interface StageVideoSource<T> {
   key: string
@@ -11,7 +13,7 @@ export interface StageVideoSource<T> {
   expiresAt?: number | null
   canActivate?: () => boolean
   value: T
-  load: () => Promise<StageVideoLease>
+  load: () => Promise<MediaLease>
 }
 
 interface LayerEvents<T> {
@@ -26,11 +28,12 @@ interface LayerEvents<T> {
 interface Slot<T> {
   element: HTMLVideoElement
   source: StageVideoSource<T> | null
-  lease: StageVideoLease | null
+  lease: MediaLease | null
   ready: boolean
   started: boolean
   terminal: boolean
   generation: number
+  playAttempt: number
   timeout: ReturnType<typeof setTimeout> | null
   frame: number | null
   mediaTime: number
@@ -46,6 +49,7 @@ export function createStageVideoLayer<T>(elements: HTMLVideoElement[], events: L
     started: false,
     terminal: false,
     generation: 0,
+    playAttempt: 0,
     timeout: null,
     frame: null,
     mediaTime: 0
@@ -61,11 +65,7 @@ export function createStageVideoLayer<T>(elements: HTMLVideoElement[], events: L
 
   function settle(key: string): void {
     settled.add(key)
-    const oldest = settled.values().next().value
-
-    if (settled.size > 64 && oldest) {
-      settled.delete(oldest)
-    }
+    trimOldest(settled, 64)
   }
 
   function cancelFrame(slot: Slot<T>): void {
@@ -106,12 +106,13 @@ export function createStageVideoLayer<T>(elements: HTMLVideoElement[], events: L
     }
 
     const generation = slot.generation
-    slot.frame = slot.element.requestVideoFrameCallback((_now, metadata) => {
-      slot.frame = null
 
-      if (disposed || slot.generation !== generation || active !== slot) {
+    const id = slot.element.requestVideoFrameCallback((_now, metadata) => {
+      if (disposed || paused || slot.generation !== generation || active !== slot || slot.frame !== id) {
         return
       }
+
+      slot.frame = null
 
       const boundary = metadata.mediaTime < slot.mediaTime
       slot.mediaTime = metadata.mediaTime
@@ -128,6 +129,8 @@ export function createStageVideoLayer<T>(elements: HTMLVideoElement[], events: L
       events.frame?.(slot.element)
       watchFrame(slot)
     })
+
+    slot.frame = id
   }
 
   function start(slot: Slot<T>): void {
@@ -146,11 +149,20 @@ export function createStageVideoLayer<T>(elements: HTMLVideoElement[], events: L
       return
     }
 
-    const generation = slot.generation
+    const attempt = ++slot.playAttempt
+
+    const current = () =>
+      !disposed &&
+      !paused &&
+      active === slot &&
+      slot.source === source &&
+      slot.playAttempt === attempt &&
+      !slot.terminal
+
     void slot.element
       .play()
       .then(() => {
-        if (disposed || slot.generation !== generation || active !== slot || paused || slot.source !== source) {
+        if (!current()) {
           return
         }
 
@@ -173,7 +185,7 @@ export function createStageVideoLayer<T>(elements: HTMLVideoElement[], events: L
         watchFrame(slot)
       })
       .catch(error => {
-        if (!disposed && !paused && slot.generation === generation && slot.source === source) {
+        if (current()) {
           fail(slot, String(error))
         }
       })
@@ -250,6 +262,7 @@ export function createStageVideoLayer<T>(elements: HTMLVideoElement[], events: L
 
     if (reason === 'media') {
       failedMedia.add(source.mediaKey ?? source.key)
+      trimOldest(failedMedia, 64)
     }
 
     slot.terminal = true
@@ -262,27 +275,26 @@ export function createStageVideoLayer<T>(elements: HTMLVideoElement[], events: L
     }
   }
 
-  function ready(slot: Slot<T>): void {
-    if (!slot.source || slot.ready || slot.terminal) {
-      return
-    }
-
-    slot.ready = true
-
+  function setDeadline(slot: Slot<T>, source: StageVideoSource<T>): void {
     if (slot.timeout) {
       clearTimeout(slot.timeout)
     }
 
-    const expiresAt = slot.source.expiresAt
-    slot.timeout =
-      expiresAt == null
-        ? null
-        : setTimeout(
-            () => fail(slot, 'Playback request expired before display', 'expired'),
-            Math.max(0, expiresAt - Date.now())
-          )
+    const expiresIn = source.expiresAt == null ? Infinity : source.expiresAt - Date.now()
 
-    presentReady(slot)
+    if (expiresIn <= 0) {
+      fail(slot, 'Playback request expired before display', 'expired')
+
+      return
+    }
+
+    const timeout = slot.ready ? Infinity : RENDERER_TIMINGS.stageMediaTimeoutMs
+
+    if (expiresIn < Infinity && expiresIn <= timeout) {
+      slot.timeout = setTimeout(() => fail(slot, 'Playback request expired before display', 'expired'), expiresIn)
+    } else {
+      slot.timeout = slot.ready ? null : setTimeout(() => fail(slot, 'Video first frame timed out'), timeout)
+    }
   }
 
   function presentReady(slot: Slot<T>): void {
@@ -303,21 +315,6 @@ export function createStageVideoLayer<T>(elements: HTMLVideoElement[], events: L
   }
 
   const removers = slots.map(slot => {
-    const loaded = (): void => {
-      if (slot.ready || !slot.source || slot.frame !== null) {
-        return
-      }
-
-      const generation = slot.generation
-      slot.frame = slot.element.requestVideoFrameCallback(() => {
-        slot.frame = null
-
-        if (!disposed && slot.generation === generation) {
-          ready(slot)
-        }
-      })
-    }
-
     const ended = (): void => {
       if (active !== slot || !slot.source || slot.source.loop || slot.terminal || !slot.element.ended) {
         return
@@ -340,18 +337,20 @@ export function createStageVideoLayer<T>(elements: HTMLVideoElement[], events: L
       }
     }
 
-    slot.element.addEventListener('loadeddata', loaded)
     slot.element.addEventListener('error', failed)
     slot.element.addEventListener('ended', ended)
 
     return () => {
-      slot.element.removeEventListener('loadeddata', loaded)
       slot.element.removeEventListener('error', failed)
       slot.element.removeEventListener('ended', ended)
     }
   })
 
   function setPaused(value: boolean): void {
+    if (paused === value) {
+      return
+    }
+
     paused = value
 
     if (active) {
@@ -426,7 +425,14 @@ export function createStageVideoLayer<T>(elements: HTMLVideoElement[], events: L
           existing.started = false
         }
 
+        const reschedule =
+          !existing.started && (existing.source?.key !== source.key || existing.source?.expiresAt !== source.expiresAt)
+
         existing.source = source
+
+        if (reschedule) {
+          setDeadline(existing, source)
+        }
 
         if (existing.ready && !existing.terminal) {
           presentReady(existing)
@@ -448,18 +454,12 @@ export function createStageVideoLayer<T>(elements: HTMLVideoElement[], events: L
       reset(slot)
       slot.source = source
       const generation = slot.generation
-      const expiresIn = source.expiresAt == null ? Infinity : source.expiresAt - Date.now()
+      setDeadline(slot, source)
 
-      if (expiresIn <= 0) {
-        fail(slot, 'Playback request expired before display', 'expired')
-
+      if (!slot.source) {
         return
       }
 
-      slot.timeout =
-        expiresIn <= RENDERER_TIMINGS.stageMediaTimeoutMs
-          ? setTimeout(() => fail(slot, 'Playback request expired before display', 'expired'), expiresIn)
-          : setTimeout(() => fail(slot, 'Video first frame timed out'), RENDERER_TIMINGS.stageMediaTimeoutMs)
       void source
         .load()
         .then(lease => {
@@ -475,10 +475,16 @@ export function createStageVideoLayer<T>(elements: HTMLVideoElement[], events: L
           slot.element.src = lease.url
           slot.element.load()
           slot.frame = slot.element.requestVideoFrameCallback(() => {
-            slot.frame = null
+            if (disposed || slot.generation !== generation || !slot.source) {
+              return
+            }
 
-            if (!disposed && slot.generation === generation) {
-              ready(slot)
+            slot.frame = null
+            slot.ready = true
+            setDeadline(slot, slot.source)
+
+            if (slot.ready) {
+              presentReady(slot)
             }
           })
         })

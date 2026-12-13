@@ -14,6 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::thread;
 
 #[cfg(windows)]
+mod snapshot;
+#[cfg(windows)]
 mod windows;
 
 type Result<T> = std::result::Result<T, String>;

@@ -1,36 +1,55 @@
-import { atom, type WritableAtom } from 'nanostores'
+import { atom } from 'nanostores'
+
+import { isAccountId } from '@client-shared/accounts'
 
 import { log } from './log'
-import { safeJsonParse } from './safe-json'
+
+type StorageIssue = 'read' | 'write' | 'remove'
+export const $storageIssue = atom<{ operation: StorageIssue } | null>(null)
+
+export function storageFailure(operation: StorageIssue, error?: unknown): void {
+  if ($storageIssue.get()?.operation !== operation) {
+    log.warn('storage', operation, error instanceof Error ? error.name : 'Invalid data')
+  }
+
+  $storageIssue.set({ operation })
+}
 
 interface StorageKeyConfig {
   preserveOnLogout?: boolean
 }
 
-const REGISTERED_STORAGE_KEYS = new Map<string, StorageKeyConfig>()
-const CLEAR_HANDLERS = new Set<() => void | Promise<void>>()
-const RESTORE_HANDLERS = new Set<() => void>()
-const ACCOUNT_REMOVAL_HANDLERS = new Set<(accountId: string) => void | Promise<void>>()
+const registered = new Map<string, StorageKeyConfig>()
+const clearHandlers = new Set<() => void | Promise<void>>()
+const restoreHandlers = new Set<() => void>()
+const removalHandlers = new Set<(accountId: string) => void | Promise<void>>()
 const ACCOUNT_CACHE_OWNER_KEY = 'da.auth.accountCacheOwner'
-let storageAccountId = storedString(ACCOUNT_CACHE_OWNER_KEY)
+const initialOwner = storedString(ACCOUNT_CACHE_OWNER_KEY)
+let storageAccountId = isAccountId(initialOwner) ? initialOwner : null
 let switchingAccount = false
-
-// 切换账户时递增；异步回写必须核对，不能把旧账户结果写入当前命名空间。
 let clearEpoch = 0
 
-/** 当前账户状态代次；异步写操作在 commit 前用它判活。 */
+if (initialOwner !== null && !storageAccountId) {
+  storageFailure('read')
+}
+
+export function currentStorageAccount() {
+  return storageAccountId
+}
+
+// 旧窗口的异步回写须同时核对账户和清理代次。
 export function currentClearEpoch(): number {
   return clearEpoch
 }
 
 export function registerCompanionStorageKey(key: string, config: StorageKeyConfig = {}): string {
-  REGISTERED_STORAGE_KEYS.set(key, config)
+  registered.set(key, config)
 
   return key
 }
 
 export function accountStorageKey(key: string, accountId?: string | null): string | null {
-  const config = REGISTERED_STORAGE_KEYS.get(key)
+  const config = registered.get(key)
 
   if (!config || config.preserveOnLogout) {
     return key
@@ -42,47 +61,21 @@ export function accountStorageKey(key: string, accountId?: string | null): strin
 }
 
 export function registerAccountCacheRemovalHandler(handler: (accountId: string) => void | Promise<void>): () => void {
-  ACCOUNT_REMOVAL_HANDLERS.add(handler)
+  removalHandlers.add(handler)
 
-  return () => ACCOUNT_REMOVAL_HANDLERS.delete(handler)
-}
-
-async function removeAccountCaches(accountId: string): Promise<void> {
-  const results = await Promise.allSettled(
-    [...ACCOUNT_REMOVAL_HANDLERS].map(handler => Promise.resolve().then(() => handler(accountId)))
-  )
-
-  for (const result of results) {
-    if (result.status === 'rejected') {
-      log.warn('storage', 'account cache removal failed', result.reason)
-    }
-  }
+  return () => removalHandlers.delete(handler)
 }
 
 export function registerStorageClearHandler(handler: () => void | Promise<void>): () => void {
-  CLEAR_HANDLERS.add(handler)
+  clearHandlers.add(handler)
 
-  return () => {
-    CLEAR_HANDLERS.delete(handler)
-  }
+  return () => clearHandlers.delete(handler)
 }
 
 export function registerStorageRestoreHandler(handler: () => void): () => void {
-  RESTORE_HANDLERS.add(handler)
+  restoreHandlers.add(handler)
 
-  return () => {
-    RESTORE_HANDLERS.delete(handler)
-  }
-}
-
-function storedBoolean(key: string, fallback: boolean): boolean {
-  const value = storedString(key)
-
-  return value === null ? fallback : value === 'true'
-}
-
-function persistBoolean(key: string, value: boolean): void {
-  persistString(key, String(value))
+  return () => restoreHandlers.delete(handler)
 }
 
 export function storedString(key: string): null | string {
@@ -90,7 +83,9 @@ export function storedString(key: string): null | string {
 
   try {
     return target ? window.localStorage.getItem(target) : null
-  } catch {
+  } catch (error) {
+    storageFailure('read', error)
+
     return null
   }
 }
@@ -98,7 +93,7 @@ export function storedString(key: string): null | string {
 export function persistString(key: string, value: null | string): void {
   const target = accountStorageKey(key)
 
-  if (!target || (switchingAccount && REGISTERED_STORAGE_KEYS.has(key))) {
+  if (!target || (switchingAccount && registered.has(key))) {
     return
   }
 
@@ -109,123 +104,60 @@ export function persistString(key: string, value: null | string): void {
       window.localStorage.setItem(target, value)
     }
   } catch (error) {
-    log.warn('storage', `persist failed: ${key}`, error)
+    storageFailure(value === null ? 'remove' : 'write', error)
   }
 }
 
-export function storedJson<T>(key: string, fallback: T, validate?: (val: unknown) => val is T): T {
+type Validator<T> = (value: unknown) => value is T
+
+function parsedJson(key: string): unknown {
   const raw = storedString(key)
 
-  if (!raw) {
+  if (raw === null) {
+    return undefined
+  }
+
+  try {
+    return JSON.parse(raw)
+  } catch (error) {
+    storageFailure('read', error)
+
+    return undefined
+  }
+}
+
+export function storedJson<T>(key: string, fallback: T, validate: Validator<T>): T {
+  const value = parsedJson(key)
+
+  if (value === undefined) {
     return fallback
   }
 
-  const parsed = safeJsonParse<unknown>(raw, undefined)
-
-  if (parsed === undefined) {
-    return fallback
+  if (validate(value)) {
+    return value
   }
 
-  if (validate && !validate(parsed)) {
-    return fallback
-  }
+  storageFailure('read')
 
-  return parsed as T
+  return fallback
 }
 
-interface PersistedAtomOptions<T> {
+interface PersistedOptions<T> extends StorageKeyConfig {
   key: string
   fallback: T
-  isPersistable?: (val: unknown) => val is T
-  /** 读取本地存储后按此规范化；未提供时用 isPersistable 校验。 */
-  normalize?: (val: unknown) => T
-  preserveOnLogout?: boolean
 }
 
-interface PersistedAtomResult<T> {
-  $atom: WritableAtom<T>
-  set: (next: T | Partial<T>) => void
-  /** 整体替换当前值，不逐字段合并；不残留上一值的旧字段。 */
-  replace: (next: T) => void
-  reset: () => void
-  reload: () => void
-  get: () => T
-}
-
-interface PersistedBooleanOptions {
-  key: string
-  fallback: boolean
-  preserveOnLogout?: boolean
-}
-
-interface PersistedBooleanResult {
-  $atom: WritableAtom<boolean>
-  set: (next: boolean) => void
-  reset: () => void
-  /** 按本地存储重读并写入 atom（不回写存储）：其他窗口改动后同步用。 */
-  reload: () => void
-  get: () => boolean
-}
-
-interface PersistedEnumOptions<T extends string> {
-  key: string
-  allowed: readonly T[]
-  fallback: T
-  preserveOnLogout?: boolean
-}
-
-interface PersistedEnumResult<T extends string> {
-  $atom: WritableAtom<T>
-  set: (next: T) => void
-  reset: () => void
-  /** 按本地存储重读并写入 atom（不回写存储）：其他窗口改动后同步用。 */
-  reload: () => void
-  get: () => T
-}
-
-/** preserveOnLogout 的本机偏好跨账户共享，其余按账户加载与重置内存。 */
-function createPersisted<T>(opts: {
-  key: string
-  fallback: T
-  preserveOnLogout: boolean
-  load: () => T
-  /** merge：把 next 当 Partial<T> 合进 current；replace：直接覆盖。 */
-  apply: (current: T, next: T) => T
-  /** isPersistable 守门：返回 false 时不落 localStorage（瞬态值保留在内存）。 */
-  persist: (val: T) => void
-}): {
-  $atom: WritableAtom<T>
-  get: () => T
-  set: (next: T, replace?: boolean) => void
-  reset: () => void
-  reload: () => void
-} {
-  const { apply, fallback, key, load, persist, preserveOnLogout } = opts
+function persisted<T>(
+  { key, fallback, preserveOnLogout }: PersistedOptions<T>,
+  load: () => T,
+  serialize: (value: T) => string | undefined
+) {
   registerCompanionStorageKey(key, { preserveOnLogout })
-
-  const initial = load()
-  const $atom = atom<T>(initial)
-
-  function set(next: T, replace = false): void {
-    const updated = replace ? next : apply($atom.get(), next)
-
-    $atom.set(updated)
-    persist(updated)
-  }
-
-  function reset(): void {
-    $atom.set(fallback)
-    persistString(key, null)
-  }
-
-  function reload(): void {
-    $atom.set(load())
-  }
+  const $atom = atom<T>(load())
+  const reload = () => $atom.set(load())
 
   if (!preserveOnLogout) {
-    registerStorageClearHandler(() => {
-      $atom.set(fallback)
-    })
+    registerStorageClearHandler(() => $atom.set(fallback))
     registerStorageRestoreHandler(reload)
   }
 
@@ -233,100 +165,114 @@ function createPersisted<T>(opts: {
     $atom,
     get: () => $atom.get(),
     reload,
-    reset,
-    set
-  }
-}
-
-/** 账户持久化 Atom：加载本地缓存，瞬态不冲刷持久层；set 合并字段，replace 整体替换。 */
-export function definePersistedAtom<T extends object>(options: PersistedAtomOptions<T>): PersistedAtomResult<T> {
-  const { fallback, isPersistable, key, normalize, preserveOnLogout = false } = options
-
-  const base = createPersisted<T>({
-    // 数组整体替换，对象按字段合并。
-    apply: (current, next) => (!Array.isArray(next) ? { ...current, ...next } : next),
-    fallback,
-    key,
-    load: () =>
-      normalize ? normalize(storedJson<unknown>(key, fallback)) : storedJson<T>(key, fallback, isPersistable),
-    persist: val => {
-      if (!isPersistable || isPersistable(val)) {
-        persistString(key, JSON.stringify(val))
-      }
+    reset() {
+      $atom.set(fallback)
+      persistString(key, null)
     },
-    preserveOnLogout
-  })
+    set(value: T) {
+      $atom.set(value)
 
-  // 入口签名差异只在 set：Atom 接受 Partial<T>，内部仍规约为 T 后交给 base.set。
-  return {
-    $atom: base.$atom,
-    get: base.get,
-    reload: base.reload,
-    replace: next => base.set(next, true),
-    reset: base.reset,
-    set: next => base.set(next as T)
-  }
-}
+      try {
+        const text = serialize(value)
 
-/** 统一定义持久化布尔：与 definePersistedEnum 同构的单一来源注册与登出生命周期绑定。 */
-export function definePersistedBoolean(options: PersistedBooleanOptions): PersistedBooleanResult {
-  const { fallback, key, preserveOnLogout = false } = options
-
-  return createPersisted<boolean>({
-    apply: (_current, next) => next,
-    fallback,
-    key,
-    load: () => storedBoolean(key, fallback),
-    persist: val => persistBoolean(key, val),
-    preserveOnLogout
-  })
-}
-
-/** 统一定义持久化枚举：严格字面量类型校验、单一来源注册与登出生命周期绑定。 */
-export function definePersistedEnum<T extends string>(options: PersistedEnumOptions<T>): PersistedEnumResult<T> {
-  const { allowed, fallback, key, preserveOnLogout = false } = options
-
-  const load = (): T => {
-    const raw = storedString(key)
-
-    if (raw !== null && (allowed as readonly string[]).includes(raw)) {
-      return raw as T
+        if (text !== undefined) {
+          persistString(key, text)
+        }
+      } catch (error) {
+        storageFailure('write', error)
+      }
     }
+  }
+}
 
-    return fallback
+export function definePersistedAtom<T extends object>(
+  options: PersistedOptions<T> & ({ isPersistable: Validator<T> } | { normalize: (value: unknown) => T })
+) {
+  const { key, fallback } = options
+
+  if ('normalize' in options) {
+    return persisted(
+      options,
+      () => options.normalize(parsedJson(key) ?? fallback),
+      value => JSON.stringify(value)
+    )
   }
 
-  const base = createPersisted<T>({
-    apply: (_current, next) => next,
-    fallback,
-    key,
-    load,
-    persist: val => persistString(key, val),
-    preserveOnLogout
-  })
+  const { isPersistable } = options
 
-  return base
+  // 允许界面保留不完整的过渡状态，完整快照才能覆盖持久缓存。
+  return persisted(
+    options,
+    () => storedJson(key, fallback, isPersistable),
+    value => (isPersistable(value) ? JSON.stringify(value) : undefined)
+  )
+}
+
+export function definePersistedBoolean(options: PersistedOptions<boolean>) {
+  return persisted(
+    options,
+    () => {
+      const raw = storedString(options.key)
+
+      if (raw === 'true' || raw === 'false') {
+        return raw === 'true'
+      }
+
+      if (raw !== null) {
+        storageFailure('read')
+      }
+
+      return options.fallback
+    },
+    String
+  )
+}
+
+export function definePersistedEnum<T extends string>(options: PersistedOptions<T> & { allowed: readonly T[] }) {
+  return persisted(
+    options,
+    () => {
+      const raw = storedString(options.key)
+
+      if (raw === null) {
+        return options.fallback
+      }
+
+      const value = options.allowed.find(item => item === raw)
+
+      if (value === undefined) {
+        storageFailure('read')
+      }
+
+      return value ?? options.fallback
+    },
+    value => value
+  )
+}
+
+async function removeAccountCaches(accountId: string) {
+  const prefix = `da.accounts.${accountId}:`
+
+  try {
+    for (const key of Object.keys(window.localStorage)) {
+      if (key.startsWith(prefix)) {
+        persistString(key, null)
+      }
+    }
+  } catch (error) {
+    storageFailure('remove', error)
+  }
+
+  const results = await Promise.allSettled(Array.from(removalHandlers, async handler => handler(accountId)))
+
+  for (const result of results) {
+    if (result.status === 'rejected') {
+      storageFailure('remove', result.reason)
+    }
+  }
 }
 
 export async function setStorageAccount(accountId: string | null, removedAccountId?: string): Promise<void> {
-  if (removedAccountId) {
-    const prefix = `da.accounts.${removedAccountId}:`
-
-    try {
-      for (const key of Object.keys(window.localStorage)) {
-        if (key.startsWith(prefix)) {
-          try {
-            window.localStorage.removeItem(key)
-          } catch (error) {
-            log.warn('storage', `removeItem failed: ${key}`, error)
-          }
-        }
-      }
-    } catch (error) {
-      log.warn('storage', 'account cache enumeration failed', error)
-    }
-  }
-
   if (storageAccountId === accountId && removedAccountId !== accountId) {
     if (removedAccountId) {
       await removeAccountCaches(removedAccountId)
@@ -335,44 +281,34 @@ export async function setStorageAccount(accountId: string | null, removedAccount
     return
   }
 
-  clearEpoch += 1
+  // 重置内存时禁止监听器把默认值写回旧账户。
+  clearEpoch++
   switchingAccount = true
 
-  // 只释放旧账户的内存、监听与在途工作；重置产生的写入不触及持久缓存。
-  const tasks: Array<Promise<unknown> | void> = []
+  try {
+    const results = await Promise.allSettled(Array.from(clearHandlers, async handler => handler()))
 
-  for (const handler of CLEAR_HANDLERS) {
-    try {
-      const r = handler()
-
-      if (r) {
-        tasks.push(r)
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        storageFailure('remove', result.reason)
       }
-    } catch (error) {
-      log.warn('storage', 'clear handler failed', error)
     }
-  }
 
-  for (const result of await Promise.allSettled(tasks)) {
-    if (result.status === 'rejected') {
-      log.warn('storage', 'async clear handler failed', result.reason)
+    if (removedAccountId) {
+      await removeAccountCaches(removedAccountId)
     }
-  }
 
-  if (removedAccountId) {
-    await removeAccountCaches(removedAccountId)
-  }
+    storageAccountId = accountId
+    persistString(ACCOUNT_CACHE_OWNER_KEY, accountId)
 
-  storageAccountId = accountId
-  persistString(ACCOUNT_CACHE_OWNER_KEY, accountId)
-
-  for (const restore of RESTORE_HANDLERS) {
-    try {
-      restore()
-    } catch (error) {
-      log.warn('storage', 'restore handler failed', error)
+    for (const restore of restoreHandlers) {
+      try {
+        restore()
+      } catch (error) {
+        storageFailure('read', error)
+      }
     }
+  } finally {
+    switchingAccount = false
   }
-
-  switchingAccount = false
 }

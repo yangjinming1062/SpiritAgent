@@ -132,6 +132,7 @@ export function VisualJobDetail({
         <ArrowLeft aria-hidden="true" className="size-3.5" />
         {t.backToList}
       </button>
+      {error != null && <ErrorBanner message={t.jobLoadFailed} onRetry={reload} retryLabel={dict.common.retry} />}
       {job ? (
         <VisualJobRow
           busy={busy}
@@ -140,9 +141,7 @@ export function VisualJobDetail({
           onOpen={resultId ? () => onOpenVisual(resultId) : undefined}
           t={t}
         />
-      ) : error ? (
-        <ErrorBanner message={t.jobLoadFailed} onRetry={reload} retryLabel={dict.common.retry} />
-      ) : (
+      ) : error ? null : (
         <LoadingBlock label={t.loading} />
       )}
     </div>

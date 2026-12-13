@@ -3,10 +3,11 @@ import type { CompanionBubble, CompanionMediaBubble, SessionMessage, VideoQueueS
 import { conversationVoiceSink } from '../voice-link'
 import { removeVoicePlayback } from '../voice-playback'
 
-import type { MediaProjection, ProjectionShared, RowWriter } from './context'
+import type { RowWriter } from './base'
+import type { ProjectionShared } from './context'
 
 /** 媒体与语音气泡的终态更新：重复完成事件的空音频不能覆盖已就绪内容。 */
-export function createMediaProjection(shared: ProjectionShared, rows: RowWriter): MediaProjection {
+export function createMediaProjection(shared: ProjectionShared, rows: RowWriter) {
   const { $chatMessageList, $chatMessageBodies, $chatSessionId } = shared.state.stores
 
   function updateVideoQueue(mediaId: string, videoQueue: VideoQueueState | null): void {
@@ -29,7 +30,7 @@ export function createMediaProjection(shared: ProjectionShared, rows: RowWriter)
     const key = rows.mediaUpdateKey(messageId, mediaId)
     const previous = shared.mediaUpdates.get(key)
 
-    if (previous && (previous.status === 'ready' || previous.media_revision >= bubble.media_revision)) {
+    if (previous && previous.media_revision >= bubble.media_revision) {
       return
     }
 
@@ -42,7 +43,7 @@ export function createMediaProjection(shared: ProjectionShared, rows: RowWriter)
         continue
       }
 
-      if (body.replyMedia.status === 'ready' || body.replyMedia.media_revision >= bubble.media_revision) {
+      if (body.replyMedia.media_revision >= bubble.media_revision) {
         continue
       }
 
@@ -59,7 +60,14 @@ export function createMediaProjection(shared: ProjectionShared, rows: RowWriter)
       const body = $chatMessageBodies.get()[item.id]
 
       if (item.backendMessageId === messageId && body?.replyIndex === index && body.replyType === 'voice') {
-        $chatMessageBodies.setKey(item.id, { ...body, replyAudio: bubble.audio ?? body.replyAudio })
+        if (
+          bubble.audio &&
+          (bubble.audio.url !== body.replyAudio?.url || bubble.audio.duration !== body.replyAudio.duration)
+        ) {
+          $chatMessageBodies.setKey(item.id, { ...body, replyAudio: bubble.audio })
+        }
+
+        return
       }
     }
   }

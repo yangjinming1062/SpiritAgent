@@ -1,28 +1,53 @@
 import { IconMaximize, IconPlayerPause, IconPlayerPlay, IconVolume, IconVolumeOff } from '@tabler/icons-react'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
+import { usePanelActivity } from '@/shared/context/panel-activity'
+import { log } from '@/shared/lib/log'
 import { cn } from '@/shared/lib/utils'
 import { useStrings } from '@/shared/strings'
 
-function clock(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds <= 0) {
-    return '0:00'
-  }
+import styles from './video-surface.module.css'
 
-  const total = Math.floor(seconds)
+function clock(seconds: number): string {
+  const total = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0
 
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`
 }
 
-/**
- * 带自有控制条的播放面。原生控件在页面没有全屏权限时仍会显示不可用的全屏按钮，
- * 预览类视频统一改用这里，全屏由调用方决定（桌面表面走窗口内查看器）。
- */
-export function VideoSurface({
-  autoPlay = false,
+export interface VideoPosition {
+  time: number
+  muted: boolean
+  restore: (time: number, muted: boolean) => void
+}
+
+interface VideoProps {
+  autoPlay?: boolean
+  controlsBelow?: boolean
+  className?: string
+  frameClassName?: string
+  muted?: boolean
+  onEnded?: () => void
+  onError?: () => void
+  onFullscreen?: (position: VideoPosition) => void
+  onPause?: () => void
+  onPlay?: (video: HTMLVideoElement) => void
+  onSeeked?: (video: HTMLVideoElement) => void
+  poster?: string
+  showMute?: boolean
+  src?: string
+  position?: VideoPosition
+}
+
+export function VideoSurface(props: VideoProps) {
+  return <Player key={props.src} {...props} />
+}
+
+function Player({
+  autoPlay,
+  controlsBelow,
   className,
   frameClassName,
-  muted: mutedProp = false,
+  muted: initialMute = false,
   onEnded,
   onError,
   onFullscreen,
@@ -31,132 +56,232 @@ export function VideoSurface({
   onSeeked,
   poster,
   showMute = true,
-  src
-}: {
-  autoPlay?: boolean
-  className?: string
-  frameClassName?: string
-  muted?: boolean
-  onEnded?: () => void
-  onError?: () => void
-  onFullscreen?: () => void
-  onPause?: () => void
-  onPlay?: (video: HTMLVideoElement) => void
-  onSeeked?: (video: HTMLVideoElement) => void
-  poster?: string
-  showMute?: boolean
-  // 地址就绪前不渲染画面，与原生 video 的 src 语义一致。
-  src?: string
-}): React.JSX.Element {
-  const t = useStrings().ui.player
+  src,
+  position
+}: VideoProps) {
+  const dict = useStrings()
+  const t = dict.ui.player
+  const active = usePanelActivity()
   const videoRef = useRef<HTMLVideoElement>(null)
-  const [muted, setMuted] = useState(mutedProp)
+  const autoStarted = useRef(false)
+  const attempt = useRef(0)
+  const [muted, setMuted] = useState(initialMute)
   const [playing, setPlaying] = useState(false)
   const [current, setCurrent] = useState(0)
   const [duration, setDuration] = useState(0)
+  const [error, setError] = useState(false)
+  const [waiting, setWaiting] = useState(false)
+  const label = playing ? t.pause : t.play
+  const time = `${clock(current)} / ${clock(duration)}`
 
-  // 独立音轨就绪时由调用方固定静音，用户手动开关只在无人接管声音时保留。
-  useEffect(() => setMuted(mutedProp), [mutedProp])
+  useEffect(() => setMuted(initialMute), [initialMute])
 
-  const toggle = (): void => {
+  useLayoutEffect(() => {
+    const video = videoRef.current
+
+    return () => {
+      if (video && position && video.readyState >= 1 && !video.error) {
+        position.restore(video.currentTime, video.muted)
+      }
+    }
+  }, [position])
+
+  const play = useCallback((video: HTMLVideoElement) => {
+    const token = ++attempt.current
+    setError(false)
+    void video.play().catch(reason => {
+      if (attempt.current !== token || videoRef.current !== video || (reason?.name === 'AbortError' && video.paused)) {
+        return
+      }
+
+      log.warn('video', 'Playback failed', reason)
+      setPlaying(false)
+      setWaiting(false)
+      setError(true)
+    })
+  }, [])
+
+  useEffect(() => {
     const video = videoRef.current
 
     if (!video) {
       return
     }
 
+    if (!active) {
+      video.pause()
+    } else if (autoPlay && src && !autoStarted.current) {
+      autoStarted.current = true
+      play(video)
+    }
+  }, [active, autoPlay, src, play])
+
+  function toggle(): void {
+    const video = videoRef.current
+
+    if (!video || !active) {
+      return
+    }
+
     if (video.paused) {
-      void video.play().catch(() => undefined)
+      play(video)
     } else {
       video.pause()
     }
   }
 
-  const openFullscreen = (): void => {
-    videoRef.current?.pause()
-    onFullscreen?.()
+  function seek(seconds: number) {
+    if (!videoRef.current || !Number.isFinite(seconds)) {
+      return
+    }
+
+    const value = Math.max(0, Math.min(duration, seconds))
+    videoRef.current.currentTime = value
+    setCurrent(value)
   }
 
-  const syncDuration = (video: HTMLVideoElement): void =>
-    setDuration(Number.isFinite(video.duration) ? video.duration : 0)
+  function expand(): void {
+    const video = videoRef.current
+
+    if (!video || !onFullscreen) {
+      return
+    }
+
+    video.pause()
+    onFullscreen({
+      time: video.currentTime,
+      muted: video.muted,
+      restore(time, muted) {
+        if (videoRef.current === video && video.isConnected && video.paused) {
+          video.currentTime = time
+          setCurrent(time)
+          setMuted(muted)
+        }
+      }
+    })
+  }
+
+  const syncDuration = (video: HTMLVideoElement) => setDuration(Number.isFinite(video.duration) ? video.duration : 0)
 
   return (
-    <span className={cn('relative inline-block max-w-full', frameClassName)}>
+    <span className={cn('relative inline-block max-w-full align-middle', frameClassName)}>
       <video
-        autoPlay={autoPlay}
-        className={cn('cursor-pointer', className)}
+        className={cn('block cursor-pointer bg-black', className)}
         muted={muted}
+        onCanPlay={() => setWaiting(false)}
         onClick={toggle}
-        onDoubleClick={onFullscreen ? openFullscreen : undefined}
+        onDoubleClick={onFullscreen ? expand : undefined}
         onDurationChange={event => syncDuration(event.currentTarget)}
         onEnded={onEnded}
-        onError={onError}
-        onLoadedMetadata={event => syncDuration(event.currentTarget)}
+        onError={() => {
+          setError(true)
+          setPlaying(false)
+          setWaiting(false)
+          onError?.()
+        }}
+        onLoadedMetadata={event => {
+          const video = event.currentTarget
+          syncDuration(video)
+
+          if (position && position.time > 0 && position.time < video.duration) {
+            video.currentTime = position.time
+          }
+        }}
         onPause={() => {
           setPlaying(false)
+          setWaiting(false)
           onPause?.()
         }}
         onPlay={event => {
+          if (!active) {
+            event.currentTarget.pause()
+
+            return
+          }
+
           setPlaying(true)
           onPlay?.(event.currentTarget)
         }}
+        onPlaying={() => {
+          setWaiting(false)
+          setError(false)
+        }}
         onSeeked={event => onSeeked?.(event.currentTarget)}
         onTimeUpdate={event => setCurrent(event.currentTarget.currentTime)}
+        onWaiting={() => setWaiting(true)}
         playsInline
         poster={poster}
         preload="metadata"
         ref={videoRef}
         src={src}
       />
-      <span className="absolute inset-x-0 bottom-0 flex items-center gap-1.5 bg-black/60 px-2 py-1 text-[11px] text-white/90">
-        <button
-          aria-label={playing ? t.pause : t.play}
-          className="flex size-5 shrink-0 items-center justify-center rounded hover:text-white"
-          onClick={toggle}
-          title={playing ? t.pause : t.play}
-          type="button"
+      {(error || waiting) && (
+        <span
+          className="pointer-events-none absolute inset-x-1 top-1/2 mx-auto w-fit -translate-y-1/2 rounded-lg bg-black/75 px-2 py-1 text-center text-xs text-white"
+          role={error ? 'alert' : 'status'}
         >
-          {playing ? <IconPlayerPause size={14} /> : <IconPlayerPlay size={14} />}
-        </button>
-        <span className="shrink-0 tabular-nums">
-          {clock(current)} / {clock(duration)}
+          {error ? t.playFailed : dict.common.loading}
         </span>
+      )}
+      <span className={styles.controls} data-below={controlsBelow || undefined}>
+        <button aria-label={label} onClick={toggle} title={label} type="button">
+          {playing ? <IconPlayerPause size={16} /> : <IconPlayerPlay size={16} />}
+        </button>
+        <time className="shrink-0">{time}</time>
         <input
           aria-label={t.progress}
-          className="h-1 min-w-0 flex-1 cursor-pointer accent-white"
-          max={duration || 0}
+          aria-valuetext={time}
+          disabled={!duration}
+          max={duration}
           min={0}
-          onChange={event => {
-            if (videoRef.current) {
-              videoRef.current.currentTime = Number(event.currentTarget.value)
+          onChange={event => seek(event.currentTarget.valueAsNumber)}
+          onKeyDown={event => {
+            if (event.altKey || event.ctrlKey || event.metaKey) {
+              return
             }
+
+            switch (event.key) {
+              case 'ArrowLeft':
+                seek(current - 5)
+
+                break
+
+              case 'ArrowRight':
+                seek(current + 5)
+
+                break
+
+              case ' ':
+                toggle()
+
+                break
+
+              default:
+                return
+            }
+
+            event.preventDefault()
+            event.stopPropagation()
           }}
           step={0.01}
           type="range"
-          value={Math.min(current, duration || 0)}
+          value={Math.min(current, duration)}
         />
-        {showMute ? (
+        {showMute && (
           <button
             aria-label={muted ? t.unmute : t.mute}
-            className="flex size-5 shrink-0 items-center justify-center rounded hover:text-white"
             onClick={() => setMuted(value => !value)}
             title={muted ? t.unmute : t.mute}
             type="button"
           >
-            {muted ? <IconVolumeOff size={14} /> : <IconVolume size={14} />}
+            {muted ? <IconVolumeOff size={16} /> : <IconVolume size={16} />}
           </button>
-        ) : null}
-        {onFullscreen ? (
-          <button
-            aria-label={t.fullscreen}
-            className="flex size-5 shrink-0 items-center justify-center rounded hover:text-white"
-            onClick={openFullscreen}
-            title={t.fullscreen}
-            type="button"
-          >
-            <IconMaximize size={14} />
+        )}
+        {onFullscreen && (
+          <button aria-label={t.fullscreen} onClick={expand} title={t.fullscreen} type="button">
+            <IconMaximize size={16} />
           </button>
-        ) : null}
+        )}
       </span>
     </span>
   )

@@ -17,9 +17,7 @@ import { triggerHaptic } from '@/shared/lib/haptics'
 import { failureText } from '@/shared/lib/ipc-error'
 import { registerStorageClearHandler, registerStorageRestoreHandler } from '@/shared/lib/storage'
 import { $auth } from '@/shared/store/auth'
-import { notify } from '@/shared/store/notifications'
 import { useStrings } from '@/shared/strings'
-import { PortraitLightbox } from '@/ui'
 import { confirmAction, SettingsContent } from '@/ui'
 import type { SceneMotionDraft } from '@ipc/contracts'
 
@@ -47,7 +45,6 @@ import {
   prepareScenePrompt,
   refreshSceneStatus,
   regenerateScene,
-  reloadSceneImage,
   type SceneAsset
 } from './scene'
 import { type SceneCreateDraft, SceneCreateView } from './scene-create-view'
@@ -55,11 +52,6 @@ import { SceneDetailView, type SceneEditDraft } from './scene-detail-view'
 import { SceneLibraryView } from './scene-library-view'
 import { type ScenePageView } from './scene-ui-state'
 import { $sceneUi, updateSceneUi } from './scene-ui-state'
-
-interface ImageZoom {
-  name: string
-  url: string
-}
 
 const INITIAL_CREATE_DRAFT: SceneCreateDraft = { notes: '', reference: null }
 
@@ -81,7 +73,6 @@ export function ScenePage(): React.JSX.Element {
   const dict = useStrings()
   const tToasts = dict.living.toasts
 
-  // 视图随组件生命周期；导航指向环境分区时才消费 sceneId 直达，离开的导航不回退视图。
   const [view, setView] = useNavigationDetail<ScenePageView>(
     target =>
       target.location.page === 'creation' && target.location.section === 'environment'
@@ -92,7 +83,7 @@ export function ScenePage(): React.JSX.Element {
     { kind: 'library' }
   )
 
-  const scrollRef = useRememberedScroll('creation.environment', library.length > 0)
+  const scrollRef = useRememberedScroll('creation.environment', library.length > 0, `${page}:${query}`)
 
   const [queryDraft, setQueryDraft] = useState(query)
   const [reference, setReference] = useState<PickedImage | null>(null)
@@ -104,8 +95,6 @@ export function ScenePage(): React.JSX.Element {
   const motionDrafts = sceneUi.motionDrafts
   const [detailLoading, setDetailLoading] = useState(false)
   const [detailLoadError, setDetailLoadError] = useState<string | null>(null)
-  const [zoom, setZoom] = useState<ImageZoom | null>(null)
-  // await 期间视图可能已切换；闭包值会过期，用 ref 读取最新视图做守卫。
   const viewRef = useRef(view)
   viewRef.current = view
   const begin = useAsyncGuard()
@@ -173,7 +162,6 @@ export function ScenePage(): React.JSX.Element {
       setQueryDraft('')
       referenceRevision.current += 1
       setReference(null)
-      setZoom(null)
     })
   }, [])
 
@@ -267,7 +255,6 @@ export function ScenePage(): React.JSX.Element {
     await regenerateScene(sceneId)
   }
 
-  // 创建提交：createScene 自身持有提交互斥与失败呈现（creationIssue），页面只管跳转与草稿清理。
   const startCreation = async (input = createDraft, revision = currentRevision()): Promise<void> => {
     if (revision !== currentRevision() || !beginSubmit(() => referenceLoading)) {
       return
@@ -316,15 +303,34 @@ export function ScenePage(): React.JSX.Element {
     }
   }
 
-  const handleDelete = (target: SceneAsset): void => {
-    void run(
+  const handleDelete = async (target: SceneAsset): Promise<void> => {
+    const isLive = begin()
+    const active = () => isLive() && viewRef.current.kind === 'detail' && viewRef.current.sceneId === target.id
+
+    const confirmed = await confirmAction({
+      confirmLabel: dict.living.scene.historyDeleteLabel,
+      description: dict.living.scene.historyDeleteConfirmDescription,
+      title: dict.living.scene.historyDeleteConfirmTitle,
+      variant: 'destructive'
+    })
+
+    if (!confirmed || !active()) {
+      return
+    }
+
+    await run(
       async () => {
         await deleteScene(target.id)
-        dropEditDraft(target.id)
-        returnToLibrary()
-        notify({ kind: 'success', message: tToasts.sceneDeleteSuccess })
+
+        if (isLive()) {
+          dropEditDraft(target.id)
+        }
+
+        if (active()) {
+          returnToLibrary()
+        }
       },
-      { failure: tToasts.sceneDeleteFailed }
+      { failure: tToasts.sceneDeleteFailed, success: tToasts.sceneDeleteSuccess }
     )
   }
 
@@ -356,14 +362,27 @@ export function ScenePage(): React.JSX.Element {
               entries={library}
               hasMore={hasMore}
               onCheckStatus={async () => {
-                await inspectSceneCreationIssue()
-                setQueryDraft('')
+                const isLive = begin()
+
+                if (!(await inspectSceneCreationIssue())) {
+                  throw new Error(tToasts.sceneStatusRefreshFailed)
+                }
+
+                if (isLive()) {
+                  setQueryDraft('')
+                }
               }}
               onCreate={openCreate}
               onOpen={openDetail}
-              onQueryChange={setQueryDraft}
+              onQueryChange={value => {
+                setQueryDraft(value)
+
+                if (!value.trim() && query) {
+                  void loadSceneLibrary('', 0)
+                }
+              }}
               onRetryLoad={() => void loadSceneLibrary()}
-              onSearch={() => void loadSceneLibrary(queryDraft, 0)}
+              onSearch={() => void loadSceneLibrary(queryDraft.trim(), 0)}
               onSetPage={nextPage => void loadSceneLibrary(undefined, nextPage)}
               page={page}
               query={queryDraft}
@@ -391,18 +410,7 @@ export function ScenePage(): React.JSX.Element {
           onChangeDraft={next => changeEditDraft(view.sceneId, next)}
           onChangeMotion={next => changeMotionDraft(view.sceneId, next)}
           onClearMotion={() => changeMotionDraft(view.sceneId, { description: '', plan: null })}
-          onDelete={async scene => {
-            const confirmed = await confirmAction({
-              confirmLabel: dict.living.scene.historyDeleteLabel,
-              description: dict.living.scene.historyDeleteConfirmDescription,
-              title: dict.living.scene.historyDeleteConfirmTitle,
-              variant: 'destructive'
-            })
-
-            if (confirmed) {
-              handleDelete(scene)
-            }
-          }}
+          onDelete={handleDelete}
           onEdit={() => {
             if (detail) {
               changeEditDraft(detail.id, { title: detail.title, description: detail.description })
@@ -412,7 +420,6 @@ export function ScenePage(): React.JSX.Element {
             const isLive = begin()
             const loaded = await refreshSceneStatus(view.sceneId)
 
-            // await 期间视图可能已切换（viewRef 持最新值），仅当仍停在同一详情时清除错误。
             if (loaded && isLive() && viewRef.current.kind === 'detail' && viewRef.current.sceneId === view.sceneId) {
               setDetailLoadError(null)
             }
@@ -423,12 +430,10 @@ export function ScenePage(): React.JSX.Element {
           onRetryAnalysis={async sceneId => {
             await analyzeScene(sceneId)
           }}
-          onRetryImage={() => reloadSceneImage(view.sceneId)}
           onSave={async sceneId => {
             await saveInfo(sceneId)
           }}
           onSaveAndRegenerate={saveAndRegenerate}
-          onZoom={(url, name) => setZoom({ url, name })}
         />
       ) : (
         <SceneCreateView
@@ -458,7 +463,6 @@ export function ScenePage(): React.JSX.Element {
           onFetchPrompt={handleCreatePrompt}
         />
       )}
-      {zoom ? <PortraitLightbox name={zoom.name} onClose={() => setZoom(null)} url={zoom.url} /> : null}
     </>
   )
 }

@@ -1,45 +1,60 @@
-import type { IpcMain, WebContents } from 'electron'
+import type { WebContents } from 'electron'
 
-import { type DesktopApiOperationKey, IPC, type IpcInvokeContract, type SpiritAgentApiRequest } from '@ipc/contracts'
+import type { AssetRequest, DesktopApiOperationKey, DesktopAssetRequest, SpiritAgentApiRequest } from '@ipc/contracts'
 
-import { type ApiArguments, apiErrorFromResponse } from '../../../shared/api'
+import type { ApiArguments } from '../../../shared/api'
 import { ApiError } from '../../../shared/errors'
 import { isRecord } from '../../../shared/is-record'
+import { isResourceId } from '../../../shared/resource-id'
+import { hasText } from '../../../shared/validation'
 import type { DesktopGateway } from '../backend/gateway'
 import type { BackendHttp } from '../backend/http'
 import { assertApiOperationAllowed } from '../security/api-allowlist'
-import type { BackendConnection } from '../shared/backend-port'
-import { dataUrlFromBuffer } from '../shared/mime'
+import type { BackendConnection, GetCurrentAuth } from '../shared/backend-port'
+import type { MainIpc } from '../shared/ipc'
+import { dataUrlFromBuffer, mimeTypeForPath } from '../shared/mime'
 import { sendToSender } from '../shared/utils'
 
-import { registerApiResult } from './api-result'
-import { type AssetDiskCache, type CachedAsset, resolveBackendAssetUrl } from './asset-disk-cache'
+import { apiResult } from './api-result'
+import { type AssetDiskCache, fetchAsset, resolveBackendAssetUrl } from './asset-disk-cache'
+import type { CachedAsset } from './media-record'
+import type { SessionHistoryDiskCache } from './session-history-disk-cache'
 
-export type GetCurrentAuth = () => null | { sessionId: string; token: string }
-
-/** 取得后端连接并执行调用；401 且失败请求所用 token 仍是当前 token 时，通知发起窗口进入会话过期流程，错误照常抛出；换号前的迟到 401 不影响新会话。 */
 export function createBackendCaller({
-  ensureBackend,
-  getCurrentAuth
+  getCurrentAuth,
+  getPublicBaseUrl
 }: {
-  ensureBackend: () => Promise<BackendConnection>
   getCurrentAuth: GetCurrentAuth
-}): <T>(sender: WebContents, call: (connection: BackendConnection) => Promise<T>) => Promise<T> {
-  return async (sender, call) => {
-    const connection = await ensureBackend()
+  getPublicBaseUrl?: () => string | null
+}) {
+  return async <T>(sender: WebContents, call: (connection: BackendConnection) => Promise<T>): Promise<T> => {
+    const owner = getCurrentAuth()
+    const baseUrl = owner ? owner.baseUrl : getPublicBaseUrl?.()
 
-    try {
-      return await call(connection)
-    } catch (error) {
+    if (!baseUrl) {
+      throw new Error('No backend configured for this session')
+    }
+
+    const assertOwner = () => {
       const current = getCurrentAuth()
 
-      if (
-        error instanceof ApiError &&
-        error.isLoginExpired &&
-        connection.token &&
-        current?.token === connection.token
-      ) {
-        sendToSender(sender, IPC.event.authSessionExpired, current.sessionId)
+      if (current?.sessionId !== owner?.sessionId) {
+        throw new Error('API authentication changed during request')
+      }
+
+      return current
+    }
+
+    try {
+      const result = await call({ baseUrl, token: owner?.token ?? null })
+      assertOwner()
+
+      return result
+    } catch (error) {
+      const current = assertOwner()
+
+      if (error instanceof ApiError && error.isLoginExpired && current && current.token === owner?.token) {
+        sendToSender(sender, 'spiritagent:auth:session-expired', current.sessionId)
       }
 
       throw error
@@ -50,7 +65,7 @@ export function createBackendCaller({
 interface BackendAssetReaderDeps {
   assetDiskCache: AssetDiskCache
   assetFetchTimeoutMs: number
-  ensureBackend: () => Promise<BackendConnection>
+  getPublicBaseUrl: () => string | null
   fetchImpl: typeof globalThis.fetch
   getCurrentAuth: GetCurrentAuth
   getSelectedAccountId: () => string | null
@@ -58,56 +73,48 @@ interface BackendAssetReaderDeps {
 
 interface ConnectionIpcDeps {
   assetDiskCache: AssetDiskCache
-  ensureBackend: () => Promise<BackendConnection>
   invokeApi: BackendHttp['invoke']
-  getGateway: () => DesktopGateway | null
+  gateway: DesktopGateway
+  sessionHistoryDiskCache: SessionHistoryDiskCache
   getCurrentAuth: GetCurrentAuth
   getSelectedAccountId: () => string | null
-  ipcMain: IpcMain
+  ipcMain: MainIpc
   readAsset: ReturnType<typeof createBackendAssetReader>
-}
-
-type AssetRequest = Parameters<IpcInvokeContract['spiritagent:api:asset']>[0]
-
-function assetUrl(request?: AssetRequest): string {
-  const raw = String(request?.url || '')
-
-  if (!raw) {
-    throw new Error('asset url is required')
-  }
-
-  return raw
 }
 
 function isCompanionIdentityAsset(rawUrl: string, baseUrl: string): boolean {
   const { pathname } = new URL(rawUrl, baseUrl)
 
-  return pathname.includes('/api/companion/asset/')
+  return pathname.startsWith('/api/companion/asset/')
 }
 
 export function createBackendAssetReader({
   assetDiskCache,
   assetFetchTimeoutMs,
-  ensureBackend,
+  getPublicBaseUrl,
   fetchImpl,
   getCurrentAuth,
   getSelectedAccountId
-}: BackendAssetReaderDeps): (sender: WebContents, request?: AssetRequest) => Promise<CachedAsset> {
-  const callBackend = createBackendCaller({ ensureBackend, getCurrentAuth })
+}: BackendAssetReaderDeps): (sender: WebContents, request: AssetRequest) => Promise<CachedAsset> {
+  const callBackend = createBackendCaller({ getCurrentAuth, getPublicBaseUrl })
 
-  async function readAsset(sender: WebContents, request?: AssetRequest): Promise<CachedAsset> {
-    const raw = assetUrl(request)
+  async function readAsset(sender: WebContents, request: AssetRequest): Promise<CachedAsset> {
+    const raw = request.url
     const accountId = getSelectedAccountId()
-    const authSessionId = getCurrentAuth()?.sessionId
+    const auth = getCurrentAuth()
+
+    if (auth && auth.accountId !== accountId) {
+      throw new Error('Asset account changed before dispatch')
+    }
 
     const assertCurrentAuth = (): void => {
-      if (getCurrentAuth()?.sessionId !== authSessionId || getSelectedAccountId() !== accountId) {
+      if (getCurrentAuth()?.sessionId !== auth?.sessionId || getSelectedAccountId() !== accountId) {
         throw new Error('Asset authentication changed while loading')
       }
     }
 
-    if (request?.preferCache && !request.reload && accountId) {
-      // 缓存命中无需等待后端就绪，离线启动也能恢复本机资产。
+    if (!auth && request.preferCache && !request.reload && accountId) {
+      // 离线启动可直接恢复本机资产。
       const cached = await assetDiskCache.get(accountId, raw)
       assertCurrentAuth()
 
@@ -119,17 +126,23 @@ export function createBackendAssetReader({
     return callBackend(sender, async connection => {
       assertCurrentAuth()
 
-      if (request?.preferCache || request?.reload || isCompanionIdentityAsset(raw, connection.baseUrl)) {
+      if (request.preferCache || request.reload || isCompanionIdentityAsset(raw, connection.baseUrl)) {
         if (!accountId) {
           throw new Error('An account is required to cache assets')
         }
 
         const asset = await assetDiskCache.ensureCached({
           accountId,
-          preferCache: request?.preferCache,
-          reload: request?.reload,
+          authSessionId: auth?.sessionId,
+          preferCache: request.preferCache,
+          reload: request.reload,
           baseUrl: connection.baseUrl,
-          fetchFn: fetchImpl,
+          // 包括读盘未命中、排队重载和正文中断后的第二次请求。
+          fetchFn: (target, init) => {
+            assertCurrentAuth()
+
+            return fetchImpl(target, init)
+          },
           rawUrl: raw,
           timeoutMs: assetFetchTimeoutMs,
           token: connection.token || undefined
@@ -140,22 +153,14 @@ export function createBackendAssetReader({
         return asset
       }
 
-      const res = await fetchImpl(resolveBackendAssetUrl(raw, connection.baseUrl), {
+      const { asset } = await fetchAsset(fetchImpl, resolveBackendAssetUrl(raw, connection.baseUrl), {
         headers: connection.token ? { Authorization: `Bearer ${connection.token}` } : {},
         signal: AbortSignal.timeout(assetFetchTimeoutMs)
       })
 
-      if (!res.ok) {
-        throw await apiErrorFromResponse(res)
-      }
-
-      const buffer = Buffer.from(await res.arrayBuffer())
       assertCurrentAuth()
 
-      return {
-        buffer,
-        mime: res.headers.get('content-type') || 'application/octet-stream'
-      }
+      return asset
     })
   }
 
@@ -164,81 +169,108 @@ export function createBackendAssetReader({
 
 export function registerConnectionIpc({
   assetDiskCache,
-  ensureBackend,
   invokeApi,
-  getGateway,
+  gateway,
+  sessionHistoryDiskCache,
   getCurrentAuth,
   getSelectedAccountId,
   ipcMain,
   readAsset
 }: ConnectionIpcDeps): void {
-  const callBackend = createBackendCaller({ ensureBackend, getCurrentAuth })
+  const callBackend = createBackendCaller({ getCurrentAuth })
 
-  registerApiResult(ipcMain, IPC.invoke.api, async (event, request: SpiritAgentApiRequest) => {
-    assertApiOperationAllowed(request?.operation)
+  ipcMain.handle(
+    'spiritagent:api',
+    apiResult(async (event, request: SpiritAgentApiRequest) => {
+      assertApiOperationAllowed(request?.operation)
 
-    const auth = getCurrentAuth()
+      const auth = getCurrentAuth()
 
-    if (!auth || request.authSessionId !== auth.sessionId || !isRecord(request.input)) {
-      throw new Error('API authentication changed before dispatch')
-    }
-
-    return callBackend(event.sender, connection => {
-      const current = getCurrentAuth()
-
-      if (current?.sessionId !== auth?.sessionId || connection.token !== (current?.token ?? null)) {
-        throw new Error('API authentication changed while resolving backend')
+      if (!auth || request.authSessionId !== auth.sessionId || !isRecord(request.input)) {
+        throw new Error('API authentication changed before dispatch')
       }
 
       if (request.operation === 'sessions.snapshot') {
         const inputPath: unknown = request.input.path
         const sessionId = isRecord(inputPath) ? inputPath.session_id : undefined
 
-        if (typeof sessionId !== 'string' || !sessionId) {
+        if (!isResourceId(sessionId)) {
           throw new Error('A conversation is required')
         }
 
-        const load = (streamId?: string, signal?: AbortSignal) =>
-          invokeApi(
-            connection.baseUrl,
-            connection.token || undefined,
-            'sessions.snapshot',
-            {
-              path: { session_id: sessionId },
-              query: streamId ? { stream_id: streamId } : {}
-            },
-            { signal }
-          )
+        return sessionHistoryDiskCache.synchronize(auth.accountId, sessionId, () =>
+          callBackend(event.sender, connection => {
+            const load = (streamId?: string, signal?: AbortSignal) =>
+              invokeApi(
+                connection.baseUrl,
+                connection.token || undefined,
+                'sessions.snapshot',
+                {
+                  path: { session_id: sessionId },
+                  query: streamId ? { stream_id: streamId } : {}
+                },
+                { signal }
+              )
 
-        return getGateway()?.synchronize(auth.sessionId, sessionId, load) ?? load()
+            return gateway.synchronize(auth.sessionId, sessionId, load, event.sender.id)
+          })
+        )
       }
 
-      return invokeApi<DesktopApiOperationKey>(
-        connection.baseUrl,
-        connection.token || undefined,
-        request.operation,
-        ...([request.input] as ApiArguments<DesktopApiOperationKey>)
+      return callBackend(event.sender, connection =>
+        invokeApi<DesktopApiOperationKey>(
+          connection.baseUrl,
+          connection.token || undefined,
+          request.operation,
+          ...([request.input] as ApiArguments<DesktopApiOperationKey>)
+        )
       )
     })
+  )
+
+  function assertAssetOwner(request: DesktopAssetRequest & { cacheOnly?: boolean }, bytes = false) {
+    if (
+      !hasText(request?.url) ||
+      (request.preferCache !== undefined && typeof request.preferCache !== 'boolean') ||
+      (request.reload !== undefined && typeof request.reload !== 'boolean') ||
+      (request.cacheOnly !== undefined && (bytes || typeof request.cacheOnly !== 'boolean'))
+    ) {
+      throw new Error('Invalid asset request')
+    }
+
+    // 启动头像恢复早于鉴权完成，只允许读取同一账户的磁盘副本。
+    if (
+      request.accountId !== getSelectedAccountId() ||
+      (!request.cacheOnly && request.authSessionId !== (getCurrentAuth()?.sessionId ?? null))
+    ) {
+      throw new Error('Asset request belongs to a different session')
+    }
+  }
+
+  ipcMain.handle('spiritagent:api:asset', async (event, request) => {
+    assertAssetOwner(request)
+    const { accountId, cacheOnly, url } = request
+
+    const asset = cacheOnly
+      ? accountId
+        ? await assetDiskCache.get(accountId, url)
+        : null
+      : await readAsset(event.sender, request)
+
+    assertAssetOwner(request)
+
+    return asset && dataUrlFromBuffer(asset.buffer, asset.mime)
   })
 
-  ipcMain.handle(
-    IPC.invoke.apiAsset,
-    async (event, request?: Parameters<IpcInvokeContract['spiritagent:api:asset']>[0]) => {
-      const accountId = getSelectedAccountId()
-
-      const asset = request?.cacheOnly
-        ? accountId
-          ? await assetDiskCache.get(accountId, assetUrl(request))
-          : null
-        : await readAsset(event.sender, request)
-
-      return asset && getSelectedAccountId() === accountId ? dataUrlFromBuffer(asset.buffer, asset.mime) : null
-    }
-  )
-  ipcMain.handle(IPC.invoke.apiAssetBuffer, async (event, request?: AssetRequest) => {
+  ipcMain.handle('spiritagent:api:asset-buffer', async (event, request) => {
+    assertAssetOwner(request, true)
     const asset = await readAsset(event.sender, request)
+    assertAssetOwner(request, true)
+    const mime = asset.mime.split(';', 1)[0].trim().toLowerCase()
 
-    return asset.buffer
+    return {
+      bytes: asset.buffer,
+      mime: mime && mime !== 'application/octet-stream' ? mime : mimeTypeForPath(request.url.split(/[?#]/, 1)[0])
+    }
   })
 }

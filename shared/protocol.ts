@@ -1,6 +1,8 @@
 import type { ApiOperations, ApiSchemas } from './api.generated'
 import { SOCIAL_PLATFORMS } from './api.generated'
+import { isRecord } from './is-record'
 import { isResourceId } from './resource-id'
+import { hasText, isDateTime } from './validation'
 
 /** 图像迭代意图：微调上一版，或从固定参考重新生成。与后端 ImageReviseMode 对齐。 */
 export type ImageReviseMode = 'edit' | 'regenerate'
@@ -63,7 +65,7 @@ export type TopicFeedbackValue = 'like' | 'less' | null
 export type TopicFeedbackSnapshot = ApiSchemas['TopicFeedbackSnapshot']
 
 /** 链接卡仅打开对应平台的 HTTPS 原文，持久数据也必须经过此边界。 */
-export function companionLinkUrl(bubble: CompanionLinkBubble): string | null {
+export function companionLinkUrl(bubble: Pick<CompanionLinkBubble, 'platform' | 'url'>): string | null {
   try {
     const url = new URL(bubble.url)
     const hosts = SOCIAL_PLATFORMS[bubble.platform].hosts
@@ -81,22 +83,27 @@ export function companionLinkUrl(bubble: CompanionLinkBubble): string | null {
   }
 }
 
-export function isTopicFeedbackSnapshot(value: unknown): value is TopicFeedbackSnapshot {
-  if (
-    typeof value !== 'object' ||
-    value === null ||
-    !('topic_id' in value) ||
-    !('value' in value) ||
-    !('updated_at' in value)
-  ) {
+export function isCompanionLink(value: unknown): value is CompanionLinkBubble {
+  if (!isRecord(value) || value.type !== 'link') {
     return false
   }
-
+  const { platform, url } = value
   return (
     isResourceId(value.topic_id) &&
+    hasText(value.title) &&
+    isDateTime(value.published_at) &&
+    (platform === 'x' || platform === 'xiaohongshu' || platform === 'bilibili') &&
+    typeof url === 'string' &&
+    companionLinkUrl({ platform, url }) !== null
+  )
+}
+
+export function isTopicFeedbackSnapshot(value: unknown): value is TopicFeedbackSnapshot {
+  return (
+    isRecord(value) &&
+    isResourceId(value.topic_id) &&
     (value.value === 'like' || value.value === 'less' || value.value === null) &&
-    (value.updated_at === null ||
-      (typeof value.updated_at === 'string' && Number.isFinite(Date.parse(value.updated_at))))
+    (value.updated_at === null || isDateTime(value.updated_at))
   )
 }
 

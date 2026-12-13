@@ -1,8 +1,9 @@
-import type { IpcMain, WebContents } from 'electron'
+import type { WebContents } from 'electron'
 
-import { IPC, type PresentationMode, type PresentationState, type StageActivity } from '@ipc/contracts'
+import type { PresentationMode, PresentationState } from '@ipc/contracts'
 
 import { registerDesktopPresentationIpc } from '../../ipc/desktop-presentation'
+import type { MainIpc } from '../../shared/ipc'
 import { sendToWindow } from '../../shared/utils'
 import type { createDesktopBackgroundRuntime } from '../desktop-background-runtime'
 import type { createDesktopHealth } from '../desktop-health'
@@ -28,13 +29,11 @@ interface DesktopIpcRuntime {
   assertDesktop: (sender: WebContents) => void
   assertSettings: (sender: WebContents) => void
   serial: <T>(task: () => Promise<T>) => Promise<T>
-  isDisposed: () => boolean
   publish: () => void
-  setStageActivity: (activity: StageActivity) => void
 }
 
 /** 桌面 IPC 注册表：只做通道到装配根命令的映射。 */
-export function registerDesktopIpc(ipcMain: IpcMain, runtime: DesktopIpcRuntime): () => void {
+export function registerDesktopIpc(ipcMain: MainIpc, runtime: DesktopIpcRuntime): () => void {
   const { windows, background, health, native } = runtime
 
   const disposePresentation = registerDesktopPresentationIpc(
@@ -82,17 +81,12 @@ export function registerDesktopIpc(ipcMain: IpcMain, runtime: DesktopIpcRuntime)
       },
       heartbeat: health.heartbeat,
       hostReady: runtime.hostReady,
-      setBackground: (sender, raw) => (runtime.isDisposed() ? Promise.resolve() : background.set(sender, raw)),
+      setBackground: background.set,
       backgroundReady: win => {
-        sendToWindow(win, IPC.event.backgroundMedia, background.getState())
+        sendToWindow(win, 'spiritagent:background:media', background.getState())
         windows.reportReady(win)
       },
-      acknowledgeBackground: background.acknowledge,
-      stageActivity: activity => {
-        if (!runtime.isDisposed()) {
-          runtime.setStageActivity(activity)
-        }
-      }
+      acknowledgeBackground: background.acknowledge
     }
   )
 

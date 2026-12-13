@@ -23,6 +23,10 @@ import { loadVisualDetail, refreshVisuals } from './library'
 import { VISUAL_BODY, VISUAL_FIELD, VISUAL_META } from './visual-text'
 import { $visualsUi, updateVisualsUi } from './visuals-state'
 
+async function refreshAnalysis(visualId: string) {
+  await Promise.all([loadVisualDetail(visualId, { fresh: true }), refreshVisuals()])
+}
+
 export function VisualImportAnalysis({
   job,
   visualId
@@ -55,7 +59,7 @@ export function VisualImportAnalysis({
     void run(
       async () => {
         await visualsApi.analyze(visualId, { ...body, expected_revision: job.revision })
-        await Promise.all([loadVisualDetail(visualId, { fresh: true }), refreshVisuals()])
+        await refreshAnalysis(visualId)
       },
       { failure: a.failed }
     )
@@ -69,7 +73,7 @@ export function VisualImportAnalysis({
           <p className={`whitespace-pre-wrap break-words ${VISUAL_BODY}`}>{job.user_notes}</p>
         </div>
       ) : null}
-      {review ? <MediaReviewButton jobId={job.id} /> : null}
+      {review ? <MediaReviewButton jobId={job.id} onChanged={() => refreshAnalysis(visualId)} /> : null}
       {applyResult ? (
         <button disabled={busy} onClick={() => command({ command: 'apply_result' })} type="button">
           {a.applyResult}
@@ -185,7 +189,7 @@ function MaterialRow({
         try {
           await visualsApi.analyze(visualId, materialSelection(component, command, notes, materialId))
         } finally {
-          await Promise.all([loadVisualDetail(visualId, { fresh: true }), refreshVisuals()])
+          await refreshAnalysis(visualId)
         }
       },
       { failure: a.failed }

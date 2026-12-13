@@ -1,12 +1,12 @@
 import { useStore } from '@nanostores/react'
 import { computed } from 'nanostores'
-import { useMemo } from 'react'
+import { useMemo, useSyncExternalStore } from 'react'
 
 import { voicePlaybackKey } from '@ipc/contracts'
 
 import { $chatReadThrough, isVoiceUnread } from './chat-read'
 import { getConversationRuntime } from './chat-store'
-import { pendingMessages } from './pending-messages'
+import { $pendingSessionIds } from './pending-messages'
 import { getVoicePlaybackStore } from './voice-playback'
 
 // 查看消息、展开台词和听完语音是独立状态；先取得收听快照，避免重启时把已听语音短暂报成未听。
@@ -20,11 +20,11 @@ export function useConversationUnread(sessionId: string | null) {
         [
           runtime.$chatMessageList,
           runtime.$chatMessageBodies.$structureRevision,
-          playback.$voicePlaybackRecords,
+          playback.$readRevision,
           playback.$voicePlaybackLoaded,
           $chatReadThrough
         ],
-        (list, _revision, records, loaded, readThrough) => {
+        (list, _revision, _readRevision, loaded, readThrough) => {
           if (!sessionId || !loaded) {
             return null
           }
@@ -44,7 +44,7 @@ export function useConversationUnread(sessionId: string | null) {
             ) {
               const key = voicePlaybackKey(item.backendMessageId, body.replyIndex)
 
-              if (isVoiceUnread(records[key], item.backendMessageId, readThrough)) {
+              if (isVoiceUnread(playback.recordFor(key), item.backendMessageId, readThrough)) {
                 return key
               }
             }
@@ -56,13 +56,12 @@ export function useConversationUnread(sessionId: string | null) {
     [runtime, playback, sessionId]
   )
 
-  const $hasPending = useMemo(
-    () => computed(pendingMessages.$atom, messages => messages.some(message => message.sessionId === sessionId)),
-    [sessionId]
-  )
-
   const firstUnread = useStore($firstUnread)
-  const hasPending = useStore($hasPending)
+
+  const hasPending = useSyncExternalStore(
+    $pendingSessionIds.listen,
+    () => sessionId !== null && $pendingSessionIds.get().has(sessionId)
+  )
 
   return { hasUnread: hasPending || firstUnread !== null, firstUnread }
 }

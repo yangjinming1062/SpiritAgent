@@ -8,8 +8,6 @@ import { createRoot } from 'react-dom/client'
 import { ProxyGatewayPump } from '@/app/runtime/proxy-runtime'
 import { useAccountLifecycle } from '@/app/workflows/account-lifecycle'
 import { ensureCompanionHydrated } from '@/features/character'
-import { initGlassBudgetGuard } from '@/shared/lib/apply-no-blur'
-import { createGatewayView } from '@/shared/lib/gateway-view'
 import { CaptureWindowIdContext, useWindowMouseCapture } from '@/shared/lib/interactive-regions'
 import { log } from '@/shared/lib/log'
 import { desktopPlatform, shellApi } from '@/shared/platform/desktop'
@@ -50,7 +48,6 @@ function SurfaceAuthBootstrap(): null {
 
 function SurfaceLifecycle({ role }: { role: 'main' | 'desktop' }): React.JSX.Element {
   useAccountLifecycle()
-  useEffect(() => initGlassBudgetGuard(), [])
 
   return role === 'desktop' ? <DesktopLifecycle /> : <SurfaceAuthBootstrap />
 }
@@ -97,7 +94,7 @@ export function bootstrapSurface(role: 'main' | 'desktop', RootComponent: React.
   setSurfaceRole(role)
   initRenderer()
 
-  setPrimaryGateway(createGatewayView())
+  setPrimaryGateway({ isPresentationHost: false })
 
   const container = document.getElementById('root')
 

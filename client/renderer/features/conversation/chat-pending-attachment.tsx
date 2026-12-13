@@ -1,33 +1,47 @@
-import { useResolvedMediaSrc } from '@/features/media'
+import { openMediaViewer, useResolvedMediaSrc } from '@/features/media'
 import { FileText, FolderOpen, Video, X } from '@/shared/lib/icons'
 import { cn } from '@/shared/lib/utils'
-import { presentationPorts } from '@/shared/presentation-ports'
 import { useStrings } from '@/shared/strings'
+import type { PendingAttachment } from '@client-shared/ipc/ui-state'
 import type { ChatAttachment } from '@protocol'
 
-import type { PendingAttachment } from './chat-store'
+import { basename } from './chat-path'
 import { useConversationView } from './conversation-view'
 
-function PendingImageThumb({ alt, path }: { alt?: string; path: string }): React.JSX.Element {
+function PendingImageThumb({
+  alt,
+  path,
+  localFile = false
+}: {
+  alt?: string
+  path: string
+  localFile?: boolean
+}): React.JSX.Element {
   const { viewId } = useConversationView()
   const dict = useStrings()
-  const media = useResolvedMediaSrc({ type: 'image', url: path })
+  const media = useResolvedMediaSrc({ type: 'image', url: path }, localFile)
 
   return (
     <button
-      className="block h-16 w-16 shrink-0 cursor-zoom-in overflow-hidden rounded-lg border border-line-standard bg-fill-trough p-0 transition hover:border-line-strong"
-      onClick={() => presentationPorts().openMediaViewer({ type: 'image', url: path }, viewId)}
+      className="block size-10 shrink-0 cursor-zoom-in overflow-hidden rounded-lg border border-line-standard bg-fill-trough p-0 transition hover:border-line-strong"
+      disabled={media.status === 'loading'}
+      onClick={
+        media.status === 'failed'
+          ? media.onRetry
+          : () => media.src && openMediaViewer({ type: 'image', url: localFile ? media.src : path }, viewId)
+      }
       type="button"
     >
       {media.status === 'ready' ? (
         <img
           alt={alt ?? dict.chat.attachment.pendingImageAlt}
-          className="block h-full w-full object-cover"
+          className="block h-full w-full object-contain"
+          onError={media.onError}
           src={media.src}
         />
       ) : (
         <span className="flex h-full w-full items-center justify-center px-1 text-center text-[10px] text-faint">
-          {media.status === 'failed' ? dict.chat.media.loadFailed : dict.chat.attachment.loading}
+          {media.status === 'failed' ? dict.chat.attachment.retry : dict.chat.attachment.loading}
         </span>
       )}
     </button>
@@ -56,11 +70,11 @@ function AttachmentChip({ children, onRemove, removeLabel, sending }: Attachment
       {!sending && (
         <button
           aria-label={removeLabel}
-          className="shrink-0 rounded-md p-1 text-faint transition hover:bg-fill-hover hover:text-strong"
+          className="shrink-0 rounded-md p-1.5 text-muted transition hover:bg-fill-hover hover:text-strong"
           onClick={onRemove}
           type="button"
         >
-          <X className="size-3" />
+          <X className="size-3.5" />
         </button>
       )}
     </AttachmentChipShell>
@@ -73,15 +87,15 @@ export function EditRetainedAttachments({ attachments }: { attachments: ChatAtta
 
   return (
     <div className="flex flex-col gap-1">
-      {attachments.map(item =>
+      {attachments.map((item, i) =>
         item.type === 'image' ? (
-          <AttachmentChipShell key={item.url}>
+          <AttachmentChipShell key={i}>
             <PendingImageThumb alt={dict.chat.edit.retainedImage} path={item.url} />
             <span className="truncate text-[11px] text-body">{dict.chat.edit.retainedImage}</span>
           </AttachmentChipShell>
         ) : (
-          <AttachmentChipShell key={item.url}>
-            <Video className="size-3.5 shrink-0 text-rose-400" />
+          <AttachmentChipShell key={i}>
+            <Video className="size-3.5 shrink-0 text-danger-fg" />
             <span className="truncate text-[11px] text-body">{dict.chat.edit.retainedVideo}</span>
           </AttachmentChipShell>
         )
@@ -92,7 +106,7 @@ export function EditRetainedAttachments({ attachments }: { attachments: ChatAtta
 
 interface PendingAttachmentViewProps {
   onRemove: () => void
-  onRetry?: () => void
+  onRetry: () => void
   pending: PendingAttachment
   sending: boolean
 }
@@ -108,7 +122,11 @@ export function PendingAttachmentView({
   if (pending.type === 'image') {
     return (
       <AttachmentChip onRemove={onRemove} removeLabel={dict.chat.attachment.removeImage} sending={sending}>
-        <PendingImageThumb path={pending.value} />
+        <PendingImageThumb
+          alt={pending.fileName}
+          localFile={!/^(?:https?:|data:)/.test(pending.value)}
+          path={pending.value}
+        />
         <span className="truncate flex-1 text-[11px] text-body">
           {sending ? dict.chat.attachment.sendingImage : pending.fileName || dict.chat.attachment.addedImage}
         </span>
@@ -119,20 +137,20 @@ export function PendingAttachmentView({
   if (pending.type === 'video') {
     return (
       <AttachmentChip onRemove={onRemove} removeLabel={dict.chat.attachment.removeVideo} sending={sending}>
-        <Video className="size-3.5 shrink-0 text-rose-400" />
-        <span className="max-w-40 shrink truncate text-[11px] text-body">{pending.fileName}</span>
+        <Video className="size-3.5 shrink-0 text-danger-fg" />
+        <span className="max-w-40 shrink truncate text-[11px] text-body" title={pending.path}>
+          {basename(pending.path)}
+        </span>
         {pending.status === 'uploading' && (
           <span className="text-[10px] text-faint">{dict.chat.attachment.uploading}</span>
         )}
-        {pending.status === 'ready' && (
-          <span className="text-[10px] text-emerald-400">{dict.chat.attachment.ready}</span>
-        )}
+        {pending.status === 'ready' && <span className="text-[10px] text-success">{dict.chat.attachment.ready}</span>}
         {pending.status === 'error' && (
           <>
-            <span className="min-w-0 flex-1 truncate text-[10px] text-amber-300/80" title={pending.error}>
+            <span className="min-w-0 flex-1 truncate text-[10px] text-warning" title={pending.error}>
               {pending.error}
             </span>
-            {onRetry && (
+            {!sending && (
               <button
                 className="shrink-0 rounded-md px-1.5 py-0.5 text-[10px] text-muted transition hover:bg-fill-hover hover:text-strong"
                 onClick={onRetry}
@@ -156,13 +174,13 @@ export function PendingAttachmentView({
       removeLabel={folder ? dict.chat.attachment.removeFolder : dict.chat.attachment.removeFile}
       sending={sending}
     >
-      <Icon className={cn('size-3.5 shrink-0', folder ? 'text-amber-400' : 'text-accent')} />
+      <Icon className={cn('size-3.5 shrink-0', folder ? 'text-warning' : 'text-accent')} />
       <div className="flex min-w-0 flex-1 flex-col">
         <span className="truncate text-[11px] font-medium text-strong" title={pending.path}>
-          {pending.type === 'file' ? pending.fileName : pending.folderName}
+          {basename(pending.path)}
         </span>
       </div>
-      <span className="rounded bg-fill-hover px-1 py-0.2 text-[9px] text-faint">
+      <span className="rounded bg-fill-hover px-1 py-0.5 text-[9px] text-faint">
         {folder ? dict.chat.attachment.folderBadge : dict.chat.attachment.fileBadge}
       </span>
     </AttachmentChip>

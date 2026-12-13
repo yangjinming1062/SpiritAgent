@@ -1,5 +1,7 @@
+import { blobToDataUrl } from '@/shared/lib/blob-data-url'
 import { log } from '@/shared/lib/log'
-import { backendApi, fileApi } from '@/shared/platform/desktop'
+import { loadAssetDataUrl } from '@/shared/lib/media-cache'
+import { fileApi } from '@/shared/platform/desktop'
 import { getStrings } from '@/shared/strings'
 
 export interface PickedImage {
@@ -8,21 +10,19 @@ export interface PickedImage {
   previewUrl: string
 }
 
-// 与后端 AvatarFromImageRequest 上限对齐——更大的请求会被拒为 422，用户无从操作，所以这里先给提示直接拒收。
 const MAX_IMAGE_BASE64 = 8 * 1024 * 1024
+const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
 
-/** 解析 `data:<mime>;base64,<载荷>`；形式不符或载荷为空返回 null，缺省类型按 image/png。 */
 export function parseImageDataUrl(dataUrl: string): PickedImage | null {
-  const match = /^data:([^;,]+)?;base64,([\s\S]+)$/.exec(dataUrl)
+  const match = /^data:([^;,]+);base64,([A-Za-z0-9+/]+={0,2})$/.exec(dataUrl)
 
-  if (!match?.[2]) {
+  if (!match || !IMAGE_TYPES.includes(match[1]) || match[2].length % 4 !== 0) {
     return null
   }
 
-  return { base64: match[2], contentType: match[1] || 'image/png', previewUrl: dataUrl }
+  return { base64: match[2], contentType: match[1], previewUrl: dataUrl }
 }
 
-/** `null` when the user cancels or the file is unreadable; `error` is user-facing copy. */
 export async function pickAvatarImage(title: string): Promise<{ image: PickedImage } | { error: string } | null> {
   try {
     const [path] = await fileApi().selectPaths({
@@ -48,11 +48,10 @@ export async function pickAvatarImage(title: string): Promise<{ image: PickedIma
   }
 }
 
-/** Reads drag-and-drop and clipboard image data through the same upload size limit. */
 export async function readPickedImageFile(file: File): ReturnType<typeof pickAvatarImage> {
   const t = getStrings().common.imagePick
 
-  if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type)) {
+  if (!IMAGE_TYPES.includes(file.type)) {
     return { error: t.readFailed }
   }
 
@@ -61,15 +60,7 @@ export async function readPickedImageFile(file: File): ReturnType<typeof pickAva
   }
 
   try {
-    const dataUrl = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader()
-      reader.onerror = () => reject(reader.error)
-      reader.onload = () =>
-        typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('Invalid image data'))
-      reader.readAsDataURL(file)
-    })
-
-    const image = parseImageDataUrl(dataUrl)
+    const image = parseImageDataUrl(await blobToDataUrl(file))
 
     return image ? { image } : { error: t.readFailed }
   } catch (error) {
@@ -79,19 +70,17 @@ export async function readPickedImageFile(file: File): ReturnType<typeof pickAva
   }
 }
 
-/** `null` on failure — the raw URL is the thing the renderer can't reach, so returning it would render a broken image. */
 export async function resolvePortraitUrl(
   assetUrl: string | null | undefined,
-  options?: { cacheOnly?: boolean; preferCache?: boolean }
+  options?: { cacheOnly?: boolean; preferCache?: boolean; reload?: boolean }
 ): Promise<string | null> {
   if (!assetUrl) {
     return null
   }
 
   try {
-    return await backendApi().apiAsset({
-      cacheOnly: options?.cacheOnly,
-      preferCache: options?.preferCache,
+    return await loadAssetDataUrl({
+      ...options,
       url: assetUrl
     })
   } catch (error) {

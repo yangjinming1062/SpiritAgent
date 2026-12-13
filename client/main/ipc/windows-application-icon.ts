@@ -1,13 +1,11 @@
-import { execFile } from 'node:child_process'
 import path from 'node:path'
-import { promisify } from 'node:util'
 
 import { app, nativeImage, shell } from 'electron'
 import log from 'electron-log/main'
 
 import { isShellNamespaceTarget } from './windows-installed-apps'
+import { readWindowsJson } from './windows-powershell'
 
-const execFileAsync = promisify(execFile)
 const ICON_SIZE = 64
 const MAX_NATIVE_BATCH = 64
 
@@ -24,15 +22,8 @@ interface PendingIcon {
 }
 
 const pending = new Map<string, PendingIcon>()
-let reading = false
 
-async function extractIcons(sources: IconSource[]): Promise<(string | null)[]> {
-  const input = Buffer.from(JSON.stringify(sources)).toString('base64')
-
-  const command = String.raw`
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+const ICON_SCRIPT = String.raw`
 Add-Type -TypeDefinition @'
 using System;
 using System.Drawing;
@@ -128,48 +119,37 @@ $icons = @(foreach ($source in $sources) {
 ConvertTo-Json -InputObject $icons -Compress
 `
 
-  const powershell = path.join(
-    process.env.SystemRoot || 'C:\\Windows',
-    'System32',
-    'WindowsPowerShell',
-    'v1.0',
-    'powershell.exe'
-  )
+async function extractIcons(sources: IconSource[]): Promise<(string | null)[]> {
+  const icons = await readWindowsJson(ICON_SCRIPT, sources)
 
-  const execution = execFileAsync(
-    powershell,
-    ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')],
-    { windowsHide: true, timeout: 15_000, maxBuffer: 2 * 1024 * 1024, encoding: 'utf8' }
-  )
-
-  // 输入走 stdin，避免批量长路径超过 Windows 命令行上限；进程失败由 execution 报告。
-  execution.child.stdin?.on('error', () => {})
-  execution.child.stdin?.end(input)
-  const { stdout, stderr } = await execution
-
-  if (stderr.trim()) {
-    log.warn('[Dock] native icon extraction:', stderr.trim())
-  }
-
-  const icons: unknown = JSON.parse(stdout.replace(/^\uFEFF/, ''))
-
-  if (
-    !Array.isArray(icons) ||
-    icons.length !== sources.length ||
-    icons.some(icon => icon !== null && typeof icon !== 'string')
-  ) {
+  if (!Array.isArray(icons) || icons.length !== sources.length) {
     throw new Error('Windows 图标读取返回了无效数据。')
   }
 
-  return icons
+  return icons.map((icon: unknown) => {
+    if (
+      icon === null ||
+      (typeof icon === 'string' && /^data:image\/png;base64,iVBORw0KGgo[A-Za-z0-9+/]+={0,2}$/.test(icon))
+    ) {
+      return icon
+    }
+
+    log.warn('[Dock] Invalid native icon data')
+
+    return null
+  })
 }
 
 async function drainIcons(): Promise<void> {
   while (pending.size) {
-    const batch = [...pending.entries()].slice(0, MAX_NATIVE_BATCH)
+    const batch: [string, PendingIcon][] = []
 
-    for (const [key] of batch) {
-      pending.delete(key)
+    for (const entry of pending) {
+      batch.push(entry)
+
+      if (batch.length === MAX_NATIVE_BATCH) {
+        break
+      }
     }
 
     let icons: (string | null)[] = []
@@ -180,10 +160,14 @@ async function drainIcons(): Promise<void> {
       log.warn('[Dock] native icon extraction failed:', error)
     }
 
-    batch.forEach(([, item], index) => item.resolvers.forEach(resolve => resolve(icons[index] ?? null)))
-  }
+    batch.forEach(([key, item], index) => {
+      pending.delete(key)
 
-  reading = false
+      for (const resolve of item.resolvers) {
+        resolve(icons[index] ?? null)
+      }
+    })
+  }
 }
 
 function readNativeIcon(source: IconSource): Promise<string | null> {
@@ -200,8 +184,7 @@ function readNativeIcon(source: IconSource): Promise<string | null> {
 
     pending.set(key, { source, resolvers: [resolve] })
 
-    if (!reading) {
-      reading = true
+    if (pending.size === 1) {
       setImmediate(() => void drainIcons())
     }
   })

@@ -1,44 +1,49 @@
-// 主窗口生命周期与内嵌伙伴的实际可见资格。
-
 import {
-  BrowserWindow,
-  type IpcMain,
+  type BrowserWindow,
   type IpcMainInvokeEvent,
   powerMonitor,
   type Rectangle,
   screen,
   type WebContents
 } from 'electron'
+// 主窗口生命周期与内嵌伙伴的实际可见资格。
 
 import {
+  DEFAULT_NAVIGATION,
   type DesktopSurfaceChangedEvent,
   type DesktopSurfaceOpenPayload,
-  IPC,
   normalizeAppNavigation,
   type SurfaceCompanionPreference,
   type SurfaceCompanionState
 } from '@ipc/contracts'
-import { clamp, errorMessage } from '@runtime'
+import { clamp } from '@runtime'
 
+import { isRecord } from '../../../shared/is-record'
 import { isSenderWindow } from '../security/ipc-trust'
-import { broadcastToAllWindows, createSerialQueue, isWindowShown, setWindowIgnoreMouseEvents } from '../shared/utils'
+import type { MainIpc } from '../shared/ipc'
+import {
+  broadcastToRenderers,
+  createSerialQueue,
+  isWindowShown,
+  sameBounds,
+  setWindowIgnoreMouseEvents
+} from '../shared/utils'
 
 import { PANEL_SIZE, parseCompanionPreference } from './surface-companion'
 
 export interface SurfacesManager {
+  beginLockProbe: () => (locked: boolean | null) => boolean
   closeSurface: () => Promise<void>
   getWindow: () => BrowserWindow | null
   isOpen: () => boolean
-  /** sender 是否为该入口面当前窗口的 webContents；用于只允许特定入口调用的通道。 */
   isSurfaceSender: (sender: Pick<WebContents, 'id'>) => boolean
   minimizeWindow: (win: BrowserWindow) => void
   onWindowClosed: (win: BrowserWindow) => void
   onWindowLoading: (win: BrowserWindow) => void
   openSurface: (payload?: DesktopSurfaceOpenPayload) => Promise<void>
   restoreMainWindow: (payload: DesktopSurfaceOpenPayload) => Promise<void>
-  /** 精灵窗显示、隐藏、最小化或还原后调用，向各窗口发布含 `spriteVisible` 的新快照。 */
   publishSpriteVisibility: () => void
-  registerIpcHandlers: (deps: { ipcMain: IpcMain }) => void
+  registerIpcHandlers: (deps: { ipcMain: MainIpc }) => void
   toggleMaximizeWindow: (win: BrowserWindow) => void
   toggleSurface: (payload?: DesktopSurfaceOpenPayload) => Promise<void>
   /** 跟随锁屏与显示器变化，须在 app ready 后调用一次。 */
@@ -46,6 +51,7 @@ export interface SurfacesManager {
 }
 
 interface SurfacesManagerOptions {
+  onScreenLockChanged: (locked: boolean) => void
   authIdentity: () => string | null
   createWindow: (payload?: DesktopSurfaceOpenPayload) => Promise<BrowserWindow>
   getCompanionPreference: () => SurfaceCompanionPreference
@@ -60,32 +66,72 @@ interface SurfacesManagerOptions {
   syncSpriteToDisplay: (display: Electron.Display) => void
 }
 
-interface CallLayout {
-  bounds: Rectangle
-  expanded: boolean
-  maximized: boolean
-  normalBounds: Rectangle | null
-}
-
 interface SurfaceWindowState {
   win: BrowserWindow
   minimizing: boolean
   normalBounds: Rectangle | null
-  expanded: boolean
-  call: CallLayout | null
+  call: { bounds: Rectangle; maximized: boolean } | null
+  maximizeOnShow: boolean
+  displayId?: number
+  syncTimer?: ReturnType<typeof setTimeout>
 }
 
-// 通话占满整窗时临时压低最小尺寸；退出后恢复创建时的下限。
-const CALL_WINDOW_SIZE = { width: 420, height: 760 }
-const CALL_WINDOW_MIN = { width: 320, height: 480 }
+function windowBounds(win: BrowserWindow): Rectangle {
+  return process.platform === 'win32' ? win.getContentBounds() : win.getBounds()
+}
+
+function fitWindowBounds(bounds: Rectangle, area: Rectangle): Rectangle {
+  const width = Math.min(area.width, Math.max(PANEL_SIZE.minWidth, bounds.width))
+  const height = Math.min(area.height, Math.max(PANEL_SIZE.minHeight, bounds.height))
+
+  return {
+    width,
+    height,
+    x: clamp(bounds.x, area.x, area.x + area.width - width),
+    y: clamp(bounds.y, area.y, area.y + area.height - height)
+  }
+}
+
+function callWindowBounds(area: Rectangle): Rectangle {
+  const width = Math.min(420, Math.max(1, area.width - 32))
+  const height = Math.min(760, Math.max(1, area.height - 32))
+
+  return {
+    width,
+    height,
+    x: Math.round(area.x + (area.width - width) / 2),
+    y: Math.round(area.y + (area.height - height) / 2)
+  }
+}
+
+function applyWindowBounds(win: BrowserWindow, bounds: Rectangle, call = false): void {
+  const minWidth = Math.min(call ? 320 : PANEL_SIZE.minWidth, bounds.width)
+  const minHeight = Math.min(call ? 480 : PANEL_SIZE.minHeight, bounds.height)
+  const [width, height] = win.getMinimumSize()
+
+  if (width !== minWidth || height !== minHeight) {
+    win.setMinimumSize(minWidth, minHeight)
+  }
+
+  if (sameBounds(windowBounds(win), bounds)) {
+    return
+  }
+
+  if (process.platform === 'win32') {
+    win.setContentBounds(bounds)
+  } else {
+    win.setBounds(bounds)
+  }
+}
 
 export function createSurfacesManager(options: SurfacesManagerOptions): SurfacesManager {
   let surfaceWindow: SurfaceWindowState | null = null
   let loadingWindow: BrowserWindow | null = null
   let surfaceOpen = false
   const withMutex = createSerialQueue()
-  let unbindSurfaceDisplaySync: null | (() => void) = null
+  let systemLocked = false
   let screenLocked = false
+  let lockRevision = 0
   let stateRevision = 0
   let lastPublishedState = ''
   let companionVisibility: { senderId: number; authSessionId: string; visible: boolean } | null = null
@@ -98,27 +144,18 @@ export function createSurfacesManager(options: SurfacesManagerOptions): Surfaces
     return surfaceWindow === surface && !surface.win.isDestroyed()
   }
 
-  function applyWindowBounds(win: BrowserWindow, bounds: Rectangle): void {
-    if (process.platform === 'win32') {
-      win.setContentBounds(bounds)
-    } else {
-      win.setBounds(bounds)
-    }
-  }
+  function refreshWindowGeometry() {
+    const layout = surfaceWindow
 
-  // 竖版通话窗固定居中于窗口所在显示器，显示器变化时按当前工作区重新计算。
-  function callWindowBounds(win: BrowserWindow): Rectangle {
-    const current = process.platform === 'win32' ? win.getContentBounds() : win.getBounds()
+    if (!layout || !isCurrentWindow(layout) || layout.win.isMinimized() || layout.win.isMaximized()) {
+      return
+    }
+
+    const { win, call, normalBounds } = layout
+    const current = windowBounds(win)
     const area = screen.getDisplayMatching(current).workArea
-    const width = Math.min(CALL_WINDOW_SIZE.width, Math.max(1, area.width - 32))
-    const height = Math.min(CALL_WINDOW_SIZE.height, Math.max(1, area.height - 32))
-
-    return {
-      width,
-      height,
-      x: Math.round(area.x + (area.width - width) / 2),
-      y: Math.round(area.y + (area.height - height) / 2)
-    }
+    const target = call ? callWindowBounds(area) : normalBounds ? area : fitWindowBounds(current, area)
+    applyWindowBounds(win, target, !!call)
   }
 
   function setCallLayout(win: BrowserWindow, active: boolean): void {
@@ -129,49 +166,50 @@ export function createSurfacesManager(options: SurfacesManagerOptions): Surfaces
     }
 
     if (active) {
-      // 隐藏或最小化中的窗口不接受迟到的接管请求，避免下次打开时停留在竖版。
       if (layout.call || layout.minimizing || !isWindowShown(win)) {
         return
       }
 
-      const target = callWindowBounds(win)
+      const maximized = win.isMaximized()
+      const current = windowBounds(win)
+      layout.call = { bounds: maximized ? win.getNormalBounds() : current, maximized }
 
-      layout.call = {
-        bounds: process.platform === 'win32' ? win.getContentBounds() : win.getBounds(),
-        expanded: layout.expanded,
-        maximized: win.isMaximized(),
-        normalBounds: layout.normalBounds
+      try {
+        if (maximized) {
+          win.unmaximize()
+        }
+
+        applyWindowBounds(win, callWindowBounds(screen.getDisplayMatching(current).workArea), true)
+      } catch (error) {
+        setCallLayout(win, false)
+        throw error
       }
-      win.setMinimumSize(Math.min(CALL_WINDOW_MIN.width, target.width), Math.min(CALL_WINDOW_MIN.height, target.height))
-      applyWindowBounds(win, target)
-
-      return
-    }
-
-    const call = layout.call
-
-    if (!call) {
-      return
-    }
-
-    win.setMinimumSize(PANEL_SIZE.minWidth, PANEL_SIZE.minHeight)
-
-    if (!call.maximized && win.isMaximized()) {
-      win.unmaximize()
-    }
-
-    if (call.maximized) {
-      win.maximize()
-    } else if (call.expanded) {
-      win.setContentBounds(screen.getDisplayMatching(call.bounds).workArea)
     } else {
-      applyWindowBounds(win, fitWindowBounds(call.bounds))
+      const call = layout.call
+
+      if (!call) {
+        return
+      }
+
+      if (win.isMaximized()) {
+        win.unmaximize()
+      }
+
+      const area = screen.getDisplayMatching(call.bounds).workArea
+      applyWindowBounds(win, layout.normalBounds ? area : fitWindowBounds(call.bounds, area))
+      layout.call = null
+
+      // 原生 maximize 可能把隐藏或最小化的窗口重新带到前台。
+      if (call.maximized) {
+        if (isWindowShown(win)) {
+          win.maximize()
+        } else {
+          layout.maximizeOnShow = true
+        }
+      }
     }
 
-    // 先完成尺寸恢复再写回还原信息，避免恢复自身触发的 will-resize 清掉它们。
-    layout.normalBounds = call.normalBounds
-    layout.expanded = call.expanded
-    layout.call = null
+    publish()
   }
 
   function companionState(): SurfaceCompanionState {
@@ -201,59 +239,72 @@ export function createSurfacesManager(options: SurfacesManagerOptions): Surfaces
     return { hiddenReason, preference, visible: preference.enabled && hiddenReason === null }
   }
 
-  function spriteWindowVisible(): boolean {
-    return isWindowShown(options.getSpriteWindow())
-  }
-
   function snapshot(): DesktopSurfaceChangedEvent {
     const openWindow = surfaceOpen ? surfaceWindow?.win : null
 
     return {
       companion: companionState(),
+      maximized:
+        !!openWindow &&
+        !openWindow.isDestroyed() &&
+        !surfaceWindow?.call &&
+        (!!surfaceWindow?.normalBounds || openWindow.isMaximized()),
       open: surfaceOpen,
-      openVisible: isWindowShown(openWindow),
+      openVisible: !surfaceWindow?.minimizing && isWindowShown(openWindow),
       revision: stateRevision,
       screenLocked,
-      spriteVisible: spriteWindowVisible()
+      spriteVisible: isWindowShown(options.getSpriteWindow())
     }
   }
 
-  function publish(force = false): void {
+  function publish(): void {
     const state = snapshot()
     const signature = JSON.stringify({ ...state, revision: 0 })
 
-    if (!force && signature === lastPublishedState) {
+    if (signature === lastPublishedState) {
       return
     }
 
-    if (signature !== lastPublishedState) {
-      lastPublishedState = signature
-      stateRevision += 1
-    }
-
-    state.revision = stateRevision
-    broadcastToAllWindows(IPC.event.surfaceChanged, state)
+    lastPublishedState = signature
+    state.revision = ++stateRevision
+    broadcastToRenderers('spiritagent:surface:changed', state)
   }
 
   function registerSurfaceWindow(win: BrowserWindow): SurfaceWindowState {
-    const layout: SurfaceWindowState = { win, minimizing: false, normalBounds: null, expanded: false, call: null }
+    const layout: SurfaceWindowState = { win, minimizing: false, normalBounds: null, call: null, maximizeOnShow: false }
     surfaceWindow = layout
 
     if (loadingWindow === win) {
       loadingWindow = null
     }
 
-    win.on('show', () => publish())
-    win.on('hide', () => {
+    const onHidden = () => {
       setCallLayout(win, false)
       publish()
-    })
-    win.on('maximize', () => publish())
-    win.on('unmaximize', () => publish())
-    win.on('minimize', () => {
-      setCallLayout(win, false)
+    }
+
+    const onShown = () => {
+      if (!isCurrentWindow(layout)) {
+        return
+      }
+
+      layout.minimizing = false
+      refreshWindowGeometry()
+
+      if (layout.maximizeOnShow) {
+        layout.maximizeOnShow = false
+        win.maximize()
+      }
+
       publish()
-    })
+    }
+
+    win.on('show', onShown)
+    win.on('restore', onShown)
+    win.on('hide', onHidden)
+    win.on('minimize', onHidden)
+    win.on('maximize', publish)
+    win.on('unmaximize', publish)
 
     const resetRendererState = (): void => {
       if (isCurrentWindow(layout)) {
@@ -266,84 +317,38 @@ export function createSurfacesManager(options: SurfacesManagerOptions): Surfaces
     win.webContents.on('render-process-gone', resetRendererState)
     win.webContents.on('did-start-loading', resetRendererState)
 
-    const releaseExpandedLayout = (): void => {
-      // 通话布局的进入/恢复本身就是一次 resize，不能让它清掉待恢复的最大化信息。
-      if (layout.call) {
-        return
-      }
-
-      if (layout.normalBounds || layout.expanded) {
+    function releaseExpandedLayout() {
+      if (layout.normalBounds && !layout.call) {
         layout.normalBounds = null
-        layout.expanded = false
-        publish(true)
+        publish()
+      }
+    }
+
+    function scheduleSync() {
+      if (surfaceOpen && !layout.syncTimer) {
+        layout.syncTimer = setTimeout(() => syncDisplay(layout), 16)
       }
     }
 
     win.on('will-move', releaseExpandedLayout)
     win.on('will-resize', releaseExpandedLayout)
-    win.on('restore', () => {
-      if (isCurrentWindow(layout)) {
-        layout.minimizing = false
-        publish()
-      }
-    })
-    publish()
+    win.on('move', scheduleSync)
+    win.on('resize', scheduleSync)
 
     return layout
   }
 
-  // 完整入口开启时桌面精灵窗虽隐藏，仍须跟随到同屏，确保关闭后原地恢复；这是主进程窗口副作用，不属于渲染层表面状态。
-  function syncSpriteToSurfaceDisplay(win: BrowserWindow): void {
-    if (win.isDestroyed()) {
-      return
-    }
+  function syncDisplay(layout: SurfaceWindowState): void {
+    clearTimeout(layout.syncTimer)
+    layout.syncTimer = undefined
 
-    options.syncSpriteToDisplay(screen.getDisplayMatching(win.getBounds()))
-  }
+    if (surfaceOpen && isCurrentWindow(layout)) {
+      const display = screen.getDisplayMatching(layout.win.getBounds())
 
-  function clearSurfaceDisplaySync(): void {
-    unbindSurfaceDisplaySync?.()
-    unbindSurfaceDisplaySync = null
-  }
-
-  function bindSurfaceDisplaySync(win: BrowserWindow): void {
-    // 同一窗口被复用时先解绑，避免重复监听；createWindow 路径只触发一次。
-    clearSurfaceDisplaySync()
-
-    let syncTimer: ReturnType<typeof setTimeout> | null = null
-    let hasPendingChange = false
-
-    const onChange = (): void => {
-      if (syncTimer !== null) {
-        hasPendingChange = true
-
-        return
+      if (layout.displayId !== display.id) {
+        options.syncSpriteToDisplay(display)
+        layout.displayId = display.id
       }
-
-      syncSpriteToSurfaceDisplay(win)
-
-      syncTimer = setTimeout(() => {
-        syncTimer = null
-
-        if (hasPendingChange) {
-          hasPendingChange = false
-          syncSpriteToSurfaceDisplay(win)
-        }
-      }, 16)
-    }
-
-    win.on('move', onChange)
-    win.on('resize', onChange)
-
-    unbindSurfaceDisplaySync = () => {
-      if (syncTimer !== null) {
-        clearTimeout(syncTimer)
-        syncTimer = null
-      }
-
-      hasPendingChange = false
-      win.off('move', onChange)
-      win.off('resize', onChange)
     }
   }
 
@@ -358,11 +363,11 @@ export function createSurfacesManager(options: SurfacesManagerOptions): Surfaces
       return
     }
 
+    clearTimeout(layout.syncTimer)
     companionVisibility = null
     surfaceWindow = null
 
     if (surfaceOpen) {
-      clearSurfaceDisplaySync()
       surfaceOpen = false
       restoreSpriteWindow()
       publish()
@@ -388,122 +393,94 @@ export function createSurfacesManager(options: SurfacesManagerOptions): Surfaces
     }
   }
 
-  // 隐藏已打开的入口窗并清除打开状态，不发布快照。
-  const hideOpenSurface = (): void => {
-    const win = surfaceWindow?.win
-
-    if (win && !win.isDestroyed()) {
-      win.hide()
-    }
-
-    clearSurfaceDisplaySync()
-    surfaceOpen = false
-  }
-
-  const internalClose = (): void => {
-    if (surfaceOpen) {
-      hideOpenSurface()
-      restoreSpriteWindow()
-      publish()
-    }
-  }
-
-  const internalOpen = async (
-    payload?: DesktopSurfaceOpenPayload,
-    forcePublish = false,
-    restore = false
-  ): Promise<void> => {
-    if (!restore && payload && options.routeToDesktop(payload)) {
-      publish(forcePublish)
-
+  function internalClose(): void {
+    if (!surfaceOpen) {
       return
     }
 
-    let surface = surfaceWindow
+    const layout = surfaceWindow
 
-    if (!surface || surface.win.isDestroyed()) {
-      surface = registerSurfaceWindow(await options.createWindow(payload))
+    if (layout && isCurrentWindow(layout)) {
+      syncDisplay(layout)
+      layout.displayId = undefined
+      layout.win.hide()
     }
 
-    const { win } = surface
-
-    try {
-      if (payload) {
-        await options.prepareWindow(win, payload)
-      }
-    } catch (error) {
-      if (restore) {
-        throw error
-      }
-
-      options.rememberLog(`[main-window] view restore failed: ${errorMessage(error)}`)
-    }
-
-    if (payload) {
-      const focused = payload.focus.page === 'chat' && Boolean(payload.focus.sessionId || payload.focus.messageKey)
-
-      if (payload.location.page !== 'chat' || focused) {
-        await options.navigateWindow(win, payload)
-      }
-    }
-
-    if (!isCurrentWindow(surface)) {
-      onWindowClosed(win)
-      publish(forcePublish)
-
-      if (options.isQuitting()) {
-        return
-      }
-
-      throw new Error('主窗口已关闭，未能完成界面交接。')
-    }
-
-    if (win.isMinimized()) {
-      win.restore()
-    }
-
-    surface.minimizing = false
-
-    surfaceOpen = true
-    const sprite = options.getSpriteWindow()
-
-    if (sprite && !sprite.isDestroyed()) {
-      sprite.hide()
-    }
-
-    win.show()
-    win.focus()
-    bindSurfaceDisplaySync(win)
-
-    syncSpriteToSurfaceDisplay(win)
-
-    publish(forcePublish)
+    surfaceOpen = false
+    restoreSpriteWindow()
+    publish()
   }
 
-  const openSurface = (payload?: DesktopSurfaceOpenPayload): Promise<void> =>
-    withMutex(async () => {
-      try {
-        // open 的调用方先写入本地意图，即使实际状态未变也要回灌权威快照。
-        await internalOpen(payload, true)
-      } catch (error) {
-        publish(true)
-        throw error
-      }
-    })
+  function present(mode: 'open' | 'toggle' | 'restore', payload?: DesktopSurfaceOpenPayload): Promise<void> {
+    const identity = options.authIdentity()
 
-  const toggleSurface = (payload?: DesktopSurfaceOpenPayload): Promise<void> => {
     return withMutex(async () => {
-      if (payload && options.routeToDesktop(payload)) {
+      function assertCurrent() {
+        if (!identity || options.authIdentity() !== identity || options.isQuitting()) {
+          throw new Error('当前账户状态已变化，无法打开主窗口。')
+        }
+      }
+
+      assertCurrent()
+
+      if (mode !== 'restore' && options.routeToDesktop(payload ?? DEFAULT_NAVIGATION)) {
         return
       }
 
-      if (surfaceOpen && isWindowShown(surfaceWindow?.win)) {
+      const shown = surfaceOpen && isWindowShown(surfaceWindow?.win)
+
+      if (mode === 'toggle' && shown) {
         internalClose()
 
         return
       }
 
-      await internalOpen(payload)
+      const layout =
+        surfaceWindow && isCurrentWindow(surfaceWindow)
+          ? surfaceWindow
+          : registerSurfaceWindow(await options.createWindow(payload))
+
+      const { win } = layout
+
+      function checkWindow() {
+        assertCurrent()
+
+        if (!isCurrentWindow(layout) || win.webContents.isDestroyed()) {
+          onWindowClosed(win)
+          throw new Error('主窗口已关闭，未能完成界面交接。')
+        }
+      }
+
+      checkWindow()
+
+      if (payload) {
+        await options.prepareWindow(win, payload)
+        checkWindow()
+
+        if (payload.focus.page !== 'chat' || payload.focus.sessionId || payload.focus.messageKey) {
+          await options.navigateWindow(win, payload)
+          checkWindow()
+        }
+      }
+
+      if (!shown) {
+        if (win.isMinimized()) {
+          win.restore()
+        }
+
+        win.show()
+        surfaceOpen = true
+        const sprite = options.getSpriteWindow()
+
+        if (sprite && !sprite.isDestroyed()) {
+          sprite.hide()
+        }
+
+        syncDisplay(layout)
+        publish()
+      }
+
+      win.focus()
     })
   }
 
@@ -521,164 +498,115 @@ export function createSurfacesManager(options: SurfacesManagerOptions): Surfaces
       publish()
     }
 
-    win.minimize()
+    try {
+      win.minimize()
+    } catch (error) {
+      if (layout) {
+        layout.minimizing = false
+        publish()
+      }
+
+      throw error
+    }
   }
 
   const toggleMaximizeWindow = (win: BrowserWindow): void => {
-    if (win.isDestroyed()) {
-      return
-    }
-
     const layout = findSurfaceWindow(win)
 
-    if (layout?.call) {
+    if (win.isDestroyed() || layout?.call) {
       return
     }
 
-    // Windows 透明窗的原生展开状态不可靠，使用工作区矩形并保留还原位置。
+    // Windows 透明窗的原生展开状态不可靠，展开期间保留还原矩形。
     if (process.platform === 'win32' && layout) {
-      if (layout.expanded && layout.normalBounds) {
-        layout.expanded = false
-        layout.normalBounds = fitWindowBounds(layout.normalBounds)
-        win.setContentBounds(layout.normalBounds)
-      } else {
-        const current = win.getContentBounds()
-        layout.normalBounds ??= current
-        layout.expanded = true
-        win.setContentBounds(screen.getDisplayMatching(current).workArea)
-      }
-
-      publish(true)
-
-      return
-    }
-
-    if (win.isMaximized()) {
+      const current = win.getContentBounds()
+      const normal = layout.normalBounds
+      const area = screen.getDisplayMatching(normal ?? current).workArea
+      applyWindowBounds(win, normal ? fitWindowBounds(normal, area) : area)
+      layout.normalBounds = normal ? null : current
+      publish()
+    } else if (win.isMaximized()) {
       win.unmaximize()
     } else {
       win.maximize()
     }
   }
 
-  const isSurfaceSender = (sender: Pick<WebContents, 'id'>): boolean => {
-    return isSenderWindow(sender, surfaceWindow?.win) || isSenderWindow(sender, loadingWindow)
-  }
+  const isSurfaceSender = (sender: Pick<WebContents, 'id'>): boolean =>
+    isSenderWindow(sender, surfaceWindow?.win) || isSenderWindow(sender, loadingWindow)
 
-  function fitWindowBounds(bounds: Rectangle): Rectangle {
-    const area = screen.getDisplayMatching(bounds).workArea
-    const width = Math.min(bounds.width, area.width)
-    const height = Math.min(bounds.height, area.height)
-
-    return {
-      width,
-      height,
-      x: clamp(bounds.x, area.x, area.x + Math.max(0, area.width - width)),
-      y: clamp(bounds.y, area.y, area.y + Math.max(0, area.height - height))
+  function setScreenLocked(locked: boolean) {
+    if (screenLocked !== locked) {
+      screenLocked = locked
+      options.onScreenLockChanged(locked)
+      publish()
     }
   }
 
-  const refreshWindowGeometry = (): void => {
-    const win = surfaceWindow?.win
-
-    if (!win || win.isDestroyed() || win.isMaximized() || win.isMinimized()) {
-      return
-    }
-
-    if (surfaceWindow?.call) {
-      applyWindowBounds(win, callWindowBounds(win))
-
-      return
-    }
-
-    const bounds = process.platform === 'win32' ? win.getContentBounds() : win.getBounds()
-    const target = surfaceWindow?.expanded ? screen.getDisplayMatching(bounds).workArea : fitWindowBounds(bounds)
-
-    if (surfaceWindow?.normalBounds && !surfaceWindow.expanded) {
-      surfaceWindow.normalBounds = target
-    }
-
-    if (process.platform === 'win32') {
-      win.setContentBounds(target)
-    } else {
-      win.setBounds(target)
-    }
+  function setSystemLock(locked: boolean) {
+    lockRevision++
+    systemLocked = locked
+    setScreenLocked(locked)
   }
 
-  const setScreenLocked = (locked: boolean): void => {
-    screenLocked = locked
-    publish()
+  // 探针只能补充锁屏信号，不能撤销系统锁屏或覆盖期间到达的更新。
+  function beginLockProbe() {
+    const revision = ++lockRevision
+
+    return (locked: boolean | null) => {
+      if (revision !== lockRevision || locked === null) {
+        return false
+      }
+
+      setScreenLocked(systemLocked || locked)
+
+      return !screenLocked
+    }
   }
 
   const watchSystemEvents = (): void => {
-    const syncScreenLocked = (): void => setScreenLocked(powerMonitor.getSystemIdleState(1) === 'locked')
+    const syncScreenLocked = (): void => setSystemLock(powerMonitor.getSystemIdleState(1) === 'locked')
 
     syncScreenLocked()
-    powerMonitor.on('lock-screen', () => setScreenLocked(true))
-    powerMonitor.on('unlock-screen', () => setScreenLocked(false))
+    powerMonitor.on('lock-screen', () => setSystemLock(true))
+    powerMonitor.on('unlock-screen', () => setSystemLock(false))
     powerMonitor.on('resume', syncScreenLocked)
-    screen.on('display-added', () => refreshWindowGeometry())
-    screen.on('display-removed', () => refreshWindowGeometry())
-    screen.on('display-metrics-changed', () => refreshWindowGeometry())
+    screen.on('display-added', refreshWindowGeometry)
+    screen.on('display-removed', refreshWindowGeometry)
+    screen.on('display-metrics-changed', refreshWindowGeometry)
   }
 
-  const registerIpcHandlers = ({ ipcMain }: { ipcMain: IpcMain }): void => {
-    ipcMain.handle(IPC.invoke.surfaceOpen, (_event, payload: unknown) => {
-      return openSurface(normalizeAppNavigation(payload))
-    })
+  const registerIpcHandlers = ({ ipcMain }: { ipcMain: MainIpc }): void => {
+    function resolveWindow({ sender }: IpcMainInvokeEvent): BrowserWindow {
+      const win = surfaceWindow?.win ?? loadingWindow
 
-    const resolveWindow = (event: IpcMainInvokeEvent): BrowserWindow | null => {
-      const fromSender = BrowserWindow.fromWebContents(event.sender)
-
-      if (fromSender && !fromSender.isDestroyed()) {
-        return fromSender
+      if (!win || !isSenderWindow(sender, win)) {
+        throw new Error('无效主窗口。')
       }
 
-      if (surfaceOpen) {
-        const current = surfaceWindow?.win
-
-        if (current && !current.isDestroyed()) {
-          return current
-        }
-      }
-
-      return null
+      return win
     }
 
-    ipcMain.handle(IPC.invoke.surfaceClose, () => closeSurface())
-    ipcMain.handle(IPC.invoke.surfaceMinimize, event => {
-      const win = resolveWindow(event)
+    ipcMain.handle('spiritagent:surface:open', (_event, payload: unknown) =>
+      present('open', normalizeAppNavigation(payload))
+    )
+    ipcMain.handle('spiritagent:surface:close', () => closeSurface())
+    ipcMain.handle('spiritagent:surface:minimize', event => minimizeWindow(resolveWindow(event)))
+    ipcMain.handle('spiritagent:surface:maximize', event => toggleMaximizeWindow(resolveWindow(event)))
+    ipcMain.handle('spiritagent:surface:call-layout', (event, payload: unknown) => {
+      const active = isRecord(payload) ? payload.active : undefined
 
-      if (win) {
-        minimizeWindow(win)
-      }
-    })
-    ipcMain.handle(IPC.invoke.surfaceMaximize, event => {
-      const win = resolveWindow(event)
-
-      if (win) {
-        toggleMaximizeWindow(win)
-      }
-    })
-    ipcMain.handle(IPC.invoke.surfaceCallLayout, (event, payload: unknown) => {
-      const win = BrowserWindow.fromWebContents(event.sender)
-      const active = payload && typeof payload === 'object' ? (payload as { active?: unknown }).active : undefined
-
-      if (!win || win.isDestroyed() || !isSurfaceSender(event.sender) || typeof active !== 'boolean') {
-        throw new Error('Invalid call layout request')
+      if (typeof active !== 'boolean') {
+        throw new Error('无效通话窗口布局。')
       }
 
-      return withMutex(() => setCallLayout(win, active))
+      return withMutex(() => setCallLayout(resolveWindow(event), active))
     })
-    ipcMain.handle(IPC.invoke.surfaceIsMaximized, event => {
-      const win = resolveWindow(event)
-
-      return Boolean((win && findSurfaceWindow(win)?.expanded) || win?.isMaximized())
-    })
-    ipcMain.handle(IPC.invoke.surfaceSetIgnoreMouseEvents, (event, payload?: { forward?: boolean; ignore: boolean }) =>
+    ipcMain.handle('spiritagent:surface:set-ignore-mouse-events', (event, payload: unknown) =>
       setWindowIgnoreMouseEvents(resolveWindow(event), payload)
     )
-    ipcMain.handle(IPC.invoke.surfaceGetState, () => snapshot())
-    ipcMain.handle(IPC.invoke.surfaceCompanionVisibility, (event, payload: unknown) => {
+    ipcMain.handle('spiritagent:surface:get-state', () => snapshot())
+    ipcMain.handle('spiritagent:surface:companion-visibility', (event, payload: unknown) => {
       const identity = options.authIdentity()
 
       if (
@@ -699,12 +627,11 @@ export function createSurfacesManager(options: SurfacesManagerOptions): Surfaces
 
       return snapshot()
     })
-    ipcMain.handle(IPC.invoke.surfaceSetCompanion, (event, raw: unknown) =>
+    ipcMain.handle('spiritagent:surface:set-companion', (event, raw: unknown) =>
       withMutex(async () => {
-        const surface = findSurfaceWindow(BrowserWindow.fromWebContents(event.sender))
         const preference = parseCompanionPreference(raw)
 
-        if ((!surface && !options.isPreferencesSender(event.sender)) || !preference) {
+        if ((!isSurfaceSender(event.sender) && !options.isPreferencesSender(event.sender)) || !preference) {
           throw new Error('Invalid companion preference or surface sender')
         }
 
@@ -720,6 +647,7 @@ export function createSurfacesManager(options: SurfacesManagerOptions): Surfaces
   options.rememberLog('[surfaces] manager ready')
 
   return {
+    beginLockProbe,
     closeSurface,
     getWindow: () => {
       if (surfaceWindow && !surfaceWindow.win.isDestroyed()) {
@@ -733,12 +661,12 @@ export function createSurfacesManager(options: SurfacesManagerOptions): Surfaces
     minimizeWindow,
     onWindowClosed,
     onWindowLoading,
-    openSurface,
-    restoreMainWindow: payload => withMutex(() => internalOpen(payload, true, true)),
+    openSurface: payload => present('open', payload),
+    restoreMainWindow: payload => present('restore', payload),
     publishSpriteVisibility: publish,
     registerIpcHandlers,
     toggleMaximizeWindow,
-    toggleSurface,
+    toggleSurface: payload => present('toggle', payload),
     watchSystemEvents
   }
 }

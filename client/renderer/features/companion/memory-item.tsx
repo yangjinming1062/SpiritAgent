@@ -4,7 +4,6 @@ import { type Ref, useId, useState } from 'react'
 
 import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
 import { ChevronDown } from '@/shared/lib/icons'
-import { requestResource } from '@/shared/lib/resource-request'
 import { cn } from '@/shared/lib/utils'
 import { $locale } from '@/shared/store/locale'
 import { notifyError } from '@/shared/store/notifications'
@@ -23,6 +22,8 @@ import {
 } from '@/ui'
 import type { CompanionMemoryDraft } from '@client-shared/ipc/ui-state'
 import type { MemoryDetail, MemoryItem } from '@protocol'
+
+import { memoryDetail } from './memory-requests'
 
 /** 记忆的计数分桶：与服务端 memory_counts 一致；判定不了时返回 null，调用方回源确认。 */
 export function memoryCountBucket(item: { expires_at: null | string; status: string }): null | string {
@@ -49,7 +50,7 @@ export function MemoryItemCard({
   draft,
   editing,
   expanded,
-  filterStatus,
+  filterStatus = 'active',
   onChange,
   onClose,
   onEdit,
@@ -57,16 +58,15 @@ export function MemoryItemCard({
   onKeepMine,
   onReset,
   onSave,
-  onToggle,
-  presetId,
+  onToggle = onEdit,
   row
 }: {
   busy: boolean
   cardRef?: Ref<HTMLElement>
   draft?: CompanionMemoryDraft
   editing: boolean
-  expanded: boolean
-  filterStatus: string
+  expanded?: boolean
+  filterStatus?: string
   onChange: (value: string) => void
   onClose: () => void
   onEdit: () => void
@@ -74,8 +74,7 @@ export function MemoryItemCard({
   onKeepMine: () => void
   onReset: () => void
   onSave: () => void
-  onToggle: () => void
-  presetId: string
+  onToggle?: () => void
   row: MemoryItem
 }): React.ReactElement {
   const dict = useStrings()
@@ -84,6 +83,8 @@ export function MemoryItemCard({
   const locale = useStore($locale)
   const detailsId = useId()
   const conflict = Boolean(draft && row.content_version !== draft.baseVersion)
+  const profile = row.kind === 'user_profile'
+  const extraLabel = row.context || persona.profileAdditionalDetail
   const bucket = memoryCountBucket(row)
   const staleLabel = bucket && bucket !== filterStatus ? t.statusLabels[bucket as keyof typeof t.statusLabels] : null
   const date = row.updated_at ? new Date(row.updated_at).toLocaleDateString(locale) : null
@@ -92,9 +93,34 @@ export function MemoryItemCard({
   const menu = (
     <OverflowMenu label={dict.common.moreActions}>
       {!editing ? <OverflowMenuAction label={persona.memoryEdit} onClick={onEdit} /> : null}
-      <OverflowMenuAction danger disabled={busy} label={persona.memoryForgetAction} onClick={onForget} />
+      <OverflowMenuAction
+        danger
+        disabled={busy}
+        label={profile ? persona.profileForgetOneAction : persona.memoryForgetAction}
+        onClick={onForget}
+      />
     </OverflowMenu>
   )
+
+  if (!editing && profile) {
+    return (
+      <article className="liquid-glass-card flex items-start gap-1 rounded-xl py-1 pl-3 pr-1.5">
+        <button
+          aria-expanded={false}
+          className="min-w-0 flex-1 rounded-lg py-1.5 text-left"
+          onClick={onEdit}
+          type="button"
+        >
+          <span className="block text-[11px] text-muted">{extraLabel}</span>
+          <span className="mt-0.5 line-clamp-2 whitespace-pre-wrap break-words text-[13px] leading-6 text-body">
+            {row.content}
+          </span>
+          {draft && <span className="text-[11px] text-accent">{dict.common.unsavedChanges}</span>}
+        </button>
+        {menu}
+      </article>
+    )
+  }
 
   if (!editing) {
     return (
@@ -136,7 +162,7 @@ export function MemoryItemCard({
         <div id={detailsId}>
           {expanded ? (
             <div className="space-y-2 px-4 pb-3">
-              <MemoryDetails key={row.content_version} presetId={presetId} row={row} />
+              <MemoryDetails key={row.content_version} row={row} />
               <button className={BTN_SUBTLE} onClick={onEdit} type="button">
                 {persona.memoryEdit}
               </button>
@@ -148,18 +174,24 @@ export function MemoryItemCard({
   }
 
   return (
-    <article className="bg-fill-faint outline-1 -outline-offset-1 outline-accent" ref={cardRef}>
+    <article
+      className={cn(
+        'outline-1 -outline-offset-1 outline-accent',
+        profile ? 'liquid-glass-card rounded-xl' : 'bg-fill-faint'
+      )}
+      ref={cardRef}
+    >
       <div className="space-y-3 p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <label className="text-[13px] font-medium text-strong" htmlFor={`memory-${row.id}`}>
-            {persona.memoryEdit}
+            {profile ? extraLabel : persona.memoryEdit}
           </label>
           <div className="flex items-center gap-2">
             {draft ? <span className={HINT_TEXT}>{dict.common.unsavedChanges}</span> : null}
             <button className={BTN_GHOST} onClick={onClose} type="button">
               {persona.memoryCollapse}
             </button>
-            {menu}
+            {!profile && menu}
           </div>
         </div>
         <textarea
@@ -167,13 +199,15 @@ export function MemoryItemCard({
           disabled={busy}
           id={`memory-${row.id}`}
           onChange={event => onChange(event.target.value)}
-          rows={4}
-          value={draft?.content ?? row.content ?? ''}
+          rows={profile ? 3 : 4}
+          value={draft?.content ?? row.content}
         />
         {filterStatus !== 'active' ? <p className={HINT_TEXT}>{persona.memorySaveHint}</p> : null}
         {conflict ? (
           <div className="space-y-2 rounded-xl border border-line-hairline p-3">
-            <p className="text-[11px] text-warning">{persona.memoryLatestContent}</p>
+            <p className="text-[11px] text-warning">
+              {profile ? persona.profileLatestContent : persona.memoryLatestContent}
+            </p>
             <p className="whitespace-pre-wrap break-words text-[13px] text-body">{row.content}</p>
             <button className={BTN_SUBTLE} disabled={busy} onClick={onKeepMine} type="button">
               {dict.common.keepMyEdits}
@@ -193,13 +227,24 @@ export function MemoryItemCard({
             {dict.common.cancel}
           </button>
         </div>
-        <MemoryDetails key={`${row.id}:${row.content_version}`} presetId={presetId} row={row} />
+        {profile ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line-hairline pt-2">
+            <p className={cn(HINT_TEXT, 'min-w-0 break-words')}>
+              {t.updated} {date}
+            </p>
+            <button className={cn(BTN_GHOST, 'text-danger-fg')} disabled={busy} onClick={onForget} type="button">
+              {persona.profileForgetOneAction}
+            </button>
+          </div>
+        ) : (
+          <MemoryDetails key={row.content_version} row={row} />
+        )}
       </div>
     </article>
   )
 }
 
-function MemoryDetails({ row, presetId }: { row: MemoryItem; presetId: string }): React.ReactElement {
+function MemoryDetails({ row }: { row: MemoryItem }): React.ReactElement {
   const dict = useStrings()
   const t = dict.settings.memory
   const [detail, setDetail] = useState<MemoryDetail | null>(null)
@@ -217,10 +262,7 @@ function MemoryDetails({ row, presetId }: { row: MemoryItem; presetId: string })
     setFailed(false)
 
     try {
-      const result = await requestResource('resource_catalog.get_memory', {
-        path: { memory_id: row.id },
-        query: { system_preset_id: presetId }
-      })
+      const result = await memoryDetail(row)
 
       if (isLive()) {
         setDetail(result)

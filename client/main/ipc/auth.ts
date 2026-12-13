@@ -1,15 +1,17 @@
-import type { dialog, IpcMain, WebContents } from 'electron'
+import type { dialog, WebContents } from 'electron'
 
-import { type DesktopActivatePayload, type DesktopAuthBroadcast, type DesktopAuthSnapshot, IPC } from '@ipc/contracts'
+import type { DesktopAuthSnapshot } from '@ipc/contracts'
 import { errorMessage } from '@runtime'
 
-import type { BackendClientContext, BackendSessionPort, SessionSnapshotPort } from '../shared/backend-port'
+import { isAccountId } from '../../shared/accounts'
+import type { BackendClientContext, BackendSessionPort } from '../shared/backend-port'
 import { writeStoredBackendUrl } from '../shared/config'
+import type { MainIpc } from '../shared/ipc'
 import { showAccountRemovalError } from '../shared/lib/account-removal'
-import { broadcastToAllWindows, createSerialQueue } from '../shared/utils'
+import { broadcastToRenderers, createSerialQueue } from '../shared/utils'
 
 interface AuthBroadcasterDeps {
-  autoStartBridge: () => void
+  syncRunner: () => Promise<void>
   onAuthChanged: () => void
   configSync: { handleAuthUserChanged: (accountId: null | string) => Promise<void> }
   ensureBackendSession: () => BackendSessionPort
@@ -17,89 +19,76 @@ interface AuthBroadcasterDeps {
   rebuildTrayMenu: () => void
 }
 
-export interface AuthBroadcaster {
-  /** 首次调用会懒建会话并触发凭据恢复；已有 token 时自动启动 Runner。 */
-  autoStartBridgeIfSignedIn: () => void
-  /** 先重建托盘菜单（账户列表随之更新），再向全部窗口广播；已被其他会话取代时不广播。 */
-  broadcastAuthChanged: (snapshot: null | SessionSnapshotPort, removedAccountId?: string) => Promise<void>
-  /** 会话恢复回调：直接广播，不进鉴权操作队列；广播后仍是当前会话才自动启动 Runner。 */
-  onSessionRestored: (snapshot: null | SessionSnapshotPort) => void
-}
-
-export function createAuthBroadcaster(deps: AuthBroadcasterDeps): AuthBroadcaster {
-  function isCurrentSession(snapshot: SessionSnapshotPort): boolean {
-    return deps.ensureBackendSession().getSession()?.sessionId === snapshot.sessionId
+export function createAuthBroadcaster(deps: AuthBroadcasterDeps) {
+  function isCurrentSession(snapshot: DesktopAuthSnapshot | null): boolean {
+    return deps.ensureBackendSession().getSession()?.sessionId === snapshot?.sessionId
   }
 
-  async function broadcastAuthChanged(snapshot: null | SessionSnapshotPort, removedAccountId?: string): Promise<void> {
-    deps.onAuthChanged()
-    deps.rebuildTrayMenu()
-
-    const live = snapshot?.hasToken ? snapshot : null
-
-    const authSnapshot: DesktopAuthSnapshot | null = live && {
-      accountId: live.accountId,
-      baseUrl: live.baseUrl,
-      hasToken: live.hasToken,
-      sessionId: live.sessionId,
-      tokenExpiresAt: live.tokenExpiresAt,
-      user: { username: live.user.username }
-    }
-
-    const payload: DesktopAuthBroadcast = {
-      authenticated: live !== null,
-      removedAccountId,
-      snapshot: authSnapshot
-    }
-
-    // 身份变化后只同步当前账户；未上云的修改仍归原账户。
-    const nextAccountId = live?.accountId ?? null
-
-    await deps.configSync.handleAuthUserChanged(nextAccountId)
-
-    if (snapshot && !isCurrentSession(snapshot)) {
-      return
-    }
-
-    broadcastToAllWindows(IPC.event.authChanged, payload)
-  }
-
-  function onSessionRestored(snapshot: null | SessionSnapshotPort): void {
-    if (!snapshot || !isCurrentSession(snapshot)) {
+  function refreshTray() {
+    try {
       deps.rebuildTrayMenu()
+    } catch (error) {
+      deps.log(`[auth] tray refresh failed: ${errorMessage(error)}`)
+    }
+  }
+
+  async function broadcastAuthChanged(snapshot: null | DesktopAuthSnapshot, removedAccountId?: string): Promise<void> {
+    if (!isCurrentSession(snapshot)) {
+      return
+    }
+
+    // 凭据已生效。托盘或某个窗口的异常不能阻止其他窗口与本机服务切换。
+    refreshTray()
+
+    try {
+      deps.onAuthChanged()
+    } catch (error) {
+      deps.log(`[auth] connection update failed: ${errorMessage(error)}`)
+    }
+
+    try {
+      await deps.configSync.handleAuthUserChanged(snapshot?.accountId ?? null)
+    } catch (error) {
+      deps.log(`[auth] config update failed: ${errorMessage(error)}`)
+    }
+
+    if (!isCurrentSession(snapshot)) {
+      return
+    }
+
+    const runner = deps.syncRunner()
+
+    try {
+      broadcastToRenderers('spiritagent:auth:changed', { snapshot, removedAccountId })
+    } catch (error) {
+      deps.log(`[auth] window notification failed: ${errorMessage(error)}`)
+    }
+
+    await runner
+  }
+
+  function onSessionRestored(snapshot: null | DesktopAuthSnapshot): void {
+    if (!snapshot) {
+      refreshTray()
 
       return
     }
 
-    void broadcastAuthChanged(snapshot)
-      .then(() => {
-        if (isCurrentSession(snapshot)) {
-          deps.autoStartBridge()
-        }
-      })
-      .catch(error => deps.log(`[session] restored auth broadcast failed: ${errorMessage(error)}`))
+    void broadcastAuthChanged(snapshot).catch(error =>
+      deps.log(`[session] restore notification failed: ${errorMessage(error)}`)
+    )
   }
 
-  function autoStartBridgeIfSignedIn(): void {
-    if (deps.ensureBackendSession().getSession()?.hasToken) {
-      deps.autoStartBridge()
-    }
-  }
-
-  return { autoStartBridgeIfSignedIn, broadcastAuthChanged, onSessionRestored }
+  return { broadcastAuthChanged, onSessionRestored }
 }
 
 interface AuthIpcDeps {
-  autoStartBridge: () => void
-  autoStopBridge: () => Promise<void>
-  broadcastAuthChanged: (session: null | SessionSnapshotPort, removedAccountId?: string) => Promise<void>
+  broadcastAuthChanged: (session: null | DesktopAuthSnapshot, removedAccountId?: string) => Promise<void>
   buildClientContext: () => { client_context?: BackendClientContext }
   ensureBackendSession: () => BackendSessionPort
-  getSessionAfterRestore: () => Promise<null | SessionSnapshotPort>
+  getSessionAfterRestore: () => Promise<null | DesktopAuthSnapshot>
   log: (message: string) => void
   onAccountIdentityChanged: () => Promise<void>
-  resetBackendCache: () => void
-  restartBridge: () => Promise<void>
   beforeAccountSwitch: () => Promise<void>
   spiritagentHome: string
 }
@@ -111,18 +100,20 @@ export function registerAuthIpc({
 }: {
   clearAccountCaches: (accountId: string) => Promise<void>
   deps: AuthIpcDeps
-  ipcMain: IpcMain
+  ipcMain: MainIpc
 }): {
   removeAccount: (accountId: string, isLive?: () => boolean) => Promise<void>
-  switchAccount: (accountId: string) => Promise<null | SessionSnapshotPort>
-  publishExpiredSession: (previous: SessionSnapshotPort) => Promise<void>
+  switchAccount: (accountId: string) => Promise<DesktopAuthSnapshot>
+  publishExpiredSession: (previous: DesktopAuthSnapshot) => Promise<void>
 } {
   const enqueueAction = createSerialQueue()
-  let pendingExpiry: SessionSnapshotPort | null = null
+  const clientContext = () => deps.buildClientContext().client_context ?? null
+  let refreshing: { owner: string; promise: Promise<DesktopAuthSnapshot> } | undefined
+  let pendingExpiry: DesktopAuthSnapshot | null = null
 
   async function publishChange(
-    previous: null | SessionSnapshotPort,
-    next: null | SessionSnapshotPort,
+    previous: null | DesktopAuthSnapshot,
+    next: null | DesktopAuthSnapshot,
     options: { removedAccountId?: string; selectedAccountId?: null | string } = {}
   ): Promise<void> {
     const expiry = pendingExpiry
@@ -130,11 +121,15 @@ export function registerAuthIpc({
     const previousAccountId = retired?.accountId ?? options.selectedAccountId ?? null
     const changed = previousAccountId !== (next?.accountId ?? null)
 
-    if (next?.baseUrl && !(await writeStoredBackendUrl(deps.spiritagentHome, next.baseUrl))) {
+    const selected = next && deps.ensureBackendSession().getSelectedAccount()
+
+    if (
+      selected &&
+      selected.id === next?.accountId &&
+      !(await writeStoredBackendUrl(deps.spiritagentHome, selected.baseUrl))
+    ) {
       deps.log('[auth] saving backend URL to desktop-config.json failed')
     }
-
-    deps.resetBackendCache()
 
     try {
       await deps.broadcastAuthChanged(next, options.removedAccountId)
@@ -148,33 +143,20 @@ export function registerAuthIpc({
       }
     }
 
-    if (next && deps.ensureBackendSession().getSession()?.sessionId !== next.sessionId) {
-      return
-    }
-
-    if (!next) {
-      await deps.autoStopBridge()
-    } else if (retired && retired.sessionId !== next.sessionId) {
-      await deps.restartBridge()
-    } else {
-      deps.autoStartBridge()
-    }
-
     if (pendingExpiry === expiry) {
       pendingExpiry = null
     }
   }
 
-  function switchAccount(accountId: string): Promise<null | SessionSnapshotPort> {
+  function switchAccount(accountId: string): Promise<DesktopAuthSnapshot> {
     return enqueueAction(async () => {
       const session = deps.ensureBackendSession()
       const previous = session.getSession()
-      const selectedAccountId = session.getSelectedAccountId()
-      const built = deps.buildClientContext()
+      const selectedAccountId = session.getSelectedAccount()?.id ?? null
       await deps.beforeAccountSwitch()
-      const next = await session.switchAccount(accountId, { clientContext: built.client_context || null })
+      const next = await session.switchAccount(accountId, { clientContext: clientContext() })
 
-      if (next && previous?.sessionId !== next.sessionId) {
+      if (previous?.sessionId !== next.sessionId) {
         await publishChange(previous, next, { selectedAccountId })
       }
 
@@ -183,18 +165,23 @@ export function registerAuthIpc({
   }
 
   function removeAccount(accountId: string, isLive?: () => boolean): Promise<void> {
+    const session = deps.ensureBackendSession()
+    const previous = session.getSession()
+    const selectedAccountId = session.getSelectedAccount()?.id ?? null
+
     return enqueueAction(async () => {
-      // 排队期间可能发生换号；在真正执行清理前复核来源与身份。
-      if (isLive && !isLive()) {
-        return
+      if (
+        (isLive && !isLive()) ||
+        previous?.sessionId !== session.getSession()?.sessionId ||
+        selectedAccountId !== (session.getSelectedAccount()?.id ?? null) ||
+        !session.listAccounts().some(item => item.id === accountId)
+      ) {
+        throw new Error('账户状态已变化，请重新选择。')
       }
 
-      const session = deps.ensureBackendSession()
-      const previous = session.getSession()
-      const selectedAccountId = session.getSelectedAccountId()
       await session.removeAccount(accountId)
       const next = session.getSession()
-      const selectedAccountAfter = session.getSelectedAccountId()
+      const selectedAccountAfter = session.getSelectedAccount()?.id ?? null
 
       try {
         await clearAccountCaches(accountId)
@@ -209,35 +196,53 @@ export function registerAuthIpc({
     })
   }
 
-  ipcMain.handle(IPC.invoke.authActivate, (_event, payload: DesktopActivatePayload) =>
+  ipcMain.handle('spiritagent:auth:activate', (_event, payload) =>
     enqueueAction(async () => {
       const session = deps.ensureBackendSession()
       const previous = session.getSession()
-      const selectedAccountId = session.getSelectedAccountId()
-      const built = deps.buildClientContext()
-      const next = await session.activate({ ...(payload || {}), clientContext: built.client_context || null })
+      const selectedAccountId = session.getSelectedAccount()?.id ?? null
+      const next = await session.activate({ ...(payload || {}), clientContext: clientContext() })
 
-      if (next) {
-        await publishChange(previous, next, { selectedAccountId })
-      }
+      await publishChange(previous, next, { selectedAccountId })
 
       return next
     })
   )
 
-  ipcMain.handle(IPC.invoke.authRefresh, () =>
-    enqueueAction(async () => {
-      const session = deps.ensureBackendSession()
-      const built = deps.buildClientContext()
-      const next = await session.refresh({ clientContext: built.client_context || null })
-      deps.resetBackendCache()
+  ipcMain.handle('spiritagent:auth:refresh', () => {
+    const session = deps.ensureBackendSession()
+    const owner = session.getSession()?.sessionId
+
+    if (!owner) {
+      throw new Error('请先登录。')
+    }
+
+    if (refreshing?.owner === owner) {
+      return refreshing.promise
+    }
+
+    // 先合并同一会话的刷新，再与换号、登出排队。
+    const promise = enqueueAction(async () => {
+      if (session.getSession()?.sessionId !== owner) {
+        throw new Error('账户会话已切换。')
+      }
+
+      const next = await session.refresh({ clientContext: clientContext() })
       await deps.broadcastAuthChanged(next)
 
       return next
+    }).finally(() => {
+      if (refreshing?.promise === promise) {
+        refreshing = undefined
+      }
     })
-  )
 
-  ipcMain.handle(IPC.invoke.authLogout, (_event, sessionId: string) =>
+    refreshing = { owner, promise }
+
+    return promise
+  })
+
+  ipcMain.handle('spiritagent:auth:logout', (_event, sessionId) =>
     enqueueAction(async () => {
       if (typeof sessionId !== 'string' || !sessionId) {
         throw new Error('Invalid logout request.')
@@ -255,7 +260,7 @@ export function registerAuthIpc({
     })
   )
 
-  ipcMain.handle(IPC.invoke.authGetSession, () => deps.getSessionAfterRestore())
+  ipcMain.handle('spiritagent:auth:get-session', () => deps.getSessionAfterRestore())
 
   return {
     removeAccount,
@@ -276,17 +281,14 @@ export function registerAuthIpc({
 interface DesktopAccountIpcDeps {
   dialog: Pick<typeof dialog, 'showErrorBox'>
   ensureBackendSession: () => BackendSessionPort
-  /** 桌面模式离开与窗口切换；presentation 由入口晚绑定，读取得在调用时发生。 */
-  onLeavingDesktop: () => Promise<void>
-  /** 打开主窗口并触发与托盘「打开」一致的激活流程。 */
-  openMainWindow: () => void
-  switchAccount: (accountId: string) => Promise<null | SessionSnapshotPort>
+  addAccount: () => Promise<void>
+  switchAccount: (accountId: string) => Promise<DesktopAuthSnapshot>
   removeAccount: (accountId: string, isLive?: () => boolean) => Promise<void>
   isDesktopSender: (sender: WebContents) => boolean
   quitApp: () => void
 }
 
-export function registerDesktopAccountIpc({ deps, ipcMain }: { deps: DesktopAccountIpcDeps; ipcMain: IpcMain }): void {
+export function registerDesktopAccountIpc({ deps, ipcMain }: { deps: DesktopAccountIpcDeps; ipcMain: MainIpc }): void {
   let removalBusy = false
 
   const assertDesktopAccountSender = (sender: WebContents): void => {
@@ -295,58 +297,42 @@ export function registerDesktopAccountIpc({ deps, ipcMain }: { deps: DesktopAcco
     }
   }
 
-  ipcMain.handle(IPC.invoke.desktopAccounts, event => {
+  ipcMain.handle('spiritagent:desktop:accounts', event => {
     assertDesktopAccountSender(event.sender)
 
     return deps.ensureBackendSession().listAccounts()
   })
 
-  ipcMain.handle(IPC.invoke.desktopSwitchAccount, async (event, id: unknown) => {
+  ipcMain.handle('spiritagent:desktop:switch-account', async (event, id: unknown) => {
     assertDesktopAccountSender(event.sender)
 
-    if (typeof id !== 'string') {
+    if (!isAccountId(id)) {
       throw new Error('无效账户。')
     }
 
     await deps.switchAccount(id)
   })
 
-  ipcMain.handle(IPC.invoke.desktopAddAccount, async event => {
+  ipcMain.handle('spiritagent:desktop:add-account', async event => {
     assertDesktopAccountSender(event.sender)
-    await deps.onLeavingDesktop()
-    deps.openMainWindow()
+    await deps.addAccount()
   })
 
-  ipcMain.handle(IPC.invoke.desktopRemoveAccount, async (event, id: unknown) => {
+  ipcMain.handle('spiritagent:desktop:remove-account', async (event, id: unknown) => {
     assertDesktopAccountSender(event.sender)
 
-    const session = deps.ensureBackendSession()
-    const account = typeof id === 'string' ? session.listAccounts().find(item => item.id === id) : undefined
-
-    if (!account || event.sender.isDestroyed()) {
+    if (!isAccountId(id) || event.sender.isDestroyed()) {
       throw new Error('无效账户或桌面窗口。')
     }
 
     if (removalBusy) {
-      return
+      throw new Error('正在移除账户。')
     }
-
-    const sessionId = session.getSession()?.sessionId
-    const selectedAccountId = session.getSelectedAccountId()
-
-    const isLive = (): boolean =>
-      !event.sender.isDestroyed() &&
-      deps.isDesktopSender(event.sender) &&
-      session.getSession()?.sessionId === sessionId &&
-      session.getSelectedAccountId() === selectedAccountId &&
-      session.listAccounts().some(item => item.id === account.id)
 
     removalBusy = true
 
     try {
-      if (isLive()) {
-        await deps.removeAccount(account.id, isLive)
-      }
+      await deps.removeAccount(id, () => !event.sender.isDestroyed() && deps.isDesktopSender(event.sender))
     } catch (error) {
       showAccountRemovalError(deps.dialog, error)
     } finally {
@@ -354,7 +340,7 @@ export function registerDesktopAccountIpc({ deps, ipcMain }: { deps: DesktopAcco
     }
   })
 
-  ipcMain.handle(IPC.invoke.desktopQuit, event => {
+  ipcMain.handle('spiritagent:desktop:quit', event => {
     assertDesktopAccountSender(event.sender)
     deps.quitApp()
   })

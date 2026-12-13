@@ -1,6 +1,7 @@
 import { atom, computed } from 'nanostores'
 
 import { log } from '@/shared/lib/log'
+import { reportPreference } from '@/shared/lib/preference'
 import {
   definePersistedEnum,
   persistString,
@@ -8,13 +9,10 @@ import {
   registerStorageClearHandler,
   storedString
 } from '@/shared/lib/storage'
-import { preferencesApi } from '@/shared/platform/desktop'
-import type { SetSpriteStateOptions, SpriteStateName } from '@/shared/presentation-ports'
 
 import { hydratePersona } from './persona-store'
 import { hydratePortrait } from './portrait-store'
 
-// 渲染层按 unauthed → onboarding（向导进行中）→ ready（向导完成后）流转。
 export type CompanionLifecycle = 'unauthed' | 'onboarding' | 'ready'
 
 const lifecyclePersisted = definePersistedEnum<CompanionLifecycle>({
@@ -26,15 +24,12 @@ const lifecyclePersisted = definePersistedEnum<CompanionLifecycle>({
 export const $companionLifecycle = lifecyclePersisted.$atom
 export const setCompanionLifecycle = lifecyclePersisted.set
 
-export const $spriteState = atom<SpriteStateName>('idle')
-const $previousState = atom<SpriteStateName>('idle')
-
 let companionHydration: Promise<void> | undefined
 
-// 打扰档位门控主动外发与主动推理（用户主动行为不被门控）：still 停止主动 LLM、normal 轻互动、autonomous 开放自主视觉表达。
+// 打扰偏好只约束主动行为。
 export type DisturbanceTier = 'still' | 'normal' | 'autonomous'
 
-const DISTURBANCE_TIERS = ['still', 'normal', 'autonomous'] as const satisfies readonly DisturbanceTier[]
+export const DISTURBANCE_TIERS = ['still', 'normal', 'autonomous'] as const satisfies readonly DisturbanceTier[]
 const DISTURBANCE_TIER_KEY = 'da.companion.disturbanceTier'
 
 const userPreferredTierPersisted = definePersistedEnum<DisturbanceTier>({
@@ -46,27 +41,17 @@ const userPreferredTierPersisted = definePersistedEnum<DisturbanceTier>({
 
 export const $userPreferredTier = userPreferredTierPersisted.$atom
 
-export function setDisturbanceTier(tier: DisturbanceTier): void {
-  userPreferredTierPersisted.set(tier)
+export const hydrateDisturbanceTier = userPreferredTierPersisted.set
 
-  try {
-    preferencesApi()?.prefs?.set({ key: 'companion.disturbance_preference', value: tier })
-  } catch (err) {
-    log.warn('companion-store', 'Failed to persist disturbance preference', err)
-  }
-}
-
-// null 表示无覆盖，生效档位回退 user_preferred；只有活动监视器（activity.ts）会写它。
 export const $effectiveTierOverride = atom<DisturbanceTier | null>(null)
 
-// 临时安静：截止前生效档位为静止，到期只清截止时间不改偏好；截止时间只存本机不上云，登出不清除。
+// 安静期限只存本机，登出和到期都不改档位偏好。
 export const QUIET_MINUTES = 50
 const QUIET_DURATION_MS = QUIET_MINUTES * 60_000
 // 系统休眠期间计时器可能停走，按墙钟分段复查是否到期。
 const QUIET_RECHECK_MS = 60_000
 const QUIET_UNTIL_KEY = registerCompanionStorageKey('da.companion.quietUntil', { preserveOnLogout: true })
 
-// 截止时间（epoch 毫秒）；null 表示不在临时安静中。
 export const $quietUntil = atom<number | null>(null)
 
 let quietTimer: ReturnType<typeof setTimeout> | null = null
@@ -79,7 +64,6 @@ function readStoredQuietUntil(): number | null {
   return Number.isFinite(until) ? Math.min(until, Date.now() + QUIET_DURATION_MS) : null
 }
 
-// 更新本窗状态并重排到期检查；已过期的截止时间直接清除，生效档位随之回到当前偏好与情境。
 function applyQuietUntil(until: number | null): void {
   if (quietTimer) {
     clearTimeout(quietTimer)
@@ -109,18 +93,18 @@ export function startQuiet(): void {
   setQuietUntil(Date.now() + QUIET_DURATION_MS)
 }
 
-// 用户手动结束或明确选择档位时取消临时安静。
 export function endQuiet(): void {
   setQuietUntil(null)
 }
 
 // 先保存偏好再结束临时安静，避免跨窗口同步时短暂按旧偏好生效。
 export function selectDisturbanceTier(tier: DisturbanceTier): void {
-  setDisturbanceTier(tier)
+  hydrateDisturbanceTier(tier)
+  reportPreference('companion.disturbance_preference', tier)
   endQuiet()
 }
 
-// 其他窗口写入档位偏好或临时安静后，经 storage 事件同步到本窗；key 为 null 表示存储被整体清空。
+// storage 事件的 key 为 null 时，全部偏好失效。
 export function syncDisturbanceFromStorage(key: string | null): void {
   if (key === DISTURBANCE_TIER_KEY || key === null) {
     userPreferredTierPersisted.reload()
@@ -131,7 +115,6 @@ export function syncDisturbanceFromStorage(key: string | null): void {
   }
 }
 
-// 加载时按保存的截止时间恢复临时安静，重启不中断。
 applyQuietUntil(readStoredQuietUntil())
 
 // 手动静止与临时安静是硬锁定，override 只在两者都不成立时生效。
@@ -141,85 +124,44 @@ export const $effectiveTier = computed(
     preferred === 'still' || quietUntil !== null ? 'still' : (override ?? preferred)
 )
 
-// 表现状态机优先级（DESIGN「状态与播放优先级」）。
-const STATE_PRIORITY: Record<SpriteStateName, number> = {
-  idle: 10,
-  listening: 40,
-  thinking: 50,
-  speaking: 60,
-  working: 70,
-  disconnected: 100,
-  emotional: 35,
-  interacting: 80
-}
+export const $spriteConversation = atom<'idle' | 'listening' | 'thinking' | 'working'>('idle')
+export const $spriteDisconnected = atom(false)
+export const $spriteSpeaking = atom(false)
+const $interacting = atom(false)
+const $typing = atom(false)
 
-// 瞬态经 $previousState 与计时器自动恢复，因此绕过优先级门控，避免 WORKING/SPEAKING 压制瞬时提示。
-const TRANSIENT_STATES: ReadonlySet<SpriteStateName> = new Set(['emotional', 'interacting'])
-
-let transientTimer: ReturnType<typeof setTimeout> | null = null
-let activityCounter = 0
-let activityResetTimer: ReturnType<typeof setTimeout> | null = null
-
-function clearTransientTimer(): void {
-  if (transientTimer) {
-    clearTimeout(transientTimer)
-    transientTimer = null
-  }
-}
-
-export function setSpriteState(name: SpriteStateName, options?: SetSpriteStateOptions): void {
-  const current = $spriteState.get()
-
-  if (!options?.force && STATE_PRIORITY[name] < STATE_PRIORITY[current] && !TRANSIENT_STATES.has(name)) {
-    // 低优先级不能打断高优先级，瞬时状态除外（经计时器自动恢复）。
-    return
-  }
-
-  if (TRANSIENT_STATES.has(name)) {
-    if (!TRANSIENT_STATES.has(current)) {
-      $previousState.set(current)
+// 交互结束时按当前活动恢复，不能回放拖拽开始时的旧状态。
+export const $spriteState = computed(
+  [$interacting, $spriteDisconnected, $spriteSpeaking, $spriteConversation, $typing],
+  (interacting, disconnected, speaking, conversation, typing) => {
+    if (interacting) {
+      return 'interacting'
     }
 
-    $spriteState.set(name)
-    clearTransientTimer()
+    if (disconnected) {
+      return 'disconnected'
+    }
 
-    transientTimer = setTimeout(() => {
-      transientTimer = null
-      restoreAfterTransient()
-    }, options?.durationMs ?? 1800)
+    if (speaking) {
+      return 'speaking'
+    }
 
-    return
+    return typing && conversation === 'idle' ? 'working' : conversation
   }
+)
 
-  clearTransientTimer()
-  $spriteState.set(name)
-}
+let interactionTimer: ReturnType<typeof setTimeout> | undefined
+let activityResetTimer: ReturnType<typeof setTimeout> | undefined
+let activityCounter = 0
 
-// 若瞬时过程中有更高优先级状态到达，优先取当前状态。
-function restoreAfterTransient(): void {
-  const currentAfter = $spriteState.get()
-  const storedPrev = $previousState.get()
+// 拖拽按住时不设期限，释放、点击和长按按各自的反馈时长结束。
+export function holdInteracting(durationMs?: number): void {
+  clearTimeout(interactionTimer)
+  $interacting.set(true)
 
-  const target = !TRANSIENT_STATES.has(currentAfter)
-    ? currentAfter
-    : TRANSIENT_STATES.has(storedPrev)
-      ? 'idle'
-      : storedPrev
-
-  $spriteState.set(target)
-}
-
-// 拖拽期间持续保持 interacting（撤销在途瞬态计时器），松手时由带时长的 setSpriteState('interacting') 恢复。
-export function holdInteracting(): void {
-  const current = $spriteState.get()
-
-  clearTransientTimer()
-
-  if (!TRANSIENT_STATES.has(current)) {
-    $previousState.set(current)
+  if (durationMs !== undefined) {
+    interactionTimer = setTimeout(() => $interacting.set(false), durationMs)
   }
-
-  $spriteState.set('interacting')
 }
 
 export function reportUserActivity(): void {
@@ -229,29 +171,20 @@ export function reportUserActivity(): void {
     return
   }
 
-  activityCounter += 1
-
-  if (activityCounter >= 6 && current === 'idle') {
-    setSpriteState('working')
+  if (++activityCounter >= 6 && current === 'idle') {
+    $typing.set(true)
   }
 
-  if (activityResetTimer) {
-    clearTimeout(activityResetTimer)
-  }
-
+  clearTimeout(activityResetTimer)
   activityResetTimer = setTimeout(() => {
     activityCounter = 0
-
-    if ($spriteState.get() === 'working') {
-      // working(70) 盖住 idle(10)，不带 force 会被优先级门控吞掉，必须强制退出。
-      setSpriteState('idle', { force: true })
-    }
+    $typing.set(false)
   }, 10000)
 }
 
-// 生效档位（含活动覆盖与临时安静）经配置管道上云，是后端闸门的唯一档位来源；与用户偏好分键（设备派生不回写偏好），只由精灵窗推送。
+// 只有精灵窗上报生效档位，不回写用户偏好。
 export function pushEffectiveDisturbanceTier(tier: DisturbanceTier): void {
-  preferencesApi()?.prefs?.set({ key: 'companion.disturbance_tier', value: tier })
+  reportPreference('companion.disturbance_tier', tier)
 }
 
 export function ensureCompanionHydrated(): Promise<void> {
@@ -276,19 +209,15 @@ export function ensureCompanionHydrated(): Promise<void> {
   return companionHydration
 }
 
-// 清掉瞬态/活动计时器（登出后 orphan 计时器会写 $spriteState）；必须在文件末尾，闭包按引用捕获上述变量，提前声明会在 HMR 时撞 TDZ。
 registerStorageClearHandler(() => {
-  clearTransientTimer()
-
-  if (activityResetTimer) {
-    clearTimeout(activityResetTimer)
-    activityResetTimer = null
-  }
-
+  clearTimeout(interactionTimer)
+  clearTimeout(activityResetTimer)
   companionHydration = undefined
-
   activityCounter = 0
-  $spriteState.set('idle')
-  $previousState.set('idle')
+  $typing.set(false)
+  $interacting.set(false)
+  $spriteDisconnected.set(false)
+  $spriteSpeaking.set(false)
+  $spriteConversation.set('idle')
   $effectiveTierOverride.set(null)
 })

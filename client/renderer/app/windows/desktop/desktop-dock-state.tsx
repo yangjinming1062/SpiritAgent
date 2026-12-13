@@ -10,6 +10,7 @@ import { notifyError } from '@/shared/store/notifications'
 import { $presentation } from '@/shared/store/presentation'
 import { useStrings } from '@/shared/strings'
 import type { DesktopBridge } from '@client-shared/ipc/bridge'
+import { validDockState } from '@client-shared/ipc/desktop-presentation'
 
 import { DesktopDockMenu } from './desktop-dock-menu'
 import { DesktopDockPicker, type DockPickerMode } from './desktop-dock-picker'
@@ -91,6 +92,7 @@ export function DesktopDockProvider({
     runningEntries: [],
     revision: -1,
     pinnedRevision: -1,
+    pinnedError: false,
     runningStatus: 'loading',
     runningError: null
   })
@@ -213,12 +215,25 @@ export function DesktopDockProvider({
     return () => window.removeEventListener('keydown', onKey)
   }, [closePicker, menuEnabled, picker])
 
+  const commit = useCallback(
+    (next: DockState) => {
+      if (!validDockState(next)) {
+        notifyError(new Error(t.pickLoadFailed), t.dock)
+
+        return
+      }
+
+      setState(previous => (next.revision >= previous.revision ? next : previous))
+    },
+    [t.dock, t.pickLoadFailed]
+  )
+
   useEffect(() => {
     let disposed = false
 
     const apply = (next: DockState): void => {
       if (!disposed) {
-        setState(previous => (next.revision >= previous.revision ? next : previous))
+        commit(next)
       }
     }
 
@@ -236,9 +251,9 @@ export function DesktopDockProvider({
       disposed = true
       off()
     }
-  }, [t.dock])
+  }, [t.dock, commit])
 
-  const run = async (action: () => Promise<DockState | void>, fallback = t.dock): Promise<void> => {
+  const run = async (action: () => Promise<void>, fallback = t.dock): Promise<void> => {
     if (busyRef.current) {
       return
     }
@@ -248,11 +263,7 @@ export function DesktopDockProvider({
     setBusy(true)
 
     try {
-      const next = await action()
-
-      if (next && isLive()) {
-        setState(previous => (next.revision >= previous.revision ? next : previous))
-      }
+      await action()
     } catch (error) {
       if (isLive()) {
         notifyError(error, fallback)
@@ -264,6 +275,17 @@ export function DesktopDockProvider({
         setBusy(false)
       }
     }
+  }
+
+  const changePinned = (action: () => Promise<DockState>): void => {
+    const current = beginAsync()
+    void run(async () => {
+      const next = await action()
+
+      if (current()) {
+        commit(next)
+      }
+    })
   }
 
   const activate = (entry: DockEntry): void => {
@@ -307,12 +329,12 @@ export function DesktopDockProvider({
   }
 
   const pin = (id: string): void => {
-    void run(() => shellApi().dock.pin(id))
+    changePinned(() => shellApi().dock.pin(id))
     setMenu(null)
   }
 
   const unpin = (id: string): void => {
-    void run(() => shellApi().dock.remove(id))
+    changePinned(() => shellApi().dock.remove(id))
     setMenu(null)
   }
 
@@ -389,7 +411,7 @@ export function DesktopDockProvider({
     setDraggingOver(false)
 
     if (!dragged.pinned) {
-      void run(() => shellApi().dock.pin(dragged.id, beforeId))
+      changePinned(() => shellApi().dock.pin(dragged.id, beforeId))
 
       return
     }
@@ -405,7 +427,7 @@ export function DesktopDockProvider({
       ids.splice(index, 0, dragged.id)
 
       if (ids.some((id, position) => id !== state.entries[position]?.id)) {
-        void run(() => shellApi().dock.reorder(ids))
+        changePinned(() => shellApi().dock.reorder(ids))
       }
     }
   }
@@ -423,7 +445,7 @@ export function DesktopDockProvider({
   }
 
   const onDropFiles = (files: File[]): void => {
-    void run(() => shellApi().dock.addDroppedFiles(files))
+    changePinned(() => shellApi().dock.addDroppedFiles(files))
   }
 
   const value: DesktopDockController = {
@@ -472,7 +494,7 @@ export function DesktopDockProvider({
           onActivate={activateCatalog}
           onClose={closePicker}
           onCommitted={(next, close) => {
-            setState(previous => (next.revision >= previous.revision ? next : previous))
+            commit(next)
 
             if (close) {
               closePicker()

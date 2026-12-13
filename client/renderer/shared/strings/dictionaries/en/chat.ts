@@ -2,6 +2,8 @@ import type { Dictionary } from '../zh'
 export const chat: Pick<Dictionary, 'chat' | 'conversation'> = {
   chat: {
     nav: {
+      readFailed: 'Visible messages were marked as read. Older messages could not be confirmed.',
+      inboxFailed: 'Unread messages could not sync. Local reminders are still available.',
       showConversations: 'Show conversations',
       hideConversations: 'Hide conversations',
       companion: 'Companion chat',
@@ -12,7 +14,8 @@ export const chat: Pick<Dictionary, 'chat' | 'conversation'> = {
       pinned: 'Pinned',
       recent: 'Recent conversations',
       running: 'Running',
-      loadFailed: 'Conversation could not load. Try again. Your messages and draft have been retained.'
+      listFailed: 'Couldn’t load the conversation list',
+      loadFailed: 'Couldn’t open the conversation. Your messages and draft are still here.'
     },
     replaceReply: 'Try another answer',
     replacingReply: 'Preparing another answer…',
@@ -30,7 +33,7 @@ export const chat: Pick<Dictionary, 'chat' | 'conversation'> = {
     openMainSessionFailed: 'Could not open daily chat',
 
     filesReceived: (count: number) => `${count} file${count === 1 ? '' : 's'} received`,
-    attachmentsAdded: (count: number) => `${count} attachment${count === 1 ? '' : 's'} added`,
+
     filesHandoffFailed: "Couldn't hand over the files. Drop them again.",
     connectionInterrupted: 'Connection interrupted. Replies will sync after reconnecting.',
     sendFailed: 'Send failed',
@@ -40,7 +43,6 @@ export const chat: Pick<Dictionary, 'chat' | 'conversation'> = {
       generating: 'Creating media…',
       generationFailed: 'Generation failed',
       resultUnknown: 'Generation result is not yet confirmed',
-      imageLoading: 'Loading image…',
       loadFailed: "Couldn't load media"
     },
 
@@ -58,8 +60,7 @@ export const chat: Pick<Dictionary, 'chat' | 'conversation'> = {
       label: 'Fork new conversation from this message',
       inFlight: 'Forking new conversation…',
       otherBusy: 'Another fork is in progress',
-      failed: 'Fork failed',
-      internalError: 'Fork failed: server rejected the request or the network is down'
+      failed: 'Fork failed'
     },
 
     undo: {
@@ -67,12 +68,9 @@ export const chat: Pick<Dictionary, 'chat' | 'conversation'> = {
       inFlight: 'Undoing…',
       otherBusy: 'Another undo is in progress',
       failed: 'Undo failed',
-      internalError: 'Undo failed: server rejected the request or the network is down',
       confirmTitle: 'Undo this message?',
       confirmDescription: 'This will also delete every message after it.',
-      confirmLabel: 'Undo',
-      extraImagesNotRestored: (count: number) =>
-        `Only one image can be attached at a time; ${count} other image${count === 1 ? ' was' : 's were'} not restored`
+      confirmLabel: 'Undo'
     },
 
     edit: {
@@ -96,6 +94,8 @@ export const chat: Pick<Dictionary, 'chat' | 'conversation'> = {
       addedImage: 'Image attached',
       removeImage: 'Remove attached image',
       uploading: 'Uploading…',
+      count: (n: number) => `${n} attachments`,
+      invalidImage: 'This image is empty or invalid.',
       uploadInterrupted: 'Upload interrupted. Please retry.',
       ready: 'Ready',
       retry: 'Retry',
@@ -107,13 +107,14 @@ export const chat: Pick<Dictionary, 'chat' | 'conversation'> = {
     },
 
     slash: {
+      loadFailed: 'Could not load commands',
+      empty: 'No commands available',
       confirmRequired: 'This command needs a second confirmation',
       busyStop: 'Please stop the current generation first',
       genericFailed: 'Command failed',
       unknownWithSuggestions: (commands: readonly string[]) =>
         `Unknown command. Try: ${commands.map(s => `/${s}`).join(', ')}`,
-      unknown: 'Unknown command',
-      inFlight: 'The previous command is still running',
+
       pendingAttachment: 'Please send or cancel the attachment before running the command',
       confirmTitle: (name: string) => `Run /${name}?`,
       confirmDescription: 'This will affect the message history.',
@@ -172,6 +173,8 @@ export const chat: Pick<Dictionary, 'chat' | 'conversation'> = {
       pressToRecordVoice: 'Press and hold to record a voice message',
       startRealtimeCall: 'Start live call',
       stopGenerating: 'Stop generating',
+      unconfirmed: 'Delivery unconfirmed',
+      checkSubmission: 'Check status',
       stopPending: 'Stopping, awaiting confirmation',
       sendMessage: 'Send message',
       sendMessageShortcut: 'Send message (Enter)'
@@ -207,16 +210,16 @@ export const chat: Pick<Dictionary, 'chat' | 'conversation'> = {
     },
 
     submit: {
+      imageReadFailed: (name: string) => `Could not send ${name} as an image. You can attach its file path instead.`,
+      attachAsFile: 'Attach file path',
+      attachmentsChanged: 'The attachments changed. Review them before sending again.',
+      imageTooLarge: 'This image is too large. Use a smaller image.',
       videoUploadFailed: 'Video upload failed, please pick another',
       videoUploading: 'Video is uploading, please wait…',
       unknownCommand: (name: string) => `Unknown command: /${name}. Try /help to see available commands.`,
-      displayVideo: '(video)',
+
       promptVideo: 'Please look at this video',
-      promptImage: 'Please look at this image',
-      fileInlinePrefix: (name: string, path: string) => `[file: ${name}] ${path}`,
-      folderInlinePrefix: (name: string, path: string) => `[folder: ${name}] ${path}`,
-      attachmentsHeading: (names: string) => `Attachments: ${names}`,
-      attachmentsJoiner: ', '
+      promptImage: 'Please look at this image'
     },
 
     params: {
@@ -227,11 +230,6 @@ export const chat: Pick<Dictionary, 'chat' | 'conversation'> = {
         reasoning: 'Reasoning'
       },
       temperaturePresets: {
-        precise: 'Precise',
-        balanced: 'Balanced',
-        divergent: 'Creative'
-      },
-      temperatureStyles: {
         precise: 'Precise',
         balanced: 'Balanced',
         divergent: 'Creative'
@@ -261,15 +259,12 @@ export const chat: Pick<Dictionary, 'chat' | 'conversation'> = {
 
       manualCompressFailed: 'Failed to manually compress context',
 
-      thresholdSliderHeading: 'Context window load',
-      thresholdSliderSubheading: '/ auto-compress line',
-      thresholdSliderTriggerLabel: 'Trigger point:',
-      thresholdSliderAria: 'Auto-compress threshold (drag left/right to adjust)',
-      thresholdSliderMin: '30% tighter compression',
-      thresholdSliderHint: 'Drag the handle left/right to adjust the threshold',
-      thresholdSliderMax: '100% full capacity',
+      thresholdSliderHeading: 'Auto-compress at',
+      thresholdSliderAria: 'Auto-compression threshold',
+      thresholdSliderMin: '30% · earlier',
+      thresholdSliderMax: '100% · full',
       thresholdSliderDescription:
-        'When context reaches the chosen ratio, older history is automatically summarised in the background to free up space and keep the conversation coherent.',
+        'Drag to set the threshold. With auto-compression on, older messages are summarized at this level.',
 
       saveFailed: 'Could not save session parameters. Try again.',
       resetConfirm: 'This conversation now follows global settings',
@@ -308,10 +303,8 @@ export const chat: Pick<Dictionary, 'chat' | 'conversation'> = {
       temperatureHint: 'Lower is more deterministic, higher is more creative. Applies to this session only.',
 
       reasoningLabel: 'Reasoning depth',
-      reasoningFallbackLabel: 'Off',
 
-      scopeNote: 'Overrides this conversation. Reset to follow global settings.',
-      scopeNoteTitle: 'Overrides apply to this conversation. Reset to defaults to follow global settings.',
+      scopeNote: 'Reset to use global settings.',
       resetButtonTitle: 'Clear this conversation’s overrides and follow global settings',
       resetButton: 'Reset to defaults'
     },
@@ -339,8 +332,10 @@ export const chat: Pick<Dictionary, 'chat' | 'conversation'> = {
     sessionSidebar: {
       title: 'Sessions',
       new: 'New conversation',
+      confirmDelete: (name: string) => `Delete “${name}”?`,
+      deleteHint: 'This conversation and its messages will be permanently deleted.',
       searchAria: 'Search conversations',
-      searchPlaceholder: 'Search conversations…',
+      searchPlaceholder: 'Search…',
       searchResultsHeading: 'Search results',
       searching: 'Searching…',
       noMatch: 'No matching conversations',
@@ -382,7 +377,6 @@ export const chat: Pick<Dictionary, 'chat' | 'conversation'> = {
       }
     },
     runRail: {
-      label: 'Run trace',
       subtitle: (steps: number) => `${steps} steps · this round`,
       idleSubtitle: 'Idle',
       toolsTitle: 'Tools this round',

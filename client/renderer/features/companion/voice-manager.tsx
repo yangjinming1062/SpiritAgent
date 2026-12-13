@@ -1,12 +1,11 @@
 import { useStore } from '@nanostores/react'
 import type React from 'react'
-import { useId } from 'react'
+import { useId, useRef } from 'react'
 
 import { sampleLine, voiceSelectionId } from '@/features/speech'
 import { Check, ChevronDown, SquareFilled, Volume2 } from '@/shared/lib/icons'
 import { cn } from '@/shared/lib/utils'
 import { $auth } from '@/shared/store/auth'
-import { GENDER_FILTER_VALUES } from '@/shared/voice-catalog'
 import {
   BTN_GHOST,
   BTN_ICON,
@@ -34,6 +33,8 @@ import { createClonedVoice, updateVoiceCreation } from './voice-creation-store'
 import styles from './voice-manager.module.css'
 import { useVoiceManager, type VoiceManagerProps } from './voice/use-voice-manager'
 
+const GENDER_FILTER_VALUES = ['', 'female', 'male', 'neutral'] as const
+
 export function VoiceManager(props: VoiceManagerProps): React.JSX.Element {
   const auth = useStore($auth)
   const identity = auth.kind === 'authenticated' ? auth.snapshot.sessionId : auth.kind
@@ -48,25 +49,18 @@ function VoiceManagerSession({
   onVoiceSelected,
   preference
 }: VoiceManagerProps): React.JSX.Element {
-  const model = useVoiceManager({ compact, disabled, onVoiceSelected, preference })
   const customPanelId = useId()
+  const inputRef = useRef<HTMLInputElement>(null)
 
   const {
     dict,
-    t,
     currentVoice,
+    active: panelActive,
     catalog,
-    catalogStatus,
-    setReload,
+    retryCatalog,
+    matchFailed,
     creation,
     tab,
-    prompt,
-    feedback,
-    adjusting,
-    operationState,
-    outcome,
-    startedAt,
-    confirmationChecked,
     pendingCustom,
     customOpen,
     toggleCustom,
@@ -76,24 +70,18 @@ function VoiceManagerSession({
     setVoiceQuery,
     showAll,
     setShowAll,
-    playbackError,
-    playing,
+    canExpand,
+    hasVoices,
+    preview: { playbackError, playing, stop: stopPlayback, previewAudio, previewFixed },
     sample,
-    selectedSample,
     busy,
     confirming,
     blocked,
     playbackBlocked,
-    stopPlayback,
-    previewAudio,
-    previewFixed,
-    stopOperation,
     previewCreation,
+    operations: { stopOperation, adoptVoice, checkConfirmation },
     runDesign,
-    adoptVoice,
-    checkConfirmation,
     chooseTab,
-    voices,
     displayedVoices,
     currentFixed,
     currentCustom,
@@ -104,41 +92,16 @@ function VoiceManagerSession({
     operationTitle,
     status,
     customAvailable
-  } = model
+  } = useVoiceManager({ compact, disabled, onVoiceSelected, preference })
 
-  // 试听键：固定音色用选择 id，自定义声音与候选用音频 URL。
+  const { prompt, feedback, adjusting, phase: operationState, outcome, startedAt, confirmationChecked } = creation
+  const t = dict.voice
+  const selectedSample = sample.sample
+
   const isPlayingAudio = (url?: string | null): boolean => Boolean(url) && playing === url
 
-  const voiceActions = (id: string, label: string, onPreview: () => void, url?: string | null): React.JSX.Element => {
-    // url 为 null 表示这条声音没有可播放的成品；undefined 表示按选择 id 播放固定音色。
-    const hasAudio = url !== null
-    const active = url ? isPlayingAudio(url) : url === undefined && playing === id
-
-    return (
-      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-        <button
-          aria-pressed={active}
-          className={BTN_SUBTLE}
-          disabled={playbackBlocked || !hasAudio}
-          onClick={() => (active ? stopPlayback() : onPreview())}
-          type="button"
-        >
-          {active ? t.stopPreview : t.preview}
-        </button>
-        <button
-          className={cn(BTN_PRIMARY, currentVoice === id && 'opacity-70')}
-          disabled={blocked || (!onVoiceSelected && currentVoice === id)}
-          onClick={() => adoptVoice(id, label)}
-          type="button"
-        >
-          {!onVoiceSelected && currentVoice === id ? t.inUse : t.useThisVoice}
-        </button>
-      </div>
-    )
-  }
-
   const savedVoice = (kind: 'design' | 'clone'): React.JSX.Element | null => {
-    const saved = catalog?.customVoices.find(voice => voice.kind === kind)
+    const saved = catalog?.custom_voices.find(voice => voice.kind === kind)
 
     if (!saved) {
       return null
@@ -146,6 +109,8 @@ function VoiceManagerSession({
 
     const audioUrl = saved.preview_audio_url
     const referenceUrl = saved.reference_audio_url
+    const current = !onVoiceSelected && currentVoice === saved.voice_id
+    const playingSaved = isPlayingAudio(audioUrl)
 
     return (
       <SettingCard className="space-y-2 p-4" divided={false}>
@@ -154,25 +119,35 @@ function VoiceManagerSession({
         {!saved.available ? (
           <p className={HINT_TEXT}>{t.savedUnavailable}</p>
         ) : (
-          voiceActions(
-            saved.voice_id,
-            kind === 'design' ? t.designHeading : t.cloneHeading,
-            () => {
-              if (audioUrl) {
-                void previewAudio(audioUrl)
-              }
-            },
-            audioUrl
-          )
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              aria-pressed={playingSaved}
+              className={BTN_SUBTLE}
+              disabled={playbackBlocked || !audioUrl}
+              onClick={() => void previewAudio(audioUrl)}
+              type="button"
+            >
+              {playingSaved ? t.stopPreview : t.preview}
+            </button>
+            <button
+              className={BTN_PRIMARY}
+              disabled={blocked || current}
+              onClick={() => adoptVoice(saved.voice_id, customLabels[kind])}
+              type="button"
+            >
+              {current ? t.inUse : t.useThisVoice}
+            </button>
+          </div>
         )}
         {kind === 'clone' && referenceUrl ? (
           <button
+            aria-pressed={isPlayingAudio(referenceUrl)}
             className={BTN_SUBTLE}
-            disabled={blocked}
+            disabled={playbackBlocked}
             onClick={() => void previewAudio(referenceUrl)}
             type="button"
           >
-            {t.previewOriginal}
+            {isPlayingAudio(referenceUrl) ? t.stopPreview : t.previewOriginal}
           </button>
         ) : null}
       </SettingCard>
@@ -245,7 +220,7 @@ function VoiceManagerSession({
                 <button
                   className={BTN_PRIMARY}
                   disabled={blocked}
-                  onClick={() => adoptVoice(candidate.voiceId, customLabels[candidate.kind], candidate)}
+                  onClick={() => adoptVoice(candidate.voice_id, customLabels[candidate.kind], candidate)}
                   type="button"
                 >
                   {t.useThisVoice}
@@ -259,7 +234,7 @@ function VoiceManagerSession({
             ) : tab === 'design' ? (
               <button
                 className={BTN_PRIMARY}
-                disabled={blocked || (!prompt.trim() && !catalog?.supportsVoicePromptGeneration)}
+                disabled={blocked || (!prompt.trim() && !catalog?.supports_voice_prompt_generation)}
                 onClick={() =>
                   runDesign(adjusting && feedback.trim() ? 'feedback' : prompt.trim() ? 'preview' : 'auto')
                 }
@@ -281,7 +256,7 @@ function VoiceManagerSession({
                 {t.clonePreview}
               </button>
             )}
-            {tab === 'design' && prompt.trim() && catalog?.supportsVoicePromptGeneration ? (
+            {tab === 'design' && prompt.trim() && catalog?.supports_voice_prompt_generation ? (
               <button className={BTN_SUBTLE} disabled={blocked} onClick={() => runDesign('auto')} type="button">
                 {t.autoDesign}
               </button>
@@ -306,7 +281,7 @@ function VoiceManagerSession({
   const currentAvailable = Boolean(currentFixed || (currentCustom?.available && currentAudioUrl))
 
   const currentLabel =
-    catalogStatus === 'loading' && currentVoice
+    catalog === undefined && currentVoice
       ? dict.common.loading
       : !currentVoice
         ? t.noCurrentVoice
@@ -351,10 +326,10 @@ function VoiceManagerSession({
   )
 
   const catalogFeedback =
-    catalogStatus === 'error' ? (
+    catalog === null ? (
       <EmptyState
         action={
-          <button className={BTN_SUBTLE} onClick={() => setReload(value => value + 1)} type="button">
+          <button className={BTN_SUBTLE} onClick={retryCatalog} type="button">
             {dict.common.retry}
           </button>
         }
@@ -364,7 +339,7 @@ function VoiceManagerSession({
       <LoadingBlock label={dict.common.loading} />
     )
 
-  const showCatalogFeedback = catalogStatus !== 'ready' && (compact || tab === 'fixed' || !pendingCustom)
+  const showCatalogFeedback = !catalog && (tab === 'fixed' || !pendingCustom)
 
   const rows = (
     <>
@@ -378,9 +353,9 @@ function VoiceManagerSession({
             className={compact ? 'flex flex-wrap items-center justify-between gap-3 px-4 py-2.5' : styles.row}
             key={id}
           >
-            <div className="min-w-0 flex-1">
+            <div className="min-w-0 flex-[1_1_88px]">
               <p className={cn(SETTINGS_ROW_TITLE, 'flex items-center gap-1.5')}>
-                <span className={compact ? 'min-w-0 truncate' : 'min-w-0 wrap-anywhere'}>{voice.label}</span>
+                <span className="min-w-0 wrap-anywhere">{voice.label}</span>
                 {current ? (
                   <>
                     <Check aria-hidden="true" className="size-3.5 shrink-0 text-accent" />
@@ -392,14 +367,14 @@ function VoiceManagerSession({
                 <p className={cn(SETTINGS_ROW_DESC, 'truncate')}>{voice.tags.join(' · ')}</p>
               ) : null}
             </div>
-            <div className={compact ? 'flex shrink-0 items-center gap-1.5' : styles.rowActions}>
+            <div className={styles.rowActions}>
               <button
-                aria-label={!compact && active ? t.stopPreviewAria(voice.label) : t.previewAria(voice.label)}
+                aria-label={active ? t.stopPreviewAria(voice.label) : t.previewAria(voice.label)}
                 aria-pressed={active}
                 className={compact ? BTN_ICON : cn(BTN_GHOST, styles.action)}
                 disabled={playbackBlocked}
                 onClick={() => (active ? stopPlayback() : void previewFixed(id))}
-                title={t.preview}
+                title={active ? t.stopPreview : t.preview}
                 type="button"
               >
                 {active ? <SquareFilled aria-hidden="true" /> : <Volume2 aria-hidden="true" />}
@@ -407,7 +382,7 @@ function VoiceManagerSession({
               </button>
               {current && !onVoiceSelected ? null : (
                 <button
-                  aria-label={compact ? undefined : t.selectVoiceAria(voice.label)}
+                  aria-label={t.selectVoiceAria(voice.label)}
                   className={compact ? BTN_SUBTLE : cn(BTN_SUBTLE, styles.action)}
                   disabled={blocked}
                   onClick={() => adoptVoice(id, voice.label)}
@@ -420,9 +395,9 @@ function VoiceManagerSession({
           </div>
         )
       })}
-      {voices.length === 0 ? (
+      {displayedVoices.length === 0 ? (
         <p className="px-4 py-6 text-center text-[13px] text-muted">
-          {catalog?.voices.length ? t.noMatch : catalog?.providers.length ? t.noVoicesForLanguage : t.noTtsConfigured}
+          {hasVoices ? t.noMatch : catalog?.providers.length ? t.noVoicesForLanguage : t.noTtsConfigured}
         </p>
       ) : null}
     </>
@@ -446,17 +421,21 @@ function VoiceManagerSession({
           />
         </div>
       )}
+      {compact && tab === 'fixed' && creation.error && !pendingCustom ? (
+        <CreationFeedback state="error" title={creation.error} />
+      ) : null}
       {playbackError ? (
-        <CreationFeedback
-          description={compact || candidate ? t.trialReadyHint : undefined}
-          state="error"
-          title={playbackError}
-        />
+        <CreationFeedback description={candidate ? t.trialReadyHint : undefined} state="error" title={playbackError} />
+      ) : null}
+      {matchFailed && tab === 'fixed' && catalog ? (
+        <p className={HINT_TEXT} role="status">
+          {t.matchFailed}
+        </p>
       ) : null}
       {showCatalogFeedback ? (
         catalogFeedback
       ) : tab === 'fixed' ? (
-        <div className={compact ? 'flex min-h-0 flex-1 flex-col gap-3' : styles.catalogue}>
+        <div className={styles.catalogue}>
           <div className="flex shrink-0 flex-wrap items-center gap-2">
             <SearchField
               ariaLabel={t.searchAria}
@@ -474,9 +453,9 @@ function VoiceManagerSession({
               widthClass="w-32"
             />
           </div>
-          <div className={compact ? 'min-h-0 flex-1 overflow-y-auto overscroll-contain pr-1' : styles.voiceList}>
+          <div className={styles.voiceList}>
             {compact ? <SettingCard>{rows}</SettingCard> : rows}
-            {compact && voices.length > 3 && !genderFilter && !voiceQuery ? (
+            {canExpand ? (
               <button
                 className={cn(BTN_SUBTLE, 'mx-auto mt-3 flex')}
                 onClick={() => setShowAll(value => !value)}
@@ -495,7 +474,7 @@ function VoiceManagerSession({
           header={
             <div className="flex flex-wrap items-center justify-between gap-3">
               <CreationSteps labels={t.designSteps} step={designStep + 1} />
-              {catalog?.supportsVoicePromptGeneration ? (
+              {catalog?.supports_voice_prompt_generation ? (
                 <span className={HINT_TEXT}>{dict.creation.canLeave}</span>
               ) : null}
             </div>
@@ -503,13 +482,13 @@ function VoiceManagerSession({
         >
           <div className="space-y-4">
             {savedVoice('design')}
-            {catalog?.supportsVoiceDesign ? (
+            {catalog?.supports_voice_design ? (
               <div className="space-y-4 rounded-2xl border border-line-hairline p-4">
                 <p className="text-xs leading-relaxed text-body">{t.designIntro}</p>
-                {!catalog.supportsVoicePromptGeneration ? (
+                {!catalog.supports_voice_prompt_generation ? (
                   <p className="text-xs text-body">{t.autoDesignUnavailable}</p>
                 ) : null}
-                {catalog.voiceDesignGuide ? (
+                {catalog.voice_design_guide ? (
                   <Disclosure
                     bodyClassName="whitespace-pre-line text-xs leading-relaxed text-body"
                     summaryClassName="text-xs text-body"
@@ -517,7 +496,7 @@ function VoiceManagerSession({
                     variant="inline"
                   >
                     <p className="mt-2 whitespace-pre-line text-xs leading-relaxed text-body">
-                      {catalog.voiceDesignGuide}
+                      {catalog.voice_design_guide}
                     </p>
                   </Disclosure>
                 ) : null}
@@ -549,7 +528,7 @@ function VoiceManagerSession({
                 {candidate ? (
                   <p className="rounded-xl bg-fill-faint p-3 text-xs leading-relaxed text-body">{sampleLine()}</p>
                 ) : null}
-                {catalog.supportsVoicePromptGeneration && prompt.trim() ? (
+                {catalog.supports_voice_prompt_generation && prompt.trim() ? (
                   <div className="space-y-2 border-t border-line-hairline pt-3">
                     <button
                       aria-expanded={adjusting}
@@ -575,7 +554,7 @@ function VoiceManagerSession({
                   </div>
                 ) : null}
               </div>
-            ) : catalogStatus === 'ready' ? (
+            ) : catalog ? (
               <p className={HINT_TEXT}>{t.designUnavailable}</p>
             ) : (
               catalogFeedback
@@ -596,14 +575,14 @@ function VoiceManagerSession({
         >
           <div className="space-y-4">
             {savedVoice('clone')}
-            {catalog?.supportsVoiceClone ? (
+            {catalog?.supports_voice_clone ? (
               <div className="space-y-4 rounded-2xl border border-line-hairline p-4">
                 <p className="text-xs leading-relaxed text-body">{t.cloneIntro}</p>
                 <div className="flex flex-wrap gap-2">
                   <button
                     className={BTN_SUBTLE}
                     disabled={
-                      disabled || busy || outcome === 'unknown' || !model.active || (sample.busy && !sample.recording)
+                      disabled || busy || outcome === 'unknown' || !panelActive || (sample.busy && !sample.recording)
                     }
                     onClick={() => {
                       updateVoiceCreation({ clonePreview: null, outcome: null, error: null })
@@ -622,7 +601,7 @@ function VoiceManagerSession({
                   <button
                     className={BTN_SUBTLE}
                     disabled={blocked}
-                    onClick={() => model.inputRef.current?.click()}
+                    onClick={() => inputRef.current?.click()}
                     type="button"
                   >
                     {t.uploadAudio}
@@ -640,7 +619,7 @@ function VoiceManagerSession({
                         void sample.upload(file, file.name)
                       }
                     }}
-                    ref={model.inputRef}
+                    ref={inputRef}
                     type="file"
                   />
                 </div>
@@ -662,7 +641,7 @@ function VoiceManagerSession({
                 ) : null}
                 {candidate ? <p className="text-xs leading-relaxed text-body">{sampleLine()}</p> : null}
               </div>
-            ) : catalogStatus === 'ready' ? (
+            ) : catalog ? (
               <p className={HINT_TEXT}>{t.cloneUnavailable}</p>
             ) : (
               catalogFeedback
@@ -675,7 +654,7 @@ function VoiceManagerSession({
 
   if (compact) {
     return (
-      <div className="flex min-h-0 flex-1 flex-col gap-3">
+      <div className={styles.compact}>
         {intro ? <div className="shrink-0">{intro}</div> : null}
         {body}
       </div>
@@ -723,8 +702,8 @@ function VoiceManagerSession({
           <div hidden id={customPanelId} />
           {confirming && !creation.confirmation ? (
             <CreationFeedback state="working" title={operationTitle} />
-          ) : model.error && !pendingCustom && creation.errorCode !== 'catalog' ? (
-            <CreationFeedback state="error" title={model.error} />
+          ) : creation.error && !pendingCustom ? (
+            <CreationFeedback state="error" title={creation.error} />
           ) : null}
           {body}
         </>

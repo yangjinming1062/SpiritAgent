@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react'
 
 import { MAX_USER_TEXT } from '@/features/character'
 import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
-import { requestResource } from '@/shared/lib/resource-request'
+import { useResourceRefresh } from '@/shared/hooks/use-reconnect-reload'
 import { cn } from '@/shared/lib/utils'
 import { notifyError } from '@/shared/store/notifications'
 import { getStrings, useStrings } from '@/shared/strings'
@@ -10,8 +10,10 @@ import { BTN_SUBTLE, confirmAction, DatePicker, FIELD_LABEL, HINT_TEXT, INPUT_CL
 import type { CompanionMemoryDraft } from '@client-shared/ipc/ui-state'
 import type { MemoryItem, MemoryListResponse, MemoryProfileChange, UserProfileField } from '@protocol'
 
+import { pageCursorTracker } from '../../../../shared/paged-rows'
+
 import { editMemoryDraft } from './companion-editor-state'
-import { useMemoryChanged } from './use-memory-changed'
+import { memoryPage, validProfile } from './memory-requests'
 
 export const PROFILE_FIELDS = [
   'user_call_name',
@@ -95,22 +97,29 @@ export function useUserProfileRows() {
         const all: MemoryItem[] = []
         let cursor: string | null = null
 
+        const advance = pageCursorTracker(null, loadFailedHint)
+
         do {
-          const result: MemoryListResponse = await requestResource('resource_catalog.get_memories', {
-            query: { kind: 'user_profile', status: 'active', system_preset_id: 'companion', cursor, limit: 100 }
+          const result: MemoryListResponse = await memoryPage({
+            kind: 'user_profile',
+            status: 'active',
+            system_preset_id: 'companion',
+            cursor,
+            limit: 100
           })
 
-          if (!isLive() || result.system_preset_id !== 'companion') {
+          if (!isLive()) {
             return null
           }
 
+          advance(result.next_cursor, result.memories.length)
           all.push(...result.memories)
-          cursor = result.next_cursor ?? null
+          cursor = result.next_cursor
+        } while (cursor !== null)
 
-          if (!result.memories.length) {
-            break
-          }
-        } while (cursor)
+        if (!validProfile(all)) {
+          throw new Error(loadFailedHint)
+        }
 
         setRows(all)
         setLoadError(null)
@@ -140,13 +149,16 @@ export function useUserProfileRows() {
     }
   }, [load])
 
-  const refresh = useCallback(async () => {
-    await load(true)
-  }, [load])
+  useResourceRefresh('memory.changed', 'companion', () => void load(true))
 
-  useMemoryChanged('companion', refresh)
+  function commitRows(next: React.SetStateAction<MemoryItem[] | null>) {
+    requestId.current++
+    setLoading(false)
+    setLoadError(null)
+    setRows(next)
+  }
 
-  return { rows, setRows, loading, loadError, load }
+  return { rows, setRows: commitRows, loading, loadError, load }
 }
 
 export function UserProfileForm({

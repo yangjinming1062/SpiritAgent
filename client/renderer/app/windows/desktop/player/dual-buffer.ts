@@ -26,16 +26,6 @@ interface SlotHandlers {
   failed: () => void
 }
 
-interface ResetOptions {
-  slot: VideoSlot
-  slots: VideoSlot[]
-  isPending: () => boolean
-  onPendingCleared: () => void
-  currentFillUrl: () => string | null
-  setFill: (url: string | null) => void
-  posterFallback: () => string | null
-}
-
 export function createVideoSlots(elements: HTMLVideoElement[]): VideoSlot[] {
   return elements.map(element => ({
     element,
@@ -116,24 +106,12 @@ export function waitForFrame(slot: VideoSlot, isDisposed: () => boolean, ready: 
   slot.frameCallback = frame
 }
 
-export function resetSlot({
-  slot,
-  slots,
-  isPending,
-  onPendingCleared,
-  currentFillUrl,
-  setFill,
-  posterFallback
-}: ResetOptions): void {
+export function resetSlot(slot: VideoSlot): void {
   slot.generation += 1
 
   if (slot.frameCallback !== null) {
     slot.element.cancelVideoFrameCallback(slot.frameCallback)
     slot.frameCallback = null
-  }
-
-  if (isPending()) {
-    onPendingCleared()
   }
 
   if (slot.timeout) {
@@ -152,16 +130,7 @@ export function resetSlot({
   }
 
   if (slot.posterUrl) {
-    const revokedPoster = slot.posterUrl
-
-    const replacement =
-      slots.find(candidate => candidate !== slot && candidate.posterUrl)?.posterUrl ?? posterFallback() ?? null
-
-    if (currentFillUrl() === revokedPoster) {
-      setFill(replacement)
-    }
-
-    URL.revokeObjectURL(revokedPoster)
+    URL.revokeObjectURL(slot.posterUrl)
   }
 
   slot.media = null
@@ -202,22 +171,17 @@ export function attachSlotListeners(slot: VideoSlot, handlers: SlotHandlers): ()
     }
   }
 
-  const playing = (): void => handlers.playing()
-  const resized = (): void => handlers.resize()
-  const ended = (): void => handlers.ended()
-  const failed = (): void => handlers.failed()
-
   slot.element.addEventListener('loadeddata', loaded)
-  slot.element.addEventListener('playing', playing)
-  slot.element.addEventListener('resize', resized)
-  slot.element.addEventListener('ended', ended)
-  slot.element.addEventListener('error', failed)
+  slot.element.addEventListener('playing', handlers.playing)
+  slot.element.addEventListener('resize', handlers.resize)
+  slot.element.addEventListener('ended', handlers.ended)
+  slot.element.addEventListener('error', handlers.failed)
 
   return () => {
     slot.element.removeEventListener('loadeddata', loaded)
-    slot.element.removeEventListener('playing', playing)
-    slot.element.removeEventListener('resize', resized)
-    slot.element.removeEventListener('ended', ended)
-    slot.element.removeEventListener('error', failed)
+    slot.element.removeEventListener('playing', handlers.playing)
+    slot.element.removeEventListener('resize', handlers.resize)
+    slot.element.removeEventListener('ended', handlers.ended)
+    slot.element.removeEventListener('error', handlers.failed)
   }
 }

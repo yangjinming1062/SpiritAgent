@@ -6,7 +6,6 @@ import path from 'node:path'
 
 import { errorMessage, sleep } from '@runtime'
 
-import { isRecord } from '../../../shared/is-record'
 import type {
   RunnerMethod,
   RunnerRequest,
@@ -31,17 +30,20 @@ function computeDesktopEndpoint(spiritagentHome?: null | string): { path: string
     return { path: `\\\\.\\pipe\\spiritagent-runner-${process.pid}`, transport: 'pipe' }
   }
 
-  const home = spiritagentHome || os.tmpdir()
-  const primary = path.join(home, `runner-${process.pid}.sock`)
+  // 每次启动独占一个地址，不删除上次崩溃遗留或其他进程占用的路径。
+  const name = `runner-${crypto.randomBytes(8).toString('hex')}.sock`
 
-  if (Buffer.byteLength(primary) <= MAC_SOCK_PATH_BYTE_LIMIT) {
-    return { path: primary, transport: 'unix' }
+  for (const dir of [spiritagentHome, os.tmpdir(), '/tmp']) {
+    if (dir) {
+      const target = path.join(dir, name)
+
+      if (Buffer.byteLength(target) <= MAC_SOCK_PATH_BYTE_LIMIT) {
+        return { path: target, transport: 'unix' }
+      }
+    }
   }
 
-  const digest = crypto.hash('sha256', `${home}|${process.pid}`).slice(0, 8)
-  const uid = typeof process.getuid === 'function' ? process.getuid() : 0
-
-  return { path: path.join(os.tmpdir(), `spiritagent-${uid}-${digest}.sock`), transport: 'unix' }
+  throw new Error('No suitable Runner socket directory')
 }
 
 export interface RunnerBridgeStartOptions {
@@ -106,6 +108,7 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
   let handshakePending = false
   let hasBeenReady = false
   const enqueueConfig = createSerialQueue()
+  let queuedConfig: { generation: number; task: Promise<void> } | undefined
   let subUnsubFns: Array<() => void> = []
   let endpointFilePath: null | string = null
   let starting: Promise<RunnerBridgeStatus> | null = null
@@ -306,86 +309,87 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
       throw fail('error', new Error(errors.join(', ')))
     }
 
-    const processInstance = processFactory()
-    runnerProcess = processInstance
-
-    const offProcess = processInstance.onEvent(ev => {
-      if (ev.type === 'error' && state.phase !== 'stopping') {
-        handshakePending = false
-        fail('error', ev.error)
-      } else if (ev.type === 'exit') {
-        handshakePending = false
-
-        if (state.phase === 'running' || state.phase === 'stopped') {
-          fail('stopped', new Error(`Runner exited (code=${ev.code}, signal=${ev.signal})`))
-        } else if (state.phase === 'starting') {
-          // 主动 stop 走 stopping，不在此记 error；仅启动期异常退出算 error。
-          fail('error', new Error(`Runner exited during ${state.phase} (code=${ev.code}, signal=${ev.signal})`))
-        }
-      }
-    })
-
-    subUnsubFns.push(offProcess)
-
-    const authToken = crypto.randomBytes(32).toString('hex')
-    const endpoint = computeDesktopEndpoint(options.spiritagentHome)
-
-    const wsInstance = wsServerFactory({
-      authToken,
-      log: options.log
-    })
-
-    wsServer = wsInstance
-
-    const offWs = wsInstance.onEvent((ev: RunnerWsEvent) => {
-      if (ev.type === 'runner_ready') {
-        void handleRunnerReady().catch(error => {
-          log(`[runner-bridge] handshake failed: ${errorMessage(error)}`)
-        })
-      } else if (ev.type === 'connected') {
-        if (state.phase === 'stopping') {
-          return
-        }
-
-        toolsGeneration++
-        cachedTools = null
-        handshakePending = false
-
-        const wasRunning = state.phase === 'running'
-        // 初次启动有就绪等待；重连尚未报告 ready 时可由 autoStart 重建。
-        const awaitingStartup = starting !== null && state.phase === 'starting'
-        setState({ phase: awaitingStartup ? 'starting' : 'stopped' })
-
-        if (wasRunning) {
-          publish({ reason: 'Runner connection awaits handshake.', type: 'stopped' })
-        }
-      } else if (ev.type === 'disconnected') {
-        toolsGeneration++
-        cachedTools = null
-        handshakePending = false
-
-        if (state.phase !== 'stopping' && state.phase !== 'error') {
-          fail('stopped', new Error('Runner disconnected from WS server.'))
-        }
-      } else if (ev.type === 'error') {
-        log(`[runner-bridge] ws server error: ${errorMessage(ev.error)}`)
-      }
-    })
-
-    subUnsubFns.push(offWs)
-
-    let rollbackReason = 'ws-server-start'
-
-    const assertCurrentStart = (): void => {
-      if (gen !== opGeneration) {
-        rollbackReason = 'start-superseded'
-        throw new Error('Runner bridge start was superseded by stop.')
-      }
-    }
-
+    let rollbackReason = 'initialization'
     let cancelReadyWait: (() => void) | undefined
 
     try {
+      const processInstance = processFactory()
+      runnerProcess = processInstance
+
+      const offProcess = processInstance.onEvent(ev => {
+        if (ev.type === 'error' && state.phase !== 'stopping') {
+          handshakePending = false
+          fail('error', ev.error)
+        } else if (ev.type === 'exit') {
+          handshakePending = false
+
+          if (state.phase === 'running' || state.phase === 'stopped') {
+            fail('stopped', new Error(`Runner exited (code=${ev.code}, signal=${ev.signal})`))
+          } else if (state.phase === 'starting') {
+            // 主动 stop 走 stopping，不在此记 error；仅启动期异常退出算 error。
+            fail('error', new Error(`Runner exited during ${state.phase} (code=${ev.code}, signal=${ev.signal})`))
+          }
+        }
+      })
+
+      subUnsubFns.push(offProcess)
+
+      const authToken = crypto.randomBytes(32).toString('hex')
+      const endpoint = computeDesktopEndpoint(options.spiritagentHome)
+
+      const wsInstance = wsServerFactory({
+        authToken,
+        log: options.log
+      })
+
+      wsServer = wsInstance
+
+      const offWs = wsInstance.onEvent((ev: RunnerWsEvent) => {
+        if (ev.type === 'runner_ready') {
+          void handleRunnerReady().catch(error => {
+            log(`[runner-bridge] handshake failed: ${errorMessage(error)}`)
+          })
+        } else if (ev.type === 'connected') {
+          if (state.phase === 'stopping') {
+            return
+          }
+
+          toolsGeneration++
+          cachedTools = null
+          handshakePending = false
+
+          const wasRunning = state.phase === 'running'
+          // 初次启动有就绪等待；重连尚未报告 ready 时可由 会话同步重建。
+          const awaitingStartup = starting !== null && state.phase === 'starting'
+          setState({ phase: awaitingStartup ? 'starting' : 'stopped' })
+
+          if (wasRunning) {
+            publish({ reason: 'Runner connection awaits handshake.', type: 'stopped' })
+          }
+        } else if (ev.type === 'disconnected') {
+          toolsGeneration++
+          cachedTools = null
+          handshakePending = false
+
+          if (state.phase !== 'stopping' && state.phase !== 'error') {
+            fail('stopped', new Error('Runner disconnected from WS server.'))
+          }
+        } else if (ev.type === 'error') {
+          log(`[runner-bridge] ws server error: ${errorMessage(ev.error)}`)
+        }
+      })
+
+      subUnsubFns.push(offWs)
+
+      rollbackReason = 'ws-server-start'
+
+      const assertCurrentStart = (): void => {
+        if (gen !== opGeneration) {
+          rollbackReason = 'start-superseded'
+          throw new Error('Runner bridge start was superseded by stop.')
+        }
+      }
+
       await wsInstance.start({ path: endpoint.path })
       assertCurrentStart()
       log(`[runner-bridge] WS server listening on ${endpoint.transport} ${endpoint.path}`)
@@ -409,11 +413,11 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
         throw error
       }
 
-      // 握手耗尽时保留连接，配置保存、再次 ready 或 autoStart 可原位重试。
+      // 握手耗尽时保留连接，配置保存、再次 ready 或会话同步可原位重试。
       if (
         handshakePending &&
-        wsInstance.getStatus().connected &&
-        processInstance.getStatus().running &&
+        wsServer?.getStatus().connected &&
+        runnerProcess?.getStatus().running &&
         state.phase === 'stopped'
       ) {
         throw error
@@ -503,29 +507,16 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
 
       try {
         if (applyConfig) {
-          await pushConfig(server, true)
+          if (!(await pushConfig(server, true))) {
+            throw new Error('Runner did not confirm its configuration')
+          }
 
           if (isStale(server, generation)) {
             return null
           }
         }
 
-        const result = await server.call('tools.list', {}, { timeoutMs: 10_000 })
-        const tools = result?.tools
-
-        if (
-          !Array.isArray(tools) ||
-          tools.some(
-            tool =>
-              !tool ||
-              typeof tool.name !== 'string' ||
-              !tool.name ||
-              typeof tool.description !== 'string' ||
-              !isRecord(tool.parameters)
-          )
-        ) {
-          throw new Error('Runner returned an invalid tool list.')
-        }
+        const { tools } = await server.call('tools.list', {}, { timeoutMs: 10_000 })
 
         return isStale(server, generation) ? null : tools
       } catch (error) {
@@ -571,7 +562,16 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
     const server = wsServer
     const generation = toolsGeneration
 
-    return enqueueConfig(async () => {
+    // 只合并尚未开始的同步。发送期间产生的编辑要等上一次回执后再读取。
+    if (queuedConfig?.generation === generation) {
+      return queuedConfig.task
+    }
+
+    const task = enqueueConfig(async () => {
+      if (queuedConfig?.task === task) {
+        queuedConfig = undefined
+      }
+
       if (!server || isStale(server, generation)) {
         return
       }
@@ -616,6 +616,10 @@ export function createRunnerBridge(options: RunnerBridgeOptions): RunnerBridge {
         }
       }
     })
+
+    queuedConfig = { generation, task }
+
+    return task
   }
 
   function stop({ reason }: { reason?: string } = {}): ReturnType<RunnerBridge['stop']> {

@@ -1,6 +1,6 @@
 import { atom } from 'nanostores'
 
-import { markStageAssetFailed, stageAssetKey } from '@/shared/lib/stage-video-cache'
+import { markStageAssetFailed } from '@/shared/lib/media-cache'
 import {
   accountStorageKey,
   persistString,
@@ -9,8 +9,12 @@ import {
 } from '@/shared/lib/storage'
 import { $auth } from '@/shared/store/auth'
 import { $presentation } from '@/shared/store/presentation'
+import { assetKey } from '@client-shared/asset-url'
 
+import type { ApiSchemas } from '../../../../../shared/api.generated'
 import { isRecord } from '../../../../../shared/is-record'
+import { hasText } from '../../../../../shared/validation'
+import { isReactionVisual } from '../../../../../shared/visuals'
 
 import {
   $performance,
@@ -33,10 +37,7 @@ import type { VisualsPresentation, VisualTargetSurface } from './types'
 
 type CatalogEntry = VisualsPresentation['ambient_catalog'][number]
 
-interface ReactionVisual {
-  visual_id: string
-  version: number
-}
+type ReactionVisual = ApiSchemas['ReactionVisual']
 
 export const $ambientLoopChoice = atom<AmbientChoice | null>(null)
 export const $wakePerformance = atom<WakePerformance | null>(null)
@@ -90,7 +91,7 @@ export const $failedStageMedia = atom<ReadonlySet<string>>(new Set())
 /** 视频和封面各自记录加载失败，仍对应同一份成品。 */
 export function recordStageMediaFailure(url: string): void {
   markStageAssetFailed(url)
-  const failedKey = stageAssetKey(url)
+  const failedKey = assetKey(url)
   const failedAssets = new Set($failedStageMedia.get())
 
   if (failedAssets.has(failedKey)) {
@@ -110,7 +111,7 @@ export function recordStageMediaFailure(url: string): void {
 }
 
 export function retryStageMedia(url: string): void {
-  const key = stageAssetKey(url)
+  const key = assetKey(url)
 
   if ($failedStageMedia.get().has(key)) {
     const remaining = new Set($failedStageMedia.get())
@@ -148,15 +149,13 @@ function consumeSignal(value: unknown): void {
     auth.kind !== 'authenticated' ||
     value.accountId !== auth.snapshot.accountId ||
     value.stageEpoch !== $presentation.get().stageEpoch ||
-    typeof value.eventId !== 'string' ||
+    !hasText(value.eventId) ||
     typeof value.at !== 'number' ||
     !Number.isFinite(value.at) ||
     value.at > Date.now() + 5_000 ||
     Date.now() - value.at > INTERACTION_TTL_MS ||
     seenSignals.has(value.eventId) ||
-    typeof value.visualId !== 'string' ||
-    typeof value.visualVersion !== 'number' ||
-    !Number.isSafeInteger(value.visualVersion)
+    !isReactionVisual(value.visual)
   ) {
     return
   }
@@ -168,7 +167,7 @@ function consumeSignal(value: unknown): void {
     seenSignals.delete(oldest)
   }
 
-  performInteraction({ visual_id: value.visualId, version: value.visualVersion }, value.eventId, value.at)
+  performInteraction(value.visual, value.eventId, value.at)
 }
 
 function candidates(): CatalogEntry[] {
@@ -224,7 +223,7 @@ function performInteraction(visual: ReactionVisual, eventId: string, at: number)
       candidate.clip_kind === 'once' &&
       candidate.performance_role === 'reaction' &&
       reactionAllowed(candidate) &&
-      !$failedStageMedia.get().has(stageAssetKey(candidate.media_url))
+      !$failedStageMedia.get().has(assetKey(candidate.media_url))
   )
 
   if (!entry) {
@@ -442,55 +441,26 @@ async function runClock(due: number): Promise<void> {
 }
 
 /** 模型选择的动作按事件身份跨窗口去重，并复核当前舞台上的成品版本。 */
-export function enqueueInteraction(
-  visual: ReactionVisual,
-  eventId: string = crypto.randomUUID(),
-  at = Date.now()
-): void {
-  if (!directorBound) {
-    enqueueInteractionForward(visual, eventId, at)
-
-    return
-  }
-
+export function enqueueInteraction(visual: ReactionVisual, eventId: string, at: number): void {
   const auth = $auth.get()
 
   if (auth.kind !== 'authenticated') {
     return
   }
 
-  consumeSignal({
-    visualId: visual.visual_id,
-    visualVersion: visual.version,
+  const signal = {
+    visual: { visual_id: visual.visual_id, version: visual.version },
     eventId,
     at,
     accountId: auth.snapshot.accountId,
     stageEpoch: $presentation.get().stageEpoch
-  })
-}
-
-export function enqueueInteractionForward(
-  visual: ReactionVisual,
-  eventId: string = crypto.randomUUID(),
-  at = Date.now()
-): void {
-  const auth = $auth.get()
-
-  if (auth.kind !== 'authenticated') {
-    return
   }
 
-  persistString(
-    INTERACTION_SIGNAL_KEY,
-    JSON.stringify({
-      visualId: visual.visual_id,
-      visualVersion: visual.version,
-      eventId,
-      at,
-      accountId: auth.snapshot.accountId,
-      stageEpoch: $presentation.get().stageEpoch
-    })
-  )
+  if (directorBound) {
+    consumeSignal(signal)
+  } else {
+    persistString(INTERACTION_SIGNAL_KEY, JSON.stringify(signal))
+  }
 }
 
 /** 业务模块只选媒体，资格、机械交互与播放管线由宿主装配。 */

@@ -11,6 +11,7 @@ import { notifyError } from '@/shared/store/notifications'
 import { $presentation } from '@/shared/store/presentation'
 import { useStrings } from '@/shared/strings'
 import type { DesktopBridge } from '@client-shared/ipc/bridge'
+import { validDockState } from '@client-shared/ipc/desktop-presentation'
 
 import styles from './desktop.module.css'
 
@@ -24,8 +25,79 @@ const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
 
 export type DockPickerMode = { kind: 'browse' } | { kind: 'repair'; entryId: string; name: string }
 
-function matches(item: CatalogItem, query: string): boolean {
-  return item.name.toLowerCase().includes(query) || item.detail.toLowerCase().includes(query)
+function validCatalog(catalog: Catalog, sources: Record<string, string>) {
+  return (
+    Number.isSafeInteger(catalog?.revision) &&
+    catalog.revision > 0 &&
+    Array.isArray(catalog.sources) &&
+    catalog.sources.every(
+      source =>
+        typeof source?.ok === 'boolean' &&
+        typeof source.key === 'string' &&
+        Object.hasOwn(sources, source.key) &&
+        Number.isSafeInteger(source.items) &&
+        source.items >= 0
+    ) &&
+    new Set(catalog.sources.map(source => source.key)).size === catalog.sources.length &&
+    Array.isArray(catalog.items) &&
+    catalog.items.every(
+      item =>
+        typeof item?.id === 'string' &&
+        !!item.id &&
+        typeof item.name === 'string' &&
+        typeof item.detail === 'string' &&
+        typeof item.inDock === 'boolean'
+    ) &&
+    new Set(catalog.items.map(item => item.id)).size === catalog.items.length
+  )
+}
+
+// 短行和分组标题使网格列数无法从首行推断，按相邻可见行的列位置移动。
+function adjacent(row: HTMLElement, key: string): HTMLElement | null {
+  const forward = key === 'ArrowRight' || key === 'ArrowDown'
+  const across = key === 'ArrowLeft' || key === 'ArrowRight'
+  let best: HTMLElement | null = null
+  let next: Element | null = row
+
+  while (next) {
+    next = forward ? next.nextElementSibling : next.previousElementSibling
+
+    if (!(next instanceof HTMLElement) || !next.dataset.catalogId) {
+      continue
+    }
+
+    if (across) {
+      return next
+    }
+
+    if (next.offsetTop === row.offsetTop) {
+      continue
+    }
+
+    if (
+      best &&
+      (next.offsetTop !== best.offsetTop ||
+        Math.abs(next.offsetLeft - row.offsetLeft) >= Math.abs(best.offsetLeft - row.offsetLeft))
+    ) {
+      break
+    }
+
+    best = next
+  }
+
+  return best
+}
+
+function markActive(row: HTMLElement | null, active: boolean) {
+  if (!row) {
+    return
+  }
+
+  row.dataset.active = String(active)
+
+  for (const button of row.querySelectorAll('button')) {
+    button.tabIndex = active ? 0 : -1
+  }
 }
 
 // 字母眉题只服务拉丁名分桶：汉字在 zh-CN 序里整体位于拉丁字母之前，按规则归 #。
@@ -81,14 +153,13 @@ export function DesktopDockPicker({
   const [query, setQuery] = useState('')
   const [icons, setIcons] = useState<Record<string, string | null>>({})
   const [viewportIds, setViewportIds] = useState<string[]>([])
-  const [activeId, setActiveId] = useState<string | null>(null)
+  const activeRow = useRef<HTMLElement | null>(null)
   const [busy, setBusy] = useState(false)
 
   const [position, setPosition] = useState(() => ({
     arrowX: window.innerWidth / 2,
     bottom: 98,
-    left: window.innerWidth / 2,
-    maxHeight: Math.max(0, Math.min(620, window.innerHeight - 150))
+    left: window.innerWidth / 2
   }))
 
   const listRef = useRef<HTMLUListElement>(null)
@@ -119,8 +190,7 @@ export function DesktopDockPicker({
         // 尖角对准触发钮中心；面板被安全区夹取时尖角退到面板内侧。
         arrowX: Math.max(24, Math.min(width - 24, center - left + width / 2)),
         bottom: window.innerHeight - dockTop + 12,
-        left,
-        maxHeight: Math.max(0, Math.min(620, dockTop - Math.max(72, (workArea?.y ?? 0) + 16)))
+        left
       })
     }
 
@@ -172,12 +242,17 @@ export function DesktopDockPicker({
 
   const trimmed = query.trim().toLowerCase()
 
-  const { groups, visible } = useMemo(() => {
-    const collator = new Intl.Collator(locale === 'en' ? 'en' : 'zh-CN')
+  const collator = useMemo(() => new Intl.Collator(locale === 'en' ? 'en' : 'zh-CN'), [locale])
 
-    const sorted = (catalog?.items ?? [])
-      .filter(item => matches(item, trimmed))
-      .sort((a, b) => collator.compare(a.name, b.name))
+  const ordered = useMemo(
+    () => (catalog?.items ?? []).toSorted((a, b) => collator.compare(a.name, b.name)),
+    [catalog, collator]
+  )
+
+  const { groups, visible } = useMemo(() => {
+    const sorted = trimmed
+      ? ordered.filter(item => item.name.toLowerCase().includes(trimmed) || item.detail.toLowerCase().includes(trimmed))
+      : ordered
 
     if (trimmed) {
       return { groups: [{ items: sorted, key: null }], visible: sorted }
@@ -197,7 +272,7 @@ export function DesktopDockPicker({
     }
 
     return { groups: Array.from(buckets, ([key, items]) => ({ items, key })), visible: sorted }
-  }, [catalog, locale, trimmed])
+  }, [ordered, collator, trimmed])
 
   const loadCatalog = useCallback(
     async (force = false): Promise<void> => {
@@ -209,7 +284,7 @@ export function DesktopDockPicker({
         catalogRevisionRef.current = undefined
         setCatalog(null)
         setIcons({})
-        setActiveId(null)
+        activeRow.current = null
         setFailed(false)
       }
 
@@ -217,6 +292,14 @@ export function DesktopDockPicker({
         const next = await shellApi().dock.catalog(force, catalogRevisionRef.current)
 
         if (isLive() && request === catalogRequestRef.current) {
+          if (!validCatalog(next, t.pickSources)) {
+            throw new Error(t.pickLoadFailed)
+          }
+
+          if (catalogRevisionRef.current !== next.revision) {
+            setIcons({})
+          }
+
           const focusedRow = document.activeElement?.closest<HTMLElement>('[data-catalog-id]')
 
           restoreSearchFocusRef.current = Boolean(
@@ -235,7 +318,7 @@ export function DesktopDockPicker({
         }
       }
     },
-    [beginAsync, t.dock]
+    [beginAsync, t.dock, t.pickLoadFailed, t.pickSources]
   )
 
   useEffect(() => {
@@ -279,7 +362,7 @@ export function DesktopDockPicker({
           }
         }
 
-        setViewportIds(visible.filter(item => intersecting.has(item.id)).map(item => item.id))
+        setViewportIds([...intersecting])
       },
       { root: list, rootMargin: '80px 0px' }
     )
@@ -327,14 +410,23 @@ export function DesktopDockPicker({
     }
   }, [beginAsync, catalog, icons, viewportIds])
 
-  useEffect(() => {
-    setActiveId(current => (current && visible.some(item => item.id === current) ? current : (visible[0]?.id ?? null)))
+  const selectRow = (row: HTMLElement | null) => {
+    if (activeRow.current !== row) {
+      markActive(activeRow.current, false)
+      activeRow.current = row
+      markActive(row, true)
+    }
+  }
+
+  useLayoutEffect(() => {
+    const list = listRef.current
+    const focused = document.activeElement?.closest<HTMLElement>('[data-catalog-id]')
+    selectRow(
+      focused && list?.contains(focused) ? focused : (list?.querySelector<HTMLElement>('[data-catalog-id]') ?? null)
+    )
   }, [visible])
 
-  const run = async (
-    action: () => Promise<DockState | void>,
-    closes: (next: DockState) => boolean = () => false
-  ): Promise<void> => {
+  const run = async (action: () => Promise<DockState>, fromFiles = false): Promise<void> => {
     if (busyRef.current || activating) {
       return
     }
@@ -346,12 +438,21 @@ export function DesktopDockPicker({
     try {
       const next = await action()
 
-      if (next && isLive()) {
-        onCommitted(next, closes(next))
+      if (isLive()) {
+        if (!validDockState(next)) {
+          throw new Error(t.pickLoadFailed)
+        }
+
+        onCommitted(next, mode.kind === 'repair' && (!fromFiles || next.pinnedRevision !== dockRevision))
+
+        if (mode.kind === 'browse' && !fromFiles && next.pinnedRevision === dockRevision) {
+          await loadCatalog()
+        }
       }
     } catch (error) {
       if (isLive()) {
         notifyError(error, t.dock)
+        void loadCatalog()
       }
     } finally {
       busyRef.current = false
@@ -370,102 +471,59 @@ export function DesktopDockPicker({
     if (mode.kind === 'browse') {
       onActivate(item.id)
     } else {
-      void run(
-        () => shellApi().dock.repairWithCatalog(mode.entryId, item.id),
-        () => true
-      )
+      void run(() => shellApi().dock.repairWithCatalog(mode.entryId, item.id))
     }
   }
 
   const pin = (item: CatalogItem): void => {
     if (!item.inDock) {
-      void run(async () => {
-        const isLive = beginAsync()
-        const next = await shellApi().dock.addFromCatalog([item.id])
-
-        if (isLive()) {
-          setCatalog(current =>
-            current
-              ? {
-                  ...current,
-                  items: current.items.map(entry => (entry.id === item.id ? { ...entry, inDock: true } : entry))
-                }
-              : current
-          )
-        }
-
-        return next
-      })
+      void run(() => shellApi().dock.addFromCatalog([item.id]))
     }
   }
 
   const browse = (): void => {
-    void run(
-      async () => {
-        browsingRef.current = true
+    void run(async () => {
+      browsingRef.current = true
 
-        try {
-          return await (mode.kind === 'browse'
-            ? shellApi().dock.addFromFiles()
-            : shellApi().dock.repairWithFiles(mode.entryId))
-        } finally {
-          browsingRef.current = false
-        }
-      },
-      next => mode.kind === 'repair' && next.pinnedRevision !== dockRevision
-    )
+      try {
+        return await (mode.kind === 'browse'
+          ? shellApi().dock.addFromFiles()
+          : shellApi().dock.repairWithFiles(mode.entryId))
+      } finally {
+        browsingRef.current = false
+      }
+    }, true)
   }
 
-  const focusItem = (index: number): void => {
-    const item = visible[index]
+  const edgeItem = (last: boolean) => {
+    const list = listRef.current
 
-    const row = item
-      ? Array.from(listRef.current?.querySelectorAll<HTMLElement>('[data-catalog-id]') ?? []).find(
-          element => element.dataset.catalogId === item.id
-        )
-      : undefined
+    return last ? list?.lastElementChild : list?.querySelector('[data-catalog-id]')
+  }
 
-    if (item && row) {
-      setActiveId(item.id)
-      row.querySelector<HTMLButtonElement>('[data-catalog-launch]')?.focus()
-      row.scrollIntoView({ block: 'nearest' })
+  const focusItem = (row: Element | null | undefined): void => {
+    const button = row?.querySelector<HTMLButtonElement>('[data-catalog-launch]')
+
+    if (button) {
+      button.focus({ preventScroll: true })
+      button.scrollIntoView({ block: 'nearest' })
     }
   }
 
-  const navigate = (event: React.KeyboardEvent<HTMLUListElement>): void => {
-    if (!['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key) || !visible.length) {
+  const navigate = (event: React.KeyboardEvent<HTMLUListElement>) => {
+    const { key } = event
+
+    if (!['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(key) || !activeRow.current) {
       return
     }
 
     event.preventDefault()
-
-    const current = Math.max(
-      0,
-      visible.findIndex(item => item.id === activeId)
-    )
-
-    const rows = Array.from(listRef.current?.querySelectorAll<HTMLElement>('[data-catalog-id]') ?? [])
-    const firstTop = rows[0]?.getBoundingClientRect().top
-
-    const columns =
-      mode.kind === 'browse' ? Math.max(1, rows.filter(row => row.getBoundingClientRect().top === firstTop).length) : 1
-
-    const delta =
-      event.key === 'ArrowDown' ? columns : event.key === 'ArrowUp' ? -columns : event.key === 'ArrowLeft' ? -1 : 1
-
-    const next =
-      event.key === 'Home'
-        ? 0
-        : event.key === 'End'
-          ? visible.length - 1
-          : Math.max(0, Math.min(visible.length - 1, current + delta))
-
-    focusItem(next)
+    focusItem(key === 'Home' || key === 'End' ? edgeItem(key === 'End') : adjacent(activeRow.current, key))
   }
 
   const unreadable = (catalog?.sources ?? []).filter(source => !source.ok)
   const status = catalog === null ? (failed ? t.pickLoadFailed : t.pickLoading) : null
-  const disabled = busy || activating
+  const disabled = busy || activating || (!catalog && !failed)
   const browseLabel = mode.kind === 'browse' ? t.pickBrowsePin : t.pickBrowse
 
   return (
@@ -479,9 +537,8 @@ export function DesktopDockPicker({
       style={
         {
           '--dock-picker-arrow-x': `${position.arrowX}px`,
-          bottom: `max(${position.bottom}px, var(--desktop-popup-bottom))`,
-          left: position.left,
-          maxHeight: `min(${position.maxHeight}px, calc(100vh - max(${position.bottom}px, var(--desktop-popup-bottom)) - var(--desktop-safe-top, 0px) - 16px))`
+          '--dock-picker-bottom': `${position.bottom}px`,
+          left: position.left
         } as React.CSSProperties
       }
     >
@@ -496,7 +553,7 @@ export function DesktopDockPicker({
             aria-label={t.pickRescan}
             disabled={disabled}
             onClick={() => {
-              void run(() => loadCatalog(true))
+              void loadCatalog(true)
             }}
             title={t.pickRescan}
             type="button"
@@ -512,7 +569,9 @@ export function DesktopDockPicker({
         </div>
       </header>
       {mode.kind === 'repair' && (
-        <p className={styles.dockPickerRepairHint}>{t.pickRepairFor.replace('{name}', mode.name)}</p>
+        <p className={styles.dockPickerRepairHint} title={mode.name}>
+          {t.pickRepairFor.replace('{name}', mode.name)}
+        </p>
       )}
       <div className={styles.dockPickerSearch}>
         <Search size={14} />
@@ -527,10 +586,10 @@ export function DesktopDockPicker({
 
             if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
               event.preventDefault()
-              focusItem(event.key === 'ArrowDown' ? 0 : visible.length - 1)
+              focusItem(edgeItem(event.key === 'ArrowUp'))
             } else if (event.key === 'Enter') {
               event.preventDefault()
-              choose(visible.find(item => item.id === activeId) ?? visible[0])
+              choose(visible.find(item => item.id === activeRow.current?.dataset.catalogId) ?? visible[0])
             }
           }}
           placeholder={t.pickSearch}
@@ -554,9 +613,9 @@ export function DesktopDockPicker({
         )}
       </div>
       {unreadable.length > 0 && (
-        <p className={styles.dockPickerNote}>
-          <AlertTriangle size={12} />
-          {t.pickSourceFailed}：{unreadable.map(source => t.pickSources[source.key]).join('、')}
+        <p className={styles.dockPickerNote} role="status">
+          <AlertTriangle aria-hidden size={12} />
+          {t.pickSourceFailed(unreadable.map(source => t.pickSources[source.key]))}
         </p>
       )}
       {status ? (
@@ -567,6 +626,7 @@ export function DesktopDockPicker({
         <ul
           aria-busy={disabled}
           className={mode.kind === 'browse' ? styles.dockPickerGrid : styles.dockPickerList}
+          onFocus={event => selectRow(event.target.closest('[data-catalog-id]'))}
           onKeyDown={navigate}
           ref={listRef}
         >
@@ -580,7 +640,6 @@ export function DesktopDockPicker({
               {group.items.map(item => (
                 <li
                   className={mode.kind === 'browse' ? styles.dockPickerTile : styles.dockPickerRow}
-                  data-active={item.id === activeId}
                   data-catalog-id={item.id}
                   key={item.id}
                 >
@@ -590,13 +649,20 @@ export function DesktopDockPicker({
                     className={styles.dockPickerLaunch}
                     data-catalog-launch
                     onClick={() => choose(item)}
-                    onFocus={() => setActiveId(item.id)}
-                    tabIndex={item.id === activeId ? 0 : -1}
+                    tabIndex={-1}
                     title={`${item.name}\n${item.detail}`}
                     type="button"
                   >
                     <span className={styles.dockPickerIcon}>
-                      {icons[item.id] ? <img alt="" src={icons[item.id] ?? undefined} /> : <Monitor size={28} />}
+                      {icons[item.id] ? (
+                        <img
+                          alt=""
+                          onError={() => setIcons(current => ({ ...current, [item.id]: null }))}
+                          src={icons[item.id] ?? undefined}
+                        />
+                      ) : (
+                        <Monitor size={28} />
+                      )}
                     </span>
                     <span className={styles.dockPickerText}>
                       <span className={styles.dockPickerName}>{item.name}</span>
@@ -610,8 +676,7 @@ export function DesktopDockPicker({
                       className={styles.dockPickerPin}
                       data-pinned={item.inDock}
                       onClick={() => pin(item)}
-                      onFocus={() => setActiveId(item.id)}
-                      tabIndex={item.id === activeId ? 0 : -1}
+                      tabIndex={-1}
                       title={item.inDock ? t.pickPinned : t.pinApp}
                       type="button"
                     >

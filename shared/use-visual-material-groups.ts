@@ -2,7 +2,9 @@ import { useEffect, useState } from 'react'
 
 import type { ApiInput, ApiResponse } from './api'
 import type { ApiSchemas } from './api.generated'
-import type { MaterialOption } from './visual-materials'
+import { validLibraryPage } from './paged-rows'
+import { hasText } from './validation'
+import { type MaterialOption, validWardrobe } from './visual-materials'
 
 type Analysis = ApiSchemas['ImportAnalysisView']
 type Kind = ApiSchemas['ImportComponentView']['observation']['kind']
@@ -11,8 +13,11 @@ type ReadMaterials = <K extends Operation>(operation: K, input: ApiInput<K>) => 
 
 async function readOptions(read: ReadMaterials, kind: Kind, current: () => boolean): Promise<MaterialOption[]> {
   if (kind === 'outfit') {
-    const { outfits } = await read('companion.get_outfits', {})
-    return outfits
+    const wardrobe = await read('companion.get_outfits', {})
+    if (!validWardrobe(wardrobe)) {
+      throw new Error('Invalid wardrobe')
+    }
+    return wardrobe.outfits
       .filter(row => row.status === 'ready')
       .map(row => ({
         id: row.id,
@@ -26,6 +31,19 @@ async function readOptions(read: ReadMaterials, kind: Kind, current: () => boole
     const query: { cursor: string | null; limit: number } = { cursor, limit: 100 }
     if (kind === 'scene') {
       const page = await read('companion_scenes.scene_list_route', { query })
+      if (
+        !validLibraryPage(
+          page,
+          query,
+          page.scenes,
+          row =>
+            ['pending', 'paused', 'ready', 'description_failed', 'failed', 'cancelled'].includes(row.status) &&
+            typeof row.title === 'string' &&
+            typeof row.url === 'string'
+        )
+      ) {
+        throw new Error('Invalid scene page')
+      }
       for (const row of page.scenes) {
         if (row.status === 'ready') {
           options.push({ id: row.id, name: row.title, preview: row.url })
@@ -34,6 +52,9 @@ async function readOptions(read: ReadMaterials, kind: Kind, current: () => boole
       cursor = page.next_cursor
     } else {
       const page = await read('companion_actions.list_actions', { query: { ...query, group: 'in_library' } })
+      if (!validLibraryPage(page, query, page.actions, row => row.status === 'approved' && hasText(row.name))) {
+        throw new Error('Invalid action page')
+      }
       options.push(...page.actions.map(row => ({ id: row.id, name: row.name })))
       cursor = page.next_cursor
     }

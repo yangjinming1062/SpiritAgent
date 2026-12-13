@@ -1,9 +1,11 @@
-import { useContext, useEffect, useLayoutEffect, useRef } from 'react'
+import { useEffect } from 'react'
 import { createPortal } from 'react-dom'
 
+import { usePointMenu } from '@/shared/hooks/use-anchored-menu'
 import { useDismissOnOutside } from '@/shared/hooks/use-dismiss-on-outside'
+import { moveMenuFocus } from '@/shared/lib/focus-cycle'
 import { Check, type IconComponent } from '@/shared/lib/icons'
-import { CaptureWindowIdContext, probeInteractiveRegions, useInteractiveRegion } from '@/shared/lib/interactive-regions'
+import { useInteractiveRegion } from '@/shared/lib/interactive-regions'
 import { cn } from '@/shared/lib/utils'
 import { SURFACE_OVERLAY } from '@/ui/palette'
 
@@ -34,32 +36,9 @@ export function MessageContextMenu({
   onClose,
   position
 }: MessageContextMenuProps): React.JSX.Element {
-  const menuRef = useRef<HTMLDivElement>(null)
-  const windowId = useContext(CaptureWindowIdContext)
+  const menuRef = usePointMenu(position)
   useInteractiveRegion(id, menuRef)
   useDismissOnOutside(menuRef, true, onClose)
-
-  useLayoutEffect(() => {
-    const menu = menuRef.current
-
-    if (!menu) {
-      return
-    }
-
-    const place = (): void => {
-      const bounds = menu.getBoundingClientRect()
-      menu.style.left = `${Math.max(8, Math.min(position.x, window.innerWidth - bounds.width - 8))}px`
-      menu.style.top = `${Math.max(8, Math.min(position.y, window.innerHeight - bounds.height - 8))}px`
-      probeInteractiveRegions(windowId)
-    }
-
-    place()
-    menu.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true })
-    const observer = new ResizeObserver(place)
-    observer.observe(menu)
-
-    return () => observer.disconnect()
-  }, [position.x, position.y, windowId])
 
   useEffect(() => {
     const dismiss = (): void => onClose()
@@ -81,7 +60,7 @@ export function MessageContextMenu({
       window.removeEventListener('resize', dismiss)
       window.removeEventListener('scroll', dismissOnScroll, true)
     }
-  }, [onClose])
+  }, [menuRef, onClose])
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>): void => {
     event.stopPropagation()
@@ -96,30 +75,14 @@ export function MessageContextMenu({
       return
     }
 
-    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
-      return
-    }
-
-    event.preventDefault()
-
-    const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'))
-    const current = buttons.findIndex(button => button === document.activeElement)
-
-    const next =
-      event.key === 'Home'
-        ? 0
-        : event.key === 'End'
-          ? buttons.length - 1
-          : (current + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length
-
-    buttons[next]?.focus()
+    moveMenuFocus(event)
   }
 
   return createPortal(
     <div
       aria-label={label}
       className={cn(
-        'fixed z-[100] min-w-44 max-w-[calc(100vw-1rem)] max-h-[calc(100vh-1rem)] overflow-y-auto rounded-xl p-1.5 text-xs text-strong select-none [-webkit-app-region:no-drag]',
+        'fixed z-[100] min-w-[min(11rem,calc(100vw-1rem))] max-w-[calc(100vw-1rem)] max-h-[calc(100vh-1rem)] overflow-y-auto rounded-xl p-1.5 text-xs text-strong select-none [-webkit-app-region:no-drag]',
         SURFACE_OVERLAY
       )}
       id={id}
@@ -131,7 +94,6 @@ export function MessageContextMenu({
       onPointerDown={event => event.stopPropagation()}
       ref={menuRef}
       role="menu"
-      style={{ left: position.x, top: position.y }}
     >
       {items.map(({ checked, disabled, icon: Icon, label: itemLabel, onSelect }, index) => (
         <button

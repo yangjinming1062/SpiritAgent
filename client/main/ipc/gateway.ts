@@ -1,20 +1,19 @@
-import type { IpcMain, WebContents } from 'electron'
-
-import { type DesktopPresenceRequest, IPC } from '@ipc/contracts'
+import type { WebContents } from 'electron'
 
 import type { DesktopGateway } from '../backend/gateway'
+import type { MainIpc } from '../shared/ipc'
 
 export function registerGatewayIpc({
   ipcMain,
   gateway,
   isPresenceSender
 }: {
-  ipcMain: IpcMain
+  ipcMain: MainIpc
   gateway: DesktopGateway
   isPresenceSender: (sender: WebContents) => boolean
 }): void {
-  ipcMain.handle(IPC.invoke.gatewayGetState, (_event, authSessionId: string) => gateway.getState(authSessionId))
-  ipcMain.handle(IPC.invoke.gatewayPresence, (event, request: DesktopPresenceRequest) => {
+  ipcMain.handle('spiritagent:gateway:get-state', (_event, authSessionId) => gateway.getState(authSessionId))
+  ipcMain.handle('spiritagent:gateway:presence', (event, request) => {
     if (!isPresenceSender(event.sender) || typeof request?.authSessionId !== 'string') {
       throw new Error('Desktop presence sender is not authorized')
     }

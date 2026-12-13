@@ -1,10 +1,10 @@
 import { useStore } from '@nanostores/react'
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 
-import { RENDERER_TIMINGS } from '@/shared/constants'
 import { usePanelActivity } from '@/shared/context/panel-activity'
 import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
-import { failureText, ipcErrorStatus } from '@/shared/lib/ipc-error'
+import { useAsyncLoader } from '@/shared/hooks/use-async-loader'
+import { failureText } from '@/shared/lib/ipc-error'
 import { requestResource } from '@/shared/lib/resource-request'
 import { cn } from '@/shared/lib/utils'
 import { $auth } from '@/shared/store/auth'
@@ -29,9 +29,52 @@ import {
 import type { ApiResponse } from '../../../../shared/api'
 import { SOCIAL_PLATFORMS } from '../../../../shared/api.generated'
 
+import { useLoginPoll, validExpiry } from './use-login-poll'
+
 type SocialAccount = ApiResponse<'social_accounts.list_social_accounts'>['accounts'][number]
 type SocialLogin = ApiResponse<'social_accounts.get_social_login'>
 type SourceAction = 'save' | 'clear' | 'login' | 'check' | 'verify' | 'cancel'
+
+function validSession(id: unknown) {
+  return typeof id === 'string' && /^[A-Za-z0-9_-]{16,96}$/.test(id)
+}
+
+function validLogin(value: SocialLogin) {
+  return (
+    validSession(value?.session_id) &&
+    validExpiry(value.expires_at) &&
+    ['awaiting_scan', 'sms_required', 'verifying', 'verification_required', 'logged_in', 'expired'].includes(
+      value.state
+    ) &&
+    (value.verification_error === null || value.verification_error === 'invalid_code')
+  )
+}
+
+function validAccount(account: SocialAccount) {
+  return (
+    account &&
+    Object.hasOwn(SOCIAL_PLATFORMS, account.platform) &&
+    SOCIAL_PLATFORMS[account.platform].auth_kind === account.auth_kind &&
+    typeof account.configured === 'boolean' &&
+    ['unconfigured', 'configured', 'login_required'].includes(account.state) &&
+    (account.login === null || (account.auth_kind === 'qr' && validLogin(account.login)))
+  )
+}
+
+async function readAccounts() {
+  const { accounts } = await requestResource('social_accounts.list_social_accounts')
+
+  if (
+    !Array.isArray(accounts) ||
+    accounts.length !== Object.keys(SOCIAL_PLATFORMS).length ||
+    !accounts.every(validAccount) ||
+    new Set(accounts.map(item => item.platform)).size !== accounts.length
+  ) {
+    throw new Error('Invalid social accounts')
+  }
+
+  return accounts
+}
 
 export function SocialAccountsSection(): React.JSX.Element | null {
   const auth = useStore($auth)
@@ -42,53 +85,19 @@ export function SocialAccountsSection(): React.JSX.Element | null {
 
 function SocialAccountsSession(): React.JSX.Element {
   const t = useStrings().settings.socialAccounts
-  const begin = useAsyncGuard()
-  const loadRevision = useRef(0)
-  const [accounts, setAccounts] = useState<SocialAccount[]>([])
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState('')
+  const loader = useAsyncLoader(readAccounts)
 
-  const load = useCallback(async (): Promise<void> => {
-    const isLive = begin()
-    const revision = ++loadRevision.current
-    setLoading(true)
-    setError('')
-
-    try {
-      const result = await requestResource('social_accounts.list_social_accounts')
-
-      if (isLive() && revision === loadRevision.current) {
-        setAccounts(result.accounts)
-      }
-    } catch (err) {
-      if (isLive() && revision === loadRevision.current) {
-        setError(failureText(err, t.loadFailed))
-      }
-    } finally {
-      if (isLive() && revision === loadRevision.current) {
-        setLoading(false)
-      }
-    }
-  }, [begin, t.loadFailed])
-
-  useEffect(() => {
-    void load()
-  }, [load])
-
-  const update = useCallback((account: SocialAccount): void => {
-    loadRevision.current += 1
-    setLoading(false)
-    setError('')
-    setAccounts(current => current.map(previous => (previous.platform === account.platform ? account : previous)))
-  }, [])
+  const update = (account: SocialAccount) => {
+    loader.setData(rows => rows?.map(row => (row.platform === account.platform ? account : row)) ?? null)
+  }
 
   return (
     <section className="space-y-3">
       <SettingsSectionIntro hint={t.hint} title={t.title} />
-      {loading && !accounts.length ? <Spinner /> : null}
-      <ErrorBanner message={error} onRetry={() => void load()} retryLabel={t.retry} />
-      {accounts.map(account => (
-        <SocialAccountCard account={account} key={account.platform} onReload={load} onUpdate={update} />
+      {loader.isLoading && <Spinner />}
+      <ErrorBanner message={loader.error ? t.loadFailed : ''} onRetry={loader.reload} retryLabel={t.retry} />
+      {loader.data?.map(account => (
+        <SocialAccountCard account={account} key={account.platform} onUpdate={update} />
       ))}
     </section>
   )
@@ -96,11 +105,9 @@ function SocialAccountsSession(): React.JSX.Element {
 
 function SocialAccountCard({
   account,
-  onReload,
   onUpdate
 }: {
   account: SocialAccount
-  onReload: () => Promise<void>
   onUpdate: (account: SocialAccount) => void
 }): React.JSX.Element {
   const t = useStrings().settings.socialAccounts
@@ -114,118 +121,66 @@ function SocialAccountCard({
   const [credentials, setCredentials] = useState('')
   const [code, setCode] = useState('')
   const [qrImage, setQrImage] = useState<string | null>(null)
-  const [login, setLogin] = useState<SocialLogin | null>(account.login)
-  const [now, setNow] = useState(Date.now)
-  const [visible, setVisible] = useState(document.visibilityState === 'visible')
   const [pollingStopped, setPollingStopped] = useState(false)
+  const { login, platform } = account
+  const platformName = SOCIAL_PLATFORMS[platform].labels[locale]
   const sessionId = login?.session_id
-  const expiresAt = login?.expires_at ? Date.parse(login.expires_at) : null
   const loggedIn = login?.state === 'logged_in'
-  const expired = login?.state === 'expired' || (expiresAt !== null && expiresAt <= now && !loggedIn)
+  const pending = login && ['awaiting_scan', 'sms_required', 'verifying'].includes(login.state)
 
-  const pending = Boolean(
-    sessionId && login?.state && ['awaiting_scan', 'sms_required', 'verifying'].includes(login.state)
-  )
-
-  const waiting = pending && !expired
-  const platformName = SOCIAL_PLATFORMS[account.platform].labels[locale]
-
-  useEffect(() => {
-    const updateVisibility = (): void => setVisible(document.visibilityState === 'visible')
-    document.addEventListener('visibilitychange', updateVisibility)
-
-    return () => document.removeEventListener('visibilitychange', updateVisibility)
-  }, [])
-
-  useEffect(() => {
-    if (!sessionId || expiresAt === null || loggedIn) {
-      return
+  function applyLogin(result: SocialLogin) {
+    if (!validLogin(result) || result.session_id !== sessionId) {
+      throw new Error(t.operationFailed)
     }
 
-    const timer = window.setInterval(() => {
-      const current = Date.now()
-      setNow(current)
+    setPollingStopped(false)
 
-      if (current >= expiresAt) {
-        setCode('')
-        window.clearInterval(timer)
+    if (result.state !== 'sms_required') {
+      setCode('')
+    }
+
+    // 后端仅在平台凭证落库后报告登录成功。
+    onUpdate(
+      result.state === 'logged_in'
+        ? { ...account, configured: true, state: 'configured', login: result }
+        : { ...account, login: result }
+    )
+  }
+
+  const getLogin = (session_id: string) =>
+    requestResource('social_accounts.get_social_login', { path: { platform, session_id } })
+
+  const remaining = useLoginPoll(
+    pending ? sessionId : undefined,
+    login?.expires_at,
+    !!busy || pollingStopped,
+    async current => {
+      if (!sessionId) {
+        return
       }
-    }, 1000)
 
-    return () => window.clearInterval(timer)
-  }, [expiresAt, loggedIn, sessionId])
+      const revision = operationRevision.current
+      const result = await getLogin(sessionId)
 
-  const applyLogin = useCallback(
-    (result: SocialLogin): void => {
-      setLogin(result)
-      setPollingStopped(false)
-
-      if (result.state !== 'sms_required') {
-        setCode('')
-      }
-
-      if (result.state === 'logged_in') {
-        setQrImage(null)
-        void onReload()
+      if (current() && operationRevision.current === revision) {
+        applyLogin(result)
       }
     },
-    [onReload]
+    cause => {
+      setError(failureText(cause, t.operationFailed))
+      setPollingStopped(true)
+    }
   )
 
+  const waiting = pending && remaining > 0
+  const loginStatus = pending && !remaining ? !pollingStopped && t.confirming : login && t.loginStates[login.state]
+
   useEffect(() => {
-    if (!pending || !visible || busy || pollingStopped || !sessionId) {
-      return
+    if (!waiting) {
+      setQrImage(null)
+      setCode('')
     }
-
-    const isLive = begin()
-    const revision = operationRevision.current
-    let stopped = false
-    let failures = 0
-    let timer: number | undefined
-
-    const poll = async (): Promise<void> => {
-      try {
-        const result = await requestResource('social_accounts.get_social_login', {
-          path: { platform: account.platform, session_id: sessionId }
-        })
-
-        if (stopped || !isLive() || operationRevision.current !== revision) {
-          return
-        }
-
-        failures = 0
-        applyLogin(result)
-
-        if (result.state === 'logged_in' || result.state === 'expired' || result.state === 'verification_required') {
-          return
-        }
-      } catch (err) {
-        if (stopped || !isLive() || operationRevision.current !== revision) {
-          return
-        }
-
-        failures += 1
-
-        if (failures >= 3 || ipcErrorStatus(err) === 409 || ipcErrorStatus(err) === 410) {
-          setError(failureText(err, t.operationFailed))
-          setPollingStopped(true)
-
-          return
-        }
-      }
-
-      if (!stopped && isLive()) {
-        timer = window.setTimeout(() => void poll(), RENDERER_TIMINGS.accountPollDelayMs)
-      }
-    }
-
-    timer = window.setTimeout(() => void poll(), RENDERER_TIMINGS.accountPollDelayMs)
-
-    return () => {
-      stopped = true
-      window.clearTimeout(timer)
-    }
-  }, [account.platform, applyLogin, begin, busy, pending, pollingStopped, sessionId, t.operationFailed, visible])
+  }, [waiting])
 
   const runAction = async <T,>(
     action: SourceAction,
@@ -241,6 +196,12 @@ function SocialAccountCard({
     const isLive = begin()
     setBusy(action)
     setError('')
+
+    if (action === 'login') {
+      setQrImage(null)
+      setCode('')
+      onUpdate({ ...account, login: null })
+    }
 
     try {
       const result = await request()
@@ -261,11 +222,19 @@ function SocialAccountCard({
     }
   }
 
-  const applyAccount = (result: SocialAccount): void => {
+  const applyAccount = (result: SocialAccount, required?: SocialAccount['state']): void => {
+    if (
+      !validAccount(result) ||
+      result.platform !== platform ||
+      result.login !== null ||
+      (required && (result.state !== required || result.configured !== (required === 'configured')))
+    ) {
+      throw new Error(t.operationFailed)
+    }
+
     setCredentials('')
     setCode('')
     setQrImage(null)
-    setLogin(result.login)
     setPollingStopped(false)
     onUpdate(result)
   }
@@ -275,48 +244,49 @@ function SocialAccountCard({
       'save',
       () =>
         requestResource('social_accounts.put_social_credentials', {
-          path: { platform: account.platform },
+          path: { platform },
           body: { credentials }
         }),
-      applyAccount
+      result => applyAccount(result, 'configured')
     )
 
   const clearConnection = (): Promise<void> =>
     runAction(
       'clear',
-      () => requestResource('social_accounts.clear_social_account', { path: { platform: account.platform } }),
-      applyAccount
+      () => requestResource('social_accounts.clear_social_account', { path: { platform } }),
+      result => applyAccount(result, 'unconfigured')
     )
 
   const startLogin = (): Promise<void> =>
     runAction(
       'login',
-      () => requestResource('social_accounts.start_social_login', { path: { platform: account.platform } }),
+      () => requestResource('social_accounts.start_social_login', { path: { platform } }),
       result => {
-        setCode('')
+        if (
+          !validSession(result?.session_id) ||
+          !validExpiry(result.expires_at) ||
+          typeof result.image !== 'string' ||
+          !result.image.startsWith('data:image/png;base64,') ||
+          result.image.length > 700000
+        ) {
+          throw new Error(t.operationFailed)
+        }
+
         setPollingStopped(false)
         setQrImage(result.image)
-        setNow(Date.now())
-        setLogin({
-          session_id: result.session_id,
-          state: 'awaiting_scan',
-          expires_at: result.expires_at,
-          verification_error: null
+        onUpdate({
+          ...account,
+          login: {
+            session_id: result.session_id,
+            state: 'awaiting_scan',
+            expires_at: result.expires_at,
+            verification_error: null
+          }
         })
       }
     )
 
-  const checkLogin = (): Promise<void> =>
-    sessionId
-      ? runAction(
-          'check',
-          () =>
-            requestResource('social_accounts.get_social_login', {
-              path: { platform: account.platform, session_id: sessionId }
-            }),
-          applyLogin
-        )
-      : Promise.resolve()
+  const checkLogin = () => sessionId && runAction('check', () => getLogin(sessionId), applyLogin)
 
   const cancelLogin = (): Promise<void> =>
     sessionId
@@ -324,7 +294,7 @@ function SocialAccountCard({
           'cancel',
           () =>
             requestResource('social_accounts.cancel_social_login', {
-              path: { platform: account.platform, session_id: sessionId }
+              path: { platform, session_id: sessionId }
             }),
           applyAccount
         )
@@ -342,7 +312,7 @@ function SocialAccountCard({
       'verify',
       () =>
         requestResource('social_accounts.verify_social_login', {
-          path: { platform: account.platform, session_id: sessionId },
+          path: { platform, session_id: sessionId },
           body: { code: submittedCode }
         }),
       applyLogin
@@ -396,25 +366,27 @@ function SocialAccountCard({
         {account.auth_kind === 'qr' ? (
           <div className="space-y-3">
             <p className={HINT_TEXT}>{t.qrHint(platformName)}</p>
-            {qrImage && !expired ? (
+            {qrImage && waiting ? (
               <img
                 alt={t.qrAlt(platformName)}
-                className="size-48 max-w-full rounded-lg bg-white p-2"
+                className="aspect-square h-auto w-48 max-w-full rounded-lg bg-white p-2 object-contain"
                 height={192}
+                onError={() => {
+                  setQrImage(null)
+                  setError(t.operationFailed)
+                }}
                 src={qrImage}
                 width={192}
               />
             ) : null}
-            {login?.state ? (
+            {loginStatus ? (
               <p aria-live="polite" className="text-xs text-body" role="status">
-                {t.loginStates[expired ? 'expired' : login.state]}
+                {loginStatus}
               </p>
             ) : null}
             {waiting && !qrImage ? <p className={HINT_TEXT}>{t.qrResumed}</p> : null}
-            {waiting && expiresAt !== null ? (
-              <p className={HINT_TEXT}>{t.expiresIn(Math.max(0, Math.ceil((expiresAt - now) / 1000)))}</p>
-            ) : null}
-            {login?.state === 'sms_required' && !expired ? (
+            {waiting ? <p className={HINT_TEXT}>{t.expiresIn(remaining)}</p> : null}
+            {login?.state === 'sms_required' && waiting ? (
               <form
                 className="space-y-2"
                 onSubmit={event => {
@@ -468,7 +440,7 @@ function SocialAccountCard({
               >
                 {login ? t.refreshQr : t.login}
               </BusyButton>
-              {sessionId && !expired && !loggedIn ? (
+              {sessionId && login?.state !== 'expired' && !loggedIn ? (
                 <>
                   <BusyButton
                     busy={busy === 'check'}
@@ -504,7 +476,7 @@ function SocialAccountCard({
           </BusyButton>
         ) : null}
         <ErrorBanner message={error} />
-        {pollingStopped && waiting ? <p className={HINT_TEXT}>{t.pollingStopped}</p> : null}
+        {pollingStopped && pending ? <p className={HINT_TEXT}>{t.pollingStopped}</p> : null}
       </div>
     </SettingCard>
   )

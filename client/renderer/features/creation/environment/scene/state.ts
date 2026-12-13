@@ -1,23 +1,12 @@
 import { atom } from 'nanostores'
 
-import { backendDetailMessage } from '@/shared/lib/ipc-error'
-import { log } from '@/shared/lib/log'
-import { authedResource, type ResourceArguments } from '@/shared/lib/resource-request'
-import { currentClearEpoch, registerStorageClearHandler } from '@/shared/lib/storage'
-import { trimOldest } from '@/shared/lib/trim-oldest'
-import { backendApi } from '@/shared/platform/desktop'
-import { getStrings } from '@/shared/strings'
-import type { DesktopApiOperationKey } from '@ipc/contracts'
+import { registerStorageClearHandler } from '@/shared/lib/storage'
+import { trimOldest } from '@runtime'
 
-import type { ApiOperation } from '../../../../../../shared/api'
 import type { ApiSchemas } from '../../../../../../shared/api.generated'
+import { isResourceId } from '../../../../../../shared/resource-id'
 
-export type SceneWire = ApiSchemas['SceneResponse']
-export interface SceneAsset extends SceneWire {
-  /** 后端原始资产 URL，供受限媒体桥取字节；url 是解析后的可显示 src。 */
-  assetUrl: string
-  imageLoadFailed: boolean
-}
+export type SceneAsset = ApiSchemas['SceneResponse']
 export type SceneCreationResult =
   | { kind: 'created'; sceneId: string }
   | { kind: 'unavailable' }
@@ -41,78 +30,58 @@ export const $sceneQuery = atom('')
 export const PAGE_SIZE = 24
 export const detailCache = new Map<string, SceneAsset>()
 export const detailReads = new Map<string, number>()
-const sceneSrcRequests = new Map<string, { reload: boolean; promise: Promise<string> }>()
 export const sceneIO = {
   cursors: [undefined] as (string | undefined)[],
-  eventVersion: -1,
-  listRequest: 0,
-  mutationRevision: 0,
+  revision: 0,
   nextRead: 0,
-  stateRequest: 0,
   submitting: false
 }
 
-export function toScene(row: SceneWire, url: string, imageLoadFailed = false): SceneAsset {
-  return { ...row, assetUrl: row.url || '', url, imageLoadFailed }
+function validSize(value: SceneAsset['image_size']): boolean {
+  return (
+    value === null ||
+    (!!value &&
+      Number.isSafeInteger(value.width) &&
+      value.width > 0 &&
+      Number.isSafeInteger(value.height) &&
+      value.height > 0)
+  )
 }
 
-export function sceneImageKey(url: string): string {
-  return url.startsWith('/api/') ? url.split(/[?#]/, 1)[0] : url
-}
-
-/** 不变的内部资源路径复用已经解码的图，换图和重试仍等新图解码完成。 */
-export async function resolveScene(row: SceneWire, reload = false): Promise<SceneAsset> {
-  if (!row.url) {
-    return toScene(row, '')
+export function validScene(row: SceneAsset): boolean {
+  if (!isResourceId(row?.id)) {
+    return false
   }
 
-  const key = sceneImageKey(row.url)
-  const epoch = currentClearEpoch()
-  const existing = sceneSrcRequests.get(key)
-  const cached = detailCache.get(row.id)
-  const immutable = row.url.startsWith('/api/') || row.url.startsWith('data:')
+  const { regeneration, target_size } = row
 
-  try {
-    if (existing && (!reload || existing.reload)) {
-      return toScene(row, await existing.promise)
-    }
-
-    if (!reload && immutable && cached?.url && !cached.imageLoadFailed && sceneImageKey(cached.assetUrl) === key) {
-      return toScene(row, cached.url)
-    }
-
-    const promise = (async (): Promise<string> => {
-      const src = /^(?:https?:|data:)/.test(row.url)
-        ? row.url
-        : await backendApi().apiAsset({ url: row.url, preferCache: true, reload })
-
-      if (!src || epoch !== currentClearEpoch()) {
-        throw new Error('Scene image unavailable')
-      }
-
-      const image = new Image()
-      image.src = src
-      await image.decode()
-
-      return src
-    })().finally(() => {
-      if (sceneSrcRequests.get(key)?.promise === promise) {
-        sceneSrcRequests.delete(key)
-      }
-    })
-
-    sceneSrcRequests.set(key, { reload, promise })
-
-    return toScene(row, await promise)
-  } catch (error) {
-    if (epoch === currentClearEpoch()) {
-      log.warn('scene', 'Scene image could not be loaded:', error)
-
-      return toScene(row, detailCache.get(row.id)?.url ?? '', true)
-    }
-
-    return toScene(row, '', true)
-  }
+  return (
+    (row.review_job_id === null || isResourceId(row.review_job_id)) &&
+    ['pending', 'paused', 'ready', 'description_failed', 'failed', 'cancelled'].includes(row.status) &&
+    ['onboarding', 'llm', 'nightly', 'user_request'].includes(row.origin) &&
+    (row.source === 'generated' || row.source === 'user_upload') &&
+    [row.stage, row.title, row.description, row.requirements, row.prompt, row.url].every(
+      value => typeof value === 'string'
+    ) &&
+    typeof row.can_retry_generation === 'boolean' &&
+    Number.isSafeInteger(row.attempt_count) &&
+    row.attempt_count >= 0 &&
+    (row.reference_url === null || typeof row.reference_url === 'string') &&
+    (row.error === null || typeof row.error === 'string') &&
+    validSize(row.source_size) &&
+    validSize(row.image_size) &&
+    validSize(target_size) &&
+    (target_size === null ||
+      (target_size.width <= 16384 &&
+        target_size.height <= 16384 &&
+        target_size.width * target_size.height <= 64 * 1024 * 1024)) &&
+    (regeneration === null ||
+      (typeof regeneration?.task_id === 'string' &&
+        !!regeneration.task_id &&
+        typeof regeneration.stage === 'string' &&
+        ['pending', 'ready', 'failed', 'cancelled'].includes(regeneration.status) &&
+        (regeneration.error === null || typeof regeneration.error === 'string')))
+  )
 }
 
 export function cacheSceneDetails(entries: SceneAsset[], read: number): void {
@@ -138,14 +107,11 @@ export function cacheSceneDetails(entries: SceneAsset[], read: number): void {
 }
 
 registerStorageClearHandler(() => {
-  sceneIO.stateRequest++
-  sceneIO.listRequest++
-  sceneIO.eventVersion = -1
+  sceneIO.revision++
   sceneIO.submitting = false
   $sceneLibrary.set([])
   detailCache.clear()
   detailReads.clear()
-  sceneSrcRequests.clear()
   $sceneDetails.set({})
   $sceneLibraryStatus.set('idle')
   $sceneCreationIssue.set(null)
@@ -156,31 +122,3 @@ registerStorageClearHandler(() => {
   $scenePage.set(0)
   $sceneQuery.set('')
 })
-
-export const sceneError = (error: unknown): string =>
-  backendDetailMessage(error, getStrings().living.toasts.sceneRegenerateFailed)
-
-// 写请求使在途的状态读取失效；返回非空 body，失败或请求期间账户被清理则抛出可直接展示的文案。
-export async function sceneRequest<K extends DesktopApiOperationKey>(
-  operation: K,
-  ...args: ResourceArguments<K>
-): Promise<ApiOperation<K>['response']> {
-  const epoch = currentClearEpoch()
-  sceneIO.mutationRevision++
-  sceneIO.stateRequest++
-  const result = await authedResource(operation, ...args)
-
-  if (epoch !== currentClearEpoch()) {
-    throw new Error(getStrings().living.toasts.sceneRegenerateFailed)
-  }
-
-  if (!result.ok) {
-    throw result.reason === 'err' ? result.error : new Error(getStrings().living.toasts.sceneRegenerateFailed)
-  }
-
-  if (result.value === undefined || result.value === null) {
-    throw new Error(getStrings().living.toasts.sceneRegenerateFailed)
-  }
-
-  return result.value
-}

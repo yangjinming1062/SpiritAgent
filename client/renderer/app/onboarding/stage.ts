@@ -1,66 +1,71 @@
-import type { Phase, VoiceStage } from './back-transition'
+import type { ApiSchemas } from '../../../../shared/api.generated'
+import { isRecord } from '../../../../shared/is-record'
 
-/** 引导阶段状态：四个维度一起迁移，避免分散 setState 产生不可能的中间组合。 */
-export interface OnboardingStageState {
-  phase: Phase
-  qIndex: number
-  voiceStage: VoiceStage
-  imageSealed: boolean
-}
+export const QUESTIONS = ['name', 'biological_type', 'speaking_style'] as const
+export type Question = (typeof QUESTIONS)[number] | 'voice'
 
-export interface StageIntent {
-  phase: Phase
-  qIndex?: number
-  voiceStage?: VoiceStage
-  imageSealed?: boolean
-}
+const AFTER_PERSONA = ['portrait', 'fullbody-reference', 'voice', 'environment', 'user_profile'] as const
+type Step = (typeof QUESTIONS)[number] | 'background' | (typeof AFTER_PERSONA)[number]
+export type Phase = Step | 'hatching' | 'portrait-avatar' | 'voice-description'
+export type OnboardingState = ApiSchemas['OnboardingStateResponse'] &
+  ({ complete: true; next_field: null } | { complete: false; next_field: Step })
 
-export const initialOnboardingStage: OnboardingStageState = {
-  imageSealed: false,
-  phase: 'q-character',
-  qIndex: 0,
-  voiceStage: 'describe'
-}
-
-/** 进入声音选择：锁定形象输入，回到目录态。 */
-export function enterVoiceSelection(stage: OnboardingStageState): OnboardingStageState {
-  return { ...stage, imageSealed: true, phase: 'voice', qIndex: 0, voiceStage: 'catalog' }
-}
-
-/** 下一步：声音描述阶段先切目录，否则推进问题，角色问答结束后进入背景页。 */
-export function advanceStage(stage: OnboardingStageState, questionCount: number): OnboardingStageState {
-  if (stage.phase === 'voice' && stage.voiceStage === 'describe') {
-    return { ...stage, voiceStage: 'catalog' }
+export function validOnboardingState(raw: unknown): raw is OnboardingState {
+  if (
+    !isRecord(raw) ||
+    !isRecord(raw.answers) ||
+    !Object.values(raw.answers).every(value => typeof value === 'string' && value.trim() && !value.includes('\0')) ||
+    (raw.answers.voice_setup_skipped !== undefined &&
+      (raw.answers.voice_setup_skipped !== 'true' || !!raw.answers.voice)) ||
+    (raw.answers.environment_skipped !== undefined && raw.answers.environment_skipped !== 'true') ||
+    typeof raw.complete !== 'boolean' ||
+    typeof raw.persona_complete !== 'boolean' ||
+    (raw.profile_outcome !== null && raw.profile_outcome !== 'saved' && raw.profile_outcome !== 'skipped')
+  ) {
+    return false
   }
 
-  if (stage.qIndex < questionCount - 1) {
-    return { ...stage, qIndex: stage.qIndex + 1 }
+  if (raw.complete) {
+    return raw.next_field === null && raw.persona_complete && Object.keys(raw.answers).length === 0
   }
 
-  if (stage.phase === 'q-character') {
-    return { ...stage, phase: 'background' }
+  const answers = raw.answers
+  const missing = QUESTIONS.find(key => !answers[key])
+
+  if (!raw.persona_complete) {
+    return raw.next_field === (missing ?? 'background')
   }
 
-  return stage
+  return !missing && AFTER_PERSONA.some(step => step === raw.next_field)
 }
 
-/** 回退：只采纳意图中出现的字段，未出现的保持当前值。 */
-export function backStage(stage: OnboardingStageState, intent: StageIntent): OnboardingStageState {
-  return {
-    ...stage,
-    phase: intent.phase,
-    ...(intent.qIndex !== undefined ? { qIndex: intent.qIndex } : {}),
-    ...(intent.voiceStage !== undefined ? { voiceStage: intent.voiceStage } : {})
-  }
-}
+export function previousStep(phase: Phase, direct: boolean): Phase | null {
+  switch (phase) {
+    case 'biological_type':
+      return 'name'
 
-/** 恢复草稿：恢复目标可能同时带回问题下标、声音阶段与形象锁定。 */
-export function resumeStage(stage: OnboardingStageState, phase: Phase, target: StageIntent): OnboardingStageState {
-  return {
-    ...stage,
-    phase,
-    ...(target.qIndex !== undefined ? { qIndex: target.qIndex } : {}),
-    ...(target.imageSealed ? { imageSealed: true } : {}),
-    ...(target.voiceStage ? { voiceStage: target.voiceStage } : {})
+    case 'speaking_style':
+      return 'biological_type'
+
+    case 'background':
+      return 'speaking_style'
+
+    case 'portrait':
+      return 'background'
+
+    case 'portrait-avatar':
+      return 'portrait'
+
+    case 'fullbody-reference':
+      return direct ? 'portrait' : 'portrait-avatar'
+
+    case 'environment':
+      return 'voice'
+
+    case 'user_profile':
+      return 'environment'
+
+    default:
+      return null
   }
 }

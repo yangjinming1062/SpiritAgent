@@ -1,7 +1,5 @@
 import type { Net } from 'electron'
 
-import { errorMessage, sleep } from '@runtime'
-
 import { type ApiArguments, type ApiOperationKey, type ApiResponse } from '../../../shared/api'
 import { CLIENT_LIMITS } from '../../shared/constants'
 
@@ -32,38 +30,19 @@ export function createBackendHttp(fetchImpl: typeof globalThis.fetch) {
       { timeoutMs: CLIENT_LIMITS.backendRequestTimeoutMs }
     )
 
-    if (!response.ticket) {
-      throw new Error('Backend returned an empty WebSocket ticket')
+    if (
+      typeof response?.ticket !== 'string' ||
+      !response.ticket.trim() ||
+      !Number.isSafeInteger(response.expires_in) ||
+      response.expires_in <= 0
+    ) {
+      throw new Error('Backend returned an invalid WebSocket ticket')
     }
 
     return response.ticket
   }
 
-  async function waitForSpiritAgent(baseUrl: string, token?: string): Promise<void> {
-    const deadline = Date.now() + CLIENT_LIMITS.backendReadyTimeoutMs
-    let lastError: unknown = null
-
-    while (Date.now() < deadline) {
-      try {
-        await invoke(
-          baseUrl,
-          token,
-          'system.health',
-          {},
-          { timeoutMs: Math.min(CLIENT_LIMITS.backendRequestTimeoutMs, deadline - Date.now()) }
-        )
-
-        return
-      } catch (error) {
-        lastError = error
-        await sleep(Math.min(CLIENT_LIMITS.backendReadyRetryDelayMs, Math.max(0, deadline - Date.now())))
-      }
-    }
-
-    throw new Error(`SpiritAgent backend did not become ready: ${errorMessage(lastError) || 'timeout'}`)
-  }
-
-  return { invoke, mintWsTicket, waitForSpiritAgent }
+  return { invoke, mintWsTicket }
 }
 
 export type BackendHttp = ReturnType<typeof createBackendHttp>

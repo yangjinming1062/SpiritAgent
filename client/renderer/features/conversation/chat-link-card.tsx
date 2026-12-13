@@ -93,7 +93,7 @@ export function ChatLinkCard({ bubble }: { bubble: CompanionLinkBubble }): React
         ))}
       </div>
       {error ? (
-        <button className="w-fit text-amber-500" disabled={!active} onClick={load} type="button">
+        <button className="w-fit text-warning" disabled={!active} onClick={load} type="button">
           {dict.failed}
         </button>
       ) : null}

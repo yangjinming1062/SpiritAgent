@@ -1,52 +1,64 @@
+import { CLIENT_LIMITS } from '@client-shared/constants'
 import type { DesktopBackgroundPlayback, DesktopBackgroundTarget } from '@ipc/contracts'
+import { retryLocalIpc, trimOldest } from '@runtime'
 
-interface Acknowledger {
-  acknowledge(payload: {
-    accountEpoch: number
-    revision: number
-    playId: string
-    status: DesktopBackgroundPlayback['status']
-    error?: string
-  }): Promise<void>
+type Status = DesktopBackgroundPlayback['status']
+
+export function deliverPlayback(send: () => Promise<void>, current: () => boolean): Promise<void> {
+  return retryLocalIpc(send, current).catch(error => console.error('Desktop background IPC failed', error))
 }
 
-export interface ReceiptLog {
-  clear: () => void
-  has(playId: string): boolean
-  send: (media: DesktopBackgroundTarget, status: DesktopBackgroundPlayback['status'], error?: string) => void
-}
+export type ReceiptLog = ReturnType<typeof createReceiptLog>
 
-/** 播放回执账本：同一 playId 只结算一次，保留最近 64 条防止无限增长。 */
-export function createReceiptLog(acknowledger: Acknowledger, isDisposed: () => boolean): ReceiptLog {
-  const settled = new Set<string>()
+export function createReceiptLog(
+  bridge: { acknowledge: (payload: DesktopBackgroundPlayback) => Promise<void> },
+  disposed: () => boolean
+) {
+  const plays = new Map<string, { status: Status; revision: number; delivery?: Promise<void> }>()
+  let epoch = 0
+  const terminal = (status?: Status) => status === 'failed' || status === 'completed' || status === 'interrupted'
 
-  const send: ReceiptLog['send'] = (media, status, error) => {
-    if (!media.playId || isDisposed()) {
+  function send({ playId, accountEpoch, revision }: DesktopBackgroundTarget, status: Status, error?: string) {
+    if (!playId || disposed()) {
       return
     }
 
-    if (status === 'completed' || status === 'failed' || status === 'interrupted') {
-      settled.add(media.playId)
+    const last = plays.get(playId)
 
-      if (settled.size > 64) {
-        const oldest = settled.values().next().value
-
-        if (oldest) {
-          settled.delete(oldest)
-        }
-      }
+    if (
+      last &&
+      (last.revision > revision ||
+        (last.revision === revision && (terminal(last.status) || last.status === status || status === 'first-frame')))
+    ) {
+      return
     }
 
-    void acknowledger
-      .acknowledge({
-        accountEpoch: media.accountEpoch,
-        revision: media.revision,
-        playId: media.playId,
-        status,
-        ...(error ? { error: error.slice(0, 2000) } : {})
-      })
-      .catch(failure => console.warn('Desktop background acknowledgment failed', failure))
+    const payload: DesktopBackgroundPlayback = { playId, accountEpoch, revision, status, error: error?.slice(0, 2000) }
+    const owner = epoch
+
+    const deliver = () =>
+      deliverPlayback(
+        () => bridge.acknowledge(payload),
+        () => !disposed() && epoch === owner
+      )
+
+    // 同一播放按顺序交付，某段视频的慢回执不会拖住下一段。
+    const delivery = last?.delivery ? last.delivery.then(deliver) : deliver()
+    plays.delete(playId)
+    plays.set(playId, { status, revision, delivery })
+    trimOldest(plays, CLIENT_LIMITS.desktopPlaybackHistory)
   }
 
-  return { clear: () => settled.clear(), has: playId => settled.has(playId), send }
+  return {
+    clear() {
+      epoch++
+      plays.clear()
+    },
+    has(playId: string, revision: number) {
+      const last = plays.get(playId)
+
+      return last?.revision === revision && terminal(last.status)
+    },
+    send
+  }
 }

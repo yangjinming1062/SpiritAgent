@@ -1,15 +1,19 @@
 import { RENDERER_TIMINGS } from '@/shared/constants'
 import { $dayPhase, ambientPhaseFilter } from '@/shared/lib/day-phase'
-import { createMediaObjectUrl } from '@/shared/lib/media-object-url'
+import { mediaBlob } from '@/shared/lib/media-object-url'
 import { backgroundMedia } from '@/shared/platform/desktop'
-import { DEFAULT_STAGE_LAYOUT, DESKTOP_EMPTY_PLAY_PREFIX } from '@ipc/contracts'
+import {
+  DEFAULT_STAGE_LAYOUT,
+  DESKTOP_EMPTY_PLAY_PREFIX,
+  getUiEffect,
+  getUiPalette,
+  normalizeUiTheme
+} from '@ipc/contracts'
 import type {
-  DesktopBackground,
   DesktopBackgroundPlayback,
   DesktopBackgroundState,
   DesktopBackgroundTarget,
-  DesktopBackgroundUpdate,
-  DesktopMediaBytes
+  DesktopBackgroundUpdate
 } from '@ipc/contracts'
 
 import {
@@ -22,7 +26,7 @@ import {
   type VideoSlot,
   waitForFrame
 } from './dual-buffer'
-import { createReceiptLog } from './receipt'
+import { createReceiptLog, deliverPlayback } from './receipt'
 import { createTransitionLayer } from './transition'
 
 const FALLBACK_BACKGROUND = 'radial-gradient(circle at center, var(--ui-fill-hover), var(--ui-app-bg) 72%)'
@@ -70,7 +74,8 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
   let returningLoop: number | null = null
   let returningFrom: number | null = null
   let notifyReturnFrame = false
-  let deferredMedia: DesktopBackground | null = null
+  let deferredMedia: DesktopBackgroundTarget | null = null
+  let source: { id: string | null; video: Blob | null; poster: Blob | null } | null = null
   let accountEpoch = -1
   let revision = -1
   let paused = false
@@ -84,6 +89,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
   let imagePlayback: ImagePlayback | null = null
   let layout = DEFAULT_STAGE_LAYOUT
 
+  const { ready } = bridge
   const receipts = createReceiptLog(bridge, () => disposed)
 
   const filterFor = (media: DesktopBackgroundTarget | null): string =>
@@ -133,7 +139,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     status: DesktopBackgroundPlayback['status'],
     error?: string
   ): void {
-    if (!media.playId || receipts.has(media.playId)) {
+    if (!media.playId || receipts.has(media.playId, media.revision)) {
       return
     }
 
@@ -257,8 +263,8 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     }
   }
 
-  function preparePoster(media: DesktopBackgroundTarget, poster: DesktopMediaBytes): void {
-    const url = createMediaObjectUrl(poster)
+  function preparePoster(media: DesktopBackgroundTarget, poster: Blob): void {
+    const url = URL.createObjectURL(poster)
     const image = new Image()
 
     const next: PendingPoster = {
@@ -339,21 +345,19 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
   }
 
   function reset(slot: VideoSlot): void {
-    resetSlot({
-      slot,
-      slots,
-      isPending: () => pending !== null && slots[pending] === slot,
-      onPendingCleared: () => {
-        pending = null
+    if (pending !== null && slots[pending] === slot) {
+      pending = null
 
-        if (active !== null && slots[active].media?.kind === 'loop') {
-          slots[active].element.loop = slots[active].media?.transition !== 'fade'
-        }
-      },
-      currentFillUrl: () => fillPosterUrl,
-      setFill,
-      posterFallback: () => fallbackPoster
-    })
+      if (active !== null && slots[active].media?.kind === 'loop') {
+        slots[active].element.loop = slots[active].media?.transition !== 'fade'
+      }
+    }
+
+    if (slot.posterUrl && fillPosterUrl === slot.posterUrl) {
+      setFill(slots.find(item => item !== slot && item.posterUrl)?.posterUrl ?? fallbackPoster)
+    }
+
+    resetSlot(slot)
   }
 
   function start(slot: VideoSlot): void {
@@ -404,6 +408,8 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     }
 
     if (active !== null && slots[active] === slot) {
+      transition.reset()
+
       if (pending !== null) {
         activate(pending)
       }
@@ -432,6 +438,13 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
       acknowledgeImage(staticMedia, 'interrupted')
       staticMedia = null
     }
+
+    if (!staticMedia && slot.posterUrl && fallbackPoster) {
+      URL.revokeObjectURL(fallbackPoster)
+      fallbackPoster = null
+    }
+
+    still.removeAttribute('src')
 
     if (
       previous &&
@@ -688,6 +701,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
   )
 
   function clear(): void {
+    source = null
     cancelPoster('interrupted')
     emptyTarget = null
 
@@ -725,12 +739,13 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
   }
 
   function applyState(state: DesktopBackgroundState): void {
-    const { theme } = state
+    const theme = normalizeUiTheme(state.theme)
     const playbackChanged = state.paused !== paused
     paused = state.paused
     layout = state.layout
     document.documentElement.dataset.theme = theme
-    document.documentElement.dataset.palette = theme.startsWith('night') ? 'night' : 'day'
+    document.documentElement.dataset.palette = getUiPalette(theme)
+    document.documentElement.dataset.effect = getUiEffect(theme)
     syncImagePlayback()
 
     if (playbackChanged && active !== null) {
@@ -739,7 +754,6 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
   }
 
   function updateState(state: DesktopBackgroundState): void {
-    // A new renderer obtains the complete revision on readiness before applying amendments.
     if (state.accountEpoch !== accountEpoch || state.revision !== revision) {
       return
     }
@@ -770,7 +784,11 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
   }
 
   function receive(update: DesktopBackgroundUpdate): void {
-    if (!('video' in update)) {
+    if (disposed) {
+      return
+    }
+
+    if (!('playId' in update)) {
       updateState(update)
 
       return
@@ -780,17 +798,32 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
       return
     }
 
-    const { video, poster, ...media } = update
+    const sameEmpty = update.clear && emptyTarget?.playId === update.playId && sameRevision(emptyTarget, update)
 
-    const sameEmpty =
-      media.clear &&
-      emptyTarget?.playId === media.playId &&
-      emptyTarget.accountEpoch === media.accountEpoch &&
-      emptyTarget.revision === media.revision
-
-    if (media.accountEpoch !== accountEpoch || (media.clear && !sameEmpty)) {
+    if (update.accountEpoch !== accountEpoch || (update.clear && !sameEmpty)) {
       clear()
-      accountEpoch = media.accountEpoch
+      accountEpoch = update.accountEpoch
+      revision = -1
+    }
+
+    let media: DesktopBackgroundTarget
+
+    if ('video' in update) {
+      const { video, poster, ...target } = update
+      media = target
+
+      if (!media.clear && source?.id !== media.sourceId) {
+        source = { id: media.sourceId, video: video && mediaBlob(video), poster: poster && mediaBlob(poster) }
+      }
+    } else {
+      media = update
+    }
+
+    if (!media.clear && source?.id !== media.sourceId) {
+      // 新窗口可能先收到换播指令。就绪握手会补发完整素材。
+      void deliverPlayback(ready, () => !disposed && accountEpoch === media.accountEpoch && revision < media.revision)
+
+      return
     }
 
     revision = media.revision
@@ -818,13 +851,9 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     }
 
     emptyTarget = null
-
-    const existing = slots.findIndex(
-      slot =>
-        slot.media &&
-        slot.media.playId === media.playId &&
-        (media.playId !== null || slot.media.revision === media.revision)
-    )
+    const video = source?.video
+    const poster = source?.poster
+    const existing = slots.findIndex(slot => sameRevision(slot.media, media))
 
     if (existing !== -1) {
       slots[existing].media = media
@@ -843,7 +872,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
       cancelPoster(pendingPoster.media.playId === media.playId ? null : 'interrupted')
     }
 
-    if (existing !== -1 || (media.playId && receipts.has(media.playId))) {
+    if (existing !== -1 || (media.playId && receipts.has(media.playId, media.revision))) {
       if (existing !== -1 && active === null) {
         showPoster(slots[existing].posterUrl)
       }
@@ -860,7 +889,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
         interruptDeferred()
       }
 
-      deferredMedia = update
+      deferredMedia = media
 
       return
     }
@@ -871,6 +900,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
         media.kind === 'loop' &&
         slot.ready &&
         !slot.terminal &&
+        slot.media.sourceId === media.sourceId &&
         slot.media.visualId === media.visualId &&
         slot.media.presentationEpoch === media.presentationEpoch &&
         slot.media.visualVersion === media.visualVersion &&
@@ -880,7 +910,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     )
 
     if (video && reusableLoop !== -1) {
-      if (pending !== null) {
+      if (pending !== null && pending !== reusableLoop) {
         acknowledgeSlot(slots[pending], 'interrupted', undefined, receipts)
         reset(slots[pending])
       }
@@ -890,6 +920,14 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
       slot.media = media
       slot.started = false
       slot.terminal = false
+
+      if (pending === reusableLoop) {
+        // 仍在等待当前循环自然结束，按新请求重新安排过期时间和首帧回执。
+        slot.ready = false
+        onLoaded(reusableLoop)
+
+        return
+      }
 
       if (active === reusableLoop && media.playId === null) {
         retainedLoop = null
@@ -940,7 +978,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
       restoreLoop()
 
       if (returningLoop !== null) {
-        deferredMedia = update
+        deferredMedia = media
 
         return
       }
@@ -955,8 +993,8 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
 
     reset(slot)
     slot.media = media
-    slot.videoUrl = createMediaObjectUrl(video)
-    slot.posterUrl = poster ? createMediaObjectUrl(poster) : null
+    slot.videoUrl = URL.createObjectURL(video)
+    slot.posterUrl = poster ? URL.createObjectURL(poster) : null
     slot.element.loop = media.kind === 'loop' && media.transition !== 'fade'
     slot.element.style.objectFit = 'contain'
     slot.element.src = slot.videoUrl
@@ -990,6 +1028,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
   }
 
   const updateAllMediaLayouts = (): void => {
+    transition.reset()
     slots.forEach(slot => updateVideoLayout(slot, layout))
     updatePosterLayout()
   }
@@ -1000,7 +1039,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
   window.addEventListener('resize', updateAllMediaLayouts)
   still.addEventListener('load', updatePosterLayout)
 
-  void bridge.ready().catch(error => console.warn('Desktop background readiness failed', error))
+  void deliverPlayback(ready, () => !disposed)
 
   return () => {
     off()

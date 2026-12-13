@@ -1,10 +1,10 @@
 import { useStore } from '@nanostores/react'
-import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
 import { $companionVoiceId } from '@/features/character'
 import {
   $voiceCatalogRevision,
-  fetchVoiceCatalogRaw,
+  fetchVoiceCatalog,
   matchVoicePreference,
   type VoiceCatalog,
   type VoiceDesignPreview,
@@ -12,7 +12,7 @@ import {
 } from '@/features/speech'
 import { usePanelActivity } from '@/shared/context/panel-activity'
 import { useAsyncGuard } from '@/shared/hooks/use-async-guard'
-import { $gatewayState } from '@/shared/store/gateway'
+import { useReconnectReload } from '@/shared/hooks/use-reconnect-reload'
 import { $locale } from '@/shared/store/locale'
 import { $surfaceRole, $surfaceScreenLocked, $surfaceSpriteVisible } from '@/shared/store/surfaces'
 import { useStrings } from '@/shared/strings'
@@ -36,7 +36,6 @@ export function useVoiceManager({ compact = false, disabled = false, onVoiceSele
   const dict = useStrings()
   const t = dict.voice
   const locale = useStore($locale)
-  const gateway = useStore($gatewayState)
   const catalogRevision = useStore($voiceCatalogRevision)
   const currentVoice = useStore($companionVoiceId)
   const panelActive = usePanelActivity()
@@ -62,24 +61,12 @@ export function useVoiceManager({ compact = false, disabled = false, onVoiceSele
   }, [active])
 
   const begin = useAsyncGuard()
-  const [catalog, setCatalog] = useState<VoiceCatalog | null>(null)
-  const [catalogStatus, setCatalogStatus] = useState<'loading' | 'error' | 'ready'>('loading')
-  const [reload, setReload] = useState(0)
+  const [catalog, setCatalog] = useState<VoiceCatalog | null>()
+  const [recommendations, setRecommendations] = useState<string[] | null>([])
+  const { reloadKey, reload } = useReconnectReload()
   const creation = useStore($voiceCreation)
 
-  const {
-    tab: storedTab,
-    prompt,
-    feedback,
-    adjusting,
-    designPreview,
-    clonePreview,
-    phase: operationState,
-    error,
-    outcome,
-    startedAt,
-    confirmationChecked
-  } = creation
+  const { tab: storedTab, prompt, designPreview, clonePreview, phase: operationState, error, outcome } = creation
 
   const pendingCustom =
     creation.confirmation !== null ||
@@ -88,7 +75,7 @@ export function useVoiceManager({ compact = false, disabled = false, onVoiceSele
     (storedTab !== 'fixed' &&
       (operationState !== 'idle' ||
         outcome === 'unknown' ||
-        (Boolean(error) && creation.errorCode !== null && creation.errorCode !== 'catalog') ||
+        (Boolean(error) && creation.errorCode !== null) ||
         (storedTab === 'clone' && creation.sample !== null && outcome !== 'saved')))
 
   const [customOpen, setCustomOpen] = useState(pendingCustom)
@@ -102,7 +89,6 @@ export function useVoiceManager({ compact = false, disabled = false, onVoiceSele
   const [genderFilter, setGenderFilter] = useState('')
   const [voiceQuery, setVoiceQuery] = useState('')
   const [showAll, setShowAll] = useState(false)
-  const inputRef = useRef<HTMLInputElement>(null)
   const sample = useVoiceSample(active && tab === 'clone')
   const selectedSample = sample.sample
   const busy = operationState !== 'idle'
@@ -122,9 +108,6 @@ export function useVoiceManager({ compact = false, disabled = false, onVoiceSele
     clearPlaybackError: () => preview.setPlaybackError(null),
     clearSampleError: sample.clearError,
     disabled,
-    locale,
-    onCatalog: setCatalog,
-    onSaved: () => setReload(value => value + 1),
     onVoiceSelected,
     sampleBusy: sample.busy,
     stopPreview: preview.stop,
@@ -140,82 +123,59 @@ export function useVoiceManager({ compact = false, disabled = false, onVoiceSele
   }, [])
 
   useEffect(() => {
-    if (!active || gateway !== 'open') {
+    if (!active) {
       return
     }
 
     let cancelled = false
     const mounted = begin()
-    setCatalogStatus(status => (status === 'ready' ? status : 'loading'))
+    setCatalog(value => value ?? undefined)
 
-    void (async () => {
-      const recommendation = preference?.trim() ? matchVoicePreference(preference, locale) : null
-      const result = await fetchVoiceCatalogRaw(locale)
-
+    void fetchVoiceCatalog().then(next => {
       if (cancelled || !mounted()) {
         return
       }
 
-      if (!result.ok) {
-        setCatalogStatus(status => (status === 'ready' ? status : 'error'))
+      setCatalog(next)
 
-        if (compact) {
-          updateVoiceCreation({ error: t.loadFailed, errorCode: 'catalog' })
-        }
-
+      if (!next) {
         return
       }
 
-      const next = result.catalog
+      const { initializedTab, initializedPrompt } = $voiceCreation.get()
+      const selected = next.custom_voices.find(voice => voice.voice_id === $companionVoiceId.get())
+      const saved = next.custom_voices.find(voice => voice.kind === 'design')
 
-      setCatalog(next)
-      setCatalogStatus('ready')
-
-      if ($voiceCreation.get().errorCode === 'catalog') {
-        updateVoiceCreation({ error: null, errorCode: null })
-      }
-
-      if (compact && !$voiceCreation.get().initializedTab) {
-        const selected = next.customVoices.find(voice => voice.voice_id === $companionVoiceId.get())
-
-        updateVoiceCreation({ initializedTab: true, ...(selected ? { tab: selected.kind } : {}) })
-      }
-
-      if (!$voiceCreation.get().initializedPrompt) {
-        const saved = next.customVoices.find(voice => voice.kind === 'design')
-
+      if ((compact && !initializedTab) || !initializedPrompt) {
         updateVoiceCreation({
+          ...(compact && !initializedTab && { initializedTab: true, ...(selected && { tab: selected.kind }) }),
           initializedPrompt: true,
-          ...(saved ? { prompt: saved.prompt, provider: saved.provider } : {})
+          ...(!initializedPrompt && saved && { prompt: saved.prompt, provider: saved.provider })
         })
       }
-
-      const matched = await recommendation
-
-      if (cancelled || !mounted() || !matched?.ok || !matched.voice) {
-        return
-      }
-
-      const available = new Map(next.voices.map(voice => [voiceSelectionId(voice), voice]))
-
-      const priority = [matched.voice, ...matched.alternatives].flatMap(voice => {
-        const id = voiceSelectionId(voice)
-        const candidate = available.get(id)
-
-        available.delete(id)
-
-        return candidate ? [candidate] : []
-      })
-
-      if (priority.length) {
-        setCatalog({ ...next, voices: [...priority, ...available.values()] })
-      }
-    })()
+    })
 
     return () => {
       cancelled = true
     }
-  }, [active, gateway, locale, reload, preference, catalogRevision, t.loadFailed, begin, compact])
+  }, [active, reloadKey, catalogRevision, begin, compact])
+
+  useEffect(() => {
+    if (!active || !preference?.trim()) {
+      return
+    }
+
+    let cancelled = false
+    void matchVoicePreference(preference, locale).then(matches => {
+      if (!cancelled) {
+        setRecommendations(matches)
+      }
+    })
+
+    return () => {
+      cancelled = true
+    }
+  }, [active, preference, locale])
 
   const runDesign = (mode: 'auto' | 'feedback' | 'preview'): void => {
     if (!compact && !blocked && storedTab !== 'design') {
@@ -254,23 +214,43 @@ export function useVoiceManager({ compact = false, disabled = false, onVoiceSele
 
   const query = voiceQuery.trim().toLowerCase()
 
-  // 本地过滤只按名称与标签匹配，与手机端音色搜索的语义一致。
-  const voices =
-    catalog?.voices.filter(
-      voice =>
-        (!genderFilter || voice.gender === genderFilter) &&
-        (!query ||
-          voice.label.toLowerCase().includes(query) ||
-          voice.tags.some(tag => tag.toLowerCase().includes(query)))
-    ) ?? []
+  const available = useMemo(() => {
+    const list = catalog?.voices.filter(voice => voice.language === locale || voice.language === 'multi') ?? []
+
+    if (!preference?.trim() || !recommendations?.length) {
+      return list
+    }
+
+    const remaining = new Map(list.map(voice => [voiceSelectionId(voice), voice]))
+    const priority = []
+
+    for (const id of recommendations) {
+      const match = remaining.get(id)
+
+      if (match) {
+        priority.push(match)
+        remaining.delete(id)
+      }
+    }
+
+    return [...priority, ...remaining.values()]
+  }, [catalog, locale, preference, recommendations])
+
+  const voices = available.filter(
+    voice =>
+      (!genderFilter || voice.gender === genderFilter) &&
+      (!query || voice.label.toLowerCase().includes(query) || voice.tags.some(tag => tag.toLowerCase().includes(query)))
+  )
+
+  const canExpand = compact && !genderFilter && !query && voices.length > 3
 
   const displayedVoices =
-    !compact || showAll || genderFilter
-      ? voices
-      : voices.filter((voice, index) => index < 3 || voiceSelectionId(voice) === currentVoice)
+    canExpand && !showAll
+      ? voices.filter((voice, index) => index < 3 || voiceSelectionId(voice) === currentVoice)
+      : voices
 
   const currentFixed = catalog?.voices.find(voice => voiceSelectionId(voice) === currentVoice)
-  const currentCustom = catalog?.customVoices.find(voice => voice.voice_id === currentVoice)
+  const currentCustom = catalog?.custom_voices.find(voice => voice.voice_id === currentVoice)
   const customLabels = { design: t.designHeading, clone: t.cloneHeading }
 
   const currentVoiceLabel =
@@ -296,8 +276,6 @@ export function useVoiceManager({ compact = false, disabled = false, onVoiceSele
           ? t.designingDescription
           : t.generatingTrial
 
-  const creationError = compact || creation.errorCode !== 'catalog' ? error : null
-
   const status: { state: CreationFeedbackState; title?: string; description?: string } | null = busy
     ? { state: 'working', description: confirming ? undefined : dict.creation.canLeave }
     : outcome === 'unknown'
@@ -310,8 +288,8 @@ export function useVoiceManager({ compact = false, disabled = false, onVoiceSele
               ? t.cancelFailed
               : t.generationUnknown
         }
-      : creationError || (tab === 'clone' && sample.error)
-        ? { state: 'error', title: creationError || sample.error || t.designFailed }
+      : error || (tab === 'clone' && sample.error)
+        ? { state: 'error', title: error || sample.error || t.designFailed }
         : sample.busy
           ? {
               state: sample.recording ? 'waiting' : 'working',
@@ -328,29 +306,17 @@ export function useVoiceManager({ compact = false, disabled = false, onVoiceSele
                   : null
 
   const customAvailable =
-    catalogStatus === 'ready' &&
-    ((tab === 'design' && catalog?.supportsVoiceDesign) || (tab === 'clone' && catalog?.supportsVoiceClone))
+    (tab === 'design' && catalog?.supports_voice_design) || (tab === 'clone' && catalog?.supports_voice_clone)
 
   return {
     dict,
-    t,
     currentVoice,
     active,
     catalog,
-    catalogStatus,
-    setReload,
+    retryCatalog: reload,
+    matchFailed: Boolean(preference?.trim() && recommendations === null),
     creation,
     tab,
-    prompt,
-    feedback,
-    adjusting,
-    designPreview,
-    clonePreview,
-    operationState,
-    error,
-    outcome,
-    startedAt,
-    confirmationChecked,
     pendingCustom,
     customOpen,
     toggleCustom,
@@ -360,26 +326,18 @@ export function useVoiceManager({ compact = false, disabled = false, onVoiceSele
     setVoiceQuery,
     showAll,
     setShowAll,
-    playbackError: preview.playbackError,
-    setPlaybackError: preview.setPlaybackError,
-    playing: preview.playing,
-    inputRef,
+    canExpand,
+    hasVoices: available.length > 0,
+    preview,
     sample,
-    selectedSample,
     busy,
     confirming,
     blocked,
     playbackBlocked,
-    stopPlayback: preview.stop,
-    previewAudio: preview.previewAudio,
-    previewFixed: preview.previewFixed,
     previewCreation: (create: () => Promise<VoiceDesignPreview | null>) => preview.previewCreation(blocked, create),
-    stopOperation: operations.stopOperation,
+    operations,
     runDesign,
-    adoptVoice: operations.adoptVoice,
-    checkConfirmation: operations.checkConfirmation,
     chooseTab,
-    voices,
     displayedVoices,
     currentFixed,
     currentCustom,

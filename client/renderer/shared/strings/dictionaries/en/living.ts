@@ -2,7 +2,7 @@ import type { Dictionary } from '../zh'
 export const living: Pick<Dictionary, 'living'> = {
   living: {
     rail: {
-      chat: 'Companion',
+      chat: 'Chat',
       diary: 'Diary',
       life: 'Life',
       creation: 'Creation',
@@ -12,6 +12,7 @@ export const living: Pick<Dictionary, 'living'> = {
       mainNavAria: 'Main navigation'
     },
     diary: {
+      readFailed: 'Read status could not be synced.',
       intro: 'Browse your companion’s reflections by date.',
       previousMonth: 'Previous month',
       nextMonth: 'Next month',
@@ -39,6 +40,7 @@ export const living: Pick<Dictionary, 'living'> = {
       backToWardrobe: 'Back to wardrobe',
       saved: 'Saved',
       currentOutfit: 'Currently wearing',
+      loadFailed: 'Could not load the wardrobe. Please try again.',
       noCurrentOutfit: 'No current outfit',
       empty: 'No outfits yet. Design your first one to get started.',
       loading: 'Loading outfits…',
@@ -61,8 +63,6 @@ export const living: Pick<Dictionary, 'living'> = {
       } as Record<string, string>,
       actions: {
         continueDesign: 'Continue design',
-        continueDesignTitle: 'Refine and redraw this outfit',
-        retry: 'Retry',
         delete: 'Delete',
         deleteTitle: 'Delete this outfit',
         wear: 'Wear this outfit'
@@ -87,7 +87,6 @@ export const living: Pick<Dictionary, 'living'> = {
       placeholderInitial: 'Describe an outfit… (Enter to send, Shift+Enter for newline)',
       attachImage: 'Attach reference image',
       attachImageTitle: 'Attach reference image (optional, first generation only)',
-      send: 'Create outfit',
       design: {
         byReference: '(Designed from the reference image)',
         pickReferenceTitle: 'Choose an outfit reference image',
@@ -124,24 +123,17 @@ export const living: Pick<Dictionary, 'living'> = {
       referenceError: 'Choose a valid PNG, JPEG, WebP or GIF image.',
       notesLabel: 'Environment description',
       notesPlaceholder: 'For example: an evening beach with soft sunset light across the sand and sea.',
-      targetSize: (width: number, height: number) => `Scene size: ${width} × ${height}`,
       generationTargetSize: (width: number, height: number) => `Generation target: ${width} × ${height}`,
       sourceSize: (width: number, height: number) => `Original image: ${width} × ${height}`,
       imageSize: (width: number, height: number) => `Image size: ${width} × ${height}`,
-      uploadHint:
-        'Choose a background without a duplicate of your companion. The source file is kept; the display image is cropped proportionally to fit the scene size.',
       noScene: 'No environment material yet',
       pendingOverlay: 'Preparing scene…',
       pendingOverlayHint: 'The image and description are saved to your environment library.',
-      waitingUploadOverlay: 'Waiting for a scene image',
       waitingUploadHint:
         'The source file is kept and fitted to the environment size. Saving makes the material available.',
-      waitingUploadAction: 'Upload image',
-      generateButton: 'Create background',
       generatingButton: 'Creating…',
       emptyLibrary: 'Your scene library is empty. Create or upload a scene to set up your living space.',
       emptySearch: 'No scenes match this search.',
-      loading: 'Loading scene library…',
       loadFailed: 'Could not load the scene library. Try again.',
       detailLoadFailed: 'Scene details are unavailable. The scene may have been deleted.',
       openDetails: 'View scene details',
@@ -187,8 +179,6 @@ export const living: Pick<Dictionary, 'living'> = {
         dusk: 'Dusk',
         night: 'Night'
       },
-      previous: 'Previous',
-      next: 'Next',
       untitled: 'Untitled environment',
       needsDescription: 'Description pending.',
       statuses: {

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { RealtimeAudioBridge } from './realtime-audio'
-import { type CallPart, type CallTransport, RealtimeCallController, type RealtimeCallSnapshot } from './realtime-call'
+import { type CallPart, type CallTransport, IDLE_CALL, RealtimeCallController } from './realtime-call'
 
 interface CallConnectionOptions {
+  sessionId: string | null
   scope: string | null
   transport: (handlers: {
     signal: AbortSignal
@@ -15,19 +16,8 @@ interface CallConnectionOptions {
   cleanupError: (error: unknown) => void
 }
 
-const IDLE: RealtimeCallSnapshot = {
-  state: 'idle',
-  muted: false,
-  connectedAt: null,
-  turnSeq: 0,
-  playbackEpoch: 0,
-  error: null,
-  transcript: '',
-  assistant: '',
-  part: null
-}
-
 export function useCallConnection({
+  sessionId,
   scope,
   transport,
   prepareOutput,
@@ -35,17 +25,19 @@ export function useCallConnection({
   cleanupError
 }: CallConnectionOptions) {
   const active = useRef<{ controller: RealtimeCallController; audio: RealtimeAudioBridge } | null>(null)
-  const [snapshot, setSnapshot] = useState(IDLE)
+  const [snapshot, setSnapshot] = useState(IDLE_CALL)
   const stop = useCallback((): void => {
     active.current?.controller.stop()
   }, [])
 
   const start = useCallback(async (): Promise<void> => {
-    if (!scope || document.hidden || active.current) {
+    if (!scope || !sessionId || document.hidden || active.current) {
       return
     }
     const lifetime = new AbortController()
     const controller = new RealtimeCallController({
+      sessionId,
+      cleanupError,
       transport: transport({
         signal: lifetime.signal,
         receive: data => controller.receive(data),
@@ -89,7 +81,7 @@ export function useCallConnection({
         controller.fail(startupError(error))
       }
     }
-  }, [scope, transport, prepareOutput, startupError, cleanupError])
+  }, [scope, sessionId, transport, prepareOutput, startupError, cleanupError])
 
   useEffect(() => {
     const hidden = (): void => {

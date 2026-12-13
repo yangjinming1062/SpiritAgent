@@ -1,4 +1,39 @@
 import type { ApiSchemas } from './api.generated'
+import { isRecord } from './is-record'
+import { isResourceId } from './resource-id'
+import { isNullableText } from './validation'
+
+export function validOutfit(value: unknown): value is ApiSchemas['OutfitResponse'] {
+  return (
+    isRecord(value) &&
+    isResourceId(value.id) &&
+    typeof value.name === 'string' &&
+    isNullableText(value.description) &&
+    typeof value.description_status === 'string' &&
+    ['pending', 'processing', 'ready', 'failed'].includes(value.description_status) &&
+    isNullableText(value.description_error) &&
+    typeof value.fullbody_url === 'string' &&
+    (value.status === 'draft' || value.status === 'ready')
+  )
+}
+
+export function validWardrobe(value: unknown): value is ApiSchemas['OutfitListResponse'] {
+  if (!isRecord(value) || !Array.isArray(value.outfits)) {
+    return false
+  }
+  const ids = new Set<string>()
+  let current = value.current_outfit_id === null
+  for (const row of value.outfits) {
+    if (!validOutfit(row) || ids.has(row.id)) {
+      return false
+    }
+    ids.add(row.id)
+    if (row.id === value.current_outfit_id && row.status === 'ready' && row.fullbody_url) {
+      current = true
+    }
+  }
+  return current
+}
 
 type Component = ApiSchemas['ImportComponentView']
 

@@ -26,12 +26,13 @@ export function MediaReviewButton(props: ReviewProps): ReactElement {
 }
 
 function ReviewDetails({ api, jobId, onChanged }: ReviewProps): ReactElement {
-  const { job, busy, error, approve, regenerate, reload } = useMediaJobReview(api, jobId, onChanged)
   const copy = mediaReviewCopy.zh
+  const { job, busy, error, approve, regenerate, reload } = useMediaJobReview(api, jobId, copy, onChanged)
   const editable = job && ['paused', 'failed'].includes(job.state) && !job.complete
   return (
     <span aria-busy={busy || (!job && !error)} className="media-review-panel">
       {!job && !error ? <span>{copy.loading}</span> : null}
+      {job && !job.slots.length ? <span>{copy.noCandidate}</span> : null}
       {job?.slots.map(slot => (
         <span className="media-review-slot" key={slot.slot}>
           {slot.label ? <strong>{slot.label}</strong> : null}

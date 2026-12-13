@@ -2,8 +2,9 @@ import { useStore } from '@nanostores/react'
 import type React from 'react'
 import { useEffect } from 'react'
 
-import { $defaultScale, resetToHomePosition, setDefaultScale, syncDefaultScale } from '@/features/character'
+import { $defaultScale, setDefaultScale, syncDefaultScale } from '@/features/character'
 import { shellApi } from '@/shared/platform/desktop'
+import { notify } from '@/shared/store/notifications'
 import { $presentation } from '@/shared/store/presentation'
 import { useStrings } from '@/shared/strings'
 import { BTN_SUBTLE, HINT_TEXT, SECTION_TITLE, SettingCard, SettingRow, Slider } from '@/ui'
@@ -38,7 +39,16 @@ export function CompanionPage(): React.JSX.Element {
           </div>
         </SettingRow>
         <SettingRow description={t.resetPositionDesc} label={t.resetPosition}>
-          <button className={BTN_SUBTLE} onClick={resetToHomePosition} type="button">
+          <button
+            className={BTN_SUBTLE}
+            disabled={presentation.effectiveMode === 'desktop'}
+            onClick={() =>
+              void shellApi()
+                .sprite.resetPosition()
+                .catch(() => notify({ kind: 'error', message: t.positionFailed }))
+            }
+            type="button"
+          >
             {t.resetPosition}
           </button>
         </SettingRow>

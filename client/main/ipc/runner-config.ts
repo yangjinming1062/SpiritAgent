@@ -1,45 +1,134 @@
-import type { IpcMain, WebContents } from 'electron'
+import type { WebContents } from 'electron'
 
-import { IPC, type RunnerConfigPatch } from '@ipc/contracts'
-import { errorMessage } from '@runtime'
+import {
+  RUNNER_DEFAULTS,
+  type RunnerSettings,
+  type ToolsetResult,
+  validRunnerSetting,
+  validRunnerSettings
+} from '@ipc/contracts'
 
+import { isRecord } from '../../../shared/is-record'
+import type { RunnerTools } from '../../../shared/runner'
+import type { MainIpc } from '../shared/ipc'
 import { setClientLanguage } from '../shared/lib/client-language'
 import * as store from '../shared/lib/runner-config-store'
+import { buildToolsetRoster, isToolsetId } from '../shared/lib/toolset-index'
 
 interface RunnerConfigIpcDeps {
-  ipcMain: IpcMain
-  /** 仅主窗口与交互桌面可读写完整本机配置；缺省时全部拒绝。 */
-  isAuthorizedSender?: (event: { sender: WebContents }) => boolean
+  currentSessionId: () => string | null
+  getTools: () => RunnerTools
+  ipcMain: MainIpc
+  isSettingsSender: (sender: WebContents) => boolean
 }
 
-const ACCESS_DENIED = { error: 'runner config access is restricted to the main application window', ok: false } as const
+const denied = { error: 'Settings session is no longer active', ok: false } as const
 
-export function registerRunnerConfigIpc({ ipcMain, isAuthorizedSender }: RunnerConfigIpcDeps): void {
-  ipcMain.handle(IPC.invoke.runnerConfigRead, event => {
-    if (!isAuthorizedSender?.(event)) {
-      return ACCESS_DENIED
+function validEdit(input: Record<string, unknown>): input is Partial<RunnerSettings> {
+  return Object.keys(input).length > 0 && Object.entries(input).every(([key, value]) => validRunnerSetting(key, value))
+}
+
+// 只返回可编辑项，布尔值与 Runner 的 is_truthy_value 使用相同语义。
+function readSettings(): RunnerSettings {
+  const config = store.read()
+
+  const fields = Object.entries(RUNNER_DEFAULTS).map(([path, fallback]): [string, unknown] => {
+    const value =
+      path.split('.').reduce<unknown>((node, key) => (isRecord(node) ? node[key] : undefined), config) ?? fallback
+
+    if (typeof fallback === 'boolean') {
+      return [path, typeof value === 'string' ? /^(1|true|yes|on)$/i.test(value.trim()) : Boolean(value)]
     }
 
-    try {
-      return { config: store.read(), ok: true }
-    } catch (error: unknown) {
-      return { error: errorMessage(error), ok: false }
+    if (typeof fallback === 'number') {
+      return [path, Number.isFinite(Number(value)) ? Number(value) : 0]
     }
+
+    return [path, value]
   })
 
-  ipcMain.handle(IPC.invoke.runnerConfigPatch, async (event, patch: RunnerConfigPatch) => {
-    if (!isAuthorizedSender?.(event)) {
-      return ACCESS_DENIED
+  const settings = Object.fromEntries(fields)
+
+  if (!validRunnerSettings(settings)) {
+    throw new Error('Invalid runner settings')
+  }
+
+  return settings
+}
+
+export function registerRunnerConfigIpc({
+  ipcMain,
+  currentSessionId,
+  isSettingsSender,
+  getTools
+}: RunnerConfigIpcDeps): void {
+  const allowed = (sender: WebContents, session: unknown) =>
+    !!session && isSettingsSender(sender) && session === currentSessionId()
+
+  const list = (): ToolsetResult => ({
+    ok: true,
+    toolsets: buildToolsetRoster(getTools(), store.getDisabledToolsets())
+  })
+
+  ipcMain.handle('spiritagent:runner-config:read', ({ sender }, session: unknown) =>
+    allowed(sender, session) ? { ok: true, config: readSettings() } : denied
+  )
+  ipcMain.handle('spiritagent:runner-config:patch', async ({ sender }, payload: unknown) => {
+    if (!isRecord(payload) || !allowed(sender, payload.authSessionId)) {
+      return denied
     }
 
-    if (!patch || !Array.isArray(patch.path) || patch.path.length === 0) {
-      return { error: 'patch.path must be a non-empty array', ok: false }
+    const { changes, authSessionId } = payload
+    const isCurrent = () => currentSessionId() === authSessionId
+
+    if (isRecord(changes)) {
+      if (Object.hasOwn(changes, 'language') && Object.keys(changes).length === 1) {
+        return setClientLanguage(changes.language, isCurrent)
+      }
+
+      if (validEdit(changes)) {
+        return store.mutate(config => store.applyFields(config, changes), { isCurrent })
+      }
     }
 
-    if (patch.path.length === 1 && patch.path[0] === 'language') {
-      return setClientLanguage(patch.value)
+    return { ok: false, error: 'Invalid settings' }
+  })
+
+  ipcMain.handle('spiritagent:toolsets:list', ({ sender }, session: unknown) =>
+    allowed(sender, session) ? list() : denied
+  )
+  ipcMain.handle('spiritagent:toolset:set-enabled', async ({ sender }, payload: unknown) => {
+    if (!isRecord(payload) || !allowed(sender, payload.authSessionId)) {
+      return denied
     }
 
-    return store.patch(patch.path, patch.value)
+    const { enabled, id, authSessionId } = payload
+
+    if (!isToolsetId(id) || typeof enabled !== 'boolean') {
+      return { ok: false, error: 'Invalid toolset' }
+    }
+
+    const isCurrent = () => currentSessionId() === authSessionId
+
+    const result = await store.mutate(
+      config => {
+        const disabled = store.getDisabledToolsets()
+
+        if (enabled) {
+          disabled.delete(id)
+        } else {
+          disabled.add(id)
+        }
+
+        config.toolsets = { ...(isRecord(config.toolsets) ? config.toolsets : {}), disabled: [...disabled].sort() }
+      },
+      { isCurrent }
+    )
+
+    if (!result.ok) {
+      return result
+    }
+
+    return isCurrent() ? list() : denied
   })
 }

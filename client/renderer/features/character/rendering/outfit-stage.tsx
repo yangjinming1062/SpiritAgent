@@ -3,28 +3,24 @@ import type React from 'react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { RENDERER_TIMINGS } from '@/shared/constants'
-import { probeInteractiveRegions, useInteractiveRegion } from '@/shared/lib/interactive-regions'
+import { useInteractiveRegion } from '@/shared/lib/interactive-regions'
 import { log } from '@/shared/lib/log'
 import { $auth } from '@/shared/store/auth'
 import { requestOpenSurface } from '@/shared/store/surfaces'
 import { useStrings } from '@/shared/strings'
 
 import { $spriteContentRect, $spriteHeadRect } from '../spatial'
-import { baseSpriteSize } from '../spatial/geometry'
 import { $stageOutfit, $stageOutfitPresented, $stageOutfitStatus, retryStageOutfit } from '../wardrobe/stage-source'
 
 import { EggStage, type EggStageStatus } from './fallback/egg-stage'
-import { $mediaHitTest } from './media-hit-test'
-
-/** 透明阈值：alpha 低于该值视为留白，既不计入轮廓也不命中。 */
-const ALPHA_FLOOR = 16
+import { ALPHA_FLOOR, bindSpriteMediaHitTest } from './media-hit-test'
 
 interface Portrait {
   url: string
   owner: string
   width: number
   height: number
-  pixels: Uint8ClampedArray
+  mask: Uint8Array
   gridWidth: number
   gridHeight: number
   bounds: [number, number, number, number]
@@ -41,23 +37,29 @@ function readPortrait(image: HTMLImageElement, url: string, owner: string): Port
     throw new Error('Portrait canvas unavailable')
   }
 
-  context.drawImage(image, 0, 0, canvas.width, canvas.height)
-  const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data
-  let left = canvas.width
-  let top = canvas.height
-  let right = 0
-  let bottom = 0
+  const { width, height } = canvas
+  context.drawImage(image, 0, 0, width, height)
+  const pixels = context.getImageData(0, 0, width, height).data
+  canvas.width = canvas.height = 0
+  const mask = new Uint8Array(Math.ceil((width * height) / 8))
 
-  for (let y = 0; y < canvas.height; y += 1) {
-    for (let x = 0; x < canvas.width; x += 1) {
-      if ((pixels[(y * canvas.width + x) * 4 + 3] ?? 0) < ALPHA_FLOOR) {
+  let left = width,
+    top = height,
+    right = 0,
+    bottom = 0
+
+  // 显示仍使用原图，命中只需要每个采样点的透明阈值结果。
+  for (let y = 0, i = 0; y < height; y++) {
+    for (let x = 0; x < width; x++, i++) {
+      if (pixels[i * 4 + 3] < ALPHA_FLOOR) {
         continue
       }
 
+      mask[i >> 3] |= 1 << (i & 7)
       left = Math.min(left, x)
-      top = Math.min(top, y)
       right = Math.max(right, x + 1)
-      bottom = Math.max(bottom, y + 1)
+      top = Math.min(top, y)
+      bottom = y + 1
     }
   }
 
@@ -70,25 +72,20 @@ function readPortrait(image: HTMLImageElement, url: string, owner: string): Port
     owner,
     width: image.naturalWidth,
     height: image.naturalHeight,
-    pixels,
-    gridWidth: canvas.width,
-    gridHeight: canvas.height,
-    bounds: [left / canvas.width, top / canvas.height, right / canvas.width, bottom / canvas.height]
+    mask,
+    gridWidth: width,
+    gridHeight: height,
+    bounds: [left / width, top / height, right / width, bottom / height]
   }
 }
 
-/** 精灵窗与内嵌生活区共用静态立绘；新图解码和 alpha 读取完成后才替换可见图，无图时给出真实兜底状态。 */
 export function OutfitStage({
-  active = true,
-  contentAlign,
-  eggSize,
-  windowId = 0
+  active,
+  size
 }: {
-  active?: boolean
-  contentAlign?: 'left' | 'right' | 'center'
-  eggSize?: string
-  windowId?: number
-} = {}): React.JSX.Element {
+  active: boolean
+  size: { width: number; height: number }
+}): React.JSX.Element {
   const outfit = useStore($stageOutfit)
   const sourceStatus = useStore($stageOutfitStatus)
   const auth = useStore($auth)
@@ -97,11 +94,9 @@ export function OutfitStage({
   const [portrait, setPortrait] = useState<Portrait | null>(null)
   const [decodeFailed, setDecodeFailed] = useState(false)
   const [retry, setRetry] = useState(0)
-  const [size, setSize] = useState({ width: 0, height: 0 })
-  const root = useRef<HTMLDivElement>(null)
   const imageRef = useRef<HTMLImageElement>(null)
   const retryRef = useRef<HTMLButtonElement>(null)
-  useInteractiveRegion('outfit-load-retry', retryRef, undefined, undefined, windowId)
+  useInteractiveRegion('outfit-load-retry', retryRef)
   const strings = useStrings()
   // 新图地址解析或解码期间保留旧画面，只在确实没有当前穿着时才回到蛋形。
   const shown = outfit && portrait?.owner === owner ? portrait : null
@@ -109,20 +104,37 @@ export function OutfitStage({
   const loadFailed = decodeFailed || sourceStatus === 'error'
 
   useLayoutEffect(() => {
-    const frame = requestAnimationFrame(() => {
-      if (shown?.url === outfit?.url && imageRef.current?.complete && imageRef.current.naturalWidth > 0) {
-        $stageOutfitPresented.set(outfit?.path ?? null)
+    const image = imageRef.current
+
+    if (!active || !image || !outfit || shown?.url !== outfit.url) {
+      return
+    }
+
+    let frame = 0
+
+    const ready = () => {
+      if (!image.naturalWidth) {
+        return
       }
-    })
+
+      frame = requestAnimationFrame(() => $stageOutfitPresented.set(outfit.path))
+    }
+
+    if (image.complete) {
+      ready()
+    } else {
+      image.addEventListener('load', ready, { once: true })
+    }
 
     return () => {
+      image.removeEventListener('load', ready)
       cancelAnimationFrame(frame)
 
-      if ($stageOutfitPresented.get() === outfit?.path) {
+      if ($stageOutfitPresented.get() === outfit.path) {
         $stageOutfitPresented.set(null)
       }
     }
-  }, [shown, outfit])
+  }, [active, shown, outfit])
 
   const egg: EggStageStatus | null = shown
     ? null
@@ -139,18 +151,10 @@ export function OutfitStage({
 
     setDecodeFailed(false)
 
-    if (!owner) {
+    if (!owner || !url) {
       setPortrait(null)
 
-      return () => {
-        current = false
-      }
-    }
-
-    if (!url) {
-      return () => {
-        current = false
-      }
+      return
     }
 
     const image = new Image()
@@ -187,108 +191,54 @@ export function OutfitStage({
   }, [owner, url, retry])
 
   useLayoutEffect(() => {
-    const element = root.current
-
-    if (!element) {
+    if (!shown || !active || !size.width || !size.height) {
       return
     }
 
-    const measure = (): void => setSize({ width: element.clientWidth, height: element.clientHeight })
-    const observer = new ResizeObserver(measure)
-    observer.observe(element)
-    measure()
+    const fit = Math.min(size.width / shown.width, size.height / shown.height)
+    const width = (shown.width * fit) / size.width
+    const height = (shown.height * fit) / size.height
 
-    return () => observer.disconnect()
-  }, [])
+    const dx = (1 - width) / 2,
+      dy = (1 - height) / 2
 
-  let style: React.CSSProperties = { inset: 0, height: '100%', width: '100%', objectFit: 'contain' }
-
-  if (shown && contentAlign && size.width > 0 && size.height > 0) {
     const [left, top, right, bottom] = shown.bounds
-    const scale = Math.min(size.width / ((right - left) * shown.width), size.height / ((bottom - top) * shown.height))
-    style = {
-      width: shown.width * scale,
-      height: shown.height * scale,
-      maxWidth: 'none',
-      left:
-        contentAlign === 'left'
-          ? -left * shown.width * scale
-          : contentAlign === 'right'
-            ? size.width - right * shown.width * scale
-            : (size.width - (right - left) * shown.width * scale) / 2 - left * shown.width * scale,
-      top: size.height - bottom * shown.height * scale
-    }
-  }
 
-  useLayoutEffect(() => {
-    if (!active) {
-      return
+    const content = {
+      left: dx + left * width,
+      top: dy + top * height,
+      right: dx + right * width,
+      bottom: dy + bottom * height
     }
 
-    if (!shown) {
-      $mediaHitTest.set(null)
+    $spriteContentRect.set(content)
+    $spriteHeadRect.set({ ...content, bottom: content.top + (content.bottom - content.top) * 0.15 })
 
-      if (!contentAlign) {
-        $spriteContentRect.set(null)
-        $spriteHeadRect.set(null)
-      }
-    } else if (!contentAlign) {
-      // 精灵舞台按原比例完整显示：画布留白与主体轮廓分开记录，气泡和形变都以主体为准。
-      const stage = baseSpriteSize(window.innerHeight)
-      const fit = Math.min(stage.width / shown.width, stage.height / shown.height)
-      const width = (shown.width * fit) / stage.width
-      const height = (shown.height * fit) / stage.height
-      const canvas = { left: (1 - width) / 2, top: (1 - height) / 2, right: (1 + width) / 2, bottom: (1 + height) / 2 }
-      const [left, top, right, bottom] = shown.bounds
+    const release = bindSpriteMediaHitTest((x, y) => {
+      const rect = imageRef.current?.getBoundingClientRect()
 
-      const content = {
-        left: canvas.left + left * width,
-        top: canvas.top + top * height,
-        right: canvas.left + right * width,
-        bottom: canvas.top + bottom * height
+      if (!rect || !rect.width || !rect.height) {
+        return false
       }
 
-      $spriteContentRect.set(content)
-      $spriteHeadRect.set({ ...content, bottom: content.top + (content.bottom - content.top) * 0.15 })
-    }
+      const nx = ((x - rect.left) / rect.width - dx) / width
+      const ny = ((y - rect.top) / rect.height - dy) / height
 
-    if (shown) {
-      $mediaHitTest.set((x, y) => {
-        const rect = imageRef.current?.getBoundingClientRect()
+      if (!(nx >= 0 && nx < 1 && ny >= 0 && ny < 1)) {
+        return false
+      }
 
-        if (!rect || rect.width === 0 || rect.height === 0) {
-          return false
-        }
+      const i = Math.floor(ny * shown.gridHeight) * shown.gridWidth + Math.floor(nx * shown.gridWidth)
 
-        const fit = Math.min(rect.width / shown.width, rect.height / shown.height)
-        const width = shown.width * fit
-        const height = shown.height * fit
-        const nx = (x - rect.left - (rect.width - width) / 2) / width
-        const ny = (y - rect.top - (rect.height - height) / 2) / height
-
-        if (nx < 0 || nx >= 1 || ny < 0 || ny >= 1) {
-          return false
-        }
-
-        return (
-          (shown.pixels[
-            (Math.floor(ny * shown.gridHeight) * shown.gridWidth + Math.floor(nx * shown.gridWidth)) * 4 + 3
-          ] ?? 0) >= ALPHA_FLOOR
-        )
-      })
-    }
-
-    probeInteractiveRegions(windowId)
+      return !!(shown.mask[i >> 3] & (1 << (i & 7)))
+    })
 
     return () => {
-      $mediaHitTest.set(null)
-
-      if (!contentAlign) {
-        $spriteContentRect.set(null)
-        $spriteHeadRect.set(null)
-      }
+      release()
+      $spriteContentRect.set(null)
+      $spriteHeadRect.set(null)
     }
-  }, [shown, contentAlign, size, windowId, active])
+  }, [shown, active, size])
 
   const reload = (): void => {
     setRetry(value => value + 1)
@@ -296,21 +246,18 @@ export function OutfitStage({
   }
 
   return (
-    <div className="relative h-full w-full" ref={root}>
+    <>
       {shown && (
         <img
           alt={outfit?.name ?? ''}
-          className="absolute"
+          className="absolute inset-0 size-full object-contain"
           draggable={false}
           ref={imageRef}
           src={shown.url}
-          style={style}
         />
       )}
-      {egg && (
+      {active && egg && (
         <EggStage
-          hasRecoveryAction={egg !== 'preparing'}
-          message={strings.companion.egg[egg]}
           onStatusAction={() => {
             if (egg === 'unavailable') {
               void requestOpenSurface({
@@ -323,12 +270,10 @@ export function OutfitStage({
 
             reload()
           }}
-          size={eggSize}
           status={egg}
-          windowId={windowId}
         />
       )}
-      {shown && loadFailed && (
+      {active && shown && loadFailed && (
         <button
           className="absolute bottom-1 left-1 rounded-lg bg-surface-card/90 px-2 py-1 text-xs text-muted"
           onClick={reload}
@@ -339,6 +284,6 @@ export function OutfitStage({
           {strings.companion.egg.failed} · {strings.common.retry}
         </button>
       )}
-    </div>
+    </>
   )
 }

@@ -1,6 +1,8 @@
 export const chat = {
   chat: {
     nav: {
+      readFailed: '当前消息已标为已读，未加载的历史消息未能确认。',
+      inboxFailed: '未读消息同步失败，已保留本机提醒。',
       showConversations: '展开对话列表',
       hideConversations: '收起对话列表',
       companion: '陪伴对话',
@@ -11,7 +13,8 @@ export const chat = {
       pinned: '置顶',
       recent: '最近对话',
       running: '运行中',
-      loadFailed: '对话加载失败，请重试。已有内容与草稿已保留。'
+      listFailed: '会话列表加载失败',
+      loadFailed: '对话加载失败，已有内容和草稿已保留。'
     },
     replaceReply: '换一个回答',
     replacingReply: '换一个回答中…',
@@ -29,7 +32,7 @@ export const chat = {
     openMainSessionFailed: '无法打开日常对话',
 
     filesReceived: (count: number) => `收到 ${count} 个文件`,
-    attachmentsAdded: (count: number) => `添加了 ${count} 个附件`,
+
     filesHandoffFailed: '文件转交失败，请重新拖入',
     connectionInterrupted: '连接中断，重连后同步回复。',
     sendFailed: '发送失败',
@@ -39,7 +42,6 @@ export const chat = {
       generating: '正在制作…',
       generationFailed: '生成失败',
       resultUnknown: '生成结果尚未确认',
-      imageLoading: '图片加载中…',
       loadFailed: '媒体加载失败'
     },
 
@@ -57,8 +59,7 @@ export const chat = {
       label: '从这条消息派生新对话',
       inFlight: '派生新对话中…',
       otherBusy: '另一条正在派生',
-      failed: '派生对话失败',
-      internalError: '派生失败：服务端拒绝或网络异常'
+      failed: '派生对话失败'
     },
 
     undo: {
@@ -66,11 +67,9 @@ export const chat = {
       inFlight: '撤回中…',
       otherBusy: '另一条正在撤回',
       failed: '撤回消息失败',
-      internalError: '撤回失败：服务端拒绝或网络异常',
       confirmTitle: '撤回这条消息？',
       confirmDescription: '此操作将一并删除其后所有消息。',
-      confirmLabel: '撤回',
-      extraImagesNotRestored: (count: number) => `输入框一次只能附加一张图片，另有 ${count} 张图片未恢复`
+      confirmLabel: '撤回'
     },
 
     edit: {
@@ -94,6 +93,8 @@ export const chat = {
       addedImage: '已附加图片',
       removeImage: '移除附加图片',
       uploading: '上传中…',
+      count: (n: number) => `${n} 个附件`,
+      invalidImage: '图片为空或无法识别',
       uploadInterrupted: '上传已中断，请重试',
       ready: '已就绪',
       retry: '重试',
@@ -105,13 +106,14 @@ export const chat = {
     },
 
     slash: {
+      loadFailed: '命令列表加载失败',
+      empty: '暂无可用命令',
       confirmRequired: '该命令需要二次确认',
       busyStop: '请先停止当前生成',
       genericFailed: '命令执行失败',
       unknownWithSuggestions: (commands: readonly string[]) =>
         `未知命令。可选: ${commands.map(s => `/${s}`).join(', ')}`,
-      unknown: '未知命令',
-      inFlight: '上一条命令还在执行中',
+
       pendingAttachment: '请先发送或取消附件再执行命令',
       confirmTitle: (name: string) => `执行 /${name}？`,
       confirmDescription: '该操作会影响历史消息。',
@@ -170,6 +172,8 @@ export const chat = {
       pressToRecordVoice: '按住录制语音消息',
       startRealtimeCall: '开始实时通话',
       stopGenerating: '停止生成',
+      unconfirmed: '发送结果尚未确认',
+      checkSubmission: '检查发送状态',
       stopPending: '正在停止，等待确认',
       sendMessage: '发送消息',
       sendMessageShortcut: '发送消息 (Enter)'
@@ -205,16 +209,16 @@ export const chat = {
     },
 
     submit: {
+      imageReadFailed: (name: string) => `无法读取图片“${name}”。你可以选择改为附加文件路径。`,
+      attachAsFile: '附加文件路径',
+      attachmentsChanged: '附件已变更，请确认后重新发送。',
+      imageTooLarge: '图片太大，请缩小后重试',
       videoUploadFailed: '视频上传失败，请重新选择',
       videoUploading: '视频正在上传处理中，请稍候…',
       unknownCommand: (name: string) => `未知命令: /${name}。试试 /help 查看可用命令。`,
-      displayVideo: '（视频）',
+
       promptVideo: '请看这段视频',
-      promptImage: '请看这张图片',
-      fileInlinePrefix: (name: string, path: string) => `[文件: ${name}] ${path}`,
-      folderInlinePrefix: (name: string, path: string) => `[文件夹: ${name}] ${path}`,
-      attachmentsHeading: (names: string) => `附件：${names}`,
-      attachmentsJoiner: '、'
+      promptImage: '请看这张图片'
     },
 
     params: {
@@ -225,11 +229,6 @@ export const chat = {
         reasoning: '思考'
       },
       temperaturePresets: {
-        precise: '严谨',
-        balanced: '平衡',
-        divergent: '发散'
-      },
-      temperatureStyles: {
         precise: '严谨',
         balanced: '平衡',
         divergent: '发散'
@@ -259,14 +258,11 @@ export const chat = {
 
       manualCompressFailed: '手动压缩上下文失败',
 
-      thresholdSliderHeading: '上下文窗口负载',
-      thresholdSliderSubheading: '/ 自动压缩线',
-      thresholdSliderTriggerLabel: '触发节点:',
-      thresholdSliderAria: '自动压缩阈值触发线（左右拖动调节）',
-      thresholdSliderMin: '30% 紧凑压缩',
-      thresholdSliderHint: '左右拖动手柄调节阈值',
+      thresholdSliderHeading: '自动压缩阈值',
+      thresholdSliderAria: '调整自动压缩阈值',
+      thresholdSliderMin: '30% 提早压缩',
       thresholdSliderMax: '100% 满额触发',
-      thresholdSliderDescription: '当会话上下文达到设定比例时，后台自动总结早期历史，释放空间并保持对话连贯。',
+      thresholdSliderDescription: '拖动标记调整比例。启用自动压缩后，达到阈值时会概括较早的消息。',
 
       saveFailed: '会话参数保存失败，请重试',
       resetConfirm: '当前对话已恢复跟随全局设置',
@@ -305,10 +301,8 @@ export const chat = {
       temperatureHint: '低更确定，高更发散。仅对当前会话生效。',
 
       reasoningLabel: '思考推理深度',
-      reasoningFallbackLabel: '关闭',
 
-      scopeNote: '仅覆盖当前对话；恢复默认后跟随全局',
-      scopeNoteTitle: '仅覆盖当前对话的参数，恢复默认后跟随全局设置',
+      scopeNote: '可恢复全局设置',
       resetButtonTitle: '清除当前对话的参数覆盖，重新跟随全局设置',
       resetButton: '恢复默认'
     },
@@ -335,6 +329,8 @@ export const chat = {
     sessionSidebar: {
       title: '会话',
       new: '新建对话',
+      confirmDelete: (name: string) => `删除“${name}”？`,
+      deleteHint: '删除后无法恢复这段对话和其中的消息。',
       searchAria: '搜索会话',
       searchPlaceholder: '搜索会话…',
       searchResultsHeading: '搜索结果',
@@ -378,7 +374,6 @@ export const chat = {
       }
     },
     runRail: {
-      label: '运行轨迹',
       subtitle: (steps: number) => `${steps} 步 · 本轮`,
       idleSubtitle: '空闲中',
       toolsTitle: '本轮工具',

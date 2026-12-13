@@ -22,3 +22,24 @@ export interface RunningApplicationsState {
   error: string | null
   windows: RunningApplicationWindow[]
 }
+
+export function sameRunningWindows(previous: RunningApplicationWindow[], next: RunningApplicationWindow[]) {
+  return (
+    previous.length === next.length &&
+    previous.every((a, i) => {
+      const b = next[i]
+
+      return (
+        !!b &&
+        a.id === b.id &&
+        a.appId === b.appId &&
+        a.lastActive === b.lastActive &&
+        a.minimized === b.minimized &&
+        a.onDesktopDisplay === b.onDesktopDisplay &&
+        a.title === b.title &&
+        a.name === b.name &&
+        a.target === b.target
+      )
+    })
+  )
+}

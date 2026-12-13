@@ -22,7 +22,6 @@ import { LifeArea, LifeDrawer } from '@/features/life/life-area'
 import { PanelActivityProvider } from '@/shared/context/panel-activity'
 import { Home } from '@/shared/lib/icons'
 import { useInteractiveRegion, useWindowMouseCapture } from '@/shared/lib/interactive-regions'
-import { log } from '@/shared/lib/log'
 import { shellApi } from '@/shared/platform/desktop'
 import { $auth } from '@/shared/store/auth'
 import { $mainChatActive } from '@/shared/store/chat-visibility'
@@ -33,10 +32,11 @@ import {
   $surfaceCompanion,
   $surfaceOpenVisible,
   $surfaceScreenLocked,
+  controlWindow,
   setSurfaceCompanion
 } from '@/shared/store/surfaces'
 import { $uiStateError, $uiStateReady, retryUiState } from '@/shared/store/ui-state'
-import { useStrings } from '@/shared/strings'
+import { getStrings, useStrings } from '@/shared/strings'
 import { BTN_SUBTLE, WindowControls } from '@/ui'
 import type { AppPage } from '@ipc/contracts'
 
@@ -64,7 +64,7 @@ export function MainRoot(): React.JSX.Element {
   const [documentVisible, setDocumentVisible] = useState(() => document.visibilityState === 'visible')
   const [overlayOpen, setOverlayOpen] = useState(false)
   const callActive = useStore($callScreenOpen)
-  const callLayout = callActive && presentation.effectiveMode === 'window'
+  const callLayout = callActive && openVisible && presentation.effectiveMode === 'window'
   const dict = useStrings()
   const t = dict.living.rail
 
@@ -127,15 +127,15 @@ export function MainRoot(): React.JSX.Element {
       return
     }
 
-    void shellApi()
-      .surface.setCallLayout({ active: true })
-      .catch(error => log.warn('main-window', 'Call layout failed', error))
-
-    return () => {
+    const setLayout = (active: boolean) => {
       void shellApi()
-        .surface.setCallLayout({ active: false })
-        .catch(error => log.warn('main-window', 'Call layout restore failed', error))
+        .surface.setCallLayout({ active })
+        .catch(error => notifyError(error, getStrings().common.operationFailed))
     }
+
+    setLayout(true)
+
+    return () => setLayout(false)
   }, [callLayout])
 
   useSurfaceNavigation(t.chat)
@@ -230,7 +230,7 @@ export function MainRoot(): React.JSX.Element {
               className={styles.titlebar}
               onDoubleClick={event => {
                 if (event.target instanceof Element && !event.target.closest('button')) {
-                  void shellApi().surface.maximize()
+                  controlWindow('maximize')
                 }
               }}
             >

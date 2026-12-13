@@ -1,6 +1,9 @@
-import { type BrowserWindow, type IpcMain, screen, type WebContents } from 'electron'
+import { type BrowserWindow, screen, type WebContents } from 'electron'
 
-import { IPC, type PresentationMode, type PresentationState, type StageActivity } from '@ipc/contracts'
+import type { PresentationMode, PresentationState } from '@ipc/contracts'
+
+import { type MainIpc, scopedHandlers } from '../shared/ipc'
+import { setWindowIgnoreMouseEvents } from '../shared/utils'
 
 interface PresentationAccess {
   isDesktopSender: (sender: WebContents) => boolean
@@ -24,20 +27,14 @@ interface PresentationOperations {
   setBackground: (sender: WebContents, raw: unknown) => Promise<void>
   backgroundReady: (win: BrowserWindow) => void
   acknowledgeBackground: (raw: unknown) => void
-  stageActivity: (activity: StageActivity) => void
 }
 
 export function registerDesktopPresentationIpc(
-  ipcMain: IpcMain,
+  ipcMain: MainIpc,
   access: PresentationAccess,
   operations: PresentationOperations
 ): () => void {
-  const channels: string[] = []
-
-  const register: IpcMain['handle'] = (channel, handler) => {
-    ipcMain.handle(channel, handler)
-    channels.push(channel)
-  }
+  const { handle, dispose } = scopedHandlers(ipcMain)
 
   const assertDesktop = (sender: WebContents): void => {
     if (!access.isDesktopSender(sender)) {
@@ -45,27 +42,22 @@ export function registerDesktopPresentationIpc(
     }
   }
 
-  register(IPC.invoke.presentationSetIgnoreMouseEvents, (event, raw: unknown) => {
+  handle('spiritagent:presentation:set-ignore-mouse-events', (event, raw: unknown) => {
     const win = access.desktopWindow(event.sender)
-    const value = raw as { ignore?: unknown; forward?: unknown } | null
 
-    if (
-      !win ||
-      typeof value?.ignore !== 'boolean' ||
-      (value.forward !== undefined && typeof value.forward !== 'boolean')
-    ) {
+    if (!win) {
       throw new Error('无效桌面鼠标捕获。')
     }
 
-    win.setIgnoreMouseEvents(value.ignore, { forward: value.forward === true })
+    setWindowIgnoreMouseEvents(win, raw)
   })
-  register(IPC.invoke.presentationGetState, operations.getState)
-  register(IPC.invoke.presentationRequestAccessibility, event => {
+  handle('spiritagent:presentation:get-state', operations.getState)
+  handle('spiritagent:presentation:request-accessibility', event => {
     access.assertSettings(event.sender)
 
     return operations.requestAccessibility()
   })
-  register(IPC.invoke.presentationSetMode, (event, raw: unknown) => {
+  handle('spiritagent:presentation:set-mode', (event, raw: unknown) => {
     access.assertSettings(event.sender)
 
     if (raw !== 'desktop' && raw !== 'window') {
@@ -74,7 +66,7 @@ export function registerDesktopPresentationIpc(
 
     return operations.setMode(raw, event.sender)
   })
-  register(IPC.invoke.presentationSetDisplay, (event, id: unknown) => {
+  handle('spiritagent:presentation:set-display', (event, id: unknown) => {
     access.assertSettings(event.sender)
 
     if (typeof id !== 'number' || !screen.getAllDisplays().some(display => display.id === id)) {
@@ -83,14 +75,14 @@ export function registerDesktopPresentationIpc(
 
     return operations.setDisplay(id, event.sender)
   })
-  register(IPC.invoke.presentationReportReady, event => {
+  handle('spiritagent:presentation:report-ready', event => {
     if (!access.isDesktopSender(event.sender)) {
       throw new Error('无效桌面窗口。')
     }
 
     operations.reportReady()
   })
-  register(IPC.invoke.presentationFocus, (event, epoch: unknown) => {
+  handle('spiritagent:presentation:focus', (event, epoch: unknown) => {
     assertDesktop(event.sender)
 
     if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch)) {
@@ -99,7 +91,7 @@ export function registerDesktopPresentationIpc(
 
     return operations.focus(event.sender, epoch)
   })
-  register(IPC.invoke.presentationSetTrayLayout, (event, raw: unknown) => {
+  handle('spiritagent:presentation:set-tray-layout', (event, raw: unknown) => {
     assertDesktop(event.sender)
 
     if (!access.authenticated()) {
@@ -108,22 +100,24 @@ export function registerDesktopPresentationIpc(
 
     return operations.setTrayLayout(event.sender, raw)
   })
-  register(IPC.invoke.presentationHeartbeat, event => {
+  handle('spiritagent:presentation:heartbeat', event => {
     if (!access.isDesktopSender(event.sender)) {
       throw new Error('无效桌面心跳。')
     }
 
     operations.heartbeat()
   })
-  register(IPC.invoke.presentationHostReady, event => {
+  handle('spiritagent:presentation:host-ready', event => {
     if (!access.isSpriteSender(event.sender)) {
       throw new Error('仅精灵宿主允许恢复桌面。')
     }
 
     return operations.hostReady()
   })
-  register(IPC.invoke.presentationSetBackground, (event, raw: unknown) => operations.setBackground(event.sender, raw))
-  register(IPC.invoke.backgroundReady, event => {
+  handle('spiritagent:presentation:set-background', (event, raw: unknown) =>
+    operations.setBackground(event.sender, raw)
+  )
+  handle('spiritagent:background:ready', event => {
     const win = access.backgroundWindow(event.sender)
 
     if (!win) {
@@ -132,28 +126,13 @@ export function registerDesktopPresentationIpc(
 
     operations.backgroundReady(win)
   })
-  register(IPC.invoke.backgroundAcknowledge, (event, raw: unknown) => {
+  handle('spiritagent:background:acknowledge', (event, raw: unknown) => {
     if (!access.backgroundWindow(event.sender)) {
       throw new Error('无效背景窗口。')
     }
 
     operations.acknowledgeBackground(raw)
   })
-  register(IPC.invoke.presentationStageActivity, (event, activity: StageActivity) => {
-    if (!access.isSpriteSender(event.sender)) {
-      throw new Error('仅精灵宿主允许上报活动。')
-    }
 
-    if (!activity || typeof activity.locked !== 'boolean') {
-      throw new Error('无效活动。')
-    }
-
-    operations.stageActivity(activity)
-  })
-
-  return () => {
-    for (const channel of channels) {
-      ipcMain.removeHandler(channel)
-    }
-  }
+  return dispose
 }

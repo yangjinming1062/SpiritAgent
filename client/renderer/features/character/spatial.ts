@@ -1,15 +1,16 @@
-import { atom, computed } from 'nanostores'
+import { atom } from 'nanostores'
 
 import { log } from '@/shared/lib/log'
 import { persistString, registerStorageClearHandler, storedString } from '@/shared/lib/storage'
 import { shellApi } from '@/shared/platform/desktop'
+import { notify } from '@/shared/store/notifications'
 import { $presentation } from '@/shared/store/presentation'
-import { $surfaceOpen, $surfaceSpriteVisible, isSpriteStageShown } from '@/shared/store/surfaces'
+import { $spriteStageShown, $surfaceOpen, $surfaceScreenLocked, $surfaceSpriteVisible } from '@/shared/store/surfaces'
+import { getStrings } from '@/shared/strings'
 import { type DesktopSpriteScalePayload, SPRITE_SCALE_LIMITS } from '@ipc/contracts'
 import { clamp } from '@runtime'
 
-import { $screenLocked } from './activity'
-import { $effectiveTier, $spriteState, holdInteracting, setSpriteState } from './companion-store'
+import { $effectiveTier, $spriteState, holdInteracting } from './companion-store'
 import {
   baseSpriteSize,
   clampPositionToViewport,
@@ -17,372 +18,320 @@ import {
   perchToEdge,
   spriteContentBox
 } from './spatial/geometry'
-import { createSpatialMotion } from './spatial/motion'
-import type { Locomotion, SpriteRect, ViewportSize } from './spatial/types'
+import type { Locomotion, Position, SpriteRect, ViewportSize } from './spatial/types'
 import { clearSpriteGesture, playSpriteGesture } from './sprite/gesture'
 
 export { baseSpriteSize, computeOverlayAnchorBesideSprite } from './spatial/geometry'
 export type { Locomotion, SpriteRect } from './spatial/types'
 
-export const EXPRESSION_BOOST_SCALE = 1.12
-
-export function getBaseSpriteHeight(): number {
-  return baseSpriteSize(window.innerHeight).height
-}
-
-export function getBaseSpriteWidth(): number {
-  return baseSpriteSize(window.innerHeight).width
-}
-
 const SCALE_KEY = 'da.companion.defaultScale'
-const MIN_SCALE = SPRITE_SCALE_LIMITS.min
-const MAX_SCALE = SPRITE_SCALE_LIMITS.max
-
-// 舞台内归一化内容范围；未上报时按整盒处理。初始 home 会读取它，须先声明。
-export const $spriteContentRect = atom<SpriteRect | null>(null)
-export const $spriteHeadRect = atom<SpriteRect | null>(null)
-export const $spriteFootAnchor = atom<{ x: number; y: number } | null>(null)
-
-export const $defaultScale = atom<number>(readDefaultScale())
-export const $spatialPos = atom<{ x: number; y: number }>(getHomePosition())
-export const $homePosition = atom<{ x: number; y: number }>(getHomePosition())
-export const $spatialScale = atom<number>($defaultScale.get())
-export const $spatialLocomotion = atom<Locomotion>('still')
+const { min, max } = SPRITE_SCALE_LIMITS
+const fullRect = { left: 0, top: 0, right: 1, bottom: 1 }
+const storedScale = Number(storedString(SCALE_KEY))
 
 export const $viewport = atom<ViewportSize>({ width: window.innerWidth, height: window.innerHeight })
+export const $spriteContentRect = atom<SpriteRect | null>(null)
+export const $spriteHeadRect = atom<SpriteRect | null>(null)
+export const $spriteFootAnchor = atom<Position | null>(null)
+export const $defaultScale = atom(storedScale >= min && storedScale <= max ? storedScale : 1)
+export const $spatialScale = atom(fittedScale())
+export const $spatialLocomotion = atom<Locomotion>('still')
+const $homePosition = atom(computeHomePosition($viewport.get(), fullRect, $spatialScale.get()))
+export const $spatialPos = atom($homePosition.get())
 
-// 情绪反馈以轮廓脚底为原点放大，静止档保留原尺寸。
-export const $expressionBoost = computed(
-  [$spriteState, $effectiveTier],
-  (state, tier) => state === 'emotional' && tier !== 'still'
-)
+let saved: Position | null = null
+let positionVersion = 0
+let stopStroll: (() => void) | undefined
+let stopScale: (() => void) | undefined
 
-let userInteracted = false
-
-const motion = createSpatialMotion({
-  getPosition: () => $spatialPos.get(),
-  setPosition: position => $spatialPos.set(position),
-  getLocomotion: () => $spatialLocomotion.get(),
-  setLocomotion: locomotion => $spatialLocomotion.set(locomotion),
-  getScale: () => $spatialScale.get(),
-  setScale: scale => $spatialScale.set(scale),
-  canMove: () => !$surfaceOpen.get(),
-  clampPosition: position => clampPosToViewport(position),
-  minScale: MIN_SCALE,
-  maxScale: MAX_SCALE
-})
-
-const { cancelMovement, moveTo, setScaleTarget } = motion
-
-export { cancelMovement }
-
-function getViewport(): ViewportSize {
-  return { width: window.innerWidth, height: window.innerHeight }
+function contentBounds() {
+  return $spriteContentRect.get() ?? fullRect
 }
 
-function getHomePosition(): { x: number; y: number } {
-  return computeHomePosition(getViewport(), contentBounds(), $defaultScale.get())
+const reduceMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
+
+function fittedScale() {
+  const viewport = $viewport.get()
+  const { left, top, right, bottom } = spriteContentBox(viewport, contentBounds(), 1)
+
+  return Math.min($defaultScale.get(), viewport.width / (right - left), viewport.height / (bottom - top))
 }
 
-function contentBox(scale = $spatialScale.get()): SpriteRect {
-  return spriteContentBox(getViewport(), contentBounds(), scale)
+function safePosition(position: Position): Position {
+  return clampPositionToViewport(position, $viewport.get(), contentBounds(), $spatialScale.get())
 }
 
-function contentBounds(): SpriteRect {
-  return $spriteContentRect.get() ?? { left: 0, top: 0, right: 1, bottom: 1 }
+function layout() {
+  const home = saved ? safePosition(saved) : computeHomePosition($viewport.get(), contentBounds(), $spatialScale.get())
+  $homePosition.set(home)
+
+  if ($spatialLocomotion.get() === 'still') {
+    $spatialPos.set(home)
+  }
 }
 
-function clampPosToViewport(pos: { x: number; y: number }, scale = $spatialScale.get()): { x: number; y: number } {
-  return clampPositionToViewport(pos, getViewport(), contentBounds(), scale)
-}
+function animate(duration: number, apply: (progress: number) => void) {
+  const start = performance.now()
 
-function readDefaultScale(): number {
-  const stored = storedString(SCALE_KEY)
+  const step = (now: number) => {
+    const t = clamp((now - start) / duration, 0, 1)
+    apply(t < 0.5 ? 2 * t * t : 1 - 2 * (1 - t) ** 2)
 
-  if (stored) {
-    const n = Number(stored)
-
-    if (!Number.isNaN(n) && n >= MIN_SCALE && n <= MAX_SCALE) {
-      return n
+    if (t < 1) {
+      frame = requestAnimationFrame(step)
     }
   }
 
-  return 1
+  let frame = requestAnimationFrame(step)
+
+  return () => cancelAnimationFrame(frame)
 }
 
-function applyDefaultScale(scale: number): number | null {
-  if (!Number.isFinite(scale)) {
-    return null
-  }
+function resizeSprite(instant = true) {
+  stopScale?.()
+  const target = fittedScale()
+  const start = $spatialScale.get()
 
-  const clamped = clamp(scale, MIN_SCALE, MAX_SCALE)
-  $defaultScale.set(clamped)
-  persistString(SCALE_KEY, String(clamped))
-  setScaleTarget($defaultScale.get())
+  if (instant || reduceMotion() || Math.abs(start - target) < 0.01) {
+    $spatialScale.set(target)
+    layout()
 
-  return clamped
-}
-
-export function syncDefaultScale({ scale }: DesktopSpriteScalePayload): void {
-  applyDefaultScale(scale)
-}
-
-export function setDefaultScale(scale: number): void {
-  const clamped = applyDefaultScale(scale)
-
-  if (clamped === null) {
     return
   }
 
-  shellApi().sprite.setDefaultScale({ scale: clamped })
+  stopScale = animate(300, progress => {
+    $spatialScale.set(progress === 1 ? target : start + progress * (target - start))
+    layout()
+  })
 }
 
-export function returnToHomePosition(instant = false): void {
-  const target = clampPosToViewport($homePosition.get())
+export function cancelMovement(): void {
+  stopStroll?.()
+  stopStroll = undefined
 
-  if (instant) {
-    cancelMovement()
-    $spatialPos.set(target)
+  if ($spatialLocomotion.get() === 'stroll') {
     $spatialLocomotion.set('still')
-  } else {
-    moveTo(target)
   }
 }
 
+function stroll() {
+  const start = $spatialPos.get()
+  const distance = 40 + Math.random() * 80
+
+  const target = safePosition({
+    x: $homePosition.get().x + (Math.random() < 0.5 ? -distance : distance),
+    y: $homePosition.get().y + (Math.random() - 0.5) * distance * 0.5
+  })
+
+  const dx = target.x - start.x,
+    dy = target.y - start.y
+
+  $spatialLocomotion.set('stroll')
+  stopStroll = animate(Math.max((Math.hypot(dx, dy) * 1000) / 90, 600), progress => {
+    $spatialPos.set(safePosition({ x: start.x + dx * progress, y: start.y + dy * progress }))
+
+    if (progress === 1) {
+      cancelMovement()
+    }
+  })
+}
+
+export function syncDefaultScale({ scale }: DesktopSpriteScalePayload): void {
+  if (!Number.isFinite(scale)) {
+    return
+  }
+
+  const value = clamp(scale, min, max)
+
+  if (value === $defaultScale.get()) {
+    return
+  }
+
+  $defaultScale.set(value)
+  cancelMovement()
+  resizeSprite(false)
+}
+
+export function setDefaultScale(scale: number): void {
+  if (!Number.isFinite(scale)) {
+    return
+  }
+
+  const value = clamp(scale, min, max)
+
+  if (value === $defaultScale.get()) {
+    return
+  }
+
+  syncDefaultScale({ scale: value })
+  persistString(SCALE_KEY, String(value))
+  void shellApi()
+    .sprite.setDefaultScale({ scale: value })
+    .catch(error => {
+      log.warn('spatial', 'Could not change scale', error)
+      notify({ kind: 'error', message: getStrings().settings.companion.scaleFailed })
+    })
+}
+
+export function returnToHomePosition(): void {
+  cancelMovement()
+  $spatialLocomotion.set('still')
+  $spatialPos.set($homePosition.get())
+}
+
 export function startDrag(): void {
-  userInteracted = true
+  positionVersion++
   clearSpriteGesture()
   cancelMovement()
-
   $spatialLocomotion.set('drag')
   holdInteracting()
 }
 
-export function updateDragPosition(pos: { x: number; y: number }): void {
-  const c = contentBox()
-  const w = getBaseSpriteWidth() * $spatialScale.get()
+export function updateDragPosition(pos: Position): void {
+  const viewport = $viewport.get()
+  const c = spriteContentBox(viewport, contentBounds(), $spatialScale.get())
+  const w = baseSpriteSize(viewport.height).width * $spatialScale.get()
   $spatialPos.set({
-    x: clamp(pos.x, -w * 0.8, window.innerWidth - w * 0.2),
-    y: clamp(pos.y, -c.top, window.innerHeight - c.bottom)
+    x: clamp(pos.x, -w * 0.8, viewport.width - w * 0.2),
+    y: clamp(pos.y, -c.top, viewport.height - c.bottom)
   })
 }
 
-export function endDragAt(pos: { x: number; y: number }, cancelled = false): void {
-  const safe = clampPosToViewport(pos)
-  // 边缘栖息：贴近左右边缘时吸附贴边；取消拖拽不改变栖息决定。
-  const perched = cancelled ? null : perchToEdge(safe, getViewport(), contentBounds(), $spatialScale.get())
-  const settled = perched ?? safe
-  $spatialPos.set(settled)
-  $homePosition.set(settled)
+function savePosition() {
+  const version = ++positionVersion
+  void shellApi()
+    .sprite.setPosition($homePosition.get())
+    .catch(error => {
+      if (version !== positionVersion) {
+        return
+      }
+
+      log.warn('spatial', 'Could not save position', error)
+      notify({ kind: 'error', message: getStrings().settings.companion.positionFailed })
+    })
+}
+
+export function settlePosition(pos: Position, cancelled = false) {
+  const safe = safePosition(pos)
+  const perch = cancelled ? null : perchToEdge(safe, $viewport.get(), contentBounds(), $spatialScale.get())
+  saved = perch ?? safe
+  layout()
+  savePosition()
+}
+
+export function endDragAt(pos: Position, cancelled = false): void {
   $spatialLocomotion.set('still')
+  settlePosition(pos, cancelled)
 
   if (!cancelled) {
     playSpriteGesture({ kind: 'land' })
   }
 
-  setSpriteState('interacting', { durationMs: cancelled ? 0 : 500 })
-  setScaleTarget($defaultScale.get())
-  void shellApi().sprite.setPosition(settled)
+  holdInteracting(cancelled ? 0 : 500)
 }
 
 export function resetToHomePosition(): void {
-  userInteracted = false
+  saved = null
   cancelMovement()
-
-  const home = getHomePosition()
-  $homePosition.set(home)
   $spatialLocomotion.set('still')
-
-  $spatialPos.set(home)
-  void shellApi().sprite.setPosition(home)
+  resizeSprite()
+  savePosition()
 }
 
 export function initSpatial(): () => void {
   let disposed = false
-  const offs: Array<() => void> = [shellApi().sprite.onDefaultScaleChanged(syncDefaultScale)]
-  offs.push(
-    registerStorageClearHandler(() => {
-      userInteracted = false
-      cancelMovement()
+  let timer: ReturnType<typeof setTimeout>
+  const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)')
+
+  const paused = () =>
+    $surfaceScreenLocked.get() || !$spriteStageShown.get() || $presentation.get().fullscreen || document.hidden
+
+  const reevaluate = () => {
+    if (paused()) {
       clearSpriteGesture()
-    })
-  )
-
-  // 轻量漫步：本地随机的短距离移动，不经 Life Engine；静止档与拖拽/飞行期间不触发。
-  let strollTimer: ReturnType<typeof setTimeout> | null = null
-
-  const scheduleStroll = (): void => {
-    if (strollTimer !== null) {
-      clearTimeout(strollTimer)
+      cancelMovement()
     }
 
-    // 3–8 分钟一次的偶尔挪动；命中概率再打折扣，保持"安静陪伴"的默认体感。
-    strollTimer = setTimeout(
+    if ($effectiveTier.get() === 'still' || motionQuery.matches) {
+      cancelMovement()
+    }
+  }
+
+  const scheduleStroll = () => {
+    timer = setTimeout(
       () => {
-        strollTimer = null
+        if (disposed) {
+          return
+        }
 
         if (
-          disposed ||
-          $effectiveTier.get() === 'still' ||
-          $screenLocked.get() ||
-          $presentation.get().fullscreen ||
-          $spriteState.get() !== 'idle' ||
-          $surfaceOpen.get() ||
-          !isSpriteStageShown() ||
-          motion.isMoving() ||
-          $spatialLocomotion.get() !== 'still' ||
-          document.visibilityState !== 'visible'
+          !paused() &&
+          !motionQuery.matches &&
+          $effectiveTier.get() !== 'still' &&
+          $spriteState.get() === 'idle' &&
+          $spatialLocomotion.get() === 'still' &&
+          Math.random() < 0.5
         ) {
-          scheduleStroll()
-
-          return
+          stroll()
         }
 
-        if (Math.random() > 0.5) {
-          scheduleStroll()
-
-          return
-        }
-
-        const drift = 40 + Math.random() * 80
-
-        const target = clampPosToViewport({
-          x: $homePosition.get().x + (Math.random() < 0.5 ? -drift : drift),
-          y: $homePosition.get().y + (Math.random() - 0.5) * drift * 0.5
-        })
-
-        // 漫步是临时漂移：不落盘静止位置，重启仍回到用户安放的家。
-        moveTo(target, { stroll: true })
         scheduleStroll()
       },
-      (3 + Math.random() * 5) * 60_000
+      (3 + Math.random() * 5) * 60000
     )
   }
 
-  scheduleStroll()
-  let restoreStop: (() => void) | null = null
-  let restoreTimer: ReturnType<typeof setTimeout> | null = null
-
-  const stopRestore = (): void => {
-    restoreStop?.()
-    restoreStop = null
-
-    if (restoreTimer !== null) {
-      clearTimeout(restoreTimer)
-      restoreTimer = null
-    }
-  }
-
-  void shellApi()
-    .sprite.getPosition()
-    .then(saved => {
-      if (disposed || !saved || userInteracted) {
-        return
-      }
-
-      const restore = (): void => {
-        stopRestore()
-
-        if (disposed || userInteracted) {
-          return
-        }
-
-        const next = clampPosToViewport(saved)
-        $homePosition.set(next)
-
-        $spatialPos.set(next)
-
-        void shellApi().sprite.setPosition(next)
-      }
-
-      if ($spriteContentRect.get()) {
-        restore()
-      } else {
-        restoreStop = $spriteContentRect.listen(rect => {
-          if (rect) {
-            restore()
-          }
-        })
-        restoreTimer = setTimeout(restore, 3000)
-      }
-    })
-    .catch(error => {
-      log.warn('spatial', 'Could not restore saved position', error)
-      stopRestore()
-    })
-
-  const pauseStage = (): void => {
-    clearSpriteGesture()
+  const resize = () => {
+    $viewport.set({ width: window.innerWidth, height: window.innerHeight })
     cancelMovement()
-    $spatialLocomotion.set('still')
+    resizeSprite()
   }
 
-  const reevaluate = (): void => {
-    if (
-      $screenLocked.get() ||
-      !isSpriteStageShown() ||
-      $presentation.get().fullscreen ||
-      document.visibilityState === 'hidden' ||
-      ($spatialLocomotion.get() === 'stroll' && $effectiveTier.get() === 'still')
-    ) {
-      pauseStage()
-    }
-  }
-
-  offs.push(
+  const offs = [
+    shellApi().sprite.onDefaultScaleChanged(syncDefaultScale),
+    registerStorageClearHandler(() => {
+      cancelMovement()
+      clearSpriteGesture()
+    }),
     $presentation.listen(reevaluate),
     $surfaceOpen.listen(reevaluate),
     $surfaceSpriteVisible.listen(reevaluate),
-    $screenLocked.listen(reevaluate)
-  )
-  offs.push($effectiveTier.listen(reevaluate))
-  document.addEventListener('visibilitychange', reevaluate)
-
-  const clampCurrent = (): void => {
-    if ($spatialLocomotion.get() !== 'drag' && !motion.isMoving()) {
-      $spatialPos.set(clampPosToViewport($spatialPos.get()))
-    }
-  }
-
-  offs.push($spatialScale.listen(clampCurrent))
-  offs.push(
+    $surfaceScreenLocked.listen(reevaluate),
+    $effectiveTier.listen(reevaluate),
     $spriteContentRect.listen(rect => {
-      if (!rect) {
+      if (rect) {
+        resizeSprite()
+      }
+    })
+  ]
+
+  const version = positionVersion
+  void shellApi()
+    .sprite.getPosition()
+    .then(position => {
+      if (disposed || !position || version !== positionVersion) {
         return
       }
 
-      $homePosition.set(clampPosToViewport($homePosition.get()))
-      clampCurrent()
+      saved = { x: position.x, y: position.y }
+      layout()
     })
-  )
+    .catch(error => log.warn('spatial', 'Could not restore saved position', error))
 
-  const resize = (): void => {
-    $viewport.set(getViewport())
-
-    if ($spatialLocomotion.get() === 'drag') {
-      return
-    }
-
-    $homePosition.set(clampPosToViewport($homePosition.get()))
-
-    returnToHomePosition(true)
-  }
-
+  resize()
+  scheduleStroll()
   window.addEventListener('resize', resize)
+  document.addEventListener('visibilitychange', reevaluate)
+  motionQuery.addEventListener('change', reevaluate)
 
   return () => {
     disposed = true
-
-    if (strollTimer !== null) {
-      clearTimeout(strollTimer)
-      strollTimer = null
-    }
-
-    stopRestore()
+    clearTimeout(timer)
     offs.forEach(off => off())
+    motionQuery.removeEventListener('change', reevaluate)
     window.removeEventListener('resize', resize)
     document.removeEventListener('visibilitychange', reevaluate)
     cancelMovement()
-    motion.dispose()
+    stopScale?.()
   }
 }

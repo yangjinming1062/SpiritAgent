@@ -4,14 +4,6 @@ import { $whisperOpen } from '@/shared/store/chat-visibility'
 
 export const $whisperOffset = atom<{ dx: number; dy: number } | null>(null)
 
-export function closeWhisper(): void {
-  $whisperOpen.set(false)
-}
-
 export function toggleWhisper(): void {
   $whisperOpen.set(!$whisperOpen.get())
-}
-
-export function setWhisperOffset(offset: { dx: number; dy: number } | null): void {
-  $whisperOffset.set(offset)
 }

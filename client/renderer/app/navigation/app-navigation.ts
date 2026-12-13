@@ -2,7 +2,7 @@ import { atom, computed } from 'nanostores'
 
 import { $companionSessionId, ensureCompanionSession, setChatSession, switchSession } from '@/features/conversation'
 import { log } from '@/shared/lib/log'
-import { definePersistedAtom, registerCompanionStorageKey, registerStorageClearHandler } from '@/shared/lib/storage'
+import { definePersistedAtom, registerStorageClearHandler } from '@/shared/lib/storage'
 import { $gatewayState } from '@/shared/store/gateway'
 import { getStrings } from '@/shared/strings'
 import {
@@ -32,11 +32,9 @@ import {
 
 export { SETTINGS_SECTIONS }
 
-const NAVIGATION_KEY = registerCompanionStorageKey('da.app.navigation')
-
 /** 持久化只落位置：分区与页签随账户保存，切换模式时交接；整体替换，读取时规范化。 */
 const location = definePersistedAtom<AppLocation>({
-  key: NAVIGATION_KEY,
+  key: 'da.app.navigation',
   fallback: DEFAULT_APP_LOCATION,
   normalize: normalizeAppLocation
 })
@@ -94,7 +92,7 @@ export function getAppNavigation(): AppNavigationTarget {
 
 export async function applyAppNavigation(target: AppNavigationTarget, updateHash = true): Promise<void> {
   const next = normalizeAppNavigation(target)
-  location.replace(next.location)
+  location.set(next.location)
   pageFocus.set(next.focus)
   $appNavigationRevision.set($appNavigationRevision.get() + 1)
 

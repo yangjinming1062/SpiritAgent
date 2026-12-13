@@ -1,90 +1,93 @@
 import { atom } from 'nanostores'
 
-import { captureAuthScope } from '@/shared/lib/authed-api'
+import { sharedAccountRead } from '@/shared/lib/authed-api'
 import { log } from '@/shared/lib/log'
-import { authedResource } from '@/shared/lib/resource-request'
+import { requestResource } from '@/shared/lib/resource-request'
 import { registerStorageClearHandler } from '@/shared/lib/storage'
 import type { PersonaResponse } from '@protocol'
+
+import { isRecord } from '../../../../shared/is-record'
 
 import type { PersonaPayload } from './persona'
 
 export const $persona = atom<PersonaPayload | null>(null)
-export const $companionMood = atom<string | null>(null)
-let requestGeneration = 0
-let moodRevision = 0
 
-export function setCompanionMood(mood: string | null): void {
-  moodRevision++
-  $companionMood.set(mood?.trim() || null)
-}
+export function validPersonaResponse(response: PersonaResponse): boolean {
+  const fields = response?.definition_json
 
-function resetPersona(): void {
-  requestGeneration += 1
-  $persona.set(null)
-  setCompanionMood(null)
-}
-
-registerStorageClearHandler(resetPersona)
-
-export function applyPersonaResponse(response: PersonaResponse): void {
-  requestGeneration += 1
-
-  if (!response.is_complete) {
-    $persona.set(null)
-
-    return
+  if (
+    !isRecord(fields) ||
+    !Object.values(fields).every(value => typeof value === 'string') ||
+    typeof response.is_complete !== 'boolean' ||
+    (response.is_complete &&
+      ![fields.name, fields.biological_type, fields.speaking_style].every(value => value?.trim())) ||
+    !Array.isArray(response.personality_tags) ||
+    !response.personality_tags.every(value => typeof value === 'string') ||
+    (response.current_mood !== null && typeof response.current_mood !== 'string')
+  ) {
+    return false
   }
 
-  const parsed = response.definition_json
-
-  $persona.set({
-    biological_type: parsed.biological_type ?? '',
-    gender: parsed.gender,
-    age: parsed.age,
-    occupation: parsed.occupation,
-    background: parsed.background,
-    name: parsed.name ?? '',
-    personality: parsed.personality ?? '',
-    relationship: parsed.relationship,
-    speaking_style: parsed.speaking_style ?? ''
-  })
+  return true
 }
 
-export async function hydratePersona(): Promise<{ ok: boolean; error?: unknown }> {
-  const isCurrent = captureAuthScope()
-
-  if (!isCurrent) {
-    return { ok: false }
+export function applyPersonaResponse(response: PersonaResponse): boolean {
+  if (!validPersonaResponse(response)) {
+    return false
   }
 
-  const generation = ++requestGeneration
-  const readMoodRevision = moodRevision
+  const fields = response.definition_json
+  persona.invalidate()
+  $persona.set(
+    response.is_complete
+      ? {
+          biological_type: fields.biological_type,
+          gender: fields.gender,
+          age: fields.age,
+          occupation: fields.occupation,
+          background: fields.background,
+          name: fields.name,
+          personality: fields.personality,
+          relationship: fields.relationship,
+          speaking_style: fields.speaking_style
+        }
+      : null
+  )
 
-  const result = await authedResource('companion.get_persona')
+  return true
+}
 
-  if (!isCurrent() || generation !== requestGeneration) {
-    return { ok: false }
-  }
+const persona = sharedAccountRead(async (current): Promise<{ ok: boolean; error?: unknown }> => {
+  try {
+    const value = await requestResource('companion.get_persona')
 
-  if (!result.ok) {
-    if (result.reason === 'unauth') {
+    if (!current()) {
       return { ok: false }
     }
 
-    log.warn('persona', 'Could not refresh persona', result.error)
+    if (!applyPersonaResponse(value)) {
+      throw new Error('Invalid persona response')
+    }
 
-    return { error: result.error, ok: false }
+    return { ok: true }
+  } catch (error) {
+    if (current()) {
+      log.warn('persona', 'Could not refresh persona', error)
+    }
+
+    return { error, ok: false }
+  }
+})
+
+export function hydratePersona(fresh = false) {
+  if (fresh) {
+    persona.invalidate()
   }
 
-  if (!result.value) {
-    return { ok: false }
-  }
-
-  applyPersonaResponse(result.value)
-
-  if (readMoodRevision === moodRevision) {
-    setCompanionMood(result.value.is_complete ? result.value.current_mood : null)
-  }
-
-  return { ok: true }
+  return persona.read()
 }
+
+registerStorageClearHandler(() => {
+  persona.invalidate()
+  $persona.set(null)
+})

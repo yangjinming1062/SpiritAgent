@@ -34,6 +34,7 @@ export const desktop = {
     minimizedWindow: '已最小化',
     closeWindow: '关闭窗口',
     closeAllWindows: '关闭所有窗口',
+    pinnedUnreadable: '部分固定项未能读取。下次修改时会先备份原文件。',
     runningUnavailable: '运行程序列表暂时不可用，请重试',
     accessibilityTitle: '辅助功能权限',
     accessibilityRequest: '授权管理应用窗口',
@@ -74,7 +75,7 @@ export const desktop = {
       'mac-system': '系统应用',
       'mac-user': '个人应用'
     },
-    pickSourceFailed: '以下位置未能读取',
+    pickSourceFailed: (sources: string[]) => `${sources.join('、')}中的应用可能不全。`,
     minimize: '最小化',
     maximize: '最大化',
     restore: '还原',

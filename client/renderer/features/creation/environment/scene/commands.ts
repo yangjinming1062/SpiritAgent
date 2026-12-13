@@ -1,70 +1,76 @@
 import { captureAuthScope } from '@/shared/lib/authed-api'
-import { isUncertainMutationIpc } from '@/shared/lib/ipc-error'
+import { backendDetailMessage, isUncertainMutationIpc } from '@/shared/lib/ipc-error'
 import { log } from '@/shared/lib/log'
-import { type ResourceArguments } from '@/shared/lib/resource-request'
-import { currentClearEpoch } from '@/shared/lib/storage'
+import { requestResource } from '@/shared/lib/resource-request'
 import { getStrings } from '@/shared/strings'
-import type { DesktopApiOperationKey } from '@ipc/contracts'
 
 import type { ApiOperation } from '../../../../../../shared/api'
 
+import { fetchSceneDetail } from './detail'
 import { loadSceneLibrary } from './library'
 import {
   $sceneCreationIssue,
+  $sceneLibrary,
   $sceneMutationIssues,
   cacheSceneDetails,
-  resolveScene,
+  detailCache,
+  detailReads,
+  type SceneAsset,
   type SceneCreationIssue,
   type SceneCreationResult,
-  sceneError,
   sceneIO,
   type SceneMutationIssue,
-  sceneRequest,
-  type SceneWire,
-  toScene
+  validScene
 } from './state'
 import { $pendingScene, $sceneRegenerating, $sceneTaskStatus, hydrateScene, updateSceneTask } from './sync'
 
-// 写操作回包后先登记详情顺序，再由同步服务刷新任务与列表；换号后丢弃迟到结果。
-async function mutateSceneRow(request: () => Promise<SceneWire>): Promise<SceneWire> {
-  const isCurrent = captureAuthScope()
-  const row = await request()
-  const read = ++sceneIO.nextRead
+function publishScene(row: SceneAsset): void {
+  sceneIO.revision++
+  cacheSceneDetails([row], ++sceneIO.nextRead)
+  updateSceneTask(row)
+  const entries = $sceneLibrary.get()
 
-  if (!isCurrent?.()) {
-    throw new Error(getStrings().living.toasts.sceneRegenerateFailed)
+  if (entries.some(entry => entry.id === row.id)) {
+    $sceneLibrary.set(entries.map(entry => (entry.id === row.id ? row : entry)))
+  }
+}
+
+async function mutateSceneRow(
+  sceneId: string,
+  send: () => Promise<SceneAsset>,
+  matches?: (row: SceneAsset) => boolean
+): Promise<SceneAsset> {
+  const scope = captureAuthScope()
+  const fallback = getStrings().living.toasts.sceneRegenerateFailed
+  let row: SceneAsset | null
+
+  try {
+    row = await send()
+  } catch (error) {
+    if (!scope?.() || !matches || !isUncertainMutationIpc(error)) {
+      throw error
+    }
+
+    // 只核对有确定目标的操作，绝不重发生成或上传。
+    row = await fetchSceneDetail(sceneId)
+
+    if (!row || !matches(row)) {
+      throw error
+    }
   }
 
-  const scene = await resolveScene(row)
-
-  if (!isCurrent()) {
-    throw new Error(getStrings().living.toasts.sceneRegenerateFailed)
+  if (!scope?.() || !validScene(row) || sceneId !== row.id || (matches && !matches(row))) {
+    throw new Error(fallback)
   }
 
-  cacheSceneDetails([scene], read)
+  publishScene(row)
   await hydrateScene()
 
-  if (!isCurrent()) {
-    throw new Error(getStrings().living.toasts.sceneRegenerateFailed)
+  if (!scope()) {
+    throw new Error(fallback)
   }
 
   return row
-}
-
-async function mutate<K extends DesktopApiOperationKey>(
-  operation: K,
-  ...args: ResourceArguments<K>
-): Promise<ApiOperation<K>['response']> {
-  const epoch = currentClearEpoch()
-  const value = await sceneRequest(operation, ...args)
-
-  await hydrateScene()
-
-  if (epoch !== currentClearEpoch()) {
-    throw new Error(getStrings().living.toasts.sceneRegenerateFailed)
-  }
-
-  return value
 }
 
 export async function inspectSceneCreationIssue(): Promise<boolean> {
@@ -138,9 +144,9 @@ export function updateSceneMutationIssue(
 export type SceneCreateInput = ApiOperation<'companion_scenes.create_scene'>['body']
 
 async function submitSceneCreation(
-  send: () => Promise<SceneWire>,
+  send: () => Promise<SceneAsset>,
   waitingSceneId?: string
-): Promise<Exclude<SceneCreationResult, { kind: 'created' }> | { kind: 'created'; sceneId: string; row: SceneWire }> {
+): Promise<Exclude<SceneCreationResult, { kind: 'created' }> | { kind: 'created'; sceneId: string; row: SceneAsset }> {
   const status = $sceneTaskStatus.get()
 
   const canSubmitToTarget = waitingSceneId
@@ -156,29 +162,40 @@ async function submitSceneCreation(
     return { kind: 'unavailable' }
   }
 
-  const epoch = currentClearEpoch()
+  const scope = captureAuthScope()
+
+  if (!scope) {
+    return { kind: 'unavailable' }
+  }
+
   sceneIO.submitting = true
   $sceneCreationIssue.set(null)
 
   try {
     const row = await send()
 
-    if (epoch === currentClearEpoch()) {
-      updateSceneTask(toScene(row, row.url || ''))
+    if (!scope()) {
+      return { kind: 'unavailable' }
     }
+
+    if (!validScene(row) || (waitingSceneId && waitingSceneId !== row.id)) {
+      throw new Error('Invalid scene receipt')
+    }
+
+    publishScene(row)
 
     await hydrateScene()
 
-    if (epoch !== currentClearEpoch()) {
+    if (!scope()) {
       return { kind: 'unavailable' }
     }
 
     return { kind: 'created', sceneId: row.id, row }
   } catch (error) {
-    if (epoch === currentClearEpoch()) {
+    if (scope()) {
       const issue: SceneCreationIssue = {
         kind: 'failed',
-        message: sceneError(error),
+        message: backendDetailMessage(error, getStrings().living.toasts.sceneRegenerateFailed),
         outcome: isUncertainMutationIpc(error) ? 'unknown' : 'rejected',
         inspected: false
       }
@@ -190,7 +207,7 @@ async function submitSceneCreation(
 
     return { kind: 'unavailable' }
   } finally {
-    if (epoch === currentClearEpoch()) {
+    if (scope()) {
       sceneIO.submitting = false
     }
   }
@@ -198,15 +215,15 @@ async function submitSceneCreation(
 
 export function createScene(body: SceneCreateInput): Promise<SceneCreationResult> {
   return submitSceneCreation(
-    () => sceneRequest('companion_scenes.create_scene', { body }),
+    () => requestResource('companion_scenes.create_scene', { body }),
     body.source === 'analysis' ? (body.scene_id ?? undefined) : undefined
   )
 }
 
 export async function prepareScenePrompt(
   input: ApiOperation<'companion_scenes.post_scene_prompt'>['body']
-): Promise<SceneWire> {
-  const result = await submitSceneCreation(() => sceneRequest('companion_scenes.post_scene_prompt', { body: input }))
+): Promise<SceneAsset> {
+  const result = await submitSceneCreation(() => requestResource('companion_scenes.post_scene_prompt', { body: input }))
 
   if (result.kind !== 'created') {
     throw new Error(result.kind === 'failed' ? result.message : getStrings().living.toasts.sceneRegenerateFailed)
@@ -215,39 +232,58 @@ export async function prepareScenePrompt(
   return result.row
 }
 
-export async function adoptSceneImage(image: { base64: string }, sceneId?: string): Promise<string | null> {
-  const result = await mutate('companion_scenes.create_scene', {
-    body: {
-      source: 'analysis',
-      scene_id: sceneId ? sceneId : undefined,
-      image: image.base64
-    }
-  })
-
-  return result?.id ?? null
-}
-
-export async function cancelSceneTask(sceneId: string): Promise<SceneWire> {
-  return mutateSceneRow(() => sceneRequest('companion_scenes.post_scene_discard', { path: { scene_id: sceneId } }))
-}
-
-export async function deleteScene(sceneId: string): Promise<void> {
-  await mutate('companion_scenes.delete_scene_route', { path: { scene_id: sceneId } })
-}
-
-export async function editScene(sceneId: string, title: string, description: string): Promise<SceneWire> {
-  return mutateSceneRow(() =>
-    sceneRequest('companion_scenes.scene_edit_route', {
-      path: { scene_id: sceneId },
-      body: { title, description }
+export async function adoptSceneImage(image: { base64: string }, sceneId: string): Promise<void> {
+  await mutateSceneRow(sceneId, () =>
+    requestResource('companion_scenes.create_scene', {
+      body: { source: 'analysis', scene_id: sceneId, image: image.base64 }
     })
   )
 }
 
-export async function regenerateScene(sceneId: string): Promise<void> {
-  await mutateSceneRow(() => sceneRequest('companion_scenes.post_scene_regenerate', { path: { scene_id: sceneId } }))
+export function cancelSceneTask(sceneId: string): Promise<SceneAsset> {
+  return mutateSceneRow(
+    sceneId,
+    () => requestResource('companion_scenes.post_scene_discard', { path: { scene_id: sceneId } }),
+    row => row.status === 'cancelled' || row.regeneration?.status === 'cancelled'
+  )
 }
 
-export async function analyzeScene(sceneId: string): Promise<SceneWire> {
-  return mutateSceneRow(() => sceneRequest('companion_scenes.scene_analyze_route', { path: { scene_id: sceneId } }))
+export async function deleteScene(sceneId: string): Promise<void> {
+  const scope = captureAuthScope()
+  const result = await requestResource('companion_scenes.delete_scene_route', { path: { scene_id: sceneId } })
+
+  if (!scope?.() || result?.ok !== true) {
+    throw new Error(getStrings().living.toasts.sceneDeleteFailed)
+  }
+
+  sceneIO.revision++
+  detailCache.delete(sceneId)
+  detailReads.delete(sceneId)
+  cacheSceneDetails([], ++sceneIO.nextRead)
+  $sceneLibrary.set($sceneLibrary.get().filter(entry => entry.id !== sceneId))
+  await hydrateScene()
+}
+
+export function editScene(sceneId: string, title: string, description: string): Promise<SceneAsset> {
+  return mutateSceneRow(
+    sceneId,
+    () =>
+      requestResource('companion_scenes.scene_edit_route', {
+        path: { scene_id: sceneId },
+        body: { title, description }
+      }),
+    row => row.status === 'ready' && row.title === title.trim() && row.description === description.trim()
+  )
+}
+
+export async function regenerateScene(sceneId: string): Promise<void> {
+  await mutateSceneRow(sceneId, () =>
+    requestResource('companion_scenes.post_scene_regenerate', { path: { scene_id: sceneId } })
+  )
+}
+
+export function analyzeScene(sceneId: string): Promise<SceneAsset> {
+  return mutateSceneRow(sceneId, () =>
+    requestResource('companion_scenes.scene_analyze_route', { path: { scene_id: sceneId } })
+  )
 }

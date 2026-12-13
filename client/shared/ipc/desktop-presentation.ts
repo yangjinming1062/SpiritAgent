@@ -8,16 +8,12 @@ export interface PresentationDisplay {
   isPrimary: boolean
   width: number
   height: number
-  pixelWidth: number | null
-  pixelHeight: number | null
 }
 
 export interface PresentationState {
-  requestedMode: PresentationMode
   effectiveMode: PresentationMode
   status: 'inactive' | 'starting' | 'active' | 'recovering' | 'failed'
   windowInputEnabled: boolean
-  prepareDesktopMedia: boolean
   failureReason: string | null
   supported: boolean
   unsupportedReason: string | null
@@ -32,8 +28,6 @@ export interface PresentationState {
   /** 已定位的原生托盘 DIP 尺寸；平台无嵌入托盘时为空。 */
   systemTray: { width: number; height: number; visible: boolean } | null
   displays: PresentationDisplay[]
-  stageOwner: 'sprite' | 'desktop'
-  stageVisible: boolean
   stageEpoch: number
   revision: number
   switchBlockedReason: string | null
@@ -100,6 +94,8 @@ export interface DesktopBackgroundRequest {
 export interface DesktopBackgroundTarget extends Omit<DesktopBackgroundRequest, 'authSessionId' | 'video' | 'poster'> {
   accountEpoch: number
   revision: number
+  /** 仅标识媒体源，背景窗口不接收账户地址。 */
+  sourceId: string | null
 }
 
 export interface DesktopBackground extends DesktopBackgroundTarget {
@@ -112,7 +108,8 @@ export type DesktopBackgroundState = Pick<
   'accountEpoch' | 'revision' | 'paused' | 'theme' | 'layout' | 'backgroundKind' | 'phaseMedia' | 'dayPhase'
 >
 
-export type DesktopBackgroundUpdate = DesktopBackground | DesktopBackgroundState
+// 新素材携带完整字节，同源换播只发送目标，暂停和布局只发送状态。
+export type DesktopBackgroundUpdate = DesktopBackground | DesktopBackgroundTarget | DesktopBackgroundState
 
 export interface DesktopBackgroundPlayback {
   accountEpoch: number
@@ -157,10 +154,37 @@ export interface DockEntry {
 export interface DockState {
   revision: number
   pinnedRevision: number
+  pinnedError: boolean
   entries: DockEntry[]
   runningEntries: DockEntry[]
   runningStatus: 'inactive' | 'loading' | 'ready' | 'unavailable'
   runningError: string | null
+}
+
+export function validDockState(state: DockState): boolean {
+  return (
+    Number.isSafeInteger(state?.revision) &&
+    state.revision >= 0 &&
+    Number.isSafeInteger(state.pinnedRevision) &&
+    state.pinnedRevision >= 0 &&
+    typeof state.pinnedError === 'boolean' &&
+    ['inactive', 'loading', 'ready', 'unavailable'].includes(state.runningStatus) &&
+    [state.entries, state.runningEntries].every(
+      items =>
+        Array.isArray(items) &&
+        items.every(
+          item =>
+            typeof item?.id === 'string' &&
+            !!item.id &&
+            typeof item.name === 'string' &&
+            ['ready', 'loading', 'missing', 'invalid'].includes(item.status) &&
+            Array.isArray(item.windows) &&
+            item.windows.every(
+              win => typeof win?.id === 'string' && typeof win.title === 'string' && typeof win.minimized === 'boolean'
+            )
+        )
+    )
+  )
 }
 
 /** Windows Jump List 任务的渲染层投影；启动目标与参数只保留在主进程。 */
@@ -440,8 +464,4 @@ export function parseNavigationHash(hash: string): AppNavigationTarget | null {
   })
 
   return { location, focus: normalizePageFocus(focus, location) }
-}
-
-export interface StageActivity {
-  locked: boolean
 }

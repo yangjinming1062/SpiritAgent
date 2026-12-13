@@ -2,76 +2,123 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 
 import type { ApiArguments, ApiResponse } from './api'
 import type { ApiSchemas } from './api.generated'
-import { manualMediaRequest } from './media-review'
+import { manualMediaRequest, type MediaReviewCopy, validReviewJob } from './media-review'
 
 type Operation = 'media.get_media_job' | 'media.manually_handle_media'
 type ManualRequest = ApiSchemas['MediaManualRequest']
 interface ReviewApi {
+  captureScope?: () => (() => boolean) | null
   invoke<K extends Operation>(operation: K, ...args: ApiArguments<K>): Promise<ApiResponse<K>>
 }
 
-export function useMediaJobReview(api: ReviewApi, jobId: string, onChanged?: () => void | Promise<void>) {
+const invalid = new Error('Invalid media review response')
+const failure = (cause: unknown) => (cause instanceof Error && cause.message ? cause : invalid)
+
+interface ReviewState {
+  active?: () => boolean
+  busy: boolean
+  reload: boolean
+  pending?: ManualRequest
+  notifyParent: boolean
+  job?: ApiSchemas['MediaJobView']
+}
+
+export function useMediaJobReview(
+  api: ReviewApi,
+  jobId: string,
+  copy: MediaReviewCopy,
+  onChanged?: () => void | Promise<void>
+) {
   const [job, setJob] = useState<ApiSchemas['MediaJobView'] | null>(null)
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const owner = useRef<{ busy: boolean; pending: ManualRequest | null; parentRefreshPending: boolean } | null>(null)
+  const [error, setError] = useState<Error | null>(null)
+  const owner = useRef<ReviewState | null>(null)
   const run = useCallback(
-    async (body?: ManualRequest, changed?: () => void | Promise<void>) => {
+    async function load(body?: ManualRequest, changed?: () => void | Promise<void>) {
       const current = owner.current
-      if (!current || current.busy) {
+      if (!current || current.active?.() === false) {
+        return
+      }
+      const live = () => owner.current === current && current.active?.() !== false
+      if (current.busy) {
+        if (!body) {
+          current.reload = true
+        }
         return
       }
       current.busy = true
       setBusy(true)
-      setError('')
+      if (body || !current.pending) {
+        setError(null)
+      }
       const path = { job_id: jobId }
-      const read = () => api.invoke('media.get_media_job', { path })
+      const check = (next: ApiSchemas['MediaJobView']) => {
+        if (
+          !validReviewJob(next) ||
+          next.id !== jobId ||
+          (current.job && (next.kind !== current.job.kind || next.revision < current.job.revision))
+        ) {
+          throw invalid
+        }
+        return next
+      }
+      const read = async () => check(await api.invoke('media.get_media_job', { path }))
       const refreshParent = async () => {
-        if (current.parentRefreshPending) {
+        if (current.notifyParent) {
           await changed?.()
-          current.parentRefreshPending = false
+          current.notifyParent = false
         }
       }
       try {
-        let updated: ApiSchemas['MediaJobView'] | null
+        let updated: ApiSchemas['MediaJobView']
         if (body) {
           current.pending = body
           try {
-            updated = await api.invoke('media.manually_handle_media', { path, body })
-            current.pending = null
-            current.parentRefreshPending = true
+            updated = check(await api.invoke('media.manually_handle_media', { path, body }))
+            if (updated.revision <= body.expected_revision) {
+              throw invalid
+            }
           } catch (cause) {
-            if (owner.current !== current) {
+            if (!live()) {
               return
             }
-            setError(cause instanceof Error ? cause.message : String(cause))
-            updated = await read().catch(() => null)
+            setError(failure(cause))
+            updated = await read()
           }
         } else {
           await refreshParent()
-          if (owner.current !== current) {
+          if (!live()) {
             return
           }
           updated = await read()
         }
-        if (!updated || owner.current !== current) {
+        if (!live()) {
           return
         }
+        current.job = updated
         setJob(updated)
-        // 回包丢失后，任务修订推进也会改变所属列表；原修订仍允许使用同一请求身份重试。
+        // 原修订未推进时，同一操作沿用请求身份。重读只核对状态，不重放提交。
         if (current.pending && updated.revision > current.pending.expected_revision) {
-          current.pending = null
-          current.parentRefreshPending = true
+          if (!body) {
+            setError(null)
+          }
+          current.pending = undefined
+          current.notifyParent = true
         }
         await refreshParent()
       } catch (cause) {
-        if (owner.current === current) {
-          setError(cause instanceof Error ? cause.message : String(cause))
+        if (live()) {
+          setError(failure(cause))
         }
       } finally {
         current.busy = false
-        if (owner.current === current) {
-          setBusy(false)
+        if (live()) {
+          if (current.reload) {
+            current.reload = false
+            void load(undefined, changed)
+          } else {
+            setBusy(false)
+          }
         }
       }
     },
@@ -79,13 +126,19 @@ export function useMediaJobReview(api: ReviewApi, jobId: string, onChanged?: () 
   )
 
   useEffect(() => {
-    owner.current = { busy: false, pending: null, parentRefreshPending: false }
     setJob(null)
+    const active = api.captureScope?.()
+    if (active === null) {
+      setBusy(false)
+      setError(invalid)
+      return
+    }
+    owner.current = { active, busy: false, reload: false, notifyParent: false }
     void run()
     return () => {
       owner.current = null
     }
-  }, [run])
+  }, [api, run])
 
   const change = (slot: number, action: ManualRequest['action'], candidateId?: string) => {
     if (job?.id === jobId && owner.current && !owner.current.busy) {
@@ -95,7 +148,7 @@ export function useMediaJobReview(api: ReviewApi, jobId: string, onChanged?: () 
   return {
     job,
     busy,
-    error,
+    error: error === invalid ? copy.invalid : (error?.message ?? ''),
     approve: (slot: number, candidateId: string) => change(slot, 'approve', candidateId),
     regenerate: (slot: number) => change(slot, 'regenerate'),
     reload: () => void run(undefined, onChanged)

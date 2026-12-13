@@ -7,7 +7,9 @@ import { useStrings } from '@/shared/strings'
 import { BTN_SUBTLE, HINT_TEXT, LibraryStatusBanner, LibraryToolbar, Pager, SettingCard, Spinner } from '@/ui'
 import { AssetLibraryCard, AssetLibraryGrid } from '@/ui/asset-library-card'
 
-import { $sceneCreationIssue, PAGE_SIZE, type SceneAsset } from './scene'
+import { LibraryImage } from '../library-image'
+
+import { $sceneCreationIssue, $sceneTaskLoadFailed, hydrateScene, PAGE_SIZE, type SceneAsset } from './scene'
 import { SceneCreationCheckActions } from './scene-creation-check-actions'
 import { sceneTaskFeedback } from './scene/task-feedback'
 
@@ -48,6 +50,7 @@ export function SceneLibraryView({
 }: SceneLibraryViewProps): React.JSX.Element {
   const strings = useStrings()
   const t = strings.living.scene
+  const taskFailed = useStore($sceneTaskLoadFailed)
   const creationIssue = useStore($sceneCreationIssue)
   const { run, busyKey } = usePanelAction()
   const feedback = sceneTaskFeedback(task, strings, slow)
@@ -66,18 +69,20 @@ export function SceneLibraryView({
         onSearch={onSearch}
         query={query}
         searchLabel={t.search}
-        searchMode="submit"
       />
 
-      {/* 列表顶部单一状态条：加载失败 > 提交未知 > 当前任务。 */}
       <LibraryStatusBanner
         candidates={[
-          status === 'error'
+          status === 'error' || taskFailed
             ? {
                 state: 'error',
-                title: t.loadFailed,
+                title: status === 'error' ? t.loadFailed : strings.living.toasts.sceneStatusRefreshFailed,
                 actions: (
-                  <button className={BTN_SUBTLE} onClick={onRetryLoad} type="button">
+                  <button
+                    className={BTN_SUBTLE}
+                    onClick={taskFailed ? () => void hydrateScene() : onRetryLoad}
+                    type="button"
+                  >
                     <RefreshCw className="size-3.5" />
                     <span>{strings.common.retry}</span>
                   </button>
@@ -105,7 +110,7 @@ export function SceneLibraryView({
         ]}
       />
 
-      {status === 'error' ? null : entries.length > 0 ? (
+      {entries.length > 0 ? (
         <AssetLibraryGrid>
           {entries.map(entry => {
             const isRegenerating = entry.regeneration?.status === 'pending'
@@ -127,17 +132,7 @@ export function SceneLibraryView({
                 openLabel={`${t.openDetails}: ${entry.title || t.untitled}`}
                 preview={
                   <>
-                    {entry.url ? (
-                      <img
-                        alt={entry.title || t.historyAltFallback}
-                        className="h-full w-full object-contain"
-                        src={entry.url}
-                      />
-                    ) : (
-                      <div className="grid h-full place-items-center text-faint">
-                        <Sparkles className="size-5" />
-                      </div>
-                    )}
+                    <LibraryImage alt={entry.title || t.historyAltFallback} url={entry.url} />
                     {isRegenerating ? (
                       <span className="absolute bottom-2 left-2 inline-flex items-center gap-1.5 rounded-full bg-black/60 px-2 py-1 text-[10px] text-white">
                         <Spinner size="sm" />
@@ -151,7 +146,7 @@ export function SceneLibraryView({
             )
           })}
         </AssetLibraryGrid>
-      ) : status === 'loading' || status === 'idle' ? null : (
+      ) : status !== 'loaded' ? null : (
         <SettingCard>
           <div className="space-y-3 p-6 text-center">
             <Sparkles className="mx-auto size-6 text-accent" />

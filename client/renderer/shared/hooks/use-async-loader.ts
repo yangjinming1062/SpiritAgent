@@ -1,57 +1,58 @@
-import { type Dispatch, type SetStateAction, useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useReducer, useState } from 'react'
 
-// 卸载使在途结果失效，不取消底层请求。
+import { useAsyncGuard } from './use-async-guard'
+import { useLatestRef } from './use-latest-ref'
 
-export type AsyncLoader<T> = {
-  data: T | null
-  isLoading: boolean
-  error: unknown
-  reload: () => void
-  /** 本地改写已加载的数据（如保存后直接采用返回值）。 */
-  setData: Dispatch<SetStateAction<T | null>>
-}
-
-export function useAsyncLoader<T>(load: () => Promise<T>): AsyncLoader<T> {
+export function useAsyncLoader<T>(load: (() => Promise<T>) | null) {
   const [data, setData] = useState<T | null>(null)
-  const [isLoading, setIsLoading] = useState(true)
+  const [isLoading, setIsLoading] = useState(!!load)
   const [error, setError] = useState<unknown>(null)
-  const [version, setVersion] = useState(0)
-  const loadRef = useRef(load)
-
-  // 镜像最新的 load 闭包，让 effect 体始终读取最新状态，又不必依赖函数引用稳定性。
-  loadRef.current = load
+  const [version, reload] = useReducer(n => n + 1, 0)
+  const latest = useLatestRef(load)
+  const enabled = !!load
+  const begin = useAsyncGuard()
 
   useEffect(() => {
-    let cancelled = false
-
-    setIsLoading(true)
+    const request = latest.current
+    setIsLoading(enabled)
     setError(null)
 
-    const promise = loadRef.current()
+    if (!request) {
+      setData(null)
 
-    promise
-      .then(result => {
-        if (!cancelled) {
-          setData(result)
+      return
+    }
+
+    let cancelled = false
+    const live = begin()
+    const current = () => !cancelled && live()
+
+    void Promise.resolve().then(async () => {
+      if (!current()) {
+        return
+      }
+
+      try {
+        const value = await request()
+
+        if (current()) {
+          setData(value)
+        }
+      } catch (error) {
+        if (current()) {
+          setError(error)
+        }
+      } finally {
+        if (current()) {
           setIsLoading(false)
         }
-      })
-      .catch(err => {
-        if (!cancelled) {
-          setError(err)
-          setIsLoading(false)
-        }
-      })
+      }
+    })
 
     return () => {
       cancelled = true
     }
-    // `version` 是手动 reload 触发器（通过 `reload()` 自增）。
-  }, [version])
-
-  const reload = useCallback(() => {
-    setVersion(v => v + 1)
-  }, [])
+  }, [begin, enabled, latest, version])
 
   return { data, isLoading, error, reload, setData }
 }

@@ -1,5 +1,7 @@
 import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process'
 
+import { isRecord } from '../../../../shared/is-record'
+
 import { MAX_HOST_CONTROL_BYTES, MAX_HOST_SNAPSHOT_BYTES, parseMessage } from './protocol'
 
 interface HelperProcessOptions {
@@ -13,7 +15,6 @@ interface HelperHandlers {
   close: (code: number | null, signal: NodeJS.Signals | null, stderr: string) => void
 }
 
-/** 桌面辅助进程的生命周期：启动、超时回收与恢复 helper 单飞。 */
 export function createHelperProcesses({ helperPath, journalPath }: HelperProcessOptions) {
   let recoveryProcess: ChildProcessWithoutNullStreams | null = null
 
@@ -62,6 +63,7 @@ export function createHelperProcesses({ helperPath, journalPath }: HelperProcess
       handlers.failure(reason)
     }
 
+    process.stderr.on('error', error => fail('Desktop helper diagnostics failed: ' + error.message))
     process.stderr.setEncoding('utf8')
     process.stderr.on('data', (chunk: string) => {
       stderr = (stderr + chunk).slice(-4096)
@@ -119,7 +121,16 @@ export function createHelperProcesses({ helperPath, journalPath }: HelperProcess
     function dispatch(line: Buffer): void {
       const message = parseMessage(decoder.decode(line))
 
-      if (line.length + 1 > MAX_HOST_CONTROL_BYTES && message.event !== 'applications') {
+      if (
+        line.length + 1 > MAX_HOST_CONTROL_BYTES &&
+        message.event !== 'applications' &&
+        !(
+          message.event === undefined &&
+          message.ok === true &&
+          isRecord(message.result) &&
+          Array.isArray(message.result.tasks)
+        )
+      ) {
         throw new Error('Desktop helper control output exceeds 64 KiB')
       }
 
@@ -173,12 +184,6 @@ export function createHelperProcesses({ helperPath, journalPath }: HelperProcess
         })
       }
 
-      const timer = setTimeout(() => {
-        fail('Desktop shell recovery timed out')
-      }, 8_000)
-
-      timer.unref()
-
       const recovery = launch('recover', {
         failure: fail,
         message: message => {
@@ -207,6 +212,12 @@ export function createHelperProcesses({ helperPath, journalPath }: HelperProcess
           }
         }
       })
+
+      const timer = setTimeout(() => {
+        fail('Desktop shell recovery timed out')
+      }, 8_000)
+
+      timer.unref()
 
       recoveryProcess = recovery
       recovery.stdin.end()

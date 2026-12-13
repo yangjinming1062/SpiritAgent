@@ -3,22 +3,13 @@ import type { ChatMediaItem } from '@protocol'
 import { isResourceId } from '../../../../../shared/resource-id'
 import type { ChatMessageBody } from '../chat-runtime-types'
 
-import type {
-  AssistantProjection,
-  AssistantSnapshot,
-  ProjectionShared,
-  RowWriter,
-  UserMessageProjection
-} from './context'
+import type { RowWriter } from './base'
+import type { AssistantSnapshot, ProjectionShared } from './context'
+import type { UserMessageProjection } from './user-message'
 
 /** 助手回复投影：流式增量、工具状态、完成帧收尾与回复消息绑定。 */
-export function createAssistantProjection(
-  shared: ProjectionShared,
-  rows: RowWriter,
-  users: UserMessageProjection
-): AssistantProjection {
-  const { $chatMessageBodies, $chatMessageList, $chatStreamingTick, $lastAssistantStreaming, $turnHadBubbleBreak } =
-    shared.state.stores
+export function createAssistantProjection(shared: ProjectionShared, rows: RowWriter, users: UserMessageProjection) {
+  const { $chatMessageBodies, $chatMessageList, $lastAssistantStreaming, $turnHadBubbleBreak } = shared.state.stores
 
   function lastAssistantMessage(): AssistantSnapshot | null {
     const list = $chatMessageList.get()
@@ -44,8 +35,6 @@ export function createAssistantProjection(
     } else {
       $chatMessageBodies.setKey(last.item.id, body)
     }
-
-    $chatStreamingTick.set($chatStreamingTick.get() + 1)
   }
 
   function bindTrailingAssistantMessageId(messageId: string): void {
@@ -97,7 +86,7 @@ export function createAssistantProjection(
   }
 
   function beginAssistantMessage(): void {
-    shared.inflight.value = null
+    shared.inflight = null
     const last = lastAssistantMessage()
 
     if (last?.body.error && last.body.retryMessageId) {
@@ -192,8 +181,7 @@ export function createAssistantProjection(
       !finalMedia?.length
 
     if (isEmpty) {
-      $chatMessageList.set([...list.slice(0, index), ...list.slice(index + 1)])
-      $chatMessageBodies.setKey(item.id, undefined)
+      $chatMessageBodies.patchRows(list.toSpliced(index, 1), {}, new Set([item.id]))
       $lastAssistantStreaming.set(false)
 
       return
@@ -212,7 +200,6 @@ export function createAssistantProjection(
 
   return {
     lastAssistantMessage,
-    ensureAssistantMessage,
     beginAssistantMessage,
     appendAssistantDelta,
     appendAssistantReasoningDelta,
@@ -223,3 +210,5 @@ export function createAssistantProjection(
     setTurnHadBubbleBreak
   }
 }
+
+export type AssistantProjection = ReturnType<typeof createAssistantProjection>

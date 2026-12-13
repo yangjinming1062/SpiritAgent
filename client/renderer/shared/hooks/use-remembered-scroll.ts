@@ -2,12 +2,12 @@ import { type RefCallback, useCallback } from 'react'
 
 import { currentClearEpoch, registerStorageClearHandler } from '@/shared/lib/storage'
 
-const positions = new Map<string, number>()
+const positions = new Map<string, { view: string; top: number }>()
 
 registerStorageClearHandler(() => positions.clear())
 
 /** 列表离页后按账户会话恢复位置。数据就绪时才接管滚动，避免空壳把位置归零。 */
-export function useRememberedScroll(key: string, ready: boolean): RefCallback<HTMLDivElement> {
+export function useRememberedScroll(key: string, ready: boolean, view = ''): RefCallback<HTMLDivElement> {
   return useCallback(
     (node: HTMLDivElement | null) => {
       if (!node || !ready) {
@@ -15,11 +15,12 @@ export function useRememberedScroll(key: string, ready: boolean): RefCallback<HT
       }
 
       const epoch = currentClearEpoch()
-      node.scrollTop = positions.get(key) ?? 0
+      const saved = positions.get(key)
+      node.scrollTop = saved?.view === view ? saved.top : 0
 
       const save = (): void => {
         if (currentClearEpoch() === epoch) {
-          positions.set(key, node.scrollTop)
+          positions.set(key, { view, top: node.scrollTop })
         }
       }
 
@@ -27,6 +28,6 @@ export function useRememberedScroll(key: string, ready: boolean): RefCallback<HT
 
       return () => node.removeEventListener('scroll', save)
     },
-    [key, ready]
+    [key, ready, view]
   )
 }
