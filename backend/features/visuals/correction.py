@@ -144,7 +144,8 @@ def plan_visual_correction(job: VisualJob, progress: VisualJobProgress) -> Liter
         if source.kind == "scene":
             progress.correction_rounds += 1
             progress.pose_path, progress.image_chain_json = "", None
-            progress.image_confirmed, progress.motion_prompt = False, ""
+            progress.image_confirmed = False
+            progress.clear_motion()
             progress.failure_reason = ""
         else:
             begin_opening_repair(

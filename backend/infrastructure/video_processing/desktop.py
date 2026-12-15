@@ -19,6 +19,7 @@ from infrastructure.video_processing.ffmpeg import (
     run_ffmpeg,
     video_timeline,
 )
+from infrastructure.video_processing.loop_detail import LoopOpening, restore_steady_loop
 from infrastructure.video_processing.scene_timeline import OPENING_SCENE_SAMPLE_OFFSETS, opening_scene_evidence
 
 
@@ -137,6 +138,7 @@ def sample_desktop_video_frames(
             background=background,
             decoder_args=decoder_args,
             scan_timeline=not at_times,
+            sample_brief_motion=include_loop_boundary,
         )
         if include_face_details
         else ((), None, ())
@@ -256,13 +258,19 @@ def _desktop_result(dst: Path, expected_size: tuple[int, int], *, fitted: bool) 
     )
 
 
-def prepare_desktop_video(src: Path, dst: Path, *, aspect_ratio: str | None = None) -> DesktopVideoResult:
+def prepare_desktop_video(
+    src: Path, dst: Path, *, aspect_ratio: str | None = None, loop_opening: LoopOpening | None = None
+) -> DesktopVideoResult:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if loop_opening is not None:
+        target = _target_dimensions(aspect_ratio) if aspect_ratio else None
+        size = restore_steady_loop(src, dst, loop_opening, target=target)
+        return _desktop_result(dst, size, fitted=True)
     probe = probe_video(src)
     if probe.width * probe.height > 3840 * 2160 or probe.fps > 120:
         raise VideoProcessError("桌面视频分辨率或帧率超出处理上限")
     first_frame = extract_desktop_first_frame(src)
     video_filter, expected_size, fitted = _fit_filter(first_frame, aspect_ratio)
-    dst.parent.mkdir(parents=True, exist_ok=True)
     run_ffmpeg(
         [
             "-i",

@@ -513,6 +513,7 @@ async def review_character_frames_with_references(
     media_path: str | None = None,
     frame_times_seconds: tuple[float, ...] = (),
     face_details: tuple[tuple[float, str], ...] = (),
+    face_sequence: str | None = None,
     compare_portrait: bool = False,
 ) -> IdentityReview:
     context: dict[str, object] = {"reference_count": len(identity_uris), "frame_times_seconds": frame_times_seconds}
@@ -524,21 +525,27 @@ async def review_character_frames_with_references(
             "这些图片截自同一视频，可与全帧互证眼鼻口、脸型和固定标记，遮挡与侧脸按实际可见特征判断。"
         )
         context["face_detail_times_seconds"] = tuple(time for time, _uri in face_details)
+    images = (*identity_uris, *frame_uris, *(uri for _time, uri in face_details))
+    labels = ()
+    if evidence is None:
+        labels = review_image_labels(
+            len(identity_uris), len(frame_uris), frame_times_seconds, tuple(time for time, _ in face_details)
+        )
+        if face_sequence:
+            prompt += " 同屏图每行左侧 R 取自参考图 1。逐行比较对应位置的五官，结合原图核对妆饰与遮挡。"
+            images = (*images, face_sequence)
+            labels = (*labels, FACE_SEQUENCE_LABEL)
     result = await _review_media(
         user_id,
         prompt,
-        (*identity_uris, *frame_uris, *(uri for _time, uri in face_details)),
+        images,
         before_submit,
         task=task,
         evidence=evidence,
         save_evidence=save_evidence,
         media_path=media_path,
         context=context,
-        labels=review_image_labels(
-            len(identity_uris), len(frame_uris), frame_times_seconds, tuple(time for time, _ in face_details)
-        )
-        if not evidence
-        else (),
+        labels=labels,
     )
     if compare_portrait and result.evidence and result.status == "complete":
         decision = _portrait_decision(result, result.evidence)
@@ -571,7 +578,7 @@ class _CharacterVideoQuality(_VideoQuality):
 
 
 FACE_SEQUENCE_POLICY = (
-    "看同一张对照图。每行最左的 R 是被确认的角色面容，右边编号是同一个视频的实际局部及时间。只比较脸在当前角度仍露出的部分。"
+    "看同一张对照图。每行最左的 R 是被确认的角色面容，右边是同一视频的实际局部，标注采样时间（秒）。只比较脸在当前角度仍露出的部分。"
     "沿着近侧眼睑与虹膜、鼻翼与唇角观察：A. 原有五官随转头保持可辨，或者 B. 视频中可见的结构相较参考已实际糊掉、塌陷或拉长。"
     "说明图上最能区分这两种情况的相邻时刻，指出是哪里缺少边界、何处有真实遮挡。能认出人物本身不足以判断画质。"
     "若只有一个时刻出现明显的错位、局部涂抹或焦点跳失，也按这一格的实际证据判断。前后恢复清晰无法弥补这一格的缺陷。"
@@ -605,9 +612,15 @@ SCENE_TRANSITION_POLICY = (
 )
 
 
-def _video_specialist_goal(context: dict) -> dict[str, object]:
+def _video_specialist_goal(
+    context: dict, view: Literal["face_sequence", "face_transition", "scene_transition"]
+) -> dict[str, object]:
     if "generation_prompt" in context:
         return {"generation_prompt": context["generation_prompt"]}
+    if view != "scene_transition":
+        # 活动与道具另由全帧核对。短时变化图自带相邻时刻，不能借用面部总览的采样时间。
+        times = context.get("face_sequence_times_seconds")
+        return {"face_sequence_times_seconds": times} if view == "face_sequence" and times else {}
     latest, earlier = {
         "general": ("feedback", "video_feedback"),
         "video": ("video_feedback", "feedback"),
@@ -641,7 +654,7 @@ async def review_video_transition(
     return await call_llm_json(
         config,
         context[f"{name}_policy"],
-        _video_specialist_goal(context),
+        _video_specialist_goal(context, name),
         schema=ReviewDecision.model_json_schema(),
         schema_name="video_transition_review",
         stop_on_content_policy=True,
@@ -698,6 +711,9 @@ async def review_face_sequence(
             if sheet.role.removeprefix("goal_quality.") != FACE_SEQUENCE_LABEL:
                 raise ValueError("无法确认同屏面部依据")
             selected = (sheet,)
+            if context.get("reference_frame_count"):
+                # 已确认的实际开场规定拍摄距离和画风。对照图本身已经包含身份头像。
+                selected = (evidence.images[0], sheet)
         if "face_motion_index" in context:
             index = context["face_motion_index"]
             if (
@@ -717,7 +733,7 @@ async def review_face_sequence(
             observations = await call_llm_json(
                 config,
                 policy,
-                _video_specialist_goal(context),
+                _video_specialist_goal(context, "face_sequence"),
                 schema=_FacePerformanceReview.model_json_schema(),
                 schema_name="video_face_performance",
                 stop_on_content_policy=True,
@@ -744,7 +760,7 @@ async def review_face_sequence(
         decision = await call_llm_json(
             config,
             policy,
-            _video_specialist_goal(context),
+            _video_specialist_goal(context, "face_sequence"),
             schema=ReviewDecision.model_json_schema(),
             schema_name="video_face_continuity",
             stop_on_content_policy=True,

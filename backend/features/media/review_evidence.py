@@ -21,6 +21,7 @@ from infrastructure.assets.asset_store import (
 from infrastructure.logger import get_logger
 from infrastructure.video_processing.face_detail import portrait_comparison
 from infrastructure.video_processing.face_timeline import FaceBox
+from infrastructure.video_processing.motion_review import loop_motion_window
 from infrastructure.video_processing.portrait_likeness import (
     PortraitAlignment,
     face_orientation_samples,
@@ -39,8 +40,9 @@ SCENE_TRANSITION_LABEL = "开场环境对照，逐列为实际时刻，上行是
 FACE_DETAIL_PREFIX = "候选视频面部局部，"
 _FULL_FRAME_PREFIX = "候选视频全帧，时间 "
 _FIXED_SUBJECT_VIEW = "固定区域局部"
+_MOTION_VIEW = "变化区域局部"
 _OVERVIEW_PREFIXES = {
-    kind: f"候选视频{kind}，从左到右逐行对应 " for kind in ("全帧", "同刻面部局部", _FIXED_SUBJECT_VIEW)
+    kind: f"候选视频{kind}，从左到右逐行对应 " for kind in ("全帧", "同刻面部局部", _FIXED_SUBJECT_VIEW, _MOTION_VIEW)
 }
 _OVERVIEW_LABELS = tuple(_OVERVIEW_PREFIXES.values())
 _OVERVIEW_GROUP_SIZE = 12
@@ -180,24 +182,25 @@ def _timed_frame(entry: ReviewImage) -> _TimedFrame:
     return entry, float(entry.role.removeprefix(prefix).split(" 秒", 1)[0])
 
 
-def _measure_face_orientation(
+def _measure_loop(
     portrait: ReviewImage, frames: tuple[_TimedFrame, ...], comparison: tuple[_TimedFrame, ...]
-) -> tuple[list[dict[str, float]], FaceBox | None]:
+) -> tuple[list[dict[str, float]], FaceBox | None, tuple[FaceBox, int, int] | None]:
     try:
         reference = _verified_image(portrait)[0]
     except (OSError, ValueError):
         logger.warning("Face orientation reference unavailable", exc_info=True)
-        return [], None
+        return [], None, None
+    pixels = tuple(_verified_image(entry)[0] for entry, _ in frames)
     samples, regions = face_orientation_samples(
-        reference, tuple((time, _verified_image(entry)[0]) for entry, time in frames)
+        reference, tuple((time, data) for (_, time), data in zip(frames, pixels, strict=True))
     )
     crop = regions[comparison[0][1]] if all(time in regions for _, time in comparison) else None
-    return samples, crop
+    return samples, crop, loop_motion_window(pixels, crop) if crop else None
 
 
 def _timeline_sheet(page: _TimelinePage, max_width: int) -> str:
     columns = max(math.ceil(math.sqrt(len(page.frames))), len(page.faces))
-    max_tile = {"全帧": 400, _FIXED_SUBJECT_VIEW: 480}.get(page.kind, 240)
+    max_tile = {"全帧": 400, _FIXED_SUBJECT_VIEW: 480, _MOTION_VIEW: 320}.get(page.kind, 240)
     size = min(max_tile, max_width // columns)
     rows = math.ceil(len(page.frames) / columns)
     with Image.new("RGB", (columns * size, (rows + bool(page.faces)) * (size + 25)), "#edeae6") as sheet:
@@ -256,6 +259,9 @@ async def freeze_video_overview(
             if detail_indices:
                 keep_details = {detail_indices[0], detail_indices[len(detail_indices) // 2], detail_indices[-1]}
                 indices = [i for i in indices if i not in detail_indices or i in keep_details]
+    elif images[-1].role == FACE_SEQUENCE_LABEL:
+        # 身份检查与面部专项复用同一张头像对照图。原始局部留在冻结证据中，不再重复拼图发送。
+        indices = [i for i in indices if not images[i].role.startswith(FACE_DETAIL_PREFIX)]
     pages: list[_TimelinePage] = []
     if len(indices) > _MAX_SINGLE_VIEWS:
         retained = []
@@ -282,6 +288,7 @@ async def freeze_video_overview(
                     face_samples = ()
         indices = retained
     subject_crop = context.get("video_overview_subject_crop")
+    motion = context.get("video_overview_motion_window")
     orientation = context.get("face_orientation_samples")
     if desktop_loop:
         frames = tuple(_timed_frame(entry) for entry in images if _timed_view(entry) == "全帧")
@@ -290,15 +297,22 @@ async def freeze_video_overview(
             middle = min(frames[1:-1], key=lambda frame: abs(frame[1] - midpoint))
             comparison = (frames[0], middle, frames[-1])
             if "video_overview_subject_crop" not in context:
-                orientation, subject_crop = (
-                    await asyncio.to_thread(_measure_face_orientation, portrait, frames, comparison)
+                orientation, subject_crop, motion = (
+                    await asyncio.to_thread(_measure_loop, portrait, frames, comparison)
                     if portrait is not None
-                    else ([], None)
+                    else ([], None, None)
                 )
             if subject_crop:
                 reference_count = context["reference_frame_count"]
-                indices.insert(reference_count, source_count + len(pages))
+                # 透明主体的首帧必须紧跟参考图，头部坐标只相对于这张完整画布。
+                position = reference_count + int(anchor_frame is not None)
+                indices.insert(position, source_count + len(pages))
                 pages.append(_TimelinePage(_FIXED_SUBJECT_VIEW, comparison, (), tuple(subject_crop)))
+                if motion:
+                    box, first, second = motion
+                    details = (frames[0], frames[first], frames[second], frames[-1])
+                    indices.insert(position + 1, source_count + len(pages))
+                    pages.append(_TimelinePage(_MOTION_VIEW, details, (), tuple(box)))
     labels = tuple(page.label() for page in pages)
     if orientation == context.get("face_orientation_samples"):
         if indices == previous and labels == tuple(image.role for image in evidence.images[source_count:]):
@@ -317,6 +331,8 @@ async def freeze_video_overview(
     context = {key: value for key, value in context.items() if not key.startswith("video_overview_")}
     if desktop_loop:
         context["video_overview_subject_crop"] = subject_crop
+        if motion:
+            context["video_overview_motion_window"] = motion
         if orientation is not None:
             context["face_orientation_samples"] = orientation
     if indices != list(range(source_count)) or pages:
@@ -334,6 +350,8 @@ def video_overview(evidence: ReviewEvidence, *, full_frames: bool = False) -> Re
     if full_frames:
         # 保留总览中的参考和局部对照；任一采样时刻都可能需要查验原帧。
         timed = [i for i, entry in enumerate(evidence.images) if entry.role.startswith(_FULL_FRAME_PREFIX)]
+        if context.get("isolated_subject") and timed and timed[0] in indices:
+            timed = timed[1:]
         indices = [*(i for i in indices if i not in timed), *timed]
     context = {key: value for key, value in context.items() if not key.startswith("video_overview_")}
     context.pop("desktop_loop_review", None)

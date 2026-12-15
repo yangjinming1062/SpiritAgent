@@ -6,6 +6,7 @@ import { RENDERER_TIMINGS } from '@/shared/constants'
 import { captureAuthScope } from '@/shared/lib/authed-api'
 import { acquireStageVideo, loadAssetDataUrl, stageAssetRequest } from '@/shared/lib/media-cache'
 import { createStageVideoLayer } from '@/shared/lib/stage-video-layer'
+import { frameDimensions } from '@/shared/lib/video-transition'
 import { $lifeStageMedia, type LifeStageMedia } from '@/shared/store/window-stage'
 import { useStrings } from '@/shared/strings'
 import { BTN_SUBTLE } from '@/ui'
@@ -16,12 +17,6 @@ import styles from './surface-companion.module.css'
 interface DisplayedFrame<Element extends HTMLImageElement | HTMLVideoElement> {
   source: LifeStageMedia
   element: Element
-}
-
-function frameDimensions(element: HTMLImageElement | HTMLVideoElement): [number, number] {
-  return element instanceof HTMLVideoElement
-    ? [element.videoWidth, element.videoHeight]
-    : [element.naturalWidth, element.naturalHeight]
 }
 
 function sameEnvironment(previous: LifeStageMedia, current: LifeStageMedia): boolean {
@@ -48,6 +43,7 @@ export function FullSceneStage({ owner }: { owner: string }): React.JSX.Element 
   const [retry, setRetry] = useState<{ key: string } | null>(null)
   const firstVideo = useRef<HTMLVideoElement>(null)
   const secondVideo = useRef<HTMLVideoElement>(null)
+  const transition = useRef<HTMLCanvasElement>(null)
   const viewport = useRef<HTMLDivElement>(null)
   const backdrop = useRef<HTMLCanvasElement>(null)
   const imageHost = useRef<HTMLDivElement>(null)
@@ -154,11 +150,13 @@ export function FullSceneStage({ owner }: { owner: string }): React.JSX.Element 
     const second = secondVideo.current
     const container = viewport.current
 
-    if (!first || !second || !container) {
+    if (!first || !second || !container || !transition.current) {
       return
     }
 
     const layer = createStageVideoLayer<LifeStageMedia>([first, second], {
+      transitionFrame: transition.current,
+      visibleImage: () => image.current?.element ?? null,
       presented: (source, element) => {
         activeVideo.current = source && element ? { source: source.value, element } : null
 
@@ -318,7 +316,7 @@ export function FullSceneStage({ owner }: { owner: string }): React.JSX.Element 
           host.replaceChildren(candidate)
           image.current = { source: target, element: candidate }
           presented = true
-          layer?.set(null)
+          layer?.showImage()
           setShowImage(true)
 
           paint = requestAnimationFrame(() => {
@@ -351,6 +349,7 @@ export function FullSceneStage({ owner }: { owner: string }): React.JSX.Element 
         <div className={styles.imageHost} ref={imageHost} />
         <video className={styles.video} muted playsInline preload="auto" ref={firstVideo} />
         <video className={styles.video} muted playsInline preload="auto" ref={secondVideo} />
+        <canvas className={styles.video} ref={transition} />
       </div>
       {((!showVideo && !showImage) || canRetry) && (
         <div className={styles.waiting}>

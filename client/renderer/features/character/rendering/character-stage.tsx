@@ -24,13 +24,14 @@ export function CharacterStage(): React.JSX.Element {
   const root = useRef<HTMLDivElement>(null)
   const first = useRef<HTMLVideoElement>(null)
   const second = useRef<HTMLVideoElement>(null)
+  const transition = useRef<HTMLCanvasElement>(null)
   const layer = useRef<ReturnType<typeof createStageVideoLayer<WindowActorMedia>> | null>(null)
   const [displayed, setDisplayed] = useState<{ media: WindowActorMedia; video: HTMLVideoElement } | null>(null)
   const [size, setSize] = useState({ width: 0, height: 0 })
   const shown = displayed?.media.owner === owner ? displayed : null
 
   useLayoutEffect(() => {
-    if (!first.current || !second.current) {
+    if (!first.current || !second.current || !transition.current) {
       return
     }
 
@@ -45,6 +46,8 @@ export function CharacterStage(): React.JSX.Element {
     }
 
     const player = createStageVideoLayer<WindowActorMedia>([first.current, second.current], {
+      transitionFrame: transition.current,
+      transparent: true,
       presented: (source, video) => setDisplayed(source && video ? { media: source.value, video } : null),
       started: source => report(source.value, 'started'),
       ended: source => report(source.value, 'finished'),
@@ -180,12 +183,13 @@ export function CharacterStage(): React.JSX.Element {
   }
 
   return (
-    <div className="relative h-full w-full overflow-hidden" ref={root}>
+    <div className="relative isolate h-full w-full overflow-hidden" ref={root}>
       <div className="absolute inset-0" style={{ visibility: shown ? 'hidden' : 'visible' }}>
         <OutfitStage active={!shown} size={size} />
       </div>
       <video muted playsInline preload="auto" ref={first} style={videoStyle} />
       <video muted playsInline preload="auto" ref={second} style={videoStyle} />
+      <canvas aria-hidden="true" ref={transition} style={videoStyle} />
     </div>
   )
 }

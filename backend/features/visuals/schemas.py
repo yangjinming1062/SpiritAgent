@@ -197,6 +197,12 @@ class VisualFrameRef(BaseModel):
     content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
+class VisualLoopReference(VisualFrameRef):
+    """本次实际提交的导引画面与预期时间轴。"""
+
+    frame_count: int = Field(gt=1, strict=True)
+
+
 class VisualStudioReference(VisualFrameRef):
     """用户选中的原件；视频记录供供应商匹配的实际媒体规格。"""
 
@@ -719,6 +725,8 @@ class VisualJobProgress(BaseModel):
     motion_replan_count: int = Field(default=0, ge=0, le=1, strict=True)
     motion_replan: VisualMotionReplan | None = Field(default=None, exclude_if=lambda value: value is None)
     motion_prompt: str = ""
+    steady_loop: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
+    loop_reference: VisualLoopReference | None = Field(default=None, exclude_if=lambda value: value is None)
     motion_observation_hash: str | None = Field(
         default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
     )
@@ -739,6 +747,13 @@ class VisualJobProgress(BaseModel):
     failure_reason: str = ""
     source_path: str | None = None
     rejected_video_sources: list[RejectedVisualVideo] = Field(default_factory=list)
+
+    def clear_motion(self) -> None:
+        """画面或时长变化后，旧拍摄方案和对应的导引图都不能沿用。"""
+        self.motion_prompt = ""
+        self.motion_observation_hash = None
+        self.steady_loop = False
+        self.loop_reference = None
 
 
 def visual_snapshot_hash(snapshot: VisualSnapshot) -> str:

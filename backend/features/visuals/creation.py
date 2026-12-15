@@ -29,8 +29,8 @@ from .prompts import (
     ACTOR_OPENING_REQUIREMENTS,
     ACTOR_PLAN_OUTPUT,
     ACTOR_SCREEN_REQUIREMENT,
+    CHARACTER_LOOP_MOTION,
     CINEMATIC_PLAN_OUTPUT,
-    DESKTOP_LOOP_MOTION,
     VISUAL_CREATION_PLAN,
     VISUAL_OPENING_REPAIR,
     VISUAL_USER_IMAGE_DIRECTION,
@@ -173,10 +173,12 @@ async def ensure_creation_plan(
         "kind": video_generation_kind(snapshot) if job.target_kind == "video" else snapshot.action.clip_kind,
         "duration_seconds": progress.duration_seconds,
     }
+    loop = job.target_kind == "video" and video_generation_kind(snapshot) == "loop"
+    prompt = VISUAL_CREATION_PLAN + ("\n" + CHARACTER_LOOP_MOTION if loop else "")
     if snapshot.kind == "actor":
         decision = await vision_chat_json(
             user_id,
-            VISUAL_CREATION_PLAN + "\n" + ACTOR_OPENING_REQUIREMENTS + "\n" + ACTOR_PLAN_OUTPUT,
+            prompt + "\n" + ACTOR_OPENING_REQUIREMENTS + "\n" + ACTOR_PLAN_OUTPUT,
             payload,
             response_model=_ActorCreationDecision,
             schema_name="visual_creation_plan",
@@ -186,9 +188,7 @@ async def ensure_creation_plan(
             task=AiTaskKey.visuals,
         )
     else:
-        prompt = VISUAL_CREATION_PLAN + "\n" + CINEMATIC_PLAN_OUTPUT
-        if job.target_kind == "video" and video_generation_kind(snapshot) == "loop":
-            prompt += "\n" + DESKTOP_LOOP_MOTION
+        prompt += "\n" + CINEMATIC_PLAN_OUTPUT
         decision = await vision_chat_json(
             user_id,
             prompt,
@@ -219,7 +219,7 @@ async def ensure_creation_plan(
     progress.outfit_crop = (
         decision.outfit_crop if isinstance(decision, _ActorCreationDecision) and progress.reuse_outfit_pose else None
     )
-    progress.motion_prompt = ""
+    progress.clear_motion()
 
 
 async def ensure_opening_repair(
@@ -481,5 +481,5 @@ def begin_opening_repair(
     progress.video_evidence = None
     progress.image_confirmed = False
     progress.image_only = True
-    progress.motion_prompt = ""
+    progress.clear_motion()
     progress.failure_reason = ""

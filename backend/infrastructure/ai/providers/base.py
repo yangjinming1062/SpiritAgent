@@ -255,6 +255,7 @@ class VideoGenRequest:
     opening_frame_prompt: str | None = None  # 开场图消费场景与参考职责，不带视频的时序指令
     opening_composition_goal: str | None = None  # 本地姿势纠偏的单幅开场，交给头像和造型构图流程
     fixed_ambient_scene: bool = False  # 原目标要求锁定机位和静物布局，仅环境细节流动
+    steady_loop: bool = False  # 仅在固定机位、段内可重复经过同一姿态的循环中使用开场导引
     observed_hold_images: tuple[str, str] | None = None  # 原片已拍到的起始姿势和动作到位姿势
     pose_goal: str | None = None  # 出镜视频的活动，合成开场时只取起始瞬间
     compose_activity_opening: bool = False  # 匹配的身体与造型可按完整活动提取开场，再校准面容
@@ -316,6 +317,10 @@ class VideoGenProvider(BaseProvider):
 
     async def reference_video_ready(self) -> bool:
         return self.supports_reference_videos
+
+    async def steady_loop_frame_count(self, duration: int) -> int | None:
+        """采用固定机位导引时交付的原生帧数。未提供此流程时返回空值。"""
+        return None
 
     def native_resolution(self, resolution: str) -> str | None:
         """把输入档位映射为供应商原生档位，用于提交及模式上限检查。"""

@@ -1,6 +1,7 @@
 import { RENDERER_TIMINGS } from '@/shared/constants'
 import { $dayPhase, ambientPhaseFilter } from '@/shared/lib/day-phase'
 import { mediaBlob } from '@/shared/lib/media-object-url'
+import { createTransitionLayer } from '@/shared/lib/video-transition'
 import { backgroundMedia } from '@/shared/platform/desktop'
 import {
   DEFAULT_STAGE_LAYOUT,
@@ -27,7 +28,6 @@ import {
   waitForFrame
 } from './dual-buffer'
 import { createReceiptLog, deliverPlayback } from './receipt'
-import { createTransitionLayer } from './transition'
 
 const FALLBACK_BACKGROUND = 'radial-gradient(circle at center, var(--ui-fill-hover), var(--ui-app-bg) 72%)'
 const IMAGE_DISPLAY_MS = 5_000
@@ -95,7 +95,7 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
   const filterFor = (media: DesktopBackgroundTarget | null): string =>
     ambientPhaseFilter(media?.backgroundKind !== 'scene' || media.phaseMedia, media?.dayPhase ?? undefined)
 
-  const transition = createTransitionLayer(transitionCanvas, filterFor)
+  const transition = createTransitionLayer(transitionCanvas)
 
   function setFill(url: string | null): void {
     fillPosterUrl = url
@@ -427,12 +427,18 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
       return
     }
 
-    transition.capture(slot.element, slot.media)
+    transition.capture(slot.element, filterFor(slot.media))
   }
 
   function show(index: number): void {
     const slot = slots[index]
     const previous = active === null ? null : slots[active]
+
+    // 只交接已经展示的图片，解码期间临时显示的视频封面无需叠在首帧上。
+    if (!previous && staticMedia && !paused) {
+      transition.capture(still, filterFor(staticMedia))
+      transition.fade()
+    }
 
     if (staticMedia && (slot.media?.kind === 'loop' || staticMedia.kind === 'once')) {
       acknowledgeImage(staticMedia, 'interrupted')
@@ -742,6 +748,11 @@ export function createDesktopPlayer(elements: DesktopPlayerElements): () => void
     const theme = normalizeUiTheme(state.theme)
     const playbackChanged = state.paused !== paused
     paused = state.paused
+
+    if (paused && playbackChanged) {
+      transition.reset()
+    }
+
     layout = state.layout
     document.documentElement.dataset.theme = theme
     document.documentElement.dataset.palette = getUiPalette(theme)

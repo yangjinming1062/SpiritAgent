@@ -110,6 +110,19 @@ def _aspect_value(aspect_ratio: str) -> float:
     return ratio
 
 
+def _encode_mp4(nodes: dict[str, dict[str, Any]], crf: int) -> None:
+    save = nodes["15"]["inputs"]
+    del save["codec"]
+    save.update(
+        {
+            "format": "mp4",
+            "format.codec": "h264",
+            "format.codec.encoding": "re-encode",
+            "format.codec.encoding.crf": crf,
+        }
+    )
+
+
 def _add_upscale(nodes: dict[str, dict[str, Any]], width: int, height: int) -> None:
     nodes["50"] = {"class_type": "UpscaleModelLoader", "inputs": {"model_name": _UPSCALE_MODEL}}
     nodes["51"] = {
@@ -132,11 +145,22 @@ def _add_upscale(nodes: dict[str, dict[str, Any]], width: int, height: int) -> N
         output = "52"
     nodes["14"]["inputs"]["images"] = [output, 0]
     # 在透明处理前保留颜色与边缘细节，避免对同一视频做低质量的有损中转。
-    save = nodes["15"]["inputs"]
-    del save["codec"]
-    save.update(
-        {"format": "mp4", "format.codec": "h264", "format.codec.encoding": "re-encode", "format.codec.encoding.crf": 16}
-    )
+    _encode_mp4(nodes, 16)
+
+
+def _guide_frame(nodes: dict[str, dict[str, Any]], key: str, frame: int, image: list[str | int]) -> None:
+    guide = nodes["7"]["inputs"]
+    nodes[key] = {
+        "class_type": "MiniMaxH3AddGuide",
+        "inputs": {
+            "positive": guide["conditioning"],
+            "latent": ["6", 1],
+            "vae": ["4", 0],
+            "frame_idx": frame,
+            "image": image,
+        },
+    }
+    guide["conditioning"] = [key, 0]
 
 
 def _fit_keyframe(
@@ -203,6 +227,11 @@ class LocalVideoGenProvider(VideoGenProvider):
 
     async def check_base_weights(self) -> None:
         _h3_weights(*await self._model_options(), native=False, detail=False)
+
+    async def steady_loop_frame_count(self, duration: int) -> int | None:
+        if self.supports_loop_frames and await supports_nodes(self._client, "MiniMaxH3AddGuide"):
+            return local_video_frame_count(duration)
+        return None
 
     async def reference_video_ready(self) -> bool:
         if not self.supports_reference_videos:
@@ -274,6 +303,13 @@ class LocalVideoGenProvider(VideoGenProvider):
 
     def validate_request(self, req: VideoGenRequest) -> None:
         super().validate_request(req)
+        if req.steady_loop and (
+            not req.first_frame_image
+            or req.first_frame_image != req.last_frame_image
+            or req.reference_images
+            or req.reference_videos
+        ):
+            raise ProviderError("固定姿态循环需要同一份开场图作为首末帧", status_code=400)
         if req.noise_seed is not None and (type(req.noise_seed) is not int or not 0 <= req.noise_seed < 2**64):
             raise ProviderError("local video_gen requires an unsigned 64-bit seed", status_code=400)
         if bool(req.face_guide_frames) != bool(req.face_stage):
@@ -414,29 +450,9 @@ class LocalVideoGenProvider(VideoGenProvider):
                 first_frame=anchors[0],
                 last_frame=anchors[-1],
             )
-            conditioning = ["6", 0]
             for index, anchor in zip(req.face_guide_frames[1:-1], anchors[1:-1], strict=True):
-                key = f"guide_{index}"
-                nodes[key] = {
-                    "class_type": "MiniMaxH3AddGuide",
-                    "inputs": {
-                        "positive": conditioning,
-                        "latent": ["6", 1],
-                        "vae": ["4", 0],
-                        "image": anchor,
-                        "frame_idx": index,
-                    },
-                }
-                conditioning = [key, 0]
-            nodes["7"]["inputs"]["conditioning"] = conditioning
-            nodes["15"]["inputs"] = {
-                "video": ["14", 0],
-                "filename_prefix": nodes["15"]["inputs"]["filename_prefix"],
-                "format": "mp4",
-                "format.codec": "h264",
-                "format.codec.encoding": "re-encode",
-                "format.codec.encoding.crf": 14,
-            }
+                _guide_frame(nodes, f"guide_{index}", index, anchor)
+            _encode_mp4(nodes, 14)
             return nodes
         if opening_files is None and (reference_image_names or reference_video_names):
             nodes["6"] = {
@@ -486,21 +502,8 @@ class LocalVideoGenProvider(VideoGenProvider):
                 output = ["hold_opening", 0]
                 end_frame = _fit_keyframe(nodes, "fit_last", ["hold_resting", 0], width, height)
                 nodes["6"]["inputs"]["last_frame"] = end_frame
-                conditioning = ["6", 0]
                 for position, fraction in enumerate((0.42, 0.78)):
-                    key = f"hold_guide_{position}"
-                    nodes[key] = {
-                        "class_type": "MiniMaxH3AddGuide",
-                        "inputs": {
-                            "positive": conditioning,
-                            "latent": ["6", 1],
-                            "vae": ["4", 0],
-                            "frame_idx": round((length - 1) * fraction),
-                            "image": end_frame,
-                        },
-                    }
-                    conditioning = [key, 0]
-                nodes["7"]["inputs"]["conditioning"] = conditioning
+                    _guide_frame(nodes, f"hold_guide_{position}", round((length - 1) * fraction), end_frame)
             else:
                 opening_nodes, output = qwen_opening_nodes(
                     req.opening_frame_prompt or req.prompt,
@@ -541,7 +544,16 @@ class LocalVideoGenProvider(VideoGenProvider):
             else:
                 nodes["17"] = {"class_type": "LoadImage", "inputs": {"image": last_frame_name}}
                 nodes["6"]["inputs"]["last_frame"] = _fit_keyframe(nodes, "fit_last", ["17", 0], width, height)
-        if upscale:
+        if req.steady_loop:
+            # 交付端用原图恢复纹理。保留原生采样，避免逐帧超分重画眼睛与发丝。
+            # 短循环保留足够长的一段自由运动，密集的重复导引会令呼吸停滞。
+            for position, fraction in enumerate((0.45,) if req.duration <= 5 else (0.33, 0.69)):
+                _guide_frame(
+                    nodes, f"pose_{position}", round((length - 1) * fraction), nodes["6"]["inputs"]["first_frame"]
+                )
+            del nodes["14"]["inputs"]["audio"], nodes["13"], nodes["5"]
+            _encode_mp4(nodes, 12)
+        elif upscale:
             _add_upscale(nodes, width, height)
         return nodes
 
@@ -549,8 +561,10 @@ class LocalVideoGenProvider(VideoGenProvider):
         req = await _adaptive_request(req)
         self.validate_request(req)
         files, opening = await self._resolve_model_files(req)
-        upscale = not req.face_stage and _UPSCALE_MODEL in await loader_options(
-            self._client, "UpscaleModelLoader", "model_name"
+        upscale = (
+            not req.face_stage
+            and not req.steady_loop
+            and _UPSCALE_MODEL in await loader_options(self._client, "UpscaleModelLoader", "model_name")
         )
         hold_sources = None
         if (

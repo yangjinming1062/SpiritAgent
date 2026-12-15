@@ -1,5 +1,6 @@
 """在实际帧序列中选出可能短暂失焦或变形的面部证据。"""
 
+from bisect import bisect_left
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -52,6 +53,20 @@ def _face_signal(pixels: np.ndarray, box: FaceBox, scale: float) -> tuple[np.nda
     return luma, float(np.abs(fine).mean())
 
 
+def _brief_change(before: np.ndarray, current: np.ndarray, after: np.ndarray) -> float:
+    # 定位框的像素取整和头部缓慢移动都可能盖过眨眼。只在选帧时对齐相邻缩略图，送检仍取原帧。
+    center = current[6:-6, 6:-6]
+    height, width = center.shape
+
+    def aligned(frame: np.ndarray) -> np.ndarray:
+        _, _, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(frame, center, cv2.TM_CCOEFF_NORMED))
+        return cv2.GaussianBlur(frame[y : y + height, x : x + width], (5, 5), 1)
+
+    a, b, c = aligned(before), cv2.GaussianBlur(center, (5, 5), 1), aligned(after)
+    pulse = np.minimum(np.abs(a - b), np.abs(c - b)) - 0.5 * np.abs(a - c)
+    return float(cv2.blur(pulse, (12, 12))[6:-6, 6:-6].max())
+
+
 def face_timeline_evidence(
     src: Path,
     size: tuple[int, int],
@@ -59,6 +74,8 @@ def face_timeline_evidence(
     indices: tuple[int, ...],
     anchors: dict[int, FaceBox],
     decoder_args: tuple[str, ...],
+    *,
+    sample_brief_motion: bool = False,
 ) -> FaceTimelineEvidence:
     """只排序需要复看的真实帧。短时变化也可能来自眨眼、转头或遮挡。"""
     boxes = _interpolated_boxes(anchors, indices, times)
@@ -68,14 +85,16 @@ def face_timeline_evidence(
     width, height = (max(2, round(side * scale)) for side in size)
     signals: dict[int, tuple[np.ndarray, float]] = {}
     scores: list[tuple[bool, float, FaceTransition]] = []
+    brief: FaceTransition | None = None
+    strongest = 0.0
     count = 0
     with raw_video_frames(src, (width, height), pixel_format="gray", input_args=decoder_args) as frames:
         for following, frame in enumerate(frames):
             count = following + 1
             if count > len(times):
                 raise VideoProcessError("面部扫描的解码帧与时间轴不一致")
-            # 最远比较前后三帧。右侧样本到达后立即评分，保留七帧即可。
-            signals.pop(following - 7, None)
+            # 短时变化检查保留前后各三帧。循环另留 0.4 秒，在 120 fps 上限内覆盖一次眨眼。
+            signals.pop(following - (64 if sample_brief_motion else 7), None)
             if following not in boxes:
                 continue
             pixels = np.frombuffer(frame, dtype=np.uint8).reshape(height, width)
@@ -83,6 +102,13 @@ def face_timeline_evidence(
             if signal is None:
                 continue
             signals[following] = signal
+            if sample_brief_motion:
+                center = bisect_left(times, times[following] - 0.20)
+                left = bisect_left(times, times[following] - 0.40)
+                if left < center < following and left in signals and center in signals:
+                    change = _brief_change(signals[left][0], signals[center][0], signal[0])
+                    if change > strongest:
+                        strongest, brief = change, (left, center, following)
             for offset in (1, 3):
                 previous, index = following - 2 * offset, following - offset
                 if previous not in signals or index not in signals or times[following] - times[previous] > 0.30:
@@ -119,4 +145,6 @@ def face_timeline_evidence(
             transient_frames.append(transition[1])
         if len(selected) == 2:
             break
+    if brief:
+        evidence.update({index: boxes[index] for index in brief})
     return FaceTimelineEvidence(evidence, tuple(sorted(selected)), tuple(sorted(transient_frames)))

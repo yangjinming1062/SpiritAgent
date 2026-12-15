@@ -3,6 +3,7 @@ import { trimOldest } from '@runtime'
 import { RENDERER_TIMINGS } from '../constants'
 
 import type { MediaLease } from './media-cache'
+import { createTransitionLayer } from './video-transition'
 
 export interface StageVideoSource<T> {
   key: string
@@ -17,6 +18,9 @@ export interface StageVideoSource<T> {
 }
 
 interface LayerEvents<T> {
+  transitionFrame: HTMLCanvasElement
+  visibleImage?: () => HTMLImageElement | null
+  transparent?: boolean
   presented: (source: StageVideoSource<T> | null, element: HTMLVideoElement | null) => void
   started: (source: StageVideoSource<T>) => void
   ended: (source: StageVideoSource<T>) => void
@@ -41,6 +45,8 @@ interface Slot<T> {
 
 /** 透明主体与环境共用的双缓冲层；新首帧就绪前保留旧画面，短动作仅回到仍有效的循环。 */
 export function createStageVideoLayer<T>(elements: HTMLVideoElement[], events: LayerEvents<T>) {
+  const transition = createTransitionLayer(events.transitionFrame)
+
   const slots: Slot<T>[] = elements.map(element => ({
     element,
     source: null,
@@ -115,10 +121,16 @@ export function createStageVideoLayer<T>(elements: HTMLVideoElement[], events: L
       slot.frame = null
 
       const boundary = metadata.mediaTime < slot.mediaTime
-      slot.mediaTime = metadata.mediaTime
       const waiting = slots.find(other => other.ready && other.source?.key === selected && other !== slot)
 
       if (boundary && waiting && slot.source?.natural && waiting.source?.natural) {
+        // 循环回卷时 Chromium 可能已经报告新时间，却尚未恢复可绘制的帧。保留上轮时间，等下一帧再交接。
+        if (slot.element.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
+          watchFrame(slot)
+
+          return
+        }
+
         show(waiting)
 
         if (active !== slot) {
@@ -126,6 +138,7 @@ export function createStageVideoLayer<T>(elements: HTMLVideoElement[], events: L
         }
       }
 
+      slot.mediaTime = metadata.mediaTime
       events.frame?.(slot.element)
       watchFrame(slot)
     })
@@ -203,6 +216,22 @@ export function createStageVideoLayer<T>(elements: HTMLVideoElement[], events: L
     }
 
     const previous = active
+
+    if (previous !== slot) {
+      // 同一媒体复用原槽，单次动作和衔接它的视频保留起止姿态。
+      const image = !previous && events.visibleImage?.()
+
+      if (!paused && image && !image.hidden) {
+        transition.capture(image)
+        transition.fade()
+      } else if (!paused && previous?.started && !previous.terminal && previous.source?.loop && slot.source?.loop) {
+        transition.capture(previous.element)
+        transition.fade(events.transparent ? slot.element : undefined)
+      } else {
+        transition.reset()
+      }
+    }
+
     active = slot
     slot.element.style.opacity = '1'
 
@@ -241,6 +270,7 @@ export function createStageVideoLayer<T>(elements: HTMLVideoElement[], events: L
 
     if (active === slot) {
       active = null
+      transition.reset()
 
       if (fallback) {
         show(fallback)
@@ -353,13 +383,42 @@ export function createStageVideoLayer<T>(elements: HTMLVideoElement[], events: L
 
     paused = value
 
+    if (paused) {
+      transition.reset()
+    }
+
     if (active) {
       start(active)
     }
   }
 
+  function clear(toImage: boolean): void {
+    if (toImage && active?.started && !active.element.error) {
+      transition.capture(active.element)
+      transition.fade()
+    } else {
+      transition.reset()
+    }
+
+    selected = fallbackKey = active = null
+
+    for (const slot of slots) {
+      if (slot.source && !slot.terminal) {
+        events.interrupted?.(slot.source)
+      }
+    }
+
+    slots.forEach(reset)
+    events.presented(null, null)
+  }
+
   return {
     setPaused,
+    showImage(): void {
+      if (!disposed) {
+        clear(true)
+      }
+    },
     cancelPending(): void {
       selected = active?.source?.key ?? null
       fallbackKey = null
@@ -381,23 +440,14 @@ export function createStageVideoLayer<T>(elements: HTMLVideoElement[], events: L
         return
       }
 
-      selected = source?.key ?? null
-      fallbackKey = baseKey
-
       if (!source) {
-        active = null
-
-        for (const slot of slots) {
-          if (slot.source && !slot.terminal) {
-            events.interrupted?.(slot.source)
-          }
-        }
-
-        slots.forEach(reset)
-        events.presented(null, null)
+        clear(false)
 
         return
       }
+
+      selected = source.key
+      fallbackKey = baseKey
 
       // 已终态的任务不重装；无独立任务身份的基础媒体按版本抑制解码失败后的自动重试。
       const mediaKey = source.mediaKey ?? source.key
@@ -496,6 +546,7 @@ export function createStageVideoLayer<T>(elements: HTMLVideoElement[], events: L
     },
     dispose(): void {
       disposed = true
+      transition.reset()
       active = null
       removers.forEach(remove => remove())
 

@@ -6,6 +6,7 @@ from .prompts import (
     ACTOR_VIDEO_REACTION_FRAMING,
     CINEMATIC_VIDEO_FRAMING,
     SCENE_VIDEO_MOTION_TEMPLATE,
+    STEADY_LOOP_SHOT,
     VISUAL_VIDEO_LOOP,
     VISUAL_VIDEO_MOTION_TEMPLATE,
     VISUAL_VIDEO_ONCE,
@@ -51,8 +52,13 @@ def video_generation_prompt(
     aspect_ratio: str,
     feedback: str,
     video_feedback: str,
+    steady_loop: bool,
 ) -> str:
     clip_kind = video_generation_kind(source)
+    if steady_loop:
+        # 运动规划已按优先级整合用户要求。重复附加旧方案中的可选动作，会让视频模型把它们当作分镜。
+        background = ACTOR_VIDEO_BACKGROUND if source.kind == "actor" else ""
+        return background + STEADY_LOOP_SHOT.format(motion=progress.motion_prompt)
     constraints = []
     if source.kind != "scene" and source.action.motion_intensity_explicit:
         constraints.append("动作定义中用户指定的幅度：" + _MOTION_EFFECTS[source.action.motion_intensity])

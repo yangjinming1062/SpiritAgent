@@ -501,12 +501,18 @@ async def dispatch_play_command(
         update={"play_id": play_id, "target_surface": presentation.surface, "playback_clip_kind": clip_kind}
     )
     previous = presented_item(state, loop=True)
+    # 已审核的同图循环可直接回到首帧。不同作品间仍由播放器核对输入摘要，失配时淡入。
     natural = (
-        previous is not None
-        and previous.media_kind == "video"
-        and item.media_kind == "video"
+        item.media_kind == "video"
         and item.input_image_hash is not None
-        and previous.input_image_hash == item.input_image_hash
+        and (
+            (clip_kind == "loop" and snapshot.source.kind != "analysis" and snapshot.source.presentation_approved)
+            or (
+                previous is not None
+                and previous.media_kind == "video"
+                and previous.input_image_hash == item.input_image_hash
+            )
+        )
     )
     composition = stage_composition(state)
     command = VisualPlayCommand(

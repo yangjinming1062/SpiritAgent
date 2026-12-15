@@ -2,9 +2,11 @@
 
 import hashlib
 from functools import lru_cache
+from itertools import combinations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import cv2
 import numpy as np
 from PIL import Image, ImageFilter, ImageOps
 
@@ -12,6 +14,7 @@ from infrastructure.logger import get_logger
 
 from .desktop import DesktopVideoFrames, closest_frame, sample_size, sample_times
 from .face_detail import subject_horizontal_span
+from .face_timeline import FaceBox
 from .ffmpeg import VideoProcessError, raw_video_frames
 from .inference import cpu_session, review_model_path
 
@@ -21,6 +24,37 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 _POSE_MODEL = "movenet-singlepose-lightning.onnx"
 _POSE_SHA256 = "1ad4f8d6c2f776a9967db3993c9ca740bc350104f9d37c151dc183fc29a464ad"
+
+
+def loop_motion_window(frames: tuple[bytes, ...], region: FaceBox) -> tuple[FaceBox, int, int] | None:
+    """在同一头肩区域定位值得放大对照的两个段内时刻。亮度变化仅用于选图。"""
+    left, top, right, bottom = region
+    width, height = right - left, bottom - top
+    if len(frames) < 4 or min(width, height) < 3:
+        return None
+    # 先在缩略图上找变化集中处，送检时仍从冻结全帧裁切，保持位置和比例不变。
+    side = 120
+    edge = side // 3
+    previews = []
+    for data in frames:
+        frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_GRAYSCALE)
+        if frame is None or frame.shape[0] < bottom or frame.shape[1] < right:
+            return None
+        previews.append(cv2.resize(frame[top:bottom, left:right], (side, side), interpolation=cv2.INTER_AREA))
+    changes = np.std(previews, axis=0, dtype=np.float32)
+    local = cv2.blur(changes, (edge, edge), anchor=(0, 0))
+    _, peak, _, (x, y) = cv2.minMaxLoc(local[: side - edge + 1, : side - edge + 1])
+    if peak < 1:
+        return None
+    tiles = [image[y : y + edge, x : x + edge] for image in previews]
+    first, second = max(
+        combinations(range(1, len(tiles) - 1), 2),
+        key=lambda pair: cv2.norm(tiles[pair[0]], tiles[pair[1]], cv2.NORM_L1),
+    )
+    if np.array_equal(tiles[first], tiles[second]):
+        return None
+    x0, y0 = left + round(x * width / side), top + round(y * height / side)
+    return (x0, y0, x0 + round(width / 3), y0 + round(height / 3)), first, second
 
 
 @lru_cache(maxsize=1)

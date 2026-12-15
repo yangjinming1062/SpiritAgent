@@ -260,6 +260,7 @@ def _publish_entity(
         "media_kind": asset.media_kind,
         "title": asset.catalog_title,
         "description": description,
+        "outfit_description": asset.outfit_description,
         "content_hash": media.content_hash,
         **source,
         "media_path": media.path,
@@ -380,6 +381,19 @@ async def publish_visual_result(
             or (job.purpose == "upgrade" and (previous is None or previous.id != original.version_id))
         ):
             raise VisualStateError("无法确认本次使用的原图，请刷新后重试")
+    # 仅重做运动时沿用该画面已有的穿搭说明。重拍或换造型不能借用上一版。
+    if (
+        previous is not None
+        and asset.media_kind == "video"
+        and not asset.outfit_description
+        and previous.outfit_description
+        and job.outfit_id is not None
+        and previous.outfit_id == job.outfit_id
+        and (opening := roles.get("input"))
+        and references[opening].content_hash
+        == (previous.content_hash if previous.media_kind == "image" else previous.input_image_hash)
+    ):
+        asset = asset.model_copy(update={"outfit_description": previous.outfit_description})
     item, version, links = _publish_entity(
         "published",
         job,

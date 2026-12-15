@@ -170,6 +170,7 @@ def review_face_details(
     background: tuple[int, int, int] | None = None,
     decoder_args: tuple[str, ...] = (),
     scan_timeline: bool = True,
+    sample_brief_motion: bool = False,
 ) -> tuple[tuple[tuple[float, bytes], ...], bytes | None, tuple[float, ...]]:
     path = review_model_path(_MODEL)
     if not frames or not path.is_file():
@@ -197,7 +198,15 @@ def review_face_details(
         if scan_timeline:
             extra = {}
             try:
-                timeline = face_timeline_evidence(source, display_size, times, frame_indices, boxes, decoder_args)
+                timeline = face_timeline_evidence(
+                    source,
+                    display_size,
+                    times,
+                    frame_indices,
+                    boxes,
+                    decoder_args,
+                    sample_brief_motion=sample_brief_motion,
+                )
                 extra, transitions, transient_frames = timeline.boxes, timeline.transitions, timeline.transient_frames
             except (VideoProcessError, OSError, ValueError):
                 logger.warning("Using sampled frames for an unavailable face timeline", exc_info=True)
@@ -357,7 +366,8 @@ def face_sequence_sheet(
             original = ("R", encoded.getvalue())
         # 同屏保留均匀抽样及全片扫描找到的短暂变化。
         times = tuple(time for time, _ in details)
-        tiles = [(f"{n}    {time:.2f} s", pixels) for n, (time, pixels) in enumerate(details, 1)]
+        # 时间直接作为画格编号，避免将样本序号误读为闭眼或失焦的持续秒数。
+        tiles = [(f"{time:.3f} s", pixels) for time, pixels in details]
         return times, _face_rows([[original, *tiles[i : i + 3]] for i in range(0, len(tiles), 3)])
     except Exception:
         logger.warning("Using individual face crops for video review", exc_info=True)

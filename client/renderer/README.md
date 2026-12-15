@@ -22,5 +22,6 @@
 - [精灵](features/character/sprite-stage.tsx)与[手势](features/character/sprite/gesture.ts)按同一透明度判定命中，异常回退穿透。指针全抬起或失焦时释放捕获。
 - [舞台计划](features/creation/visuals/stage-plan.ts)与[导演](features/creation/visuals/director.ts)选片。[生活区](app/workflows/life-presentation.ts)与[桌面](app/windows/desktop/)按实际首帧确认，失败保留仍适用的画面。[回执](features/creation/visuals/performance.ts)按播放和客户端身份串行交付，重试不重新点播。
 - [背景播放器](app/windows/desktop/player/engine.ts)仅在媒体修订变化时换源，暂停、换主题与调整布局只同步状态。换号或退出桌面时释放播放器与背景数据。
+- [舞台双缓冲](shared/lib/stage-video-layer.ts)和桌面共用[换片过渡](shared/lib/video-transition.ts)。不同循环间、完整图片与视频间交接时保留上一幅可见画格，按原位置和裁切淡出。透明角色在独立合成层内同步淡入，避免新轮廓提前露出。回执、透明命中和媒体租约仍跟随视频，暂停、清空或卸载时释放过渡帧。
 
 验证换窗、换号、卸载、迟到回写和播放资格。实机检查静止指针命中、透明、几何、焦点、GPU 回退与音视频播放。

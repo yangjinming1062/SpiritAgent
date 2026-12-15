@@ -6,12 +6,19 @@ from infrastructure.assets.asset_store import compute_file_sha256, save_companio
 from infrastructure.async_io import run_blocking
 from infrastructure.temp_files import media_work_directory
 from infrastructure.video_processing.actor_clip import prepare_actor_clip
+from infrastructure.video_processing.loop_detail import LoopOpening, restore_steady_loop
 
 from .schemas import ActorClipBody, VisualAsset
 
 
-async def prepare_actor_asset(source: Path, user_id: int, directory: str, *, preserve_alpha: bool) -> VisualAsset:
+async def prepare_actor_asset(
+    source: Path, user_id: int, directory: str, *, preserve_alpha: bool, loop_opening: LoopOpening | None = None
+) -> VisualAsset:
     async with media_work_directory(user_id) as root:
+        if loop_opening is not None:
+            restored = root / "restored.mp4"
+            await run_blocking(restore_steady_loop, source, restored, loop_opening)
+            source = restored
         media = await run_blocking(
             prepare_actor_clip,
             source,
