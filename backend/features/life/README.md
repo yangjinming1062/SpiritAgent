@@ -1,25 +1,15 @@
-# 生活状态与执行
+# 生活事项与经历
 
-维护生活状态、持续事项、执行步骤和经历。呈现从生活事实读取，独立于执行结算。
+## 从判断到结算
 
-## 关键入口
+1. [生活判断](../../workflows/life_decisions.py)与夜间计划共用[行动资格](../../workflows/life_capabilities.py)。[提交决定](use_cases.py)时在同一事务保存状态、事项、步骤、事件和通知，为可执行步骤和待生成的[近况媒体](episode_media.py)逐项登记[持久任务](../jobs/README.md)。
+2. [步骤受理](execution.py)与[结算](settlement.py)共用账户状态锁。日常和夜间复用同一步骤的[执行租约](../../workflows/life_execution.py)。提交前复核资格，事务外调用模型与供应商。
+3. 结果未知时核对原请求或任务，已有生成地址则继续接收。结项须有对应目标的实际证据。[舞台呈现](../../workflows/life_presentation.py)只读生活事实。
 
-| 修改任务 | 代码入口 |
-|---|---|
-| 判断与调度 | [life_decisions.py](../../workflows/life_decisions.py)、[scheduling.py](../../workflows/scheduling.py) |
-| 行动、政策与执行 | [actions.py](actions.py)、[execution.py](execution.py)、[life_capabilities.py](../../workflows/life_capabilities.py)、[life_execution.py](../../workflows/life_execution.py) |
-| 事项、事务与结算 | [use_cases.py](use_cases.py)、[service.py](service.py)、[settlement.py](settlement.py)、[lifecycle.py](lifecycle.py) |
-| 上下文、检索与生活页 | [context.py](context.py)、[trajectory.py](trajectory.py)、[search.py](search.py)、[HTTP 路由](../../entrypoints/http/routes/companion_life.py) |
-| 阅读、近况媒体与舞台呈现 | [life_reading.py](../../workflows/life_reading.py)、[episode_media.py](episode_media.py)、[life_presentation.py](../../workflows/life_presentation.py) |
+## 来源与权限
 
-## 内部约束
+- [聊天调整](../../entrypoints/tools/builtin/life_tool.py)只接受本轮已受理消息中的逐字引文与来源 ID，结合整批发言和修正审阅。[生活模块](service.py)复核状态与幂等性。
+- [阅读](../../workflows/life_reading.py)保存实际取得的原文范围、笔记和确认位置，重启从该处继续。[索引](search.py)可重建，故障不能抹去已核实事实。
+- [生活页](trajectory.py)、[模型上下文](context.py)与执行分别取材。私下作品在受理、存档和恢复时须保留访问限制，公开摘选和[原件](../../workflows/life_shared_original.py)分别授权。
 
-- 生活判断提交在同一事务保存状态、事项、步骤、事件与通知。可执行步骤和生成近况的媒体槽位随所属记录写入[持久任务](../jobs/README.md)，由同一派发器认领和接续。步骤受理与结算共用账户状态锁，模型和供应商调用在事务外执行。夜间计划通过同一租约推进关联步骤。
-- 结项须有目标对应的实际证据。结果未知沿原请求或任务核对，已获生成地址但收图失败时从同一媒体链继续。
-- 公开生活页、模型、执行各有独立投影。私作在受理、文件和恢复中保留访问范围。公开摘选与原件分别授权。检索索引可重建，索引故障保留已核实的事实。
-
-## 来源与阅读上下文
-
-- [聊天调整工具](../../entrypoints/tools/builtin/life_tool.py) 按本轮已受理消息核验逐字引文及来源 ID，语义审阅结合整批发言及修正。事项状态和请求幂等由领域层复核。
-- [阅读工作流](../../workflows/life_reading.py) 保存实际取得的来源范围、笔记与已确认阅读位置。重启沿原进度继续，事项成果引用与检索索引沿各自入口维护。
-- 验证并发认领、来源权限、事务回滚和重启。用户指令歧义、来源引用及经历对后续交流的影响用真实模型检验。
+验证并发认领、权限、回滚和重启。用真实模型检查指令歧义、来源引用和经历对后续交流的影响。

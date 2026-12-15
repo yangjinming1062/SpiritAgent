@@ -1,29 +1,16 @@
-# Installer
+# Installer 安装与修复
 
-Tauri 安装器负责首装、覆盖安装和修复。macOS 在现有环境健康时还可直接启动桌面应用。
+Tauri 安装器内含桌面包、Runner wheel 和平台脚本。[启动](src-tauri/src/lib.rs)时仅 macOS 检查完成标记、桌面应用和 Runner，健康则直接启动。强制修复时给完整安装器加 `--repair` 跳过此检查。
 
-## 任务入口
+| 平台 | 默认 Home | 桌面应用 | 安装脚本 |
+|---|---|---|---|
+| Windows | `%LOCALAPPDATA%\SpiritAgent` | `%LOCALAPPDATA%\Programs\SpiritAgent` | [PowerShell 5.1](install.ps1)，保留 UTF-8 BOM |
+| macOS | `~/Library/Application Support/SpiritAgent` | `/Applications/SpiritAgent.app` | [Bash](install.sh) |
 
-| 改动 | 入口 |
-|---|---|
-| 启动、阶段编排和取消 | [lib.rs](src-tauri/src/lib.rs)、[bootstrap.rs](src-tauri/src/bootstrap.rs)、[store.ts](src/store.ts) |
-| 平台安装与 Runner | [install.sh](install.sh)、[install.ps1](install.ps1)、[install_runner.py](install_runner.py) |
-| 路径、资源打包和校验 | [paths.rs](src-tauri/src/paths.rs)、[embedded_payload.rs](src-tauri/src/embedded_payload.rs)、[build.rs](src-tauri/build.rs) |
-| 失败与重试 UI | [failure.tsx](src/routes/failure.tsx) |
+[Home](src-tauri/src/paths.rs)可由 `SPIRITAGENT_HOME` 覆盖。日志在其下的 `logs/bootstrap-installer.log`。改路径须同步两端脚本和桌面端定位。
 
-## 安装与修复
+- [安装流程](src-tauri/src/bootstrap.rs)先[准备 Runner](install_runner.py)。wheel 内含依赖锁和哈希，安装 uv、Python 与依赖可能需要联网。桌面包的 `runner-wheel.sha256` 对应 Home 下 `runner/envs/<哈希>`。
+- 切换桌面包失败时保留旧应用对应的 Runner。Windows NSIS 开始替换后延迟响应取消。[重试](src/routes/failure.tsx)须复查实际产物。
+- Windows NSIS 升级保留本地数据。普通卸载会尝试删除整个默认 Home，锁定文件可延至重启清理，自定义 Home 需另行处理。
 
-| 用途 | 操作或位置 |
-|---|---|
-| 强制修复 | 用完整安装器加 `--repair`。macOS 常规启动先检查完成标记、桌面应用和 Runner 健康 |
-| 安装 Home 与日志 | Windows `%LOCALAPPDATA%\SpiritAgent`，macOS `~/Library/Application Support/SpiritAgent`。可由 `SPIRITAGENT_HOME` 覆盖。日志在 Home 下 `logs/bootstrap-installer.log` |
-| 桌面应用 | Windows `%LOCALAPPDATA%\Programs\SpiritAgent`，macOS `/Applications/SpiritAgent.app` |
-| Runner 环境 | Home 下 `runner/envs/`，由桌面包中的 `runner-wheel.sha256` 定位 |
-
-- 安装器内含桌面包、Runner wheel 和安装脚本。Runner wheel 内嵌锁定的运行依赖及文件哈希，安装时按目标平台安装并校验。准备 uv、Python 和依赖可能需要联网。改路径同时核对安装器、两端脚本和桌面端定位。
-- 桌面切换失败时保留原应用匹配的 Runner。Windows NSIS 已开始替换时等待当前阶段结束再取消。重试重新检查实际产物。PowerShell 5.1 入口保留 UTF-8 BOM。
-- Windows 卸载会清除默认 Home 及其内容。自定义 Home 需单独处理，Explorer 锁住的 DLL 可在重启后清理。
-
-## 验证
-
-用完整载荷在目标平台验证首装、修复、取消、失败重试与 macOS 快路径，检查签名、桌面和对应 Runner 实际可启动。运行 Cargo 测试前把 `SPIRITAGENT_HOME` 指向专用临时目录并暂存完整载荷。
+在目标平台用[完整载荷](src-tauri/src/embedded_payload.rs)验证首装、修复、取消、失败重试和 macOS 直接启动，检查签名及桌面与 Runner 启动。运行 Cargo 测试前须[暂存载荷](src-tauri/build.rs)，将 `SPIRITAGENT_HOME` 指向专用临时目录。

@@ -1,31 +1,22 @@
-# SpiritAgent 后端启动基准配置文件 (config.toml.example)
-# 仅保留密钥、初始管理员凭据、数据存储等冷启动参数；业务型参数（AI 供应商凭据、模型名称、
-# 图生模型、超时重试、接口限流、远程访问等）在后台管理页面（/admin/）动态配置，保存后实时
-# 持久化至数据库且热生效，无需重启容器。资讯来源的平台登录凭证由用户在客户端按账户配置；
-# 后台仅维护采集服务连接和预算。
-# 使用方法：复制本文件为 `config.toml` 并按实际环境修改；`config.toml` 已被 Git 忽略。
-# 配置优先级：系统环境变量 > .env > config.toml > config.toml.example
+# 复制为 config.toml。模型与运营参数在 /admin/ 管理，资讯凭证由用户在客户端设置。
+# 启动配置依次取环境变量、.env、config.toml 和本示例。数据库中的运营设置加载后覆盖对应值。
 
 [runtime]
-# FastAPI / OpenAPI 文档标题
 app_name = "SpiritAgent Backend"
-# 对外基础地址（如 http://your.domain:10620）：预填激活码 baseUrl、视频附件走公网绝对 URL；
-# 留空为本地模式（视频内联发送，单文件 50MB 上限）
+# 对外地址用于激活码预填、手机访问和视频直连，填写协议、主机与可选端口，不含路径。
+# 留空时无法扫码，视频改为内联，单文件受会话配额和 50 MiB 双重限制。
 public_base_url = ""
 
 [auth]
-# 以下三项密钥为空或仍为本示例值时后端拒绝启动（示例值随仓库公开）。
-# JWT 签名私钥（随机强密钥，长度需 ≥ 16 个字符）
+# 必须替换两项签名密钥和管理员密码。空值或示例值会阻止启动。
+# JWT 签名密钥须随机生成，至少 16 个字符。
 jwt_secret_key = "replace-this-with-a-strong-secret"
-# JWT 签名算法
 jwt_algorithm = "HS256"
-# 伙伴资产 URL 的 HMAC 签名密钥（防止未授权访问）
+# 伙伴资产 URL 的 HMAC 签名密钥。
 companion_asset_signing_key = "replace-this-with-a-companion-asset-signing-key"
-# 管理后台登录用户名
 admin_username = "spiritagent"
-# 管理后台登录密码
 admin_password = "spiritagent@admin123"
 
 [storage]
-# 后端磁盘数据与产物存储根目录（支持相对或绝对路径）
+# 支持绝对路径。相对路径以 Backend 根目录为准。
 data_dir = "./data"

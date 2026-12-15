@@ -1,13 +1,7 @@
-# 动作素材
+# 动作定义与评审
 
-维护动作定义、内置目录及语义评审。成品质量由制作链检查。
+- [内置动作](presets.py)按 `preset_key` 同步，保留动作 ID 和已冻结的影像引用。设计模型共用[动作指引](prompts.py)。
+- [草稿](interpret.py)按账户加锁[受理与去重](service.py)。定义变化触发新评审，[语义评审](review.py)只认领和结算当前修订，与未终结的生活步骤同事务写回。
+- 技术失败与语义结论分开记录。[重启或账户恢复](lifecycle.py)时结束遗留评审，不自动重复付费。
 
-| 修改任务 | 代码入口 |
-|---|---|
-| 描述转草稿、受理、编辑与查询 | [interpret.py](interpret.py)、[service.py](service.py)、[queries.py](queries.py) |
-| 内置动作与设计指引 | [presets.py](presets.py)、[prompts.py](prompts.py)、[语义词表](../media/visual_semantics.py) |
-| 评审、资产保护与停机恢复 | [review.py](review.py)、[asset_references.py](asset_references.py)、[lifecycle.py](lifecycle.py) |
-
-- 内置动作按 `preset_key` 匹配，启动同步保持动作 ID 与已冻结的成品引用。动作设计指引由可设计动作的模型调用共享。
-- 受理按账户锁去重，评审按修订认领与写回。复核技术失败、编辑或恢复导致的旧结论迟到。关联生活步骤同事务结算，已终结步骤保持历史结果。
-- 验证重复提交、引用缺失、并发编辑、取消与重启。语义评审质量使用真实输入验证。
+用真实描述验证评审，另查重复提交、引用缺失、编辑或取消后的迟到结论及重启。

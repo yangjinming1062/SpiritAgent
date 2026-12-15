@@ -1,20 +1,16 @@
 # macOS 桌面原生模块
 
-Node-API 模块管理自有桌面表面的层级、应用元数据和辅助功能窗口操作。模式交接由 [Client 主进程](../main/lifecycle/desktop-macos-host.ts)负责。
+[Node-API 入口](desktop-macos.mm)由[主进程](../main/lifecycle/desktop-macos-host.ts)调用。[宿主](host.mm)在主线程处理 AppKit 表面与图标绘制，后台执行读盘与辅助功能（AX）操作。排队计入时限，已提交给系统的操作超时后须核实结果。
 
-| 改动 | 入口 |
+| 入口 | 约束 |
 |---|---|
-| 导出与共享宿主 | [desktop-macos.mm](desktop-macos.mm)、[host.mm](host.mm) |
-| 表面与 Space | [surfaces.mm](surfaces.mm) |
-| 应用目录、窗口与操作 | [applications.mm](applications.mm)、[windows.mm](windows.mm)、[actions.mm](actions.mm) |
-
-- AppKit 表面和图标绘制在主线程进行，读盘与 AX 调用在后台。排队计入预算，已交给系统且超时的操作保留未知结果。
-- 应用目录一次遍历各来源，统一去重并保留已取得的有效条目。读取受时间、目录深度和应用数量限制，无法验证的来源带回失败原因。
-- 背景在桌面图标下方，交互窗使用普通层。屏幕与 AX 坐标使用主屏左上原点的逻辑坐标，由主进程转交互屏本地 DIP。
-- Space 变化时撤销旧窗口 ID。仅在当前 Space 观察过的窗口才保留最小化后的归属。跨屏操作复核身份、屏幕及模态限制，关闭经系统按钮，保存提示由应用处理。
+| [桌面层级](surfaces.mm) | 背景在图标下，交互窗用普通层。屏幕和 AX 以主屏左上为逻辑原点，主进程转为交互屏本地 DIP |
+| [应用目录](applications.mm) | 限时、限深度和数量扫描，跨来源去重。保留有效项并按来源报告失败 |
+| [窗口识别](windows.mm) | 切换 Space 即作废旧 ID。仅当前 Space 已识别的窗口可在最小化后保留归属 |
+| [窗口操作](actions.mm) | 复核身份、屏幕与模态状态。全屏须先退出再迁移。仅通过系统按钮请求关闭，保存提示由原应用处理 |
 
 ## 构建与验证
 
-macOS 12 及以上，arm64 和 x64 分别构建。在 macOS 配好 Xcode CLT 后从仓库根执行 `pnpm --dir client build:native`，架构和产物由 [build-desktop-macos.cjs](../scripts/build-desktop-macos.cjs)定义。
+macOS 安装 Xcode CLT 后，在仓库根执行 `pnpm --dir client build:native`。[构建脚本](../scripts/build-desktop-macos.cjs)按 arm64、x64 分别编译，部署目标默认 12.0，可用 `MACOSX_DEPLOYMENT_TARGET` 覆盖。
 
-加载、权限状态和元数据可只读检查。窗口枚举、激活、关闭和迁移在授权图形会话实机验收。只读探针保持权限和窗口状态原样。
+只读检查加载、权限和元数据，保持授权与窗口状态不变。枚举、激活、迁移和关闭须在已授权的图形会话实测。

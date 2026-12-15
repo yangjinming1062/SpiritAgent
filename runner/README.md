@@ -1,50 +1,34 @@
-# Runner
+# Runner 本机工具
 
-Runner 在用户设备执行本机工具，后端账户凭据由宿主应用持有。
+[启动入口](spirit_agent_runner/__main__.py)仅支持 Windows 和 macOS。宿主保管后端账户凭据，通过 `--desktop-endpoint` 和环境变量 `SPIRITAGENT_DESKTOP_TOKEN` 连接 Runner。
 
-## 任务入口
+## 调用与恢复
 
-| 改动 | 入口 |
-|---|---|
-| 工具定义、探测及执行 | [features](spirit_agent_runner/features/)、[运行时目录](spirit_agent_runner/runtime/tools.py)、[ToolDefinition](spirit_agent_runner/contracts/tooling.py) |
-| RPC、配置与调用恢复 | [RPC](spirit_agent_runner/transport/rpc.py)、[application.py](spirit_agent_runner/runtime/application.py)、[calls.py](spirit_agent_runner/runtime/calls.py)、[journal.py](spirit_agent_runner/runtime/journal.py) |
-| 终端、SSH 与代码 | [execution](spirit_agent_runner/features/execution/) |
-| 浏览器、桌面和文件 | [browser](spirit_agent_runner/features/browser/)、[desktop](spirit_agent_runner/features/desktop/)、[files](spirit_agent_runner/features/files/)、[file_safety.py](spirit_agent_runner/infrastructure/file_safety.py) |
-| 启动与资源装配 | [bootstrap.py](spirit_agent_runner/bootstrap.py) |
+[装配入口](spirit_agent_runner/bootstrap.py)管理资源。[RPC](spirit_agent_runner/transport/rpc.py)调用[运行时](spirit_agent_runner/runtime/application.py)，[执行器](spirit_agent_runner/runtime/tools.py)按[工具定义](spirit_agent_runner/contracts/tooling.py)探测并调用能力。定义与实现同放 `features`，通用原语归 `infrastructure`。
 
-## 装配、调用与资源
+- [调用](spirit_agent_runner/runtime/calls.py)固定配置快照与取消信号。退出先停止接单并收尾调用。各能力管理自己的资源，操作结束才释放租约。
+- 带 `call_id` 的请求须先在[本机 SQLite 日志](spirit_agent_runner/runtime/journal.py)认领。专用线程串行读写。重复请求按工具名和参数指纹核对，匹配则复用已有终态。取消、进程异常或结果未知时先核实副作用。
+- [代码执行](spirit_agent_runner/features/execution/code/)使用独立 Python 进程，权限继承执行环境。执行模式决定目录、解释器与环境变量。子调用复用执行器，另受白名单和预算限制。
 
-`bootstrap` 装配资源，transport 调用 runtime，runtime 通过工具定义访问能力。工具代码与目录就近维护，通用原语归 infrastructure。[分层检查](../scripts/check_runner_architecture.py)核对依赖和资源所有权。
+## 终端与 SSH
 
-- 调用持有固定配置和取消信号。普通调用与代码子调用共用工具执行器，后者还受专用白名单与预算约束。
-- 能力持有环境、浏览器、桌面和文件资源。退出关闭准入并收尾调用，租约在实际操作结束后释放。后台进程保持创建时的环境归属。
-- [调用日志](spirit_agent_runner/runtime/journal.py)用本机 SQLite 事务发布认领与终态，未取得认领时拒绝执行。日志查询和提交使用独立线程。有终态时按原 `call_id` 和请求指纹重放。取消或进程异常退出后，外部副作用仍可能需要核对。
+修改执行类型、SSH 目标或凭据后，如旧命令或后台进程仍占用[环境](spirit_agent_runner/features/execution/manager.py)，新目标的调用会被拒绝。仅改目录或超时时沿用旧环境至空闲。
 
-## 开发与交付
+- [SSH](spirit_agent_runner/features/execution/environments/_env_ssh.py)密码登录依赖 `SSH_ASKPASS_REQUIRE=force`（OpenSSH 8.4+，Windows 8.9+）。远端需 Bash 与 tar，后台进程不支持 stdin。
+- [文件同步](spirit_agent_runner/features/execution/environments/_env_file_sync.py)按 Home 相对路径上传指定凭据与缓存。首次上传后记录远端清单，收尾回传凭据变更和新增或修改的缓存。清单不可用时只核对已上传文件。
+- 两端独立新建同名缓存时保留本机文件。已上传文件双方都改动时以远端为准，更新凭据保留本机权限。
 
-开发与安装使用同一模块。仓库根执行：
+## 权限与验证
+
+[文件准入](spirit_agent_runner/infrastructure/file_safety.py)按规范路径校验，修改时须验证链接与 Windows 联接点。[输出脱敏](spirit_agent_runner/infrastructure/redact.py)按模式匹配，磁盘原文保留。[浏览器导航](spirit_agent_runner/features/browser/tools/navigation.py)检查目标并在重定向后复核落点，实际可达范围由网络出口限制。
+
+[`computer_use`](spirit_agent_runner/features/desktop/cu_schema.py)操作后沿用最近成功捕获的模式复查。[macOS 驱动](spirit_agent_runner/features/desktop/cu_cua_backend.py)依次从 Home 下的 `bin`、依赖 wheel 和 `PATH` 查找。读控件需辅助功能权限，截图需屏幕录制权限。Windows 键鼠作用于实际桌面，目标被遮挡时先置前。
+
+在仓库根运行以下命令，检查依赖与静态工具定义。
 
 ```sh
 uv sync --project runner --frozen
 uv run --project runner --frozen python -I -m spirit_agent_runner --check
 ```
 
-[启动入口](spirit_agent_runner/__main__.py) 在 Windows 和 macOS 使用隔离模式，`SPIRITAGENT_DESKTOP_TOKEN` 由宿主经环境传入。`--check` 校验依赖与静态工具定义，运行态资源另验。
-
-## 终端与子进程
-
-[执行环境](spirit_agent_runner/features/execution/environments/)控制本机与 SSH 的环境租约，切换类型、目标或凭据前先等在途工作结束。SSH 按相对路径同步指定的凭据文件和媒体缓存。建连时记录本次目标的缓存清单，收尾时回传本次新增或修改的缓存。清单不可用时只核对已上传的文件。两端独立新建同名缓存时保留本机文件，更新已有凭据时保留本机访问权限。密码模式依赖 `SSH_ASKPASS_REQUIRE`（OpenSSH 8.4+，Windows 8.9+）。SSH 后台会话不支持 stdin。远端副作用未知时先核对状态。
-
-[代码执行](spirit_agent_runner/features/execution/code/)用独立 Python 进程。执行模式控制目录、解释器和环境变量，代码按执行环境权限运行。浏览器和桌面验证使用已授权的独立会话。设备可探测、请求已受理与操作实际完成分别判断。
-
-## 文件与网络边界
-
-[文件准入](spirit_agent_runner/infrastructure/file_safety.py)使用规范路径，修改规则须覆盖链接和 Windows 联接点。输出中的[脱敏](spirit_agent_runner/infrastructure/redact.py)基于模式识别，磁盘原文保留。[浏览器地址检查](spirit_agent_runner/features/browser/tools/navigation.py)按能力覆盖特定操作，部署时仍由网络出口限制实际可达目标。
-
-## 桌面操控
-
-[`computer_use`](spirit_agent_runner/features/desktop/cu_schema.py) 提供截图、控件检查和键鼠操作。操作后复查沿用最近一次成功捕获的模式。macOS 由 Runner 启动自带驱动，读取控件需要辅助功能权限，截取图像需要屏幕录制权限。Windows 键鼠输入作用于实际桌面，覆盖的目标窗口可能需要先提到前台。
-
-## 验证
-
-修改调用链时覆盖取消、日志重放和退出。文件路径、进程树与桌面输入按宿主实测。SSH 和打包 wheel 分别验证。
+另验取消、日志重放、退出、SSH 和发布 wheel。文件路径和进程树按平台实测。浏览器与桌面使用已授权的独立会话，分别核实能力探测、请求受理和实际结果。

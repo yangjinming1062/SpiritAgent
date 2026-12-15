@@ -1,25 +1,10 @@
 # 对话编排
 
-桌面、手机、自动化及子任务共用的回合执行层，负责上下文、模型调用、工具及交付。
+[回合编排](orchestrator.py)由桌面、手机、自动化和[委派](delegation.py)共用。
 
-## 关键入口
+- **受理**　[账户运行态](../../runtime/chat_accounts.py)持有回合。[会话锁](operations.py)覆盖通话、回合、历史修改和取消收尾。[编辑与新输入](submissions.py)同事务绑定[提交账本](../../features/conversation/submissions.py)，提交后再清理无引用附件。
+- **上下文**　[换回答](../../features/conversation/replacement.py)和恢复共用[摘要边界](../../features/conversation/context_window.py)。分叉重映射引用，[压缩](context_compressor.py)与[截断](message_sanitization.py)保留本轮原文及完整工具批次。回退复用[输入](turn_inputs.py)，重新校验[工具权限](tool_dispatch.py)。
+- **交付**　[流式输出](streaming.py)交付正文后锁定供应商。终态须匹配已交付正文前缀、工具身份与参数。按连续回执恢复气泡。延后回复意图与原提交记录[同事务结算](persistence.py)。
+- **引用**　[回复](reply_delivery.py)仅使用已取得的来源、回忆与附件。台词中的[媒体地址](reply_links.py)取自用户文字或工具返回。媒体按作品身份绑定，[迟到结果](media_followup.py)幂等补交。
 
-| 修改任务 | 代码入口 |
-|---|---|
-| 操作、提交、历史修改 | [operations.py](operations.py)、[submissions.py](submissions.py)、[history_commands.py](history_commands.py) |
-| 回合、工具和委派 | [orchestrator.py](orchestrator.py)、[tool_dispatch.py](tool_dispatch.py)、[delegation.py](delegation.py) |
-| 上下文、系统提示词和预设 | [turn_inputs.py](turn_inputs.py)、[system_prompt.py](system_prompt.py)、[prompt_presets.py](prompt_presets.py) |
-| 压缩、截断和记忆调用 | [context_compressor.py](context_compressor.py)、[message_sanitization.py](message_sanitization.py)、[native_memory.py](native_memory.py) |
-| 模型回退、回复和来源核对 | [model_turn.py](model_turn.py)、[reply_delivery.py](reply_delivery.py)、[reply_links.py](reply_links.py) |
-| 保存、气泡和异步交付 | [persistence.py](persistence.py)、[bubble.py](bubble.py)、[chat_emitter.py](chat_emitter.py)、[媒体跟进](../../features/conversation/media_followup.py) |
-
-## 受理与历史
-
-- 账户任务持有受理记录。会话锁覆盖回合、通话、历史修改和取消收尾。编辑和新输入绑定同事务写入[提交账本](../../features/conversation/submissions.py)，提交后才清理无引用附件。
-- [换回答](../../features/conversation/replacement.py)和恢复共用[摘要边界](../../features/conversation/context_window.py)。分叉重映射引用，截断保留本轮原文与完整工具批次，回退复用输入并重验工具资格。
-
-## 执行与交付
-
-- 模型终态须与已交付正文前缀、工具身份和参数一致。正文交付后锁定供应商，按回执恢复气泡。延后意图与原提交记录同事务结算。
-- 来源、回忆和附件依赖已查得资料及真实回执。媒体气泡按作品身份绑定，迟到结果靠[跟进处理器](../../features/conversation/media_followup.py) 幂等接续。语音合成与保存入口见 [reply_audio.py](../../features/conversation/reply_audio.py)。
-- 核对完整模型请求、工具权限、压缩与重试、回退锁定、取消写库及连接关闭。语音、附件和异步作品检查最终实际交付。
+验证[完整请求](system_prompt.py)、压缩与重试、回退锁定、取消写库、连接关闭，并核对[语音](../../features/conversation/reply_audio.py)、附件和异步作品的最终交付。
