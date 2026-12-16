@@ -95,6 +95,7 @@ from .schemas import (
     carries_character,
     carries_scene,
 )
+from .stage_preparation import StageSchedule, stage_schedule
 from .stage_selection import (
     StageMediaCandidate,
     actor_options,
@@ -106,6 +107,7 @@ from .stage_selection import (
     phase_compatible,
     project_stage_intent,
     rank_stage_variants,
+    routine_matches,
     scene_matches,
     stage_activity,
     stage_day_phase,
@@ -1028,14 +1030,15 @@ async def _default_wallpaper(
 class VisualCreationPreferences:
     target_width: int | None = None
     target_height: int | None = None
+    default_visual_id: int | None = None
 
 
 async def creation_preferences(db: AsyncSession, user_id: int) -> VisualCreationPreferences:
     row = (
         await db.execute(
-            select(VisualPresentation.target_width, VisualPresentation.target_height).where(
-                VisualPresentation.user_id == user_id
-            )
+            select(
+                VisualPresentation.target_width, VisualPresentation.target_height, VisualPresentation.default_visual_id
+            ).where(VisualPresentation.user_id == user_id)
         )
     ).one_or_none()
     return VisualCreationPreferences(*row) if row else VisualCreationPreferences()
@@ -1110,6 +1113,14 @@ async def presentation_markers(user_id: int) -> VisualPresentationMarkers:
         return VisualPresentationMarkers(current_visual_id=frame.id if isinstance(frame, PresentedVisual) else None)
 
 
+async def current_stage_intent(db: AsyncSession, row: VisualPresentation) -> StageIntent | None:
+    intent = StageIntent.model_validate(row.intent_json) if row.intent_json else None
+    life = await get_life_state_view(db, row.user_id)
+    if life is not None and (intent is None or life.presentation_revision > intent.life_revision):
+        return project_stage_intent(life, await active_pursuit_title(db, row.user_id, life.active_pursuit_id))
+    return intent
+
+
 async def presentation_state(user_id: int) -> VisualPresentationView:
     event_loop = asyncio.get_running_loop()
     preference_deadline = event_loop.time() + _STAGE_PREFERENCE_WINDOW_SECONDS
@@ -1127,16 +1138,22 @@ async def presentation_state(user_id: int) -> VisualPresentationView:
         loop = presented_item(row, loop=True)
         static, composition = await _stage_materials(db, row)
         scene = (static.scene if static else None) or (composition.scene_material if composition else None)
-        intent = StageIntent.model_validate(row.intent_json) if row.intent_json else None
-        life = await get_life_state_view(db, user_id)
-        if life is not None and (intent is None or life.presentation_revision > intent.life_revision):
-            intent = project_stage_intent(life, await active_pursuit_title(db, user_id, life.active_pursuit_id))
+        intent = await current_stage_intent(db, row)
         current = (shown.id, shown.version) if shown is not None else None
         pending = active_pending_command(row)
         retained = {key for key in (current, (pending.visual_id, pending.visual_version) if pending else None) if key}
         wake_from = shown if rhythm.wake is not None and rhythm.wake.expires_at > now else None
-        catalog = await ambient_catalog(db, row, intent=intent, rhythm=rhythm, wake_from=wake_from, retained=retained)
-        plan = await _stage_playback_plan(db, user_id, catalog, scene, intent, rhythm, now, shown=shown)
+        schedule = (
+            await stage_schedule(db, row, now)
+            if presence and presence.surface in ("desktop", "life")
+            else StageSchedule()
+        )
+        catalog = await ambient_catalog(
+            db, row, intent=intent, rhythm=rhythm, wake_from=wake_from, retained=retained, scheduled=schedule.versions
+        )
+        plan = await _stage_playback_plan(
+            db, user_id, catalog, scene, intent, rhythm, now, shown=shown, schedule=schedule
+        )
         wallpaper = await _default_wallpaper(db, row, composition)
         view = VisualPresentationView(
             composition=await composition_with_media(db, user_id, composition),
@@ -1304,6 +1321,7 @@ async def ambient_catalog(
     rhythm: RhythmView,
     wake_from: PresentedVisual | None = None,
     retained: set[tuple[int, int]] | None = None,
+    scheduled: tuple[tuple[int, int], ...] = (),
     limit: int = 24,
 ) -> list[StageMediaCandidate]:
     """常驻、互动与整景分别限额，保留同一动作的不同合格成品。"""
@@ -1393,6 +1411,8 @@ async def ambient_catalog(
                     category = "waking"
                 bucket_key = (row.asset_kind, category)
                 if row.asset_kind == "cinematic":
+                    # 已约定的版本不被同动作较新的循环挤掉，仍须通过完整准入。
+                    keep_version = ambient_kind == "loop" and (row.id, row.number) in scheduled
                     if ambient_kind == "once":
                         keep_version = retained is not None and (row.id, row.number) in retained
                         if "waking" in tags:
@@ -1705,7 +1725,7 @@ async def _awake_cinematics(
         ]
         if len(matching_phase) != len(options):
             candidates = await _usable_cinematics(db, user_id, matching_phase, scene=scene)
-            if any(candidate.entry.media_kind == "video" for candidate in candidates):
+            if candidates:
                 return candidates
     return await _usable_cinematics(db, user_id, options, scene=scene)
 
@@ -1744,6 +1764,7 @@ async def _stage_playback_plan(
     *,
     scene_alias: SceneMediaRef | None = None,
     shown: PresentedVisual | None = None,
+    schedule: StageSchedule = StageSchedule(),
 ) -> StagePlaybackPlan:
     phase, next_phase = stage_day_phase(now, rhythm.timezone)
     activity = stage_activity(intent, rhythm)
@@ -1770,7 +1791,33 @@ async def _stage_playback_plan(
         )
         resting_scene = (resting_cinematics[0].scene if resting_cinematics else None) or base
 
-    if asleep:
+    planned = None
+    if schedule.versions and wake is None and not asleep:
+        for version in schedule.versions:
+            candidate = next(
+                (
+                    row
+                    for row in catalog
+                    if (row.entry.visual_id, row.entry.version) == version
+                    and row.entry.asset_kind == "cinematic"
+                    and row.entry.media_kind == "video"
+                    and row.entry.clip_kind == "loop"
+                ),
+                None,
+            )
+            if (
+                candidate
+                and routine_matches(candidate.entry.media_semantics, candidate.scene, phase, intent, rhythm)
+                and await scene_reference_usable(db, user_id, candidate.scene)
+            ):
+                planned = candidate
+                break
+    if planned and planned.entry.media_semantics:
+        scene = planned.scene
+        # 新作和等待期间的备选都按成片的实际内容呈现。
+        activity = planned.entry.media_semantics.activity_type
+        cinematics = [planned]
+    elif asleep:
         scene = resting_scene
         cinematics = resting_cinematics
     else:
@@ -1784,7 +1831,7 @@ async def _stage_playback_plan(
         cinematics = await _awake_cinematics(db, user_id, catalog, activity, phase, matching_intent, scene=scene)
         if scene is None and cinematics:
             scene = cinematics[0].scene
-    desktop_activity = bool(
+    desktop_activity = planned is not None or bool(
         cinematics
         and activity != "idle"
         and (
@@ -1824,6 +1871,7 @@ async def _stage_playback_plan(
         life_revision=intent.life_revision if intent is not None else 0,
         day_phase=phase,
         next_phase_at=next_phase,
+        next_moment_at=schedule.next_change_at,
         scene=scene,
         scene_media=_media_at_phase(scene_catalog, phase),
         actor_variants=actors,
@@ -1903,9 +1951,11 @@ async def _prefer_stage_plan(
         if alias := await stage_scene_alias(user_id, title, aliases):
             async with SESSION_LOCAL() as db:
                 if await scene_reference_usable(db, user_id, alias):
+                    next_moment = plan.next_moment_at
                     plan = await _stage_playback_plan(
                         db, user_id, catalog, base, intent, rhythm, now, scene_alias=alias, shown=shown
                     )
+                    plan.next_moment_at = next_moment
 
     videos = [entry for entry in plan.cinematic_variants if entry.media_kind == "video"]
     if len(videos) > 1:

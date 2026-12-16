@@ -53,3 +53,4 @@ export {
 } from './state'
 export { commandTargetsSurface, type VisualPlayCommand, type VisualsPresentation } from './types'
 export { visualsUiHandoff } from './ui-handoff'
+export { visualDisplayTitle, visualJobStatus } from './visual-labels'

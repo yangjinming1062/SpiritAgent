@@ -29,6 +29,8 @@ import {
   sendStaticReceipt,
   sendVisualReceipt,
   staticPresentationKey,
+  visualDisplayTitle,
+  visualJobStatus,
   visualPerformancePorts,
   type VisualPlayCommand
 } from '@/features/creation/visuals'
@@ -57,19 +59,19 @@ export function useDesktopWallpaperStatus(): { error: boolean; status: string | 
   const presentation = useStore($visualsPresentation)
   const error = useStore($visualsPresentationError)
   const jobs = useStore($visualsJobs)
-  const busy = jobs.filter(job => job.state === 'running' || job.state === 'queued' || job.state === 'paused')
+  const activeJob = jobs.find(job => job.state === 'running' || job.state === 'queued')
   const stage = useStore($stagePlan)
-  const idle = stage.scene || stage.cinematic || presentation?.current_visual
+  const current = presentation?.current_visual
 
-  const status = error
-    ? error
-    : busy.length > 0
-      ? busy.some(job => job.state === 'paused')
-        ? strings.visuals.paused
-        : strings.visuals.jobState.running
-      : !idle
-        ? strings.visuals.emptyTitle
-        : null
+  const status =
+    error ||
+    (current
+      ? visualDisplayTitle(current, strings.visuals)
+      : activeJob
+        ? visualJobStatus(activeJob, strings.visuals)
+        : stage.scene || stage.cinematic
+          ? null
+          : strings.visuals.emptyTitle)
 
   return { error: Boolean(error), status }
 }

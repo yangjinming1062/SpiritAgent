@@ -9,7 +9,7 @@
 
 ## 升级与核验
 
-1. **修订 002 至 005 均不可降级。** 停接新任务，处理在途工作并停写，成对备份数据库与数据目录（默认 `backend/data`）。
+1. **修订 002 至 006 均不可降级。** 停接新任务，处理在途工作并停写，成对备份数据库与数据目录（默认 `backend/data`）。
 2. [部署新版 Backend](../backend/README.md#部署与排障)，[启动时](../backend/bootstrap/lifecycle.py)自动执行 `alembic upgrade head`。检查 `/health` 返回 200，在 `backend/` 运行以下命令，确认两者修订号一致。
 
    ```sh
@@ -25,6 +25,7 @@
 | [003 视频队列](../backend/alembic/versions/003_remove_video_queue_admin.py) | 移除人工核对字段。缺远端任务 ID 的 `submitting`、`blocked` 视频尝试转为 `stopped`，远端结果仍未知。 |
 | [004 持久任务](../backend/alembic/versions/004_durable_work.py) | 按状态补登记视频、影像、生活步骤与经历附件，保留原任务和供应商句柄。用户暂停的影像保持暂停。 |
 | [005 检索](../backend/alembic/versions/005_invalid_search_vectors.py) | 清除范数越界的派生向量，保留正文和关键词检索，向量可补建。 |
+| [006 公开日常](../backend/alembic/versions/006_stage_routine.py) | 保留已有作品、壁纸与在途任务。移除缺少播放时机的旧复用清单，安排下一次重新判断。核对临时换装的原造型归属和手动选择时间。 |
 
 ## 删除与恢复
 

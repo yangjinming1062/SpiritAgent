@@ -1057,6 +1057,7 @@ class StagePlaybackPlan(BaseModel):
     life_revision: int
     day_phase: DayPhase
     next_phase_at: datetime | None = None
+    next_moment_at: datetime | None = None
     scene: SceneMediaRef | None = None
     scene_media: StageLayerMedia | None = None
     actor_variants: list[AmbientCatalogEntry] = Field(default_factory=list)

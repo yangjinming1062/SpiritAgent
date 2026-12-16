@@ -33,7 +33,7 @@ from .schemas import (
     StagePresentation,
     VisualJobProgress,
 )
-from .wardrobe import change_outfit
+from .wardrobe import change_outfit, outfit_reference
 from .work import VISUAL_WORK_KIND
 
 _REMOVED = "关联造型已删除"
@@ -239,7 +239,8 @@ async def remove_outfit_visual_versions(db: AsyncSession, user_id: int, outfit_i
     stage_changed = await retire_visual_versions(db, state, versions, reason=_REMOVED)
     imports = await _repair_imports(db, user_id, outfit_id, removed_visuals)
     if state.current_outfit_id == outfit_id:
-        await change_outfit(db, state, None, excluded_outfit_id=outfit_id)
+        original = await outfit_reference(db, user_id, state.routine_return_outfit_id)
+        await change_outfit(db, state, original.material_id if original else None, excluded_outfit_id=outfit_id)
     stage_outfit_removed = _remove_stage_outfit(state, outfit_id)
     if stage_changed or stage_outfit_removed or removed_wallpaper:
         if stage_outfit_removed:

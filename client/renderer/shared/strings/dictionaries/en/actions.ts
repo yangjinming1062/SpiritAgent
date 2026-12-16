@@ -123,6 +123,7 @@ export const actions: Pick<Dictionary, 'actions' | 'visuals'> = {
     jobLoadFailed: "Couldn't load the creation",
     jobViewResult: 'View work',
     preparationJob: 'Base motion preparation',
+    dailyScene: 'Daily scene',
     jobImage: 'Image creation',
     jobVideo: 'Video creation',
     jobState: {
@@ -149,9 +150,9 @@ export const actions: Pick<Dictionary, 'actions' | 'visuals'> = {
     defaultWallpaperMark: 'Default wallpaper',
     defaultWallpaperTitle: 'Default desktop wallpaper',
     defaultWallpaperHint:
-      'This video loops while the desktop is idle. The idle background returns after an activity or performance.',
+      'This video loops while the desktop is idle. The desktop follows your companion’s activities and returns here during breaks.',
     defaultWallpaperImageHint:
-      'This image appears while the desktop is idle. The idle background returns after an activity or performance.',
+      'This image appears while the desktop is idle. The desktop follows your companion’s activities and returns here during breaks.',
     defaultWallpaperUnavailable: 'This visual has not passed presentation review or cannot be shown continuously.',
     setDefaultWallpaper: 'Set as default wallpaper',
     clearDefaultWallpaper: 'Clear default wallpaper',

@@ -397,8 +397,18 @@ function scheduleAmbient(): void {
         )
 }
 
+export function stageChangeDue(): boolean {
+  return directorBound && surface !== 'sprite' && stageEligible() && clockDueAt !== null && clockDueAt <= Date.now()
+}
+
 function scheduleClock(): void {
-  const dates = [presentation?.rhythm?.next_change_at, presentation?.stage_plan?.next_phase_at]
+  const dates = [
+    presentation?.rhythm?.next_change_at,
+    presentation?.rhythm?.wake?.expires_at,
+    presentation?.stage_plan?.next_phase_at,
+    presentation?.stage_plan?.next_moment_at
+  ]
+
   const retryAt = presentation?.static_presentation?.retry_at
 
   if (retryAt && Date.parse(retryAt) > Date.now()) {

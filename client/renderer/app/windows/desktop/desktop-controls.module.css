@@ -204,6 +204,12 @@
   line-height: 1.5;
 }
 
+.wallpaper:not([data-error='true']) span span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .wallpaper[data-error='true'] span span {
   color: var(--ui-danger-fg);
 }

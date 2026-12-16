@@ -103,6 +103,9 @@ function visualJobLabel(job: VisualJob, visualTitle?: string): string {
   if (visualTitle) {
     return visualTitle
   }
+  if (job.request_source === 'stage_preparation') {
+    return job.action_name ? `生活影像 · ${job.action_name}` : '生活影像'
+  }
   const mediaKind = job.target_kind === 'video' ? '视频' : '图片'
   return job.action_name ? `${job.action_name} · ${mediaKind}` : `${mediaKind}制作`
 }
@@ -282,6 +285,7 @@ function VisualDetailPanel({
                 ? '桌面待机时显示这张图片。'
                 : '桌面待机时循环播放这段视频。'
               : '影像通过呈现审核并支持持续显示后，即可设为默认壁纸。'}
+            {canSetDefaultWallpaper || defaultWallpaper ? '伙伴有自己的活动时，桌面会随之变化，空闲时再回来。' : null}
             {canSetDefaultWallpaper && !defaultWallpaper && source.kind === 'cinematic'
               ? '如果穿着不同，伙伴会换上影像里的造型。'
               : null}

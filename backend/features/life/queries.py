@@ -64,6 +64,23 @@ async def active_pursuit_title(db: AsyncSession, user_id: int, pursuit_id: int |
     )
 
 
+async def shared_activity_topics(db: AsyncSession, user_id: int) -> list[dict[str, str]]:
+    """只取伙伴已经公开的日常标题。摘选关联的原文和私人经历不进入备片。"""
+    rows = await db.execute(
+        select(LifeEvent.occurred_at, LifeEvent.fact_json["title"].astext)
+        .where(
+            LifeEvent.user_id == user_id,
+            LifeEvent.shared_with_user.is_(True),
+            LifeEvent.source == "life_share",
+            LifeEvent.subject == "companion",
+            LifeEvent.trajectory_kind == "virtual",
+        )
+        .order_by(LifeEvent.occurred_at.desc(), LifeEvent.id.desc())
+        .limit(4)
+    )
+    return [{"at": at.isoformat(), "title": title[:120]} for at, title in rows if title]
+
+
 async def upcoming_shared_visual_context(db: AsyncSession, user_id: int, now: datetime) -> list[dict[str, str]]:
     """供公开画面准备读取已经排定并可分享的生活步骤。"""
     rows = await db.scalars(

@@ -18,8 +18,10 @@ export function visualJobLabel(job: VisualJob, t: VisualsCopy): string {
     return t.upgradeTitle
   }
 
-  if (job.request_source === 'base_preparation') {
-    return job.action_name ? `${t.preparationJob} · ${job.action_name}` : t.preparationJob
+  if (job.request_source === 'base_preparation' || job.request_source === 'stage_preparation') {
+    const title = job.request_source === 'stage_preparation' ? t.dailyScene : t.preparationJob
+
+    return job.action_name ? `${title} · ${job.action_name}` : title
   }
 
   if (!job.action_name) {

@@ -29,17 +29,18 @@ from features.companion.proactive_runtime import (
     get_presentation_snapshot,
     get_user_proactive_record,
 )
-from features.companion.rhythm import read_rhythm
+from features.companion.rhythm import RhythmView, read_rhythm
 from features.configuration.settings.values import get_user_setting
 from features.life.use_cases import presentation_revision_matches
 from features.media.visual_semantics import ActivityType, DayPhase
 
 from .models import VisualPresentation
-from .queries import read_current_outfit_reference
+from .queries import current_stage_intent, read_current_outfit_reference, scene_reference_usable
 from .repository import (
     VisualStateError,
     active_pending_command,
     displayed_rest_transition,
+    notify_visuals_updated,
     presented_frame,
     presented_item,
     require_presentation_row,
@@ -47,8 +48,10 @@ from .repository import (
     visual_is_short_action,
 )
 from .schemas import ComboMaterialRef, PresentedVisual, StageIntent, StagePresentation
-from .stage_selection import stage_activity, stage_day_phase
-from .wardrobe import change_outfit, outfit_reference
+from .stage_preparation import StageSchedule, preparation_stock, stage_schedule
+from .stage_selection import routine_matches, stage_activity, stage_day_phase
+from .wallpaper import confirmed_stage_reference
+from .wardrobe import change_outfit, mark_manual_selection, outfit_reference
 
 _LOCKS = KeyedLocks[int]()
 logger = get_logger(__name__)
@@ -104,7 +107,9 @@ async def wear_outfit_from_chat(user_id: int, outfit_id: int, *, expected_revisi
             if state.state_revision != expected_revision:
                 raise VisualStateError("穿着或呈现已更新，请重新查看衣柜后再决定")
             current = await change_outfit(db, state, outfit_id)
+            await mark_manual_selection(db, state)
             if current is None:
+                await notify_visuals_updated(db, user_id)
                 current = await outfit_reference(db, user_id, state.current_outfit_id)
             if current is None or current.material_id != outfit_id:
                 raise VisualStateError("这套造型已不可用，请重新查看衣柜")
@@ -112,25 +117,29 @@ async def wear_outfit_from_chat(user_id: int, outfit_id: int, *, expected_revisi
     return current
 
 
-async def _context(db: AsyncSession, state: VisualPresentation, *, now: datetime) -> _Context | None:
-    user_id = state.user_id
-    presence = get_presentation_snapshot(user_id)
-    if (
-        not state.intent_json
-        or presence is None
-        or presence.surface == "none"
-        or not get_user_proactive_record(user_id).available
-        or active_pending_command(state) is not None
-    ):
+def _free_stage(state: VisualPresentation) -> PresentationSnapshot | None:
+    presence = get_presentation_snapshot(state.user_id)
+    if presence is None or presence.surface == "none" or active_pending_command(state):
         return None
     playing = presented_item(state)
-    shown = presented_frame(state, presence)
+    # 临时图片也有完整的开播与结束回执，只有持续播放才同时写入 loop_snapshot。
     if (
-        playing is not None
+        playing
         and playing.presentation_epoch == presence.revision
         and playing.target_surface == presence.surface
-        and visual_is_short_action(playing)
-    ) or (isinstance(shown, PresentedVisual) and displayed_rest_transition(shown)):
+        and (visual_is_short_action(playing) or playing.play_id != (state.loop_snapshot_json or {}).get("play_id"))
+    ):
+        return None
+    return presence
+
+
+async def _context(db: AsyncSession, state: VisualPresentation, *, now: datetime) -> _Context | None:
+    user_id = state.user_id
+    presence = _free_stage(state)
+    if not state.intent_json or presence is None or not get_user_proactive_record(user_id).available:
+        return None
+    shown = presented_frame(state, presence)
+    if isinstance(shown, PresentedVisual) and displayed_rest_transition(shown):
         return None
     rhythm = await read_rhythm(db, user_id, now=now)
     if rhythm.state == "asleep" or rhythm.interacting or (rhythm.wake and rhythm.wake.expires_at > now):
@@ -226,12 +235,102 @@ async def _require_choice_call(user_id: int) -> None:
     require_new_generation_call(user_id)
 
 
+async def _routine_outfit(
+    db: AsyncSession, state: VisualPresentation, schedule: StageSchedule, rhythm: RhythmView, now: datetime
+) -> int | None:
+    asleep = rhythm.state == "asleep"
+    if not asleep and not schedule.versions:
+        return None
+    user_id = state.user_id
+    if asleep and state.manual_selection_at:
+        chosen = await read_rhythm(db, user_id, now=state.manual_selection_at)
+        if chosen.state == "asleep" and chosen.next_change_at == rhythm.next_change_at:
+            return None
+    avatar = await load_identity_reference(db, user_id)
+    if not avatar:
+        return None
+    outfits = await available_outfit_snapshots(db, user_id)
+    rows = await preparation_stock(
+        db,
+        user_id,
+        outfits=[(outfit.id, outfit.fullbody_url) for outfit in outfits],
+        identity_id=avatar.identity.avatar_id,
+        identity_revision=avatar.identity.revision,
+        target=(state.target_width, state.target_height) if state.target_width and state.target_height else None,
+        versions=None if asleep else schedule.versions,
+        sleeping_only=asleep,
+    )
+    _, identity_hash = confirmed_stage_reference(state)
+    phase, _ = stage_day_phase(now, rhythm.timezone)
+    intent = None if asleep else await current_stage_intent(db, state)
+    if asleep:
+        rows.sort(key=lambda row: row.source.outfit.material_id != state.current_outfit_id)
+    else:
+        rows.sort(key=lambda row: schedule.versions.index((row.visual_id, row.version)))
+    for row in rows:
+        source = row.source
+        if source.identity_hash != identity_hash or not row.routine_loop(asleep_at=phase if asleep else None):
+            continue
+        if not asleep and not routine_matches(source.media_semantics, source.scene, phase, intent, rhythm):
+            continue
+        if not await scene_reference_usable(db, user_id, source.scene):
+            continue
+        outfit = await outfit_reference(db, user_id, source.outfit.material_id)
+        if outfit and outfit.content_hash == source.outfit.content_hash:
+            return outfit.material_id
+    return None
+
+
+async def follow_stage_routine(db: AsyncSession, state: VisualPresentation, now: datetime) -> bool:
+    """在呈现锁内接续日常。只在没有安排或待机选择时交由自由换装判断。"""
+    presence = _free_stage(state)
+    if not presence:
+        return True
+    user_id = state.user_id
+    rhythm = await read_rhythm(db, user_id, now=now)
+    if rhythm.interacting or (rhythm.wake and rhythm.wake.expires_at > now):
+        return True
+    full = presence.surface in ("desktop", "life")
+    schedule = await stage_schedule(db, state, now) if full else StageSchedule()
+    selected = await _routine_outfit(db, state, schedule, rhythm, now) if full else None
+    returning = state.routine_return_outfit_id
+    if selected is None and returning is None:
+        return full and (
+            rhythm.state == "asleep" or schedule.next_change_at is not None or state.default_visual_id is not None
+        )
+    if selected is None:
+        selected = returning if await outfit_reference(db, user_id, returning) else None
+    if get_presentation_snapshot(user_id) != presence:
+        return True
+    if selected != state.current_outfit_id:
+        await change_outfit(db, state, selected, temporary=True)
+    if selected is None or selected == returning:
+        state.routine_return_outfit_id = None
+    return True
+
+
+async def advance_stage_routine(user_id: int) -> None:
+    """只跟进已经确认的画面安排，不在切换边界发起模型请求或重播指令。"""
+    presence = get_presentation_snapshot(user_id)
+    if not presence or presence.surface not in ("desktop", "life"):
+        return
+    async with SESSION_LOCAL() as db:
+        state = await db.get(VisualPresentation, user_id, with_for_update=True)
+        if state is not None and get_presentation_snapshot(user_id) == presence:
+            await follow_stage_routine(db, state, utc_now())
+            await db.commit()
+
+
 async def _consider(user_id: int) -> None:
     async with SESSION_LOCAL() as db:
-        state = await db.get(VisualPresentation, user_id)
-        if state is None or (context := await _context(db, state, now=utc_now())) is None:
+        state = await db.get(VisualPresentation, user_id, with_for_update=True)
+        if state is None or await follow_stage_routine(db, state, utc_now()):
+            await db.commit()
+            return
+        if (context := await _context(db, state, now=utc_now())) is None:
             return
         revision = state.state_revision
+        last_choice = state.manual_selection_at
         wardrobe = {outfit.id: outfit for outfit in await available_outfit_snapshots(db, user_id)}
         review_key = _digest([context.key, sorted(wardrobe)])
         stamp = _ReviewStamp(context=review_key, outfit_id=context.outfit_id)
@@ -247,10 +346,14 @@ async def _consider(user_id: int) -> None:
         state = await require_presentation_row(db, user_id, lock=True)
         if (
             state.state_revision != revision
+            or state.manual_selection_at != last_choice
             or (current := await _context(db, state, now=utc_now())) is None
             or current != context
             or not await presentation_revision_matches(db, user_id, current.intent.life_revision)
         ):
+            return
+        if await follow_stage_routine(db, state, utc_now()):
+            await db.commit()
             return
         if decision.outfit_id is not None:
             await change_outfit(db, state, decision.outfit_id)

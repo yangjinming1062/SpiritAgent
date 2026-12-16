@@ -27,6 +27,7 @@ from .repository import (
     cancel_pending_command,
     clear_presented_pointers,
     emit_playback_receipt,
+    notify_visuals_updated,
     require_presentation_row,
     stage_composition,
     touch_presentation,
@@ -77,6 +78,7 @@ async def change_outfit(
     *,
     excluded_outfit_id: int | None = None,
     sync_stage: bool = False,
+    temporary: bool = False,
 ) -> ComboMaterialRef | None:
     """换装调用方须持有账户呈现行锁。空 ID 表示恢复默认选衣。"""
 
@@ -122,8 +124,14 @@ async def change_outfit(
         scene_visual_id=environment_layer.scene_visual_id if environment_layer else None,
         scene_version=environment_layer.scene_version if environment_layer else None,
     ).model_dump(mode="json")
+    if temporary:
+        # 连续活动可多次换装，结束时仍回到第一段之前的穿着。
+        original = state.routine_return_outfit_id or state.current_outfit_id
+        state.routine_return_outfit_id = original if original != selected_id else None
+    else:
+        state.routine_return_outfit_id = None
+        await clear_incompatible_wallpaper(db, state, outfit=outfit, identity_hash=identity_hash)
     state.current_outfit_id = selected_id
-    await clear_incompatible_wallpaper(db, state, outfit=outfit, identity_hash=identity_hash)
     reason = "伙伴已换装"
     await cancel_pending_command(db, state, reason=reason)
     clear_presented_pointers(state)
@@ -153,9 +161,10 @@ async def change_outfit(
         ).model_dump(mode="json")
     if changed:
         emit_ws_event(db, user_id=user_id, event_type="companion.outfit.updated", payload={"outfit_id": selected_id})
-    emit_ws_event(
-        db, user_id=user_id, event_type="companion.visual.preparation_requested", payload={"outfit_changed": True}
-    )
+    if not temporary:
+        emit_ws_event(
+            db, user_id=user_id, event_type="companion.visual.preparation_requested", payload={"outfit_changed": True}
+        )
     return outfit if changed else None
 
 
@@ -166,10 +175,22 @@ async def ensure_current_outfit(db: AsyncSession, user_id: int) -> VisualPresent
     return state
 
 
+async def mark_manual_selection(db: AsyncSession, state: VisualPresentation) -> None:
+    """手动采用当前造型也须结束临时换装，避免下一次扫描撤销选择。"""
+    state.manual_selection_at = utc_now()
+    if state.routine_return_outfit_id is not None:
+        state.routine_return_outfit_id = None
+        outfit, identity_hash = confirmed_stage_reference(state)
+        await clear_incompatible_wallpaper(db, state, outfit=outfit, identity_hash=identity_hash)
+
+
 async def select_current_outfit(user_id: int, outfit_id: int) -> None:
     async with SESSION_LOCAL() as db:
         state = await require_presentation_row(db, user_id, lock=True)
-        await change_outfit(db, state, outfit_id, sync_stage=True)
+        changed = await change_outfit(db, state, outfit_id, sync_stage=True)
+        await mark_manual_selection(db, state)
+        if not changed:
+            await notify_visuals_updated(db, user_id)
         await db.commit()
 
 

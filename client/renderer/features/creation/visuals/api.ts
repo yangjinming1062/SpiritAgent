@@ -210,6 +210,8 @@ export const visualsApi = {
     ),
   presentation: (): Promise<VisualsPresentation> =>
     requestResource('companion_visuals.get_presentation').then(checkedPresentation),
+  advancePresentation: (): Promise<VisualsPresentation> =>
+    requestResource('companion_visuals.advance_presentation').then(checkedPresentation),
   restorePresentation: (): Promise<VisualPlayCommand | null> =>
     requestResource('companion_visuals.restore_presentation'),
   updatePresentation: (body: VisualPresentationUpdate): Promise<VisualsPresentation> =>

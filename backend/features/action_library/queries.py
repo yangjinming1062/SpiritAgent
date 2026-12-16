@@ -131,6 +131,9 @@ class ActionPlanningMaterial:
     description: str
     updated_at: datetime
     clip_kind: str
+    duration_seconds: int
+    allowed_triggers: list[str]
+    semantic_tags: list[str]
 
     def prompt_data(self) -> dict[str, str]:
         return {"id": str(self.id), "name": self.name, "description": self.description}
@@ -144,14 +147,14 @@ async def approved_action_planning_materials(db: AsyncSession, user_id: int) -> 
             ActionDefinition.motion_description,
             ActionDefinition.updated_at,
             ActionDefinition.clip_kind,
+            ActionDefinition.duration_seconds,
+            ActionDefinition.allowed_triggers_json,
+            ActionDefinition.semantic_tags_json,
         )
         .where(ActionDefinition.user_id == user_id, ActionDefinition.status == "approved")
         .order_by(ActionDefinition.id.desc())
     )
-    return [
-        ActionPlanningMaterial(identifier, name, description or "", updated_at, clip_kind)
-        for identifier, name, description, updated_at, clip_kind in rows
-    ]
+    return [ActionPlanningMaterial(*row) for row in rows]
 
 
 async def action_planning_materials(db: AsyncSession, user_id: int) -> list[dict[str, str]]:

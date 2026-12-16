@@ -38,6 +38,7 @@ from .geometry import visual_aspect_ratio
 from .image_upgrade import read_upgrade_image
 from .life import RECOVERY_PENDING, bind_creation_step, settle_visual_steps
 from .models import VisualImportJob, VisualItem, VisualJob, VisualPlayback, VisualPresentation, VisualVersion
+from .outfit_transition import follow_stage_routine
 from .policy import visual_autonomous_block_reason
 from .ports import scene_reference_exists
 from .publication import require_source_outfit
@@ -106,7 +107,7 @@ from .schemas import (
     visual_snapshot_hash,
 )
 from .static_presentation import restore_static_presentation
-from .wardrobe import change_outfit, ensure_current_outfit, outfit_reference
+from .wardrobe import change_outfit, ensure_current_outfit, mark_manual_selection, outfit_reference
 from .work import VISUAL_WORK_KIND, enqueue_visual_job
 
 _LOCKS = KeyedLocks[int]()
@@ -895,6 +896,7 @@ async def restore_presentation(user_id: int) -> VisualPlayCommand | None:
                 ):
                     return pending
             await cancel_pending_command(db, state)
+        await follow_stage_routine(db, state, utc_now())
         if wallpaper_configured:
             if state.pending_static_json is not None:
                 await restore_static_presentation(db, user_id, state, presentation_epoch=presence.revision)
@@ -1087,7 +1089,12 @@ async def record_playback(
         clear_pending_command(state, play_id)
         # 结束回执只结算本次画面，较新的待播指令仍使用它受理时的修订。
         if _settle_short_play(state, play) and active_pending_command(state) is None:
-            await touch_presentation(db, user_id)
+            revision = state.state_revision
+            # 先结算点播，跨段归来时换装不能把刚播完的这次登记成中断。
+            await db.flush()
+            await follow_stage_routine(db, state, utc_now())
+            if state.state_revision == revision:
+                await touch_presentation(db, user_id)
         emit_playback_receipt(db, user_id, play_id, terminal, receipt_kind)
         await db.commit()
 
@@ -1373,6 +1380,8 @@ async def update_presentation_preferences(
                     outfit = await change_outfit(db, state, source.outfit.material_id, sync_stage=True)
                     if outfit is not None:
                         outfit_changed_name = outfit.name
+                await mark_manual_selection(db, state)
+                changed = True
             if state.default_visual_id != default_visual_id:
                 state.default_visual_id = default_visual_id
                 changed = True

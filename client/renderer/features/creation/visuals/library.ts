@@ -14,7 +14,13 @@ import type { ApiSchemas } from '../../../../../shared/api.generated'
 
 import type { VisualsListQuery } from './api'
 import { visualsApi } from './api'
-import { $ambientLoopChoice, $failedStageMedia, $wakePerformance, feedDirectorPresentation } from './director'
+import {
+  $ambientLoopChoice,
+  $failedStageMedia,
+  $wakePerformance,
+  feedDirectorPresentation,
+  stageChangeDue
+} from './director'
 import { performanceSettled, receivePerformanceCommand } from './performance-scheduler'
 import { $stagePlan, deriveStagePlan } from './stage-plan'
 import {
@@ -154,7 +160,7 @@ export function clearVisualDetail(): void {
 
 export const refreshVisualPresentation = refreshOnSignal(async current => {
   try {
-    const response = await visualsApi.presentation()
+    const response = await (stageChangeDue() ? visualsApi.advancePresentation() : visualsApi.presentation())
 
     return current() && publishPresentation(response)
   } catch (error) {

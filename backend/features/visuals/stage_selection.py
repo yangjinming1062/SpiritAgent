@@ -214,6 +214,33 @@ def cinematic_loop_allowed(
     )
 
 
+def routine_matches(
+    actual: MediaSemantics | None,
+    scene: SceneMediaRef | None,
+    phase: DayPhase,
+    intent: StageIntent | None,
+    rhythm: RhythmView,
+) -> bool:
+    """空档可安排虚拟日常。已经公开的活动、地点和实时作息优先。"""
+    if (
+        not actual
+        or not scene
+        or rhythm.state == "asleep"
+        or rhythm.interacting
+        or rhythm.night_activity_type is not None
+        or not phase_compatible(actual.day_phase, phase, asleep=False)
+        or {"sleeping", "waking"}.intersection(actual.semantic_tags)
+    ):
+        return False
+    if intent:
+        title = intent.scene_title.strip().casefold()
+        if title and not scene_matches(scene, title):
+            return False
+        if (intent.activity or intent.activity_type != "idle") and actual.activity_type != intent.activity_type:
+            return False
+    return compatible_activity(actual, actual.activity_type, set(intent.scene_tags if intent else ()), required=False)
+
+
 def cinematic_options(
     catalog: list[StageMediaCandidate],
     activity: ActivityType,

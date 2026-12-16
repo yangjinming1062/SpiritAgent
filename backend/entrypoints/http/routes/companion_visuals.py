@@ -6,6 +6,7 @@ from fastapi import Body, Path, Query, Request
 from features.visuals import queries as _visual_queries
 from features.visuals import use_cases as _visuals
 from features.visuals.imports import import_visual
+from features.visuals.outfit_transition import advance_stage_routine
 from features.visuals.repository import VisualError
 from features.visuals.schemas import (
     ActionMediaListResponse,
@@ -110,6 +111,12 @@ async def list_action_media(
 
 @router.get("/presentation")
 async def get_presentation(user: CurrentUser) -> VisualPresentationResponse:
+    return await _visuals.presentation_state(user_id=user.id)
+
+
+@router.post("/presentation/advance", openapi_extra=operation_policy(identities=("desktop",)))
+async def advance_presentation(user: CurrentUser) -> VisualPresentationResponse:
+    await advance_stage_routine(user.id)
     return await _visuals.presentation_state(user_id=user.id)
 
 

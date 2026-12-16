@@ -16,6 +16,8 @@
 
 ## 播放与回收
 
+[日常安排](stage_preparation.py)只保存备片决定与作品引用。选片时重新核对成片，错过的时段不补播。[换装](outfit_transition.py)在呈现锁内同步，连续活动共享同一个返回造型。
+
 [刷新作品库](repository.py)不推进呈现修订，以免打断在途播放校验。[自动播出](eligibility.py)核对文件和审核证据，按版本与冻结素材匹配回执。[回收](asset_references.py)前检查[舞台](stage_selection.py)、待播和[静态恢复](static_presentation.py)引用。
 
 验证重启与重复调度、暂停、取消、等待后恢复、并发发布、导入中断、迟到回执和静态恢复。对照真实供应商请求与成片，检查审核意见是否进入下一轮制作。

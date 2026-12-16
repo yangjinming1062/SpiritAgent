@@ -324,7 +324,7 @@ export interface ApiSchemas {
   "StageCompositionMedia": { "mode": "layered" | "cinematic"; "scene": (ApiSchemas["StageLayerMedia"] | null); "actor": (ApiSchemas["StageLayerMedia"] | null); "cinematic": (ApiSchemas["StageLayerMedia"] | null) }
   "StageIntent": { "activity": string; "scene_title": string; "mood": string; "focus": string; "activity_kind": "intent" | "virtual_activity" | "execution" | "result"; "activity_type": "idle" | "reading" | "working" | "creating" | "thinking" | "resting" | "organizing" | "socializing"; "scene_tags": Array<"indoor" | "outdoor" | "desk" | "seat" | "bed" | "open_space" | "book" | "computer" | "cup" | "tools">; "visual_tags": Array<"idle" | "attention" | "interaction" | "reading" | "working" | "creating" | "thinking" | "resting" | "sleeping" | "waking" | "organizing" | "socializing" | "stretching" | "grooming" | "drinking" | "dancing">; "life_revision": number }
   "StageLayerMedia": { "visual_id": string; "version": number; "media_kind": "image" | "video"; "asset_kind": "actor" | "scene" | "cinematic"; "clip_kind": ("once" | "loop" | null); "media_url": string; "poster_url": (string | null); "width": number; "height": number; "duration_ms": (number | null); "description": string; "body": (ApiSchemas["ActorClipBody"] | null); "day_phase": ("dawn" | "day" | "dusk" | "night" | null); "scene_content_hash": (string | null) }
-  "StagePlaybackPlan": { "activity_type": "idle" | "reading" | "working" | "creating" | "thinking" | "resting" | "organizing" | "socializing"; "desktop_activity": boolean; "life_revision": number; "day_phase": "dawn" | "day" | "dusk" | "night"; "next_phase_at": (string | null); "scene": (ApiSchemas["SceneMediaRef"] | null); "scene_media": (ApiSchemas["StageLayerMedia"] | null); "actor_variants": Array<ApiSchemas["AmbientCatalogEntry"]>; "fallback_actor_variants": Array<ApiSchemas["AmbientCatalogEntry"]>; "cinematic_variants": Array<ApiSchemas["AmbientCatalogEntry"]>; "actor_still_url": (string | null); "wake_actor": (ApiSchemas["AmbientCatalogEntry"] | null); "wake_cinematic": (ApiSchemas["AmbientCatalogEntry"] | null); "wake_cinematic_from": (ApiSchemas["ActorClipRef"] | null); "wake_scene": (ApiSchemas["SceneMediaRef"] | null); "wake_scene_media": (ApiSchemas["StageLayerMedia"] | null) }
+  "StagePlaybackPlan": { "activity_type": "idle" | "reading" | "working" | "creating" | "thinking" | "resting" | "organizing" | "socializing"; "desktop_activity": boolean; "life_revision": number; "day_phase": "dawn" | "day" | "dusk" | "night"; "next_phase_at": (string | null); "next_moment_at": (string | null); "scene": (ApiSchemas["SceneMediaRef"] | null); "scene_media": (ApiSchemas["StageLayerMedia"] | null); "actor_variants": Array<ApiSchemas["AmbientCatalogEntry"]>; "fallback_actor_variants": Array<ApiSchemas["AmbientCatalogEntry"]>; "cinematic_variants": Array<ApiSchemas["AmbientCatalogEntry"]>; "actor_still_url": (string | null); "wake_actor": (ApiSchemas["AmbientCatalogEntry"] | null); "wake_cinematic": (ApiSchemas["AmbientCatalogEntry"] | null); "wake_cinematic_from": (ApiSchemas["ActorClipRef"] | null); "wake_scene": (ApiSchemas["SceneMediaRef"] | null); "wake_scene_media": (ApiSchemas["StageLayerMedia"] | null) }
   "StagePresentation": { "request_id": string; "presentation_epoch": number; "state_revision": number; "life_revision": number; "outfit": (ApiSchemas["ComboMaterialRef"] | null); "scene": (ApiSchemas["SceneMediaRef"] | null); "identity_path": (string | null); "identity_hash": (string | null); "receipt_kind": ("window_static" | "desktop_static" | null); "error": (string | null); "retry_at": (string | null) }
   "StageReceipt": { "request_id": string; "presentation_epoch": number; "state_revision": number; "receipt_kind": "window_static" | "desktop_static"; "status": "started" | "failed"; "error"?: (string | null) }
   "TapReactionRequest": { "request_id": string; "occurred_at": string; "count"?: number }
@@ -454,6 +454,7 @@ export interface ApiOperations {
   "companion_visuals.list_action_media": { path: { "action_id": string }; query: { "cursor"?: (string | null); "limit"?: number }; body: undefined; input: { path: { "action_id": string }; query?: { "cursor"?: (string | null); "limit"?: number }; body?: never }; response: ApiSchemas["ActionMediaListResponse"] }
   "companion_visuals.get_presentation": { path: Record<string, never>; query: Record<string, never>; body: undefined; input: { path?: never; query?: never; body?: never }; response: ApiSchemas["VisualPresentationResponse"] }
   "companion_visuals.put_presentation": { path: Record<string, never>; query: Record<string, never>; body: ApiSchemas["VisualPreferencesRequest"]; input: { path?: never; query?: never; body: ApiSchemas["VisualPreferencesRequest"] }; response: ApiSchemas["VisualPresentationResponse"] }
+  "companion_visuals.advance_presentation": { path: Record<string, never>; query: Record<string, never>; body: undefined; input: { path?: never; query?: never; body?: never }; response: ApiSchemas["VisualPresentationResponse"] }
   "companion_visuals.get_presentation_markers": { path: Record<string, never>; query: Record<string, never>; body: undefined; input: { path?: never; query?: never; body?: never }; response: ApiSchemas["VisualPresentationMarkers"] }
   "companion_visuals.local_receipt": { path: Record<string, never>; query: Record<string, never>; body: ApiSchemas["LocalVisualReceipt"]; input: { path?: never; query?: never; body: ApiSchemas["LocalVisualReceipt"] }; response: ApiSchemas["VisualReceiptResponse"] }
   "companion_visuals.static_receipt": { path: Record<string, never>; query: Record<string, never>; body: ApiSchemas["StageReceipt"]; input: { path?: never; query?: never; body: ApiSchemas["StageReceipt"] }; response: ApiSchemas["VisualReceiptResponse"] }
@@ -1270,6 +1271,17 @@ export const API_OPERATIONS = {
     "identities": [
       "desktop",
       "remote"
+    ],
+    "wait_for_model": false,
+    "ipc": true
+  },
+  "companion_visuals.advance_presentation": {
+    "path": "/api/companion/visuals/presentation/advance",
+    "method": "POST",
+    "encoding": "json",
+    "response": "json",
+    "identities": [
+      "desktop"
     ],
     "wait_for_model": false,
     "ipc": true

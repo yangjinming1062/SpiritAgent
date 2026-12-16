@@ -120,6 +120,7 @@ export const actions = {
     jobLoadFailed: '制作记录加载失败',
     jobViewResult: '查看作品',
     preparationJob: '基础动态准备',
+    dailyScene: '生活影像',
     jobImage: '图片制作',
     jobVideo: '视频制作',
     jobState: {
@@ -145,8 +146,8 @@ export const actions = {
     currentMark: '当前呈现',
     defaultWallpaperMark: '默认壁纸',
     defaultWallpaperTitle: '默认桌面壁纸',
-    defaultWallpaperHint: '桌面待机时循环播放这段视频。当前活动或演出结束后，桌面会回到待机画面。',
-    defaultWallpaperImageHint: '桌面待机时显示这张图片。当前活动或演出结束后，桌面会回到待机画面。',
+    defaultWallpaperHint: '桌面待机时循环播放这段视频。伙伴有自己的活动时，桌面会随之变化，空闲时再回来。',
+    defaultWallpaperImageHint: '桌面待机时显示这张图片。伙伴有自己的活动时，桌面会随之变化，空闲时再回来。',
     defaultWallpaperUnavailable: '这份影像尚未通过呈现审核，或不是可持续显示的场景。',
     setDefaultWallpaper: '设为默认壁纸',
     clearDefaultWallpaper: '取消默认壁纸',

@@ -321,6 +321,10 @@ class VisualPresentation(ModelBase, TimestampMixin):
     local_snapshot_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     current_outfit_id: Mapped[int | None] = mapped_column(ForeignKey("companion_outfits.id", ondelete="SET NULL"))
+    routine_return_outfit_id: Mapped[int | None] = mapped_column(
+        ForeignKey("companion_outfits.id", ondelete="SET NULL")
+    )
+    manual_selection_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # 当前有效的基础画面组合（layered/cinematic），是呈现配置不是生活事实。
     composition_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     # 生活情境投影：仅在有意义变化时由生活侧更新。
